@@ -2452,6 +2452,46 @@ impl LocalClient {
                 }
             }
         }
+        if let Some(msid) = &media_source_id {
+            // Manually chosen alternate version carries its own
+            // ItemId. Align the selected episode's Id to it so the
+            // downstream completeness check passes (otherwise it
+            // refetches the season and falls back to episode one),
+            // then trim earlier episodes so playback starts here.
+            let source_item_id = playback
+                .get("MediaSources")
+                .and_then(|v| v.as_array())
+                .and_then(|a| {
+                    a.iter().find(|src| {
+                        src.get("Id").is_some_and(|id| {
+                            id_key(id)
+                                == id_key(&Value::String(msid.clone()))
+                        })
+                    })
+                })
+                .and_then(|src| src.get("ItemId").cloned());
+            if let Some(eps) = episodes_info.as_array_mut() {
+                if let Some(pos) = eps.iter().position(|e| {
+                    e.get("MediaSources")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| {
+                            a.iter().any(|src| {
+                                src.get("Id").is_some_and(|id| {
+                                    id_key(id)
+                                        == id_key(&Value::String(
+                                            msid.clone(),
+                                        ))
+                                })
+                            })
+                        })
+                }) {
+                    if let Some(sid) = source_item_id {
+                        eps[pos]["Id"] = sid;
+                    }
+                    eps.drain(..pos);
+                }
+            }
+        }
         let entry = self.store.entry(&server).unwrap_or(entry);
         let mut query: Vec<(String, String)> = vec![
             (

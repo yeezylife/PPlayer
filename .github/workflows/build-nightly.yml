@@ -2,13 +2,6 @@ name: Build Nightly Release
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths-ignore:
-      - '**.md'
-      - 'docs/**'
-      - '.agents/**'
-      - '.github/workflows/ci-*.yml'
 
 env:
   CARGO_TERM_COLOR: always

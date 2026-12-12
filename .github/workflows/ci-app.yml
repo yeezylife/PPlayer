@@ -1,19 +1,7 @@
 name: CI App
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'etlp-gui/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/ci-app.yml'
-  pull_request:
-    paths:
-      - 'etlp-gui/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '.github/workflows/ci-app.yml'
+  workflow_dispatch:
 
 concurrency:
   group: ci-app-${{ github.ref }}

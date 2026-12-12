@@ -406,11 +406,13 @@ document.addEventListener("contextmenu", e => {
   if (e.target.closest &&
       e.target.closest("input, textarea, select")) return;
   e.preventDefault();
-  const card = e.target.closest ? e.target.closest(".card") : null;
+  const card = e.target.closest ? e.target.closest(".card, .episode") : null;
   if (!card) { hideCtxMenu(); return; }
   ctxCard = card;
   $("ctxPlayed").textContent =
     card.dataset.played ? "标记为未看" : "标记为已看";
+  $("ctxFav").style.display =
+    card.classList.contains("episode") ? "none" : "";
   $("ctxFav").textContent = card.dataset.type === "Episode"
     ? (card.dataset.fav ? "取消收藏剧集" : "收藏剧集")
     : (card.dataset.fav ? "取消收藏" : "收藏");
@@ -777,7 +779,7 @@ async function renderSeasons(seriesId, currentEpisodeId, currentSeasonId) {
         const resume = ud.PlaybackPositionTicks
           ? " · 看到 " + Math.floor(ud.PlaybackPositionTicks / 600000000) + " 分钟" : "";
         const current = ep.Id === currentEpisodeId;
-        return `<div class="episode" data-id="${esc(ep.Id)}"
+        return `<div class="episode" data-id="${esc(ep.Id)}" data-type="Episode" data-played="${ud.Played ? "1" : ""}"
           ${current ? 'style="border-color:var(--accent)"' : ""}>
           ${url ? `<img loading="lazy" src="${esc(url)}" alt="">` : ""}
           <div style="flex:1"><div>${esc(ep.IndexNumber != null ? ep.IndexNumber + ". " : "")}${

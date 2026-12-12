@@ -1,0 +1,2973 @@
+//! Local selection page: pick media without opening the Emby web UI.
+//! Port of utils/local_browser.py; PAGE_HTML reused verbatim (page.html).
+//! Browser only talks to loopback; all Emby requests carry Tsukimi identity.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::body::Bytes;
+use axum::extract::{ConnectInfo, Path as AxumPath, State};
+use axum::http::{HeaderMap, Method, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use etlp_net::{HttpClient, auth_headers, wire_device_id};
+
+use crate::state::SharedState;
+
+const PAGE_HTML: &str = include_str!("page.html");
+const SESSION_FILENAME: &str = "local_browser_session.json";
+const LIST_CACHE_DAYS: i64 = 30;
+const RESUME_CACHE_DAYS: i64 = 7;
+const RELOGIN_COOLDOWN_SEC: f64 = 60.0;
+const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+const IMAGE_TYPES: [&str; 6] =
+    ["Primary", "Backdrop", "Thumb", "Logo", "Banner", "Art"];
+const ITEM_FIELDS: &str = "PrimaryImageAspectRatio,BasicSyncInfo,MediaSourceCount,ProductionYear,CommunityRating,OfficialRating,RunTimeTicks";
+const DETAIL_FIELDS: &str = "Overview,Genres,People,Studios,ProviderIds,Path,MediaSources,Chapters,Taglines,ProductionYear,CommunityRating,OfficialRating,RunTimeTicks,PremiereDate";
+const EPISODE_FIELDS: &str = "MediaSources,Path,ProviderIds,Overview,RunTimeTicks,AlternateMediaSources,Chapters";
+const IMAGE_EXTS: [(&str, &str); 6] = [
+    ("image/jpeg", ".jpg"),
+    ("image/png", ".png"),
+    ("image/webp", ".webp"),
+    ("image/gif", ".gif"),
+    ("image/avif", ".avif"),
+    ("image/bmp", ".bmp"),
+];
+
+#[derive(Debug)]
+pub struct LocalError {
+    pub message: String,
+    pub status: u16,
+}
+impl LocalError {
+    fn new(message: impl Into<String>, status: u16) -> Self {
+        Self {
+            message: message.into(),
+            status,
+        }
+    }
+    fn bad(message: impl Into<String>) -> Self {
+        Self::new(message, 400)
+    }
+}
+type LResult<T> = Result<T, LocalError>;
+
+#[derive(Clone, Default)]
+pub struct LocalCfg {
+    pub image_days: i64,
+    pub api_days: i64,
+    pub cache_max_mb: i64,
+    pub version_prefer: Vec<String>,
+    pub subtitle_priority: Vec<String>,
+}
+impl LocalCfg {
+    fn from_state(state: &SharedState) -> Self {
+        let cfg = state
+            .config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self {
+            image_days: cfg.dev.local_browser_image_cache_days.max(0),
+            api_days: cfg.dev.local_browser_api_cache_days.max(0),
+            cache_max_mb: cfg.dev.local_browser_cache_max_mb.max(0),
+            version_prefer: cfg.dev.version_prefer.clone(),
+            subtitle_priority: cfg.dev.subtitle_priority.clone(),
+        }
+    }
+}
+
+fn now_epoch() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+fn sha_hex(text: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(text.as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+fn valid_id(v: Option<&Value>) -> LResult<String> {
+    let s = match v {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    let ok = !s.is_empty()
+        && s.len() <= 64
+        && s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if ok {
+        Ok(s)
+    } else {
+        Err(LocalError::bad("条目 id 不对"))
+    }
+}
+fn clamp_int(v: Option<&Value>, lo: i64, hi: i64, fallback: i64) -> i64 {
+    let n = match v {
+        Some(Value::Number(n)) => {
+            n.as_i64().or_else(|| n.as_f64().map(|f| f as i64))
+        }
+        Some(Value::String(s)) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    };
+    n.unwrap_or(fallback).clamp(lo, hi)
+}
+fn clamp_str(s: Option<&str>, lo: i64, hi: i64, fallback: i64) -> i64 {
+    clamp_int(
+        s.map(|x| Value::String(x.to_owned())).as_ref(),
+        lo,
+        hi,
+        fallback,
+    )
+}
+fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.get(key).and_then(Value::as_str).unwrap_or("")
+}
+fn items_of(data: &Value) -> Vec<Value> {
+    data.get("Items")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z'
+            | b'a'..=b'z'
+            | b'0'..=b'9'
+            | b'-'
+            | b'_'
+            | b'.'
+            | b'~' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+fn id_key(v: &Value) -> String {
+    let s = match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        _ => return String::new(),
+    };
+    let t = s.trim().to_lowercase().replace('-', "");
+    if !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()) {
+        let stripped = t.trim_start_matches('0');
+        if stripped.is_empty() {
+            "0".to_owned()
+        } else {
+            stripped.to_owned()
+        }
+    } else {
+        t
+    }
+}
+
+pub fn normalize_server_url(text: &str) -> Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().any(|c| c.is_control() || c == ' ') {
+        return Err("server address is empty or contains spaces".into());
+    }
+    let mut text = text.to_owned();
+    if !text.contains("://") {
+        let host_part = text.split('/').next().unwrap_or("");
+        let hostname = host_part.rsplit('@').next().unwrap_or("");
+        let port = if hostname.contains(':') {
+            hostname.rsplit(':').next().unwrap_or("")
+        } else {
+            ""
+        };
+        let bare = hostname
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_lowercase();
+        let is_local = bare == "localhost"
+            || bare.ends_with(".local")
+            || bare.parse::<std::net::IpAddr>().is_ok();
+        let scheme = if port == "8920" {
+            "https"
+        } else if is_local || port == "8096" {
+            "http"
+        } else {
+            "https"
+        };
+        text = format!("{scheme}://{text}");
+    }
+    let (scheme_raw, rest) = text
+        .split_once("://")
+        .ok_or("server address must be http(s)://host[:port]")?;
+    let scheme = scheme_raw.to_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("server address must be http(s)://host[:port]".into());
+    }
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if authority.contains('@') {
+        return Err("server address must not contain credentials".into());
+    }
+    if authority.is_empty() {
+        return Err("server address must be http(s)://host[:port]".into());
+    }
+    // validate + normalize port (08096 == 8096, :0 dropped)
+    let authority = {
+        let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+            let (h, after) = stripped
+                .split_once(']')
+                .ok_or("server address must be http(s)://host[:port]")?;
+            if h.is_empty() {
+                return Err(
+                    "server address must be http(s)://host[:port]".into()
+                );
+            }
+            let port = match after.strip_prefix(':') {
+                Some(p) => Some(
+                    p.parse::<u16>().map_err(|_| "server port is invalid")?,
+                ),
+                None if after.is_empty() => None,
+                None => return Err("server port is invalid".into()),
+            };
+            (format!("[{}]", h.to_lowercase()), port)
+        } else if let Some((h, p)) = authority.rsplit_once(':') {
+            if h.is_empty() || h.contains(':') {
+                return Err(
+                    "server address must be http(s)://host[:port]".into()
+                );
+            }
+            (
+                h.to_lowercase(),
+                Some(p.parse::<u16>().map_err(|_| "server port is invalid")?),
+            )
+        } else {
+            (authority.to_lowercase(), None)
+        };
+        match port {
+            Some(0) | None => host,
+            Some(p) => format!("{host}:{p}"),
+        }
+    };
+    let mut path = path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/')
+        .to_owned();
+    let lower = path.to_lowercase();
+    for suffix in ["/web/index.html", "/web"] {
+        if lower.ends_with(suffix) {
+            path.truncate(path.len() - suffix.len());
+            break;
+        }
+    }
+    if path.to_lowercase().ends_with("/emby") {
+        path.truncate(path.len() - 5);
+        path = path.trim_end_matches('/').to_owned();
+    }
+    if path.split('/').any(|seg| {
+        seg == ".."
+            || seg.eq_ignore_ascii_case("%2e%2e")
+            || seg.eq_ignore_ascii_case(".%2e")
+            || seg.eq_ignore_ascii_case("%2e.")
+    }) {
+        return Err("server path is invalid".into());
+    }
+    Ok(format!("{scheme}://{authority}{path}"))
+}
+
+// ── SessionStore ─────────────────────────────────────────────────────────────
+
+pub struct SessionStore {
+    path: PathBuf,
+    data: Mutex<Value>,
+}
+
+impl SessionStore {
+    fn new(dir: &Path) -> Self {
+        let path = dir.join(SESSION_FILENAME);
+        let mut data: Value = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        let servers_ok = data
+            .get("servers")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter(|(_, v)| v.is_object())
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect::<Map<_, _>>()
+            })
+            .unwrap_or_default();
+        let first = servers_ok.keys().next().cloned();
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("servers".into(), Value::Object(servers_ok));
+            let dev_ok = obj
+                .get("device_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| {
+                    valid_id(Some(&Value::String(s.to_owned()))).is_ok()
+                });
+            if !dev_ok {
+                obj.insert(
+                    "device_id".into(),
+                    Value::String(uuid::Uuid::new_v4().simple().to_string()),
+                );
+            }
+            let active_ok =
+                obj.get("active").and_then(Value::as_str).is_some_and(|a| {
+                    obj.get("servers")
+                        .and_then(Value::as_object)
+                        .is_some_and(|m| m.contains_key(a))
+                });
+            if !active_ok {
+                obj.insert(
+                    "active".into(),
+                    first.map_or(Value::Null, Value::String),
+                );
+            }
+        }
+        Self {
+            path,
+            data: Mutex::new(data),
+        }
+    }
+
+    fn save_locked(&self, data: &Value) -> bool {
+        let tmp = self.path.with_extension(format!(
+            "json.tmp-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let text = serde_json::to_string(data).unwrap_or_default();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+            {
+                use std::io::Write;
+                if f.write_all(text.as_bytes()).is_err() {
+                    let _ = std::fs::remove_file(&tmp);
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if std::fs::write(&tmp, &text).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                return false;
+            }
+        }
+        if std::fs::rename(&tmp, &self.path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        true
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut Value) -> T) -> T {
+        let mut guard = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut guard)
+    }
+    fn with_save<T>(
+        &self,
+        f: impl FnOnce(&mut Value) -> LResult<T>,
+    ) -> LResult<T> {
+        let mut guard = self
+            .data
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let out = f(&mut guard)?;
+        if !self.save_locked(&guard) {
+            return Err(LocalError::new("保存登录信息失败", 500));
+        }
+        Ok(out)
+    }
+
+    fn device_id(&self) -> String {
+        self.with(|d| str_field(d, "device_id").to_owned())
+    }
+    fn servers_map(data: &Value) -> Map<String, Value> {
+        data.get("servers")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
+    }
+    fn display_name(url: &str, entry: &Value) -> String {
+        let custom = str_field(entry, "custom_name");
+        if !custom.is_empty() {
+            return custom.to_owned();
+        }
+        let name = str_field(entry, "server_name");
+        if !name.is_empty() {
+            return name.to_owned();
+        }
+        url.to_owned()
+    }
+    fn active(&self) -> (Option<String>, Option<Value>) {
+        self.with(|d| {
+            let active =
+                d.get("active").and_then(Value::as_str).map(str::to_owned);
+            let entry = active.as_ref().and_then(|a| {
+                d.get("servers")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get(a))
+                    .filter(|v| v.is_object())
+                    .cloned()
+            });
+            if entry.is_none() {
+                (None, None)
+            } else {
+                (active, entry)
+            }
+        })
+    }
+    fn entry(&self, server: &str) -> Option<Value> {
+        self.with(|d| {
+            d.get("servers")
+                .and_then(Value::as_object)
+                .and_then(|m| m.get(server))
+                .cloned()
+        })
+    }
+    fn aggregate_locked(data: &Value) -> Vec<String> {
+        let servers: Vec<String> =
+            Self::servers_map(data).keys().cloned().collect();
+        match data.get("aggregate_servers").and_then(Value::as_array) {
+            None => servers,
+            Some(picked) => {
+                let picked: Vec<&str> =
+                    picked.iter().filter_map(Value::as_str).collect();
+                servers
+                    .into_iter()
+                    .filter(|s| picked.contains(&s.as_str()))
+                    .collect()
+            }
+        }
+    }
+    fn public_state(&self) -> Value {
+        self.with(|d| {
+            let servers = Self::servers_map(d);
+            let server_list: Vec<Value> = servers
+                .iter()
+                .filter(|(_, e)| e.is_object())
+                .map(|(url, e)| {
+                    json!({"server": url,
+                           "name": Self::display_name(url, e),
+                           "custom_name": str_field(e, "custom_name")})
+                })
+                .collect();
+            let active = d.get("active").and_then(Value::as_str).map(str::to_owned);
+            let entry = active
+                .as_ref()
+                .and_then(|a| servers.get(a))
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let can_login = !str_field(&entry, "token").is_empty()
+                || (!str_field(&entry, "username").is_empty()
+                    && entry.get("password").is_some());
+            json!({
+                "logged_in": active.is_some() && can_login,
+                "aggregate_servers": Self::aggregate_locked(d),
+                "server": active,
+                "name": active.as_ref().map_or(String::new(), |a| Self::display_name(a, &entry)),
+                "custom_name": str_field(&entry, "custom_name"),
+                "username": str_field(&entry, "username"),
+                "servers": server_list,
+            })
+        })
+    }
+    fn set_aggregate(&self, picked: &Value) -> LResult<()> {
+        let arr = picked
+            .as_array()
+            .ok_or_else(|| LocalError::bad("聚合搜索选择不对"))?;
+        let mut names = Vec::new();
+        for v in arr {
+            names.push(
+                v.as_str()
+                    .ok_or_else(|| LocalError::bad("聚合搜索选择不对"))?
+                    .to_owned(),
+            );
+        }
+        self.with_save(|d| {
+            let servers = Self::servers_map(d);
+            if names.iter().any(|n| !servers.contains_key(n)) {
+                return Err(LocalError::bad("聚合搜索选择不对"));
+            }
+            let ordered: Vec<Value> = servers
+                .keys()
+                .filter(|k| names.contains(k))
+                .map(|k| Value::String(k.clone()))
+                .collect();
+            if let Some(obj) = d.as_object_mut() {
+                obj.insert("aggregate_servers".into(), Value::Array(ordered));
+            }
+            Ok(())
+        })
+    }
+    fn check_name(name: &Value) -> LResult<String> {
+        match name {
+            Value::Null => Ok(String::new()),
+            Value::String(s) => Ok(s.trim().chars().take(60).collect()),
+            _ => Err(LocalError::bad("服务器名称不对")),
+        }
+    }
+    fn rename(&self, server: &str, name: &Value) -> LResult<()> {
+        let name = Self::check_name(name)?;
+        self.with_save(|d| {
+            let servers =
+                d.get_mut("servers")
+                    .and_then(Value::as_object_mut)
+                    .ok_or_else(|| LocalError::new("该服务器尚未登录", 404))?;
+            let entry = servers
+                .get_mut(server)
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| LocalError::new("该服务器尚未登录", 404))?;
+            if name.is_empty() {
+                entry.remove("custom_name");
+            } else {
+                entry.insert("custom_name".into(), Value::String(name));
+            }
+            Ok(())
+        })
+    }
+    fn put(&self, server: &str, entry: Value, activate: bool) {
+        let _ = self.with_save(|d| {
+            if let Some(obj) = d.as_object_mut() {
+                if let Some(servers) =
+                    obj.get_mut("servers").and_then(Value::as_object_mut)
+                {
+                    servers.insert(server.to_owned(), entry);
+                }
+                if activate {
+                    obj.insert(
+                        "active".into(),
+                        Value::String(server.to_owned()),
+                    );
+                }
+            }
+            Ok(())
+        });
+    }
+    fn switch(&self, server: &str) -> LResult<()> {
+        self.with_save(|d| {
+            if !Self::servers_map(d).contains_key(server) {
+                return Err(LocalError::new("该服务器尚未登录", 404));
+            }
+            if let Some(obj) = d.as_object_mut() {
+                obj.insert("active".into(), Value::String(server.to_owned()));
+            }
+            Ok(())
+        })
+    }
+    fn replace(&self, old: &str, new: &str, entry: Value) -> LResult<()> {
+        self.with_save(|d| {
+            let servers = Self::servers_map(d);
+            if !servers.contains_key(old) {
+                return Err(LocalError::new("该服务器尚未登录", 404));
+            }
+            if new != old && servers.contains_key(new) {
+                return Err(LocalError::bad("这个服务器地址已经保存过了"));
+            }
+            let mut rebuilt = Map::new();
+            for (k, v) in servers {
+                if k == old {
+                    rebuilt.insert(new.to_owned(), entry.clone());
+                } else {
+                    rebuilt.insert(k, v);
+                }
+            }
+            if let Some(obj) = d.as_object_mut() {
+                obj.insert("servers".into(), Value::Object(rebuilt));
+                if obj.get("active").and_then(Value::as_str) == Some(old) {
+                    obj.insert("active".into(), Value::String(new.to_owned()));
+                }
+                if let Some(agg) = obj
+                    .get_mut("aggregate_servers")
+                    .and_then(Value::as_array_mut)
+                {
+                    for v in agg.iter_mut() {
+                        if v.as_str() == Some(old) {
+                            *v = Value::String(new.to_owned());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+    fn reorder(&self, order: &Value) -> LResult<()> {
+        let arr = order
+            .as_array()
+            .ok_or_else(|| LocalError::bad("服务器排序不对"))?;
+        let mut names = Vec::new();
+        for v in arr {
+            names.push(
+                v.as_str()
+                    .ok_or_else(|| LocalError::bad("服务器排序不对"))?
+                    .to_owned(),
+            );
+        }
+        self.with_save(|d| {
+            let servers = Self::servers_map(d);
+            let mut sorted_new = names.clone();
+            sorted_new.sort();
+            let mut sorted_old: Vec<String> = servers.keys().cloned().collect();
+            sorted_old.sort();
+            if sorted_new != sorted_old {
+                return Err(LocalError::bad("服务器排序不对"));
+            }
+            let mut rebuilt = Map::new();
+            for name in &names {
+                if let Some(v) = servers.get(name) {
+                    rebuilt.insert(name.clone(), v.clone());
+                }
+            }
+            if let Some(obj) = d.as_object_mut() {
+                obj.insert("servers".into(), Value::Object(rebuilt));
+            }
+            Ok(())
+        })
+    }
+    fn remove(&self, server: Option<&str>) {
+        let _ = self.with_save(|d| {
+            let target = server.map(str::to_owned).or_else(|| {
+                d.get("active").and_then(Value::as_str).map(str::to_owned)
+            });
+            if let Some(target) = target {
+                if let Some(obj) = d.as_object_mut() {
+                    if let Some(servers) =
+                        obj.get_mut("servers").and_then(Value::as_object_mut)
+                    {
+                        servers.remove(&target);
+                    }
+                    if let Some(agg) = obj
+                        .get_mut("aggregate_servers")
+                        .and_then(Value::as_array_mut)
+                    {
+                        agg.retain(|v| v.as_str() != Some(target.as_str()));
+                    }
+                    if obj.get("active").and_then(Value::as_str)
+                        == Some(target.as_str())
+                    {
+                        let first = obj
+                            .get("servers")
+                            .and_then(Value::as_object)
+                            .and_then(|m| m.keys().next().cloned());
+                        obj.insert(
+                            "active".into(),
+                            first.map_or(Value::Null, Value::String),
+                        );
+                    }
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+// ── Emby client + cache ──────────────────────────────────────────────────────
+
+pub struct LocalClient {
+    store: SessionStore,
+    cache_root: PathBuf,
+    resume_version: AtomicU64,
+    relogin_lock: tokio::sync::Mutex<()>,
+    last_relogin: Mutex<HashMap<String, f64>>,
+    pruned: AtomicBool,
+    timer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+type Params = Vec<(String, String)>;
+
+impl LocalClient {
+    pub fn new(dir: &Path) -> Self {
+        let cache_root = dir.join("cache");
+        // legacy migration
+        let legacy = dir.join("local_browser_cache").join("images");
+        let images = cache_root.join("images");
+        if legacy.is_dir() {
+            let _ = std::fs::create_dir_all(&images);
+            if let Ok(entries) = std::fs::read_dir(&legacy) {
+                for e in entries.flatten() {
+                    let dest = images.join(e.file_name());
+                    if !dest.exists() {
+                        let _ = std::fs::rename(e.path(), &dest);
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir(&legacy);
+            let _ = std::fs::remove_dir(dir.join("local_browser_cache"));
+        }
+        Self {
+            store: SessionStore::new(dir),
+            cache_root,
+            resume_version: AtomicU64::new(0),
+            relogin_lock: tokio::sync::Mutex::new(()),
+            last_relogin: Mutex::new(HashMap::new()),
+            pruned: AtomicBool::new(false),
+            timer: Mutex::new(None),
+        }
+    }
+
+    fn headers(
+        &self,
+        token: Option<&str>,
+        user_id: Option<&str>,
+    ) -> Vec<(String, String)> {
+        // UA is set once by HttpClient::prepare.
+        let mut h = vec![("Accept".into(), "application/json".into())];
+        let uid = if token.is_some() { user_id } else { None };
+        h.extend(auth_headers(&self.store.device_id(), uid, token));
+        h
+    }
+
+    async fn request(
+        &self,
+        http: &HttpClient,
+        server: &str,
+        path: &str,
+        token: Option<&str>,
+        user_id: Option<&str>,
+        params: &Params,
+        body: Option<&Value>,
+        timeout: u64,
+        method: &str,
+        retry: u32,
+    ) -> LResult<Value> {
+        let url = format!("{server}/emby/{path}");
+        let pref: Vec<(&str, &str)> = params
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let (status, _, bytes) = http
+            .request_raw(
+                method,
+                &url,
+                &pref,
+                &self.headers(token, user_id),
+                body,
+                Duration::from_secs(timeout),
+                retry,
+            )
+            .await
+            .map_err(|e| {
+                LocalError::new(format!("连不上服务器：{}", err_kind(&e)), 502)
+            })?;
+        if status == 401 || status == 403 {
+            return Err(LocalError::new(
+                "登录已失效或账号无权访问，请重新登录",
+                401,
+            ));
+        }
+        if !(200..300).contains(&status) {
+            return Err(LocalError::new(
+                format!("服务器返回 HTTP {status}"),
+                502,
+            ));
+        }
+        if bytes.is_empty() {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|_| LocalError::new("服务器返回的不是 JSON", 502))
+    }
+
+    fn session(&self) -> LResult<(String, Value)> {
+        let (server, entry) = self.store.active();
+        match (server, entry) {
+            (Some(s), Some(e)) => Ok((s, e)),
+            _ => Err(LocalError::new("尚未登录", 401)),
+        }
+    }
+
+    async fn authenticate(
+        &self,
+        http: &HttpClient,
+        server: &str,
+        username: &str,
+        password: &str,
+    ) -> LResult<Value> {
+        let url = format!("{server}/emby/Users/AuthenticateByName");
+        let body = json!({"Username": username, "Pw": password});
+        let (status, _, bytes) = http
+            .request_raw(
+                "POST",
+                &url,
+                &[],
+                &self.headers(None, None),
+                Some(&body),
+                Duration::from_secs(15),
+                1,
+            )
+            .await
+            .map_err(|e| {
+                LocalError::new(format!("连不上服务器：{}", err_kind(&e)), 502)
+            })?;
+        if status == 401 || status == 403 {
+            return Err(LocalError::new("用户名或密码不对", 401));
+        }
+        if !(200..300).contains(&status) {
+            return Err(LocalError::new(
+                format!("登录失败，服务器返回 HTTP {status}"),
+                502,
+            ));
+        }
+        let data: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| LocalError::new("登录响应不完整", 502))?;
+        let token = str_field(&data, "AccessToken");
+        let user = data.get("User").cloned().unwrap_or_else(|| json!({}));
+        let uid = str_field(&user, "Id");
+        if token.is_empty()
+            || valid_id(Some(&Value::String(uid.to_owned()))).is_err()
+        {
+            return Err(LocalError::new("登录响应不完整", 502));
+        }
+        let display = str_field(&user, "Name");
+        Ok(json!({
+            "token": token,
+            "user_id": uid,
+            "username": username,
+            "display_name": if display.is_empty() { username } else { display },
+            "password": password,
+        }))
+    }
+
+    async fn relogin(
+        &self,
+        http: &HttpClient,
+        server: &str,
+        stale: &Value,
+    ) -> LResult<Value> {
+        let _guard = self.relogin_lock.lock().await;
+        if let Some(current) = self.store.entry(server) {
+            let tok = str_field(&current, "token");
+            if !tok.is_empty() && tok != str_field(stale, "token") {
+                return Ok(current);
+            }
+        }
+        let entry = self.store.entry(server).unwrap_or_else(|| stale.clone());
+        let username = str_field(&entry, "username").to_owned();
+        if username.is_empty() || entry.get("password").is_none() {
+            return Err(LocalError::new("登录已失效，请重新登录", 401));
+        }
+        let password = str_field(&entry, "password").to_owned();
+        {
+            let last = self
+                .last_relogin
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(t) = last.get(server) {
+                if now_epoch() - t < RELOGIN_COOLDOWN_SEC {
+                    return Err(LocalError::new(
+                        "登录已失效或账号无权访问，请重新登录",
+                        401,
+                    ));
+                }
+            }
+        }
+        match self.authenticate(http, server, &username, &password).await {
+            Ok(mut new_entry) => {
+                self.mark_relogin(server);
+                if let Some(obj) = new_entry.as_object_mut() {
+                    for key in [
+                        "server_name",
+                        "server_version",
+                        "server_id",
+                        "custom_name",
+                    ] {
+                        let v = str_field(&entry, key);
+                        if !v.is_empty() {
+                            obj.insert(key.into(), Value::String(v.to_owned()));
+                        }
+                    }
+                }
+                let current = self.store.entry(server);
+                match current {
+                    Some(cur)
+                        if str_field(&cur, "username") == username
+                            && str_field(&cur, "password") == password =>
+                    {
+                        self.store.put(server, new_entry.clone(), false);
+                        Ok(new_entry)
+                    }
+                    _ => Err(LocalError::new("登录已失效，请重新登录", 401)),
+                }
+            }
+            Err(e) => {
+                if e.status == 401 {
+                    self.mark_relogin(server);
+                }
+                Err(e)
+            }
+        }
+    }
+    fn mark_relogin(&self, server: &str) {
+        self.last_relogin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(server.to_owned(), now_epoch());
+    }
+
+    async fn get(
+        &self,
+        http: &HttpClient,
+        server: &str,
+        entry: &Value,
+        path: &str,
+        params: &Params,
+        timeout: u64,
+    ) -> LResult<Value> {
+        let mut entry = entry.clone();
+        if str_field(&entry, "token").is_empty() {
+            entry = self.relogin(http, server, &entry).await?;
+        }
+        let token = str_field(&entry, "token").to_owned();
+        let uid = str_field(&entry, "user_id").to_owned();
+        match self
+            .request(
+                http,
+                server,
+                path,
+                Some(&token),
+                Some(&uid),
+                params,
+                None,
+                timeout,
+                "GET",
+                2,
+            )
+            .await
+        {
+            Err(e) if e.status == 401 => {
+                let entry = self.relogin(http, server, &entry).await?;
+                let token = str_field(&entry, "token").to_owned();
+                let uid = str_field(&entry, "user_id").to_owned();
+                self.request(
+                    http,
+                    server,
+                    path,
+                    Some(&token),
+                    Some(&uid),
+                    params,
+                    None,
+                    timeout,
+                    "GET",
+                    2,
+                )
+                .await
+            }
+            other => other,
+        }
+    }
+
+    async fn send(
+        &self,
+        http: &HttpClient,
+        path: &str,
+        method: &str,
+    ) -> LResult<()> {
+        let (server, entry) = self.session()?;
+        let mut entry = entry;
+        if str_field(&entry, "token").is_empty() {
+            entry = self.relogin(http, &server, &entry).await?;
+        }
+        let token = str_field(&entry, "token").to_owned();
+        let uid = str_field(&entry, "user_id").to_owned();
+        match self
+            .request(
+                http,
+                &server,
+                path,
+                Some(&token),
+                Some(&uid),
+                &vec![],
+                None,
+                15,
+                method,
+                1,
+            )
+            .await
+        {
+            Err(e) if e.status == 401 => {
+                let entry = self.relogin(http, &server, &entry).await?;
+                let token = str_field(&entry, "token").to_owned();
+                let uid = str_field(&entry, "user_id").to_owned();
+                self.request(
+                    http,
+                    &server,
+                    path,
+                    Some(&token),
+                    Some(&uid),
+                    &vec![],
+                    None,
+                    15,
+                    method,
+                    2,
+                )
+                .await?;
+                Ok(())
+            }
+            Ok(_) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    // cache helpers
+    fn prefix(server: &str, entry: &Value) -> String {
+        sha_hex(&format!("{}|{}", server, str_field(entry, "user_id")))[..16]
+            .to_owned()
+    }
+    fn api_dir(&self) -> PathBuf {
+        self.cache_root.join("api")
+    }
+    fn image_dir(&self) -> PathBuf {
+        self.cache_root.join("images")
+    }
+    fn tier_ttl(cfg: &LocalCfg, tier: &str) -> f64 {
+        if cfg.api_days == 0 {
+            return 0.0;
+        }
+        let days = match tier {
+            "list" => LIST_CACHE_DAYS.min(cfg.api_days),
+            "resume" => RESUME_CACHE_DAYS.min(cfg.api_days),
+            _ => cfg.api_days,
+        };
+        days as f64 * 86400.0
+    }
+    fn cache_file(
+        &self,
+        server: &str,
+        entry: &Value,
+        kind: &str,
+        path: &str,
+        params: &Params,
+    ) -> PathBuf {
+        let mut sorted = params.clone();
+        sorted.sort();
+        let canonical = serde_json::to_string(
+            &sorted
+                .iter()
+                .cloned()
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        )
+        .unwrap_or_default();
+        let key = sha_hex(&format!("{path}?{canonical}"));
+        self.api_dir().join(format!(
+            "{}_{}_v1_{}.json",
+            Self::prefix(server, entry),
+            kind,
+            key
+        ))
+    }
+    fn read_cache(&self, file: &Path) -> Option<(f64, Value)> {
+        let text = std::fs::read_to_string(file).ok()?;
+        let data: Value = serde_json::from_str(&text).ok()?;
+        let fetched = data.get("fetched_at")?.as_f64()?;
+        Some((fetched, data.get("data")?.clone()))
+    }
+    fn write_cache(&self, file: &Path, data: &Value) {
+        if let Some(parent) = file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let payload = json!({"fetched_at": now_epoch(), "data": data});
+        let tmp = file
+            .with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+        if std::fs::write(&tmp, payload.to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, file);
+        }
+    }
+    async fn cached_get(
+        &self,
+        http: &HttpClient,
+        cfg: &LocalCfg,
+        server: &str,
+        entry: &Value,
+        kind: &str,
+        tier: &str,
+        path: &str,
+        params: &Params,
+        force: bool,
+    ) -> LResult<Value> {
+        let ttl = Self::tier_ttl(cfg, tier);
+        if ttl == 0.0 {
+            return self.get(http, server, entry, path, params, 15).await;
+        }
+        self.prune_once(cfg);
+        let file = self.cache_file(server, entry, kind, path, params);
+        let cached = self.read_cache(&file);
+        if !force {
+            if let Some((fetched, data)) = &cached {
+                let age = now_epoch() - fetched;
+                if (0.0..ttl).contains(&age) {
+                    return Ok(data.clone());
+                }
+            }
+        }
+        match self.get(http, server, entry, path, params, 15).await {
+            Ok(data) if data.is_object() => {
+                self.write_cache(&file, &data);
+                Ok(data)
+            }
+            Ok(_) => {
+                if let Some((_, data)) = cached {
+                    return Ok(data);
+                }
+                Err(LocalError::new("服务器返回的不是 JSON", 502))
+            }
+            Err(e) => {
+                if e.status == 502 {
+                    if let Some((_, data)) = cached {
+                        return Ok(data);
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+    fn prune_once(&self, cfg: &LocalCfg) {
+        if self.pruned.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let root = self.cache_root.clone();
+        let image_days = cfg.image_days;
+        let api_days = cfg.api_days;
+        let max_bytes = cfg.cache_max_mb.max(0) as u64 * 1024 * 1024;
+        tokio::task::spawn_blocking(move || {
+            prune_cache(&root, image_days, api_days, max_bytes);
+        });
+    }
+    fn delete_files(&self, dir: &Path, pred: impl Fn(&str) -> bool) -> i64 {
+        let mut removed = 0;
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                if pred(&e.file_name().to_string_lossy())
+                    && std::fs::remove_file(e.path()).is_ok()
+                {
+                    removed += 1;
+                }
+            }
+        }
+        removed
+    }
+    fn clear_for_entry(&self, server: &str, entry: &Value, scope: &str) -> i64 {
+        let prefix = format!("{}_", Self::prefix(server, entry));
+        let mut removed =
+            self.delete_files(&self.api_dir(), |n| n.starts_with(&prefix));
+        if scope == "all" {
+            removed += self
+                .delete_files(&self.image_dir(), |n| n.starts_with(&prefix));
+        }
+        removed
+    }
+    fn clear_cache(&self, scope: &str, server: Option<&str>) -> LResult<Value> {
+        let removed = if scope == "all" && server.is_none() {
+            self.delete_files(&self.api_dir(), |_| true)
+                + self.delete_files(&self.image_dir(), |_| true)
+        } else if let Some(server) = server {
+            let entry = self.store.entry(server).unwrap_or_else(|| json!({}));
+            self.clear_for_entry(server, &entry, scope)
+        } else {
+            let (server, entry) = self.session()?;
+            self.clear_for_entry(&server, &entry, scope)
+        };
+        Ok(json!({"ok": true, "removed": removed}))
+    }
+    fn cache_stats(&self) -> Value {
+        let (server, entry) = self.store.active();
+        let (Some(server), Some(entry)) = (server, entry) else {
+            return json!({"files": 0, "bytes": 0});
+        };
+        let prefix = format!("{}_", Self::prefix(&server, &entry));
+        let (mut files, mut bytes) = (0i64, 0u64);
+        for dir in [self.api_dir(), self.image_dir()] {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for e in entries.flatten() {
+                    if e.file_name().to_string_lossy().starts_with(&prefix) {
+                        files += 1;
+                        bytes += e.metadata().map_or(0, |m| m.len());
+                    }
+                }
+            }
+        }
+        json!({"files": files, "bytes": bytes})
+    }
+    fn invalidate_after_play(&self) -> LResult<()> {
+        let (server, entry) = self.session()?;
+        let prefix = format!("{}_", Self::prefix(&server, &entry));
+        self.delete_files(&self.api_dir(), |n| {
+            n.starts_with(&format!("{prefix}resume_"))
+                || n.starts_with(&format!("{prefix}nextup_"))
+        });
+        Ok(())
+    }
+}
+
+fn err_kind(e: &etlp_net::NetError) -> String {
+    format!("{e}").chars().take(80).collect()
+}
+
+fn prune_cache(root: &Path, image_days: i64, api_days: i64, max_bytes: u64) {
+    let mut all: Vec<(SystemTime, PathBuf, u64)> = Vec::new();
+    for (dir, days) in [
+        (root.join("images"), image_days),
+        (root.join("api"), api_days),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for e in entries.flatten() {
+                let Ok(meta) = e.metadata() else { continue };
+                let Ok(mtime) = meta.modified() else { continue };
+                if days > 0
+                    && mtime.elapsed().map_or(false, |age| {
+                        age.as_secs_f64() > days as f64 * 86400.0
+                    })
+                {
+                    let _ = std::fs::remove_file(e.path());
+                    continue;
+                }
+                all.push((mtime, e.path(), meta.len()));
+            }
+        }
+    }
+    if max_bytes > 0 {
+        let mut total: u64 = all.iter().map(|(_, _, s)| s).sum();
+        all.sort_by_key(|(t, _, _)| *t);
+        for (_, path, size) in all {
+            if total <= max_bytes {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(size);
+            }
+        }
+    }
+}
+
+fn p(pairs: &[(&str, &str)]) -> Params {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+fn sorts(sort: &str) -> (&'static str, &'static str) {
+    match sort {
+        "name" => ("SortName", "Ascending"),
+        "year" => ("PremiereDate,SortName", "Descending"),
+        "rating" => ("CommunityRating,SortName", "Descending"),
+        "played" => ("DatePlayed", "Descending"),
+        _ => ("DateCreated", "Descending"),
+    }
+}
+fn favorites_params() -> Params {
+    p(&[
+        ("Recursive", "true"),
+        ("StartIndex", "0"),
+        ("Limit", "200"),
+        ("Fields", ITEM_FIELDS),
+        ("SortBy", "SortName"),
+        ("SortOrder", "Ascending"),
+        ("EnableImageTypes", "Primary,Backdrop,Thumb"),
+        ("IncludeItemTypes", "Movie,Series,Video"),
+        ("Filters", "IsFavorite"),
+        ("CollapseBoxSetItems", "false"),
+    ])
+}
+
+impl LocalClient {
+    async fn views(&self, http: &HttpClient, cfg: &LocalCfg) -> LResult<Value> {
+        let (server, entry) = self.session()?;
+        let uid = str_field(&entry, "user_id").to_owned();
+        let data = self
+            .cached_get(
+                http,
+                cfg,
+                &server,
+                &entry,
+                "views",
+                "meta",
+                &format!("Users/{uid}/Views"),
+                &vec![],
+                false,
+            )
+            .await?;
+        Ok(json!({"items": items_of(&data)}))
+    }
+    async fn resume(
+        &self,
+        http: &HttpClient,
+        cfg: &LocalCfg,
+        limit: Option<&str>,
+        force: bool,
+    ) -> LResult<Value> {
+        let (server, entry) = self.session()?;
+        let uid = str_field(&entry, "user_id").to_owned();
+        let limit = clamp_str(limit, 1, 100, 24).to_string();
+        let params = p(&[
+            ("Limit", &limit),
+            ("Fields", ITEM_FIELDS),
+            ("MediaTypes", "Video"),
+            ("EnableImageTypes", "Primary,Backdrop,Thumb"),
+        ]);
+        let data = self
+            .cached_get(
+                http,
+                cfg,
+                &server,
+                &entry,
+                "resume",
+                "resume",
+                &format!("Users/{uid}/Items/Resume"),
+                &params,
+                force,
+            )
+            .await?;
+        Ok(json!({"items": items_of(&data)}))
+    }
+    async fn latest(
+        &self,
+        http: &HttpClient,
+        cfg: &LocalCfg,
+        parent: Option<&str>,
+        limit: Option<&str>,
+    ) -> LResult<Value> {
+        let (server, entry) = self.session()?;
+        let uid = str_field(&entry, "user_id").to_owned();
+        let limit = clamp_str(limit, 1, 100, 24).to_string();
+        let mut params = p(&[
+            ("Limit", &limit),
+            ("Fields", ITEM_FIELDS),
+            ("EnableImageTypes", "Primary,Backdrop,Thumb"),
+        ]);
+        if let Some(parent) = parent.filter(|s| !s.is_empty()) {
+            params.push((
+                "ParentId".into(),
+                valid_id(Some(&Value::String(parent.into())))?,
+            ));
+        }
+        let data = self
+            .cached_get(
+                http,
+                cfg,
+                &server,
+                &entry,
+                "latest",
+                "list",
+                &format!("Users/{uid}/Items/Latest"),
+                &params,
+                false,
+            )
+            .await?;
+        if data.is_array() {
+            return Ok(json!({"items": data}));
+        }
+        Ok(json!({"items": items_of(&data)}))
+    }
+    async fn items(
+        &self,
+        http: &HttpClient,
+        cfg: &LocalCfg,
+        q: &HashMap<String, String>,
+    ) -> LResult<Value> {
+        let (server, entry) = self.session()?;
+        let uid = str_field(&entry, "user_id").to_owned();
+        let (sort_by, sort_order) =
+            sorts(q.get("sort").map_or("added", String::as_str));
+        let start = clamp_str(q.get("start").map(String::as_str), 0, 100000, 0)
+            .to_string();
+        let limit = clamp_str(q.get("limit").map(String::as_str), 1, 200, 60)
+            .to_string();
+        let mut params = p(&[
+            ("Recursive", "true"),
+            ("StartIndex", &start),
+            ("Limit", &limit),
+            ("Fields", ITEM_FIELDS),
+            ("SortBy", sort_by),
+            ("SortOrder", sort_order),
+            ("EnableImageTypes", "Primary,Backdrop,Thumb"),
+            ("IncludeItemTypes", "Movie,Series,Video"),
+        ]);
+        let search = q.get("search").filter(|s| !s.is_empty());
+        if let Some(parent) = q.get("parent_id").filter(|s| !s.is_empty()) {
+            params.push((
+                "ParentId".into(),
+                valid_id(Some(&Value::String(parent.clone())))?,
+            ));
+        }
+        if let Some(term) = search {
+            let term: String = term.chars().take(200).collect();
+            params.push(("SearchTerm".into(), term));
+        }
+        let kind = if search.is_some() { "search" } else { "items" };
+        let data = self
+            .cached_get(
+                http,
+                cfg,
+                &server,
+                &entry,
+                kind,
+                "list",
+                &format!("Users/{uid}/Items"),
+                &params,
+                false,
+            )
+            .await?;
+        Ok(json!({"items": items_of(&data),
+                  "total": data.get("TotalRecordCount").cloned().unwrap_or(Value::Null)}))
+    }
+    async fn favorites_for(
+        &self,
+        http: &HttpClient,
+        cfg: &LocalCfg,
+        server: &str,
+        entry: &Value,
+    ) -> LResult<Value> {
+        let uid = str_field(entry, "user_id").to_owned();
+        let data = self
+            .cached_get(
+                http,
+                cfg,
+                server,
+                entry,
+                "favorites",
+                "list",
+                &format!("Users/{uid}/Items"),
+                &favorites_params(),
+                false,
+            )
+            .await?;
+        Ok(json!({"items": items_of(&data),
+                  "total": data.get("TotalRecordCount").cloned().unwrap_or(Value::Null)}))
+    }
+    async fn favorites(
+        &self,
+        http: &HttpClient,
+        cfg: &LocalCfg,
+    ) -> LResult<Value> {
+        let (server, entry) = self.session()?;
+        self.favorites_for(http, cfg, &server, &entry).await
+    }
+    async fn item(
+        &self,
+        http: &HttpClient,
+        cfg: &LocalCfg,
+        id: Option<&str>,
+    ) -> LResult<Value> {
+        let (server, entry) = self.session()?;
+        let uid = str_field(&entry, "user_id").to_owned();
+        let id = valid_id(id.map(|s| Value::String(s.into())).as_ref())?;
+        let params = p(&[("Fields", DETAIL_FIELDS)]);
+        let data = self
+            .cached_get(
+                http,
+                cfg,
+                &server,
+                &entry,
+                "item",
+                "meta",
+                &format!("Users/{uid}/Items/{id}"),
+                &params,
+                false,
+            )
+            .await?;
+        let defaults = playback_defaults(cfg, &data);
+        Ok(json!({"item": data,
+                  "preferred_source_id": defaults.0,
+                  "source_defaults": defaults.1}))
+    }
+    async fn seasons(
+        &self,
+        http: &HttpClient,
+        cfg: &LocalCfg,
+        id: Option<&str>,
+    ) -> LResult<Value> {
+        let (server, entry) = self.session()?;
+        let uid = str_field(&entry, "user_id").to_owned();
+        let id = valid_id(id.map(|s| Value::String(s.into())).as_ref())?;
+        let params = p(&[("UserId", &uid), ("Fields", ITEM_FIELDS)]);
+        let data = self
+            .cached_get(
+                http,
+                cfg,
+                &server,
+                &entry,
+                "seasons",
+                "meta",
+                &format!("Shows/{id}/Seasons"),
+                &params,
+                false,
+            )
+            .await?;
+        Ok(json!({"items": items_of(&data)}))
+    }
+    async fn episodes(
+        &self,
+        http: &HttpClient,
+        cfg: &LocalCfg,
+        series: Option<&str>,
+        season: Option<&str>,
+        force: bool,
+    ) -> LResult<Value> {
+        let (server, entry) = self.session()?;
+        self.episodes_for(http, cfg, &server, &entry, series, season, force)
+            .await
+    }
+    async fn episodes_for(
+        &self,
+        http: &HttpClient,
+        cfg: &LocalCfg,
+        server: &str,
+        entry: &Value,
+        series: Option<&str>,
+        season: Option<&str>,
+        force: bool,
+    ) -> LResult<Value> {
+        let uid = str_field(entry, "user_id").to_owned();
+        let series =
+            valid_id(series.map(|s| Value::String(s.into())).as_ref())?;
+        let mut params = p(&[("UserId", &uid), ("Fields", EPISODE_FIELDS)]);
+        if let Some(season) = season.filter(|s| !s.is_empty()) {
+            params.push((
+                "SeasonId".into(),
+                valid_id(Some(&Value::String(season.into())))?,
+            ));
+        }
+        let data = self
+            .cached_get(
+                http,
+                cfg,
+                server,
+                entry,
+                "episodes",
+                "meta",
+                &format!("Shows/{series}/Episodes"),
+                &params,
+                force,
+            )
+            .await?;
+        Ok(json!({"items": items_of(&data)}))
+    }
+    async fn next_up(
+        &self,
+        http: &HttpClient,
+        cfg: &LocalCfg,
+        series: Option<&str>,
+    ) -> LResult<Value> {
+        let (server, entry) = self.session()?;
+        let uid = str_field(&entry, "user_id").to_owned();
+        let series =
+            valid_id(series.map(|s| Value::String(s.into())).as_ref())?;
+        let params = p(&[
+            ("UserId", &uid),
+            ("SeriesId", &series),
+            ("Fields", EPISODE_FIELDS),
+            ("Limit", "1"),
+        ]);
+        let data = self
+            .cached_get(
+                http,
+                cfg,
+                &server,
+                &entry,
+                "nextup",
+                "list",
+                "Shows/NextUp",
+                &params,
+                false,
+            )
+            .await?;
+        Ok(json!({"items": items_of(&data)}))
+    }
+    async fn refresh_resume(&self, http: &HttpClient, cfg: &LocalCfg) -> bool {
+        if cfg.api_days == 0 {
+            self.resume_version.fetch_add(1, Ordering::AcqRel);
+            return true;
+        }
+        match self.resume(http, cfg, None, true).await {
+            Ok(_) => {
+                self.resume_version.fetch_add(1, Ordering::AcqRel);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+    fn schedule_resume_refresh(
+        self: &Arc<Self>,
+        state: SharedState,
+        delay: u64,
+    ) {
+        let (active, _) = self.store.active();
+        let Some(active) = active else { return };
+        let me = self.clone();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            let (current, _) = me.store.active();
+            if current.as_deref() == Some(active.as_str()) {
+                let cfg = LocalCfg::from_state(&state);
+                me.refresh_resume(&state.http_client(), &cfg).await;
+            }
+        });
+        let mut timer = self
+            .timer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(old) = timer.replace(handle) {
+            old.abort();
+        }
+    }
+
+    async fn server_info(
+        &self,
+        http: &HttpClient,
+        server: &str,
+    ) -> LResult<Value> {
+        let data = self
+            .request(
+                http,
+                server,
+                "System/Info/Public",
+                None,
+                None,
+                &vec![],
+                None,
+                10,
+                "GET",
+                2,
+            )
+            .await?;
+        if !data.is_object() || str_field(&data, "Id").is_empty() {
+            return Err(LocalError::new("这不像一个 Emby 服务器", 502));
+        }
+        Ok(data)
+    }
+    async fn login(&self, http: &HttpClient, body: &Value) -> LResult<Value> {
+        let name =
+            SessionStore::check_name(body.get("name").unwrap_or(&Value::Null))?;
+        let server_text =
+            body.get("server").and_then(Value::as_str).unwrap_or("");
+        let server = normalize_server_url(server_text)
+            .map_err(|e| LocalError::bad(format!("服务器地址不对：{e}")))?;
+        let username = body
+            .get("username")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if username.is_empty() {
+            return Err(LocalError::bad("请填写用户名"));
+        }
+        let password = body
+            .get("password")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let info = self.server_info(http, &server).await?;
+        let mut entry = self
+            .authenticate(http, &server, &username, &password)
+            .await?;
+        let old = self.store.entry(&server);
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert(
+                "server_name".into(),
+                json!(str_field(&info, "ServerName")),
+            );
+            obj.insert(
+                "server_version".into(),
+                json!(str_field(&info, "Version")),
+            );
+            obj.insert("server_id".into(), json!(str_field(&info, "Id")));
+            let custom = if !name.is_empty() {
+                name.clone()
+            } else {
+                old.as_ref()
+                    .map_or("", |o| str_field(o, "custom_name"))
+                    .to_owned()
+            };
+            if !custom.is_empty() {
+                obj.insert("custom_name".into(), Value::String(custom));
+            }
+        }
+        if let Some(old) = &old {
+            if str_field(old, "user_id") != str_field(&entry, "user_id") {
+                self.clear_for_entry(&server, old, "all");
+            }
+        }
+        self.store.put(&server, entry, true);
+        Ok(self.store.public_state())
+    }
+    async fn edit_server(
+        &self,
+        http: &HttpClient,
+        body: &Value,
+    ) -> LResult<Value> {
+        let server = body
+            .get("server")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| self.store.active().0)
+            .unwrap_or_default();
+        let old = self
+            .store
+            .entry(&server)
+            .ok_or_else(|| LocalError::new("该服务器尚未登录", 404))?;
+        let name =
+            SessionStore::check_name(body.get("name").unwrap_or(&Value::Null))?;
+        let address = body.get("address").and_then(Value::as_str).unwrap_or("");
+        let new_server = normalize_server_url(address)
+            .map_err(|e| LocalError::bad(format!("服务器地址不对：{e}")))?;
+        let username = body
+            .get("username")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if username.is_empty() {
+            return Err(LocalError::bad("请填写用户名"));
+        }
+        let password = match body.get("password") {
+            None | Some(Value::Null) => str_field(&old, "password").to_owned(),
+            Some(Value::String(s)) if s.trim().is_empty() => {
+                str_field(&old, "password").to_owned()
+            }
+            Some(Value::String(s)) => s.clone(),
+            Some(_) => return Err(LocalError::bad("密码不对")),
+        };
+        let name_only = new_server == server
+            && username == str_field(&old, "username")
+            && password == str_field(&old, "password");
+        let mut entry = if name_only {
+            old.clone()
+        } else {
+            let info = self.server_info(http, &new_server).await?;
+            let mut e = self
+                .authenticate(http, &new_server, &username, &password)
+                .await?;
+            if let Some(obj) = e.as_object_mut() {
+                obj.insert(
+                    "server_name".into(),
+                    json!(str_field(&info, "ServerName")),
+                );
+                obj.insert(
+                    "server_version".into(),
+                    json!(str_field(&info, "Version")),
+                );
+                obj.insert("server_id".into(), json!(str_field(&info, "Id")));
+            }
+            e
+        };
+        if let Some(obj) = entry.as_object_mut() {
+            if name.is_empty() {
+                obj.remove("custom_name");
+            } else {
+                obj.insert("custom_name".into(), Value::String(name));
+            }
+        }
+        let user_changed =
+            str_field(&old, "user_id") != str_field(&entry, "user_id");
+        self.store.replace(&server, &new_server, entry)?;
+        if new_server != server || user_changed {
+            self.clear_for_entry(&server, &old, "all");
+        }
+        Ok(self.store.public_state())
+    }
+
+    async fn aggregate_search(
+        self: &Arc<Self>,
+        http: &HttpClient,
+        cfg: &LocalCfg,
+        term: Option<&str>,
+    ) -> LResult<Value> {
+        let term: String =
+            term.unwrap_or("").trim().chars().take(200).collect();
+        if term.is_empty() {
+            return Err(LocalError::bad("请输入搜索词"));
+        }
+        let picked = self.store.with(|d| SessionStore::aggregate_locked(d));
+        if picked.is_empty() {
+            return Err(LocalError::bad(
+                "还没有选择参与聚合搜索的服务器，在设置里勾选",
+            ));
+        }
+        let groups = self
+            .aggregate_groups(http, cfg, &picked, Some(term.clone()))
+            .await;
+        Ok(json!({"term": term, "groups": groups}))
+    }
+    async fn aggregate_favorites(
+        self: &Arc<Self>,
+        http: &HttpClient,
+        cfg: &LocalCfg,
+    ) -> Value {
+        let servers: Vec<String> = self
+            .store
+            .with(|d| SessionStore::servers_map(d).keys().cloned().collect());
+        let groups = self.aggregate_groups(http, cfg, &servers, None).await;
+        json!({"groups": groups})
+    }
+    async fn aggregate_groups(
+        self: &Arc<Self>,
+        http: &HttpClient,
+        cfg: &LocalCfg,
+        servers: &[String],
+        term: Option<String>,
+    ) -> Vec<Value> {
+        let mut groups = Vec::new();
+        for chunk in servers.chunks(4) {
+            let mut handles = Vec::new();
+            for server in chunk {
+                let me = self.clone();
+                let http = http.clone();
+                let cfg = cfg.clone();
+                let server = server.clone();
+                let term = term.clone();
+                handles.push(tokio::spawn(async move {
+                    me.aggregate_group(&http, &cfg, &server, term.as_deref())
+                        .await
+                }));
+            }
+            for handle in handles {
+                if let Ok(group) = handle.await {
+                    groups.push(group);
+                }
+            }
+        }
+        groups
+    }
+    async fn aggregate_group(
+        &self,
+        http: &HttpClient,
+        cfg: &LocalCfg,
+        server: &str,
+        term: Option<&str>,
+    ) -> Value {
+        let entry = self.store.entry(server).unwrap_or_else(|| json!({}));
+        let name = SessionStore::display_name(server, &entry);
+        if str_field(&entry, "user_id").is_empty() {
+            return json!({"server": server, "name": name, "items": [],
+                          "error": "该服务器尚未登录"});
+        }
+        let result = if let Some(term) = term {
+            let uid = str_field(&entry, "user_id").to_owned();
+            let params = p(&[
+                ("Recursive", "true"),
+                ("StartIndex", "0"),
+                ("Limit", "60"),
+                ("Fields", ITEM_FIELDS),
+                ("SortBy", "SortName"),
+                ("SortOrder", "Ascending"),
+                ("EnableImageTypes", "Primary,Backdrop,Thumb"),
+                ("SearchTerm", term),
+                ("IncludeItemTypes", "Movie,Series,Video"),
+            ]);
+            self.cached_get(
+                http,
+                cfg,
+                server,
+                &entry,
+                "search",
+                "list",
+                &format!("Users/{uid}/Items"),
+                &params,
+                false,
+            )
+            .await
+            .map(|data| {
+                (items_of(&data), data.get("TotalRecordCount").cloned())
+            })
+        } else {
+            self.favorites_for(http, cfg, server, &entry)
+                .await
+                .map(|v| (items_of(&v), v.get("total").cloned()))
+        };
+        match result {
+            Ok((items, total)) => {
+                let items: Vec<Value> = items
+                    .into_iter()
+                    .map(|mut it| {
+                        if let Some(obj) = it.as_object_mut() {
+                            obj.insert("_server".into(), json!(server));
+                            obj.insert("_server_name".into(), json!(name));
+                        }
+                        it
+                    })
+                    .collect();
+                let total = total
+                    .filter(|t| !t.is_null())
+                    .unwrap_or_else(|| json!(items.len()));
+                json!({"server": server, "name": name, "items": items, "total": total})
+            }
+            Err(e) => json!({"server": server, "name": name, "items": [],
+                              "error": e.message}),
+        }
+    }
+
+    async fn mark_played(
+        &self,
+        http: &HttpClient,
+        body: &Value,
+    ) -> LResult<Value> {
+        let played = body
+            .get("played")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| LocalError::bad("played 参数不对"))?;
+        let (server, entry) = self.session()?;
+        let uid = str_field(&entry, "user_id").to_owned();
+        let id = valid_id(body.get("item_id"))?;
+        self.send(
+            http,
+            &format!("Users/{uid}/PlayedItems/{id}"),
+            if played { "POST" } else { "DELETE" },
+        )
+        .await?;
+        let prefix = format!("{}_", Self::prefix(&server, &entry));
+        self.delete_files(&self.api_dir(), |n| {
+            ["resume_", "nextup_", "item_", "episodes_"]
+                .iter()
+                .any(|k| n.starts_with(&format!("{prefix}{k}")))
+        });
+        Ok(json!({"ok": true, "played": played}))
+    }
+    async fn mark_favorite(
+        &self,
+        http: &HttpClient,
+        body: &Value,
+    ) -> LResult<Value> {
+        let favorite = body
+            .get("favorite")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| LocalError::bad("favorite 参数不对"))?;
+        let (server, entry) = self.session()?;
+        let uid = str_field(&entry, "user_id").to_owned();
+        let id = valid_id(body.get("item_id"))?;
+        let path = if favorite {
+            format!("Users/{uid}/FavoriteItems/{id}")
+        } else {
+            format!("Users/{uid}/FavoriteItems/{id}/Delete")
+        };
+        self.send(http, &path, "POST").await?;
+        let prefix = format!("{}_", Self::prefix(&server, &entry));
+        self.delete_files(&self.api_dir(), |n| {
+            n.starts_with(&format!("{prefix}favorites_"))
+        });
+        let params = p(&[("Fields", DETAIL_FIELDS)]);
+        let file = self.cache_file(
+            &server,
+            &entry,
+            "item",
+            &format!("Users/{uid}/Items/{id}"),
+            &params,
+        );
+        let _ = std::fs::remove_file(file);
+        Ok(json!({"ok": true, "favorite": favorite}))
+    }
+}
+
+fn is_true(v: Option<&Value>) -> bool {
+    match v {
+        Some(Value::Bool(true)) => true,
+        Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+fn stream_index(s: &Value) -> i64 {
+    s.get("Index").and_then(Value::as_i64).unwrap_or(-1)
+}
+fn subtitle_order(cfg: &LocalCfg, s: &Value) -> usize {
+    let title =
+        format!("{},{}", str_field(s, "Title"), str_field(s, "DisplayTitle"))
+            .to_lowercase();
+    cfg.subtitle_priority
+        .iter()
+        .position(|k| !k.is_empty() && title.contains(&k.to_lowercase()))
+        .map_or(0, |i| i + 1)
+}
+fn source_defaults(cfg: &LocalCfg, source: &Value) -> Value {
+    let streams: Vec<&Value> = source
+        .get("MediaStreams")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter(|s| s.is_object()).collect())
+        .unwrap_or_default();
+    let audio = streams
+        .iter()
+        .find(|s| {
+            str_field(s, "Type") == "Audio" && is_true(s.get("IsDefault"))
+        })
+        .map_or(-1, |s| stream_index(s));
+    let subs: Vec<&&Value> = streams
+        .iter()
+        .filter(|s| str_field(s, "Type") == "Subtitle")
+        .collect();
+    let pick = |pool: &[&&Value]| -> Option<i64> {
+        pool.iter()
+            .filter_map(|s| {
+                let order = subtitle_order(cfg, s);
+                (order > 0).then_some((order, stream_index(s)))
+            })
+            .min_by_key(|(order, idx)| (*order, *idx))
+            .map(|(_, idx)| idx)
+    };
+    let external: Vec<&&Value> = subs
+        .iter()
+        .filter(|s| is_true(s.get("IsExternal")))
+        .copied()
+        .collect();
+    let internal: Vec<&&Value> = subs
+        .iter()
+        .filter(|s| !is_true(s.get("IsExternal")))
+        .copied()
+        .collect();
+    let subtitle = pick(&external)
+        .or_else(|| pick(&internal))
+        .or_else(|| {
+            subs.iter()
+                .find(|s| is_true(s.get("IsForced")))
+                .map(|s| stream_index(s))
+        })
+        .or_else(|| {
+            subs.iter()
+                .find(|s| is_true(s.get("IsDefault")))
+                .map(|s| stream_index(s))
+        })
+        .unwrap_or(-1);
+    json!({"audio": audio, "subtitle": subtitle})
+}
+fn version_prefer_source<'a>(
+    cfg: &LocalCfg,
+    sources: &[&'a Value],
+) -> Option<&'a Value> {
+    if sources.is_empty() {
+        return None;
+    }
+    if sources.len() == 1 {
+        return sources.first().copied();
+    }
+    for rule in &cfg.version_prefer {
+        if rule.is_empty() {
+            continue;
+        }
+        let rule = rule.to_lowercase();
+        for source in sources {
+            let path = str_field(source, "Path");
+            let name = if path.starts_with("http") {
+                str_field(source, "Name")
+            } else {
+                path.rsplit(['/', '\\']).next().unwrap_or(path)
+            };
+            if name.to_lowercase().contains(&rule) {
+                return Some(source);
+            }
+        }
+    }
+    sources.first().copied()
+}
+fn playback_defaults(cfg: &LocalCfg, item: &Value) -> (Value, Value) {
+    let sources: Vec<&Value> = item
+        .get("MediaSources")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter(|s| s.is_object()).collect())
+        .unwrap_or_default();
+    let preferred = version_prefer_source(cfg, &sources);
+    let preferred_id = preferred
+        .and_then(|s| s.get("Id"))
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut defaults = Map::new();
+    for source in &sources {
+        let key = match source.get("Id") {
+            Some(Value::String(s)) => s.clone(),
+            Some(v) => v.to_string(),
+            None => "None".to_owned(),
+        };
+        defaults.insert(key, source_defaults(cfg, source));
+    }
+    (preferred_id, Value::Object(defaults))
+}
+fn resolve_playing_source<'a>(
+    cfg: &LocalCfg,
+    main: &'a Value,
+    chosen_id: Option<&str>,
+) -> Option<&'a Value> {
+    let sources: Vec<&Value> = main
+        .get("MediaSources")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter(|s| s.is_object()).collect())
+        .unwrap_or_default();
+    if let Some(chosen) = chosen_id {
+        let key = id_key(&Value::String(chosen.to_owned()));
+        let exact: Vec<&&Value> = sources
+            .iter()
+            .filter(|s| s.get("Id").is_some_and(|id| id_key(id) == key))
+            .collect();
+        if exact.len() == 1 {
+            return exact.first().copied().copied();
+        }
+        let by_item: Vec<&&Value> = sources
+            .iter()
+            .filter(|s| s.get("ItemId").is_some_and(|id| id_key(id) == key))
+            .collect();
+        if by_item.len() == 1 {
+            return by_item.first().copied().copied();
+        }
+    }
+    version_prefer_source(cfg, &sources)
+}
+
+impl LocalClient {
+    async fn image(
+        &self,
+        http: &HttpClient,
+        cfg: &LocalCfg,
+        q: &HashMap<String, String>,
+    ) -> LResult<(Vec<u8>, String)> {
+        let (server, entry) = if let Some(server) = q.get("server") {
+            let entry = self
+                .store
+                .entry(server)
+                .ok_or_else(|| LocalError::new("该服务器尚未登录", 404))?;
+            (server.clone(), entry)
+        } else {
+            self.session()?
+        };
+        let item =
+            valid_id(q.get("item").map(|s| Value::String(s.clone())).as_ref())?;
+        let image_type = q.get("type").map_or("Primary", String::as_str);
+        if !IMAGE_TYPES.contains(&image_type) {
+            return Err(LocalError::bad("图片类型不对"));
+        }
+        let tag = q.get("tag").filter(|s| !s.is_empty());
+        if let Some(tag) = tag {
+            let ok = tag.len() <= 128
+                && tag
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+                && tag
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+            if !ok {
+                return Err(LocalError::bad("图片 tag 不对"));
+            }
+        }
+        self.prune_once(cfg);
+        let key = sha_hex(&format!(
+            "{item}|{image_type}|{}",
+            tag.map_or("", String::as_str)
+        ));
+        let base = self.image_dir().join(format!(
+            "{}_img_v1_{}",
+            Self::prefix(&server, &entry),
+            key
+        ));
+        if cfg.image_days > 0 {
+            for (ctype, ext) in IMAGE_EXTS {
+                let file = base.with_extension(ext.trim_start_matches('.'));
+                if let Ok(meta) = std::fs::metadata(&file) {
+                    let fresh = meta.modified().map_or(false, |t| {
+                        t.elapsed().map_or(false, |age| {
+                            age.as_secs_f64() <= cfg.image_days as f64 * 86400.0
+                        })
+                    });
+                    if fresh {
+                        if let Ok(bytes) = std::fs::read(&file) {
+                            if !bytes.is_empty()
+                                && bytes.len() <= MAX_IMAGE_BYTES
+                            {
+                                return Ok((bytes, ctype.to_owned()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut params = p(&[("maxWidth", "300"), ("maxHeight", "300")]);
+        if let Some(tag) = tag {
+            params.push(("tag".into(), tag.clone()));
+        }
+        let path = format!("Items/{item}/Images/{image_type}");
+        let mut entry = entry;
+        if str_field(&entry, "token").is_empty() {
+            entry = self.relogin(http, &server, &entry).await?;
+        }
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let token = str_field(&entry, "token").to_owned();
+            let uid = str_field(&entry, "user_id").to_owned();
+            let url = format!("{server}/emby/{path}");
+            let pref: Vec<(&str, &str)> = params
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let (status, ctype, bytes) = http
+                .request_raw(
+                    "GET",
+                    &url,
+                    &pref,
+                    &self.headers(Some(&token), Some(&uid)),
+                    None,
+                    Duration::from_secs(15),
+                    2,
+                )
+                .await
+                .map_err(|e| {
+                    LocalError::new(
+                        format!("图片拉取失败：{}", err_kind(&e)),
+                        502,
+                    )
+                })?;
+            if (status == 401 || status == 403) && attempt == 1 {
+                entry = self.relogin(http, &server, &entry).await?;
+                continue;
+            }
+            if status == 404 {
+                return Err(LocalError::new("图片不存在", 404));
+            }
+            if !(200..300).contains(&status) {
+                return Err(LocalError::new("图片不存在", 502));
+            }
+            let ctype = ctype
+                .as_deref()
+                .map(|c| {
+                    c.split(';').next().unwrap_or("").trim().to_lowercase()
+                })
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| "image/jpeg".to_owned());
+            let Some((_, ext)) = IMAGE_EXTS.iter().find(|(t, _)| *t == ctype)
+            else {
+                return Err(LocalError::new("服务器返回的不是图片", 502));
+            };
+            if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+                return Err(LocalError::new("图片过大", 502));
+            }
+            if cfg.image_days > 0 {
+                let _ = std::fs::create_dir_all(self.image_dir());
+                let file = base.with_extension(ext.trim_start_matches('.'));
+                let tmp = file.with_extension(format!(
+                    "{}.tmp",
+                    uuid::Uuid::new_v4().simple()
+                ));
+                if std::fs::write(&tmp, &bytes).is_ok() {
+                    let _ = std::fs::rename(&tmp, &file);
+                }
+            }
+            return Ok((bytes, ctype));
+        }
+    }
+
+    async fn build_play_payload(
+        &self,
+        http: &HttpClient,
+        cfg: &LocalCfg,
+        body: &Value,
+    ) -> LResult<Value> {
+        let (server, entry) = self.session()?;
+        let uid = str_field(&entry, "user_id").to_owned();
+        let item_id = valid_id(body.get("item_id"))?;
+        let params = p(&[("Fields", DETAIL_FIELDS)]);
+        let main = self
+            .get(
+                http,
+                &server,
+                &entry,
+                &format!("Users/{uid}/Items/{item_id}"),
+                &params,
+                15,
+            )
+            .await?;
+        if !main.is_object() || main.get("Id").is_none() {
+            return Err(LocalError::new("条目不存在", 404));
+        }
+        let start_ticks = match body.get("start_ticks") {
+            None | Some(Value::Null) => main
+                .get("UserData")
+                .and_then(|u| u.get("PlaybackPositionTicks"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .clamp(0, 1_000_000_000_000_000),
+            v => clamp_int(v, 0, 1_000_000_000_000_000, 0),
+        };
+        let audio = clamp_int(body.get("audio_stream_index"), -1, 999, -1);
+        let subtitle =
+            clamp_int(body.get("subtitle_stream_index"), -2, 999, -1);
+        let media_source_id = body
+            .get("media_source_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let mut params = p(&[
+            ("UserId", &uid),
+            ("StartTimeTicks", &start_ticks.to_string()),
+            ("IsPlayback", "true"),
+        ]);
+        if let Some(msid) = &media_source_id {
+            params.push((
+                "MediaSourceId".into(),
+                valid_id(Some(&Value::String(msid.clone())))?,
+            ));
+        }
+        if audio >= 0 {
+            params.push(("AudioStreamIndex".into(), audio.to_string()));
+        }
+        params
+            .push(("SubtitleStreamIndex".into(), subtitle.max(-1).to_string()));
+        let playback = self
+            .get(
+                http,
+                &server,
+                &entry,
+                &format!("Items/{item_id}/PlaybackInfo"),
+                &params,
+                20,
+            )
+            .await?;
+        if !playback.is_object()
+            || playback
+                .get("MediaSources")
+                .and_then(Value::as_array)
+                .is_none_or(|a| a.is_empty())
+        {
+            return Err(LocalError::new("服务器没有返回可播放的媒体源", 502));
+        }
+        // episodes_info (meta cached; refresh if playing source absent)
+        let mut episodes_info = json!([]);
+        let id_str = |key: &str| match main.get(key) {
+            Some(Value::String(v)) => v.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => String::new(),
+        };
+        let series_id = id_str("SeriesId");
+        let season_id = id_str("SeasonId");
+        if !series_id.is_empty() && !season_id.is_empty() {
+            let ep_params = p(&[
+                ("UserId", &uid),
+                ("Fields", EPISODE_FIELDS),
+                ("SeasonId", &season_id),
+            ]);
+            let file = self.cache_file(
+                &server,
+                &entry,
+                "episodes",
+                &format!("Shows/{series_id}/Episodes"),
+                &ep_params,
+            );
+            let was_cached =
+                self.read_cache(&file).is_some_and(|(fetched, _)| {
+                    let age = now_epoch() - fetched;
+                    age >= 0.0 && age < Self::tier_ttl(cfg, "meta")
+                });
+            if let Ok(v) = self
+                .episodes_for(
+                    http,
+                    cfg,
+                    &server,
+                    &entry,
+                    Some(&series_id),
+                    Some(&season_id),
+                    false,
+                )
+                .await
+            {
+                episodes_info =
+                    v.get("items").cloned().unwrap_or_else(|| json!([]));
+                if was_cached {
+                    if let Some(chosen) = resolve_playing_source(
+                        cfg,
+                        &main,
+                        media_source_id.as_deref(),
+                    ) {
+                        let chosen_key =
+                            chosen.get("Id").map(id_key).unwrap_or_default();
+                        let mut found = false;
+                        if let Some(eps) = episodes_info.as_array() {
+                            for ep in eps {
+                                let ep_match = ep.get("Id").is_some_and(|id| {
+                                    id_key(id)
+                                        == id_key(&Value::String(
+                                            item_id.clone(),
+                                        ))
+                                });
+                                if let Some(sources) = ep
+                                    .get("MediaSources")
+                                    .and_then(Value::as_array)
+                                {
+                                    for s in sources {
+                                        let item_match =
+                                            s.get("ItemId").is_some_and(|id| {
+                                                id_key(id)
+                                                    == id_key(&Value::String(
+                                                        item_id.clone(),
+                                                    ))
+                                            });
+                                        if (ep_match || item_match)
+                                            && s.get("Id").is_some_and(|id| {
+                                                id_key(id) == chosen_key
+                                            })
+                                        {
+                                            found = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !found && !chosen_key.is_empty() {
+                            if let Ok(v) = self
+                                .episodes_for(
+                                    http,
+                                    cfg,
+                                    &server,
+                                    &entry,
+                                    Some(&series_id),
+                                    Some(&season_id),
+                                    true,
+                                )
+                                .await
+                            {
+                                episodes_info = v
+                                    .get("items")
+                                    .cloned()
+                                    .unwrap_or_else(|| json!([]));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let entry = self.store.entry(&server).unwrap_or(entry);
+        let mut query: Vec<(String, String)> = vec![
+            (
+                "X-Emby-Device-Id".into(),
+                wire_device_id(&self.store.device_id()),
+            ),
+            ("StartTimeTicks".into(), start_ticks.to_string()),
+            ("X-Emby-Token".into(), str_field(&entry, "token").to_owned()),
+            ("UserId".into(), uid.clone()),
+            ("IsPlayback".into(), "true".into()),
+        ];
+        if let Some(msid) = &media_source_id {
+            query.push(("MediaSourceId".into(), msid.clone()));
+        }
+        if audio >= 0 {
+            query.push(("AudioStreamIndex".into(), audio.to_string()));
+        }
+        query.push(("SubtitleStreamIndex".into(), subtitle.to_string()));
+        let qs = query
+            .iter()
+            .map(|(k, v)| format!("{}={}", url_encode(k), url_encode(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let version = env!("CARGO_PKG_VERSION");
+        Ok(json!({
+            "ApiClient": {
+                "_serverAddress": server,
+                "_serverVersion": str_field(&entry, "server_version"),
+            },
+            "playbackData": playback,
+            "playbackUrl": format!("{server}/emby/Items/{item_id}/PlaybackInfo?{qs}"),
+            "request": {"headers": {}},
+            "mountDiskEnable": "false",
+            "extraData": {
+                "mainEpInfo": main,
+                "episodesInfo": episodes_info,
+                "playlistInfo": [],
+                "gmInfo": {"script": {"version": version},
+                           "scriptHandler": "localBrowser", "version": version},
+                "userAgent": etlp_core::UA_ETLP,
+            },
+        }))
+    }
+}
+
+// ── HTTP handlers ────────────────────────────────────────────────────────────
+
+fn hostname_of(value: &str) -> String {
+    let v = value.trim();
+    let v = v.split("://").last().unwrap_or(v);
+    let v = v.split('/').next().unwrap_or(v);
+    let v = v.rsplit('@').next().unwrap_or(v);
+    if let Some(rest) = v.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or("").to_lowercase();
+    }
+    v.split(':').next().unwrap_or("").to_lowercase()
+}
+fn is_loopback_host(host: &str) -> bool {
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+fn guard(
+    headers: &HeaderMap,
+    addr: Option<std::net::SocketAddr>,
+) -> LResult<()> {
+    match addr {
+        Some(addr) if addr.ip().is_loopback() => {}
+        _ => {
+            return Err(LocalError::new("本地选片页只允许本机访问", 403));
+        }
+    }
+    let get = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    match get("host") {
+        Some(host) if is_loopback_host(&hostname_of(&host)) => {}
+        _ => {
+            return Err(LocalError::new("本地选片页只允许本机访问", 403));
+        }
+    }
+    for name in ["origin", "referer"] {
+        if let Some(v) = get(name) {
+            if !is_loopback_host(&hostname_of(&v)) {
+                return Err(LocalError::new("本地选片页只允许本机访问", 403));
+            }
+        }
+    }
+    if let Some(site) = get("sec-fetch-site") {
+        let site = site.to_lowercase();
+        if site != "same-origin" && site != "none" {
+            return Err(LocalError::new("本地选片页只允许本机访问", 403));
+        }
+    }
+    Ok(())
+}
+fn query_map(uri: &Uri) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if let Some(q) = uri.query() {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if !v.is_empty() {
+                    map.insert(
+                        percent_decode(k),
+                        percent_decode(&v.replace('+', " ")),
+                    );
+                }
+            }
+        }
+    }
+    map
+}
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes.get(i) == Some(&b'%') && i + 2 < bytes.len() {
+            if let Ok(n) =
+                u8::from_str_radix(s.get(i + 1..i + 3).unwrap_or(""), 16)
+            {
+                out.push(n);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes.get(i).copied().unwrap_or_default());
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+fn json_response(status: u16, data: &Value) -> Response {
+    let body = serde_json::to_string(data).unwrap_or_default();
+    (
+        StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+        [
+            ("Content-Type", "application/json; charset=utf-8"),
+            ("Cache-Control", "no-store"),
+            ("X-Content-Type-Options", "nosniff"),
+        ],
+        body,
+    )
+        .into_response()
+}
+fn error_response(e: &LocalError) -> Response {
+    json_response(e.status, &json!({"error": e.message}))
+}
+fn state_with_cache(client: &LocalClient, state: Option<Value>) -> Value {
+    let mut state = state.unwrap_or_else(|| client.store.public_state());
+    if let Some(obj) = state.as_object_mut() {
+        obj.insert("cache".into(), client.cache_stats());
+        obj.insert(
+            "resume_version".into(),
+            json!(client.resume_version.load(Ordering::Acquire)),
+        );
+    }
+    state
+}
+
+pub async fn local_page(
+    State(state): State<SharedState>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let _ = &state;
+    if let Err(e) = guard(&headers, Some(addr)) {
+        return error_response(&e);
+    }
+    (
+        StatusCode::OK,
+        [
+            ("Content-Type", "text/html; charset=utf-8"),
+            ("Cache-Control", "no-store"),
+            ("X-Content-Type-Options", "nosniff"),
+            (
+                "Content-Security-Policy",
+                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'",
+            ),
+        ],
+        PAGE_HTML,
+    )
+        .into_response()
+}
+
+pub async fn local_img(
+    State(state): State<SharedState>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    headers: HeaderMap,
+    uri: Uri,
+) -> Response {
+    if let Err(e) = guard(&headers, Some(addr)) {
+        return error_response(&e);
+    }
+    let cfg = LocalCfg::from_state(&state);
+    match state
+        .local
+        .image(&state.http_client(), &cfg, &query_map(&uri))
+        .await
+    {
+        Ok((bytes, ctype)) => (
+            StatusCode::OK,
+            [
+                ("Content-Type", ctype.as_str()),
+                ("Cache-Control", "private, max-age=86400"),
+                ("X-Content-Type-Options", "nosniff"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => error_response(&e),
+    }
+}
+
+pub async fn local_api(
+    State(state): State<SharedState>,
+    ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
+    AxumPath(action): AxumPath<String>,
+    method: Method,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Bytes,
+) -> Response {
+    if let Err(e) = guard(&headers, Some(addr)) {
+        return error_response(&e);
+    }
+    if headers.get("x-etlp-local").and_then(|v| v.to_str().ok()) != Some("1") {
+        return error_response(&LocalError::new("missing local header", 403));
+    }
+    // hot-reload config (cache settings) like Python handler
+    if let Ok(mut cfg) = state.config.write() {
+        let _ = cfg.reload();
+    }
+    let cfg = LocalCfg::from_state(&state);
+    let http = state.http_client();
+    let client = &state.local;
+    let q = query_map(&uri);
+    let result: LResult<Value> = if method == Method::GET {
+        match action.as_str() {
+            "state" => Ok(state_with_cache(client, None)),
+            "version" => Ok(json!({"resume_version":
+                client.resume_version.load(Ordering::Acquire)})),
+            "views" => client.views(&http, &cfg).await,
+            "resume" => {
+                client
+                    .resume(
+                        &http,
+                        &cfg,
+                        q.get("limit").map(String::as_str),
+                        false,
+                    )
+                    .await
+            }
+            "latest" => {
+                client
+                    .latest(
+                        &http,
+                        &cfg,
+                        q.get("parent_id").map(String::as_str),
+                        q.get("limit").map(String::as_str),
+                    )
+                    .await
+            }
+            "items" => client.items(&http, &cfg, &q).await,
+            "item" => {
+                client
+                    .item(&http, &cfg, q.get("id").map(String::as_str))
+                    .await
+            }
+            "seasons" => {
+                client
+                    .seasons(&http, &cfg, q.get("id").map(String::as_str))
+                    .await
+            }
+            "episodes" => {
+                client
+                    .episodes(
+                        &http,
+                        &cfg,
+                        q.get("series_id").map(String::as_str),
+                        q.get("season_id").map(String::as_str),
+                        false,
+                    )
+                    .await
+            }
+            "nextup" => {
+                client
+                    .next_up(
+                        &http,
+                        &cfg,
+                        q.get("series_id").map(String::as_str),
+                    )
+                    .await
+            }
+            "aggregate_search" => {
+                client
+                    .aggregate_search(
+                        &http,
+                        &cfg,
+                        q.get("term").map(String::as_str),
+                    )
+                    .await
+            }
+            "favorites" => client.favorites(&http, &cfg).await,
+            "aggregate_favorites" => {
+                Ok(client.aggregate_favorites(&http, &cfg).await)
+            }
+            _ => Err(LocalError::new("not found", 404)),
+        }
+    } else if method == Method::POST {
+        let raw = body.get(..body.len().min(65536)).unwrap_or(&[]);
+        let parsed: Result<Value, _> = if raw.is_empty() {
+            Ok(json!({}))
+        } else {
+            serde_json::from_slice(raw)
+        };
+        match parsed {
+            Err(_) => Err(LocalError::bad("请求不是 JSON")),
+            Ok(body) if !body.is_object() => {
+                Err(LocalError::bad("请求格式不对"))
+            }
+            Ok(body) => match action.as_str() {
+                "login" => client
+                    .login(&http, &body)
+                    .await
+                    .map(|s| state_with_cache(client, Some(s))),
+                "logout" => {
+                    let server = body
+                        .get("server")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| client.store.active().0);
+                    if let Some(server) = &server {
+                        let _ = client.clear_cache("all", Some(server));
+                    }
+                    client.store.remove(server.as_deref());
+                    Ok(state_with_cache(client, None))
+                }
+                "cache_clear" => client.clear_cache(
+                    if body.get("scope").and_then(Value::as_str) == Some("all")
+                    {
+                        "all"
+                    } else {
+                        "api"
+                    },
+                    None,
+                ),
+                "switch" => {
+                    let server = body
+                        .get("server")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    match client.store.switch(server) {
+                        Ok(()) => {
+                            let me = client.clone();
+                            let st = state.clone();
+                            tokio::spawn(async move {
+                                let cfg = LocalCfg::from_state(&st);
+                                me.refresh_resume(&st.http_client(), &cfg)
+                                    .await;
+                            });
+                            Ok(state_with_cache(client, None))
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                "reorder" => client
+                    .store
+                    .reorder(body.get("order").unwrap_or(&Value::Null))
+                    .map(|()| state_with_cache(client, None)),
+                "edit" => client
+                    .edit_server(&http, &body)
+                    .await
+                    .map(|s| state_with_cache(client, Some(s))),
+                "rename" => {
+                    let server = body
+                        .get("server")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| client.store.active().0)
+                        .unwrap_or_default();
+                    client
+                        .store
+                        .rename(
+                            &server,
+                            body.get("name").unwrap_or(&Value::Null),
+                        )
+                        .map(|()| state_with_cache(client, None))
+                }
+                "aggregate_select" => client
+                    .store
+                    .set_aggregate(body.get("servers").unwrap_or(&Value::Null))
+                    .map(|()| state_with_cache(client, None)),
+                "mark_played" => match client.mark_played(&http, &body).await {
+                    Ok(v) => {
+                        let me = client.clone();
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            let cfg = LocalCfg::from_state(&st);
+                            me.refresh_resume(&st.http_client(), &cfg).await;
+                        });
+                        Ok(v)
+                    }
+                    Err(e) => Err(e),
+                },
+                "mark_favorite" => client.mark_favorite(&http, &body).await,
+                "play" => {
+                    match client.build_play_payload(&http, &cfg, &body).await {
+                        Ok(payload) => {
+                            let _ = client.invalidate_after_play();
+                            match crate::routes::play::play_local_payload(
+                                &state, payload,
+                            ) {
+                                Ok(()) => Ok(json!({"ok": true})),
+                                Err((status, message)) => {
+                                    Err(LocalError::new(message, status))
+                                }
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                _ => Err(LocalError::new("not found", 404)),
+            },
+        }
+    } else {
+        Err(LocalError::new("method not allowed", 405))
+    };
+    match result {
+        Ok(v) => json_response(200, &v),
+        Err(e) => error_response(&e),
+    }
+}
+
+/// Called after playback progress is reported: refresh continue-watching.
+pub fn notify_playback_finished(state: &SharedState) {
+    state.local.schedule_resume_refresh(state.clone(), 5);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_urls() {
+        assert_eq!(
+            normalize_server_url("example.com").unwrap(),
+            "https://example.com"
+        );
+        assert_eq!(
+            normalize_server_url("192.168.1.2:8096").unwrap(),
+            "http://192.168.1.2:8096"
+        );
+        assert_eq!(
+            normalize_server_url("host:8920").unwrap(),
+            "https://host:8920"
+        );
+        assert_eq!(
+            normalize_server_url("https://h:8096/emby/web/index.html#!/home")
+                .unwrap(),
+            "https://h:8096"
+        );
+        assert!(normalize_server_url("https://u:p@h").is_err());
+        assert_eq!(
+            normalize_server_url("HTTP://Host:08096?x=1").unwrap(),
+            "http://host:8096"
+        );
+        assert!(normalize_server_url("https://:8096").is_err());
+        assert!(normalize_server_url("https://[::1").is_err());
+        assert!(normalize_server_url("https://h/base/%2e%2e/x").is_err());
+    }
+
+    #[test]
+    fn guards() {
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(!is_loopback_host("evil.com"));
+        assert_eq!(hostname_of("http://127.0.0.1:58000/local"), "127.0.0.1");
+    }
+
+    #[test]
+    fn guard_requires_loopback_addr_and_host() {
+        let mut h = HeaderMap::new();
+        h.insert("host", "127.0.0.1:58000".parse().unwrap());
+        let local: std::net::SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let remote: std::net::SocketAddr = "192.168.1.9:1234".parse().unwrap();
+        assert!(guard(&h, Some(local)).is_ok());
+        assert!(guard(&h, Some(remote)).is_err());
+        assert!(guard(&h, None).is_err());
+        assert!(guard(&HeaderMap::new(), Some(local)).is_err());
+    }
+
+    #[test]
+    fn server_order_preserved() {
+        let v: Value = serde_json::from_str(r#"{"b":1,"a":2,"c":3}"#).unwrap();
+        let keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["b", "a", "c"]);
+    }
+
+    #[test]
+    fn defaults_pick_forced_and_external() {
+        let cfg = LocalCfg {
+            subtitle_priority: vec!["简体".into()],
+            ..Default::default()
+        };
+        let source = json!({"MediaStreams": [
+            {"Type": "Audio", "Index": 1, "IsDefault": true},
+            {"Type": "Subtitle", "Index": 2, "IsForced": true},
+            {"Type": "Subtitle", "Index": 3, "IsExternal": true, "Title": "简体中文"},
+        ]});
+        let d = source_defaults(&cfg, &source);
+        assert_eq!(d["audio"], 1);
+        assert_eq!(d["subtitle"], 3);
+    }
+}

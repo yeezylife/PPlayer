@@ -1,0 +1,50 @@
+[package]
+name = "etlp-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "HTTP server layer for etlp: AppState, axum routes, and platform utilities"
+
+[dependencies]
+etlp-core       = { path = "../etlp-core" }
+etlp-config     = { path = "../etlp-config" }
+etlp-net        = { path = "../etlp-net" }
+etlp-media-server = { path = "../etlp-media-server" }
+etlp-player     = { path = "../etlp-player" }
+etlp-download   = { path = "../etlp-download" }
+etlp-sync       = { path = "../etlp-sync" }
+etlp-metrics    = { path = "../etlp-metrics" }
+axum.workspace       = true
+tokio.workspace      = true
+serde.workspace      = true
+serde_json.workspace = true
+thiserror.workspace  = true
+tracing.workspace    = true
+sysinfo.workspace    = true
+tokio-util.workspace    = true
+tower-http.workspace    = true
+regex.workspace         = true
+uuid.workspace          = true
+dirs.workspace          = true
+sha2 = "0.10"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tower.workspace    = true
+http.workspace     = true
+tempfile.workspace = true
+reqwest.workspace  = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+wiremock = "0.6"
+
+[lints]
+workspace = true

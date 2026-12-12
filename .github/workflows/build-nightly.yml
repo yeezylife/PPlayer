@@ -1,0 +1,200 @@
+name: Build Nightly Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.agents/**'
+      - '.github/workflows/ci-*.yml'
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    if: github.repository == 'yeezylife/Yplayer'
+    name: ${{ matrix.target_name }}
+    concurrency:
+      group: build-nightly-build-${{ github.ref }}-${{ matrix.target_name }}
+      cancel-in-progress: true
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            target_name: macos-arm64
+            platform: macos
+            arch: arm64
+            script: "bash scripts/build-macos-app.sh --arch arm64"
+            asset_glob: "etlp-gui/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg"
+            nightly_name: "Genshin_nightly_aarch64.dmg"
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            target_name: macos-amd64
+            platform: macos
+            arch: amd64
+            script: "bash scripts/build-macos-app.sh --arch amd64"
+            asset_glob: "etlp-gui/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg"
+            nightly_name: "Genshin_nightly_x64.dmg"
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            target_name: linux-amd64
+            platform: linux
+            arch: amd64
+            script: "bash scripts/build-linux-app.sh --arch amd64"
+            asset_glob: "etlp-gui/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage"
+            nightly_name: "Genshin_nightly_amd64.AppImage"
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            target_name: windows-amd64
+            platform: windows
+            arch: amd64
+            script: "bash scripts/build-windows-app.sh --arch amd64"
+            asset_glob: "etlp-gui/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe"
+            nightly_name: "Genshin_nightly_x64-setup.exe"
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            target_name: windows-portable
+            platform: windows
+            arch: amd64
+            script: "bash scripts/build-windows-portable.sh"
+            asset_glob: "dist/Genshin-portable-x64-*.zip"
+            nightly_name: "Genshin-portable-x64-nightly.zip"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system deps
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libayatana-appindicator3-dev \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            patchelf
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: etlp-gui/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "etlp-gui/src-tauri -> target"
+
+      - name: Cache root workspace (portable only)
+        if: matrix.target_name == 'windows-portable'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-portable-workspace
+
+      - name: Build
+        shell: bash
+        run: |
+          export ETLP_BUILD_CHANNEL=nightly
+          export ETLP_BUILD_SHA="${GITHUB_SHA:0:7}"
+          ${{ matrix.script }}
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ""
+
+      - name: Stage fixed nightly asset name
+        shell: bash
+        run: |
+          mkdir -p dist/nightly
+          shopt -s nullglob
+          matches=( ${{ matrix.asset_glob }} )
+          if [ "${#matches[@]}" -eq 0 ]; then
+            echo "::error::No artifact matched ${{ matrix.asset_glob }}"
+            exit 1
+          fi
+          cp "${matches[0]}" "dist/nightly/${{ matrix.nightly_name }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nightly-${{ matrix.target_name }}
+          path: dist/nightly/${{ matrix.nightly_name }}
+          retention-days: 7
+
+  release:
+    if: github.repository == 'yeezylife/Yplayer'
+    name: Update Nightly Release
+    needs: build
+    concurrency:
+      group: build-nightly-release-${{ github.ref }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate checksums
+        run: |
+          cd artifacts
+          find . -maxdepth 1 -type f \( -name "*.dmg" -o -name "*.AppImage" \
+                         -o -name "*.exe" -o -name "*.zip" \) \
+            -exec sha512sum {} + > ../etlp-nightly.sha512sum
+          cat ../etlp-nightly.sha512sum
+
+      - name: Update nightly tag
+        run: |
+          git tag -f nightly "${GITHUB_SHA}"
+          git push -f origin nightly
+
+      - name: Generate nightly release notes
+        id: meta
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          BUILD_TIME="$(date -u '+%Y-%m-%d %H:%M UTC')"
+          PKG_VER="$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')"
+          PREV_TAG="$(git tag --list 'v*.*.*' --sort=-v:refname | head -n 1 || true)"
+
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Nightly Build"
+            echo ""
+            echo "- **Base Version**: \`v${PKG_VER}\`"
+            echo "- **Commit**: \`${SHORT_SHA}\` (\`${GITHUB_SHA}\`)"
+            echo "- **Built At**: ${BUILD_TIME}"
+            echo ""
+            if [ -n "${PREV_TAG}" ]; then
+              COMMITS="$(git log --no-merges --pretty=format:'- %s (%h)' "${PREV_TAG}..HEAD" | head -n 40 || true)"
+              if [ -n "${COMMITS}" ]; then
+                echo "### Changes Since \`${PREV_TAG}\`"
+                echo "${COMMITS}"
+                echo ""
+              fi
+              echo "**Full Diff**: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${SHORT_SHA}"
+            fi
+          } > release_body.md
+
+      - uses: ncipollo/release-action@v1
+        with:
+          tag: nightly
+          name: "Nightly (${{ steps.meta.outputs.short_sha }})"
+          commit: ${{ github.sha }}
+          prerelease: true
+          allowUpdates: true
+          replacesArtifacts: true
+          artifacts: "artifacts/*,etlp-nightly.sha512sum"
+          bodyFile: release_body.md
+          token: ${{ secrets.GITHUB_TOKEN }}

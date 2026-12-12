@@ -1,0 +1,27 @@
+[package]
+name = "etlp-sync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Trakt and Bangumi watch-history sync for etlp"
+
+[lints]
+workspace = true
+
+[dependencies]
+etlp-core = { path = "../etlp-core" }
+lru = "0.18"
+moka = { version = "0.12.15", features = ["future"] }
+reqwest.workspace = true
+url.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true }
+wiremock = "0.6"
+tempfile.workspace = true

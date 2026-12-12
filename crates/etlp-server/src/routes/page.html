@@ -1,0 +1,1309 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>embyToLocalPlayer</title>
+<link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAACTklEQVR42lWTS29bRwyFP3LmXsl2IQdumtoF0jReuMgiiy666qK/vP+hAdIgQR6FESRpFMmq7tV9zoNdXMlxByAGBOccDg9JqesaAFVFRAwMdQUAliNgiBaYGViebhAzI+eMB/ZAOID73Q3b5TtIPd4r5dGC47Of0OIEIWMHFhFREWEyUPUM3Y53f/5B8+Ev6FfMZWAe1nTLF5ADML094FRETETAwPmC1ce3DNWSuoscnRwzmznaIeHjjtCuEXUcjoiYisjBw8xoqjWSjM/Xn7i52bJebbl+8QaykcbmLnjS7q4DxtB3DDHx+McH2DigYlw9uaQdIyKA2f9I/C2TCDEEqs0XMkqFcDRGtB+JUlDOZlgaMMuA3JLolNhwRcny/UuGZrOv02FaYOJRdah6xt2K0C73cTsQGKKOvq359PdzhmHEFQWiOmUSxYypve2OZvkKy+E2t05Bx+bzNX2zBRRVR546vVcGTAD11OuPxHaNiE5zIyKkGGi2X+i7jhBGUoqkFMlm5DzZJJ5Sb1akfoN9LQFyzrS7LSIO5wvGvieMI3EMxBhJMZBTBPWgJWNf7/8laM4Z5wuOF99x9cvvXDy6omsbcjb6vmXoWkJINNWW+Tffcv7zb2Q5RtRhZnhAcor26MmvlLM5OM+H18+oVv9wdvGYtg1U69c8vLxktvie08UPWBrJMQCIz2aIGWaZPiVOTu9zev+c1G05v3xK/e+Gtr9hcXZBeXSPHIfDRmJmSFVVdyZxWrSxb3FO8eWcnBM5jBRlifoZe83kQPAfol5gsci24vsAAAAASUVORK5CYII=">
+<style>
+  :root { color-scheme: dark; --bg:#14161a; --panel:#1d2026; --line:#2c3038;
+          --text:#e8eaed; --muted:#9aa0a6; --accent:#52b54b; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+         font-family: system-ui, "Microsoft YaHei", sans-serif; }
+  header { display:grid; grid-template-columns:1fr auto 1fr; gap:8px;
+           align-items:center; padding:10px 16px; background:var(--panel);
+           border-bottom:1px solid var(--line); position:sticky; top:0; z-index:5; }
+  .header-left { display:flex; gap:8px; align-items:center;
+                 justify-self:start; position:relative; }
+  .header-search { display:flex; gap:8px; align-items:center;
+                   justify-self:center; }
+  #settingsBtn { padding:5px 8px; line-height:0; }
+  #settingsBtn svg { width:18px; height:18px; fill:var(--muted); }
+  #settingsBtn:hover svg { fill:var(--text); }
+  .header-right { display:flex; gap:8px; align-items:center;
+                  justify-self:end; }
+  .heart-btn { padding:5px 8px; line-height:0; }
+  .heart-btn svg { width:18px; height:18px; fill:var(--muted); }
+  .heart-btn:hover svg { fill:var(--text); }
+  #ctxMenu { position:fixed; z-index:30; min-width:150px;
+    background:var(--panel); border:1px solid var(--line);
+    border-radius:10px; padding:6px;
+    box-shadow:0 10px 28px rgba(0,0,0,.45);
+    display:flex; flex-direction:column; }
+  #ctxMenu button { text-align:left; border:none;
+    background:transparent; padding:9px 10px; border-radius:6px; }
+  #ctxMenu button:hover { background:#2a2f37; }
+  #settingsMenu { position:absolute; top:calc(100% + 8px); left:0;
+    min-width:190px; background:var(--panel);
+    border:1px solid var(--line); border-radius:10px; padding:6px;
+    box-shadow:0 10px 28px rgba(0,0,0,.45); z-index:10;
+    display:flex; flex-direction:column; }
+  #settingsMenu button { text-align:left; border:none;
+    background:transparent; padding:9px 10px; border-radius:6px; }
+  #settingsMenu button:hover { background:#262a31; }
+  select, input, button { background:#262a31; color:var(--text);
+    border:1px solid var(--line); border-radius:6px; padding:6px 10px;
+    font-size:14px; }
+  button { cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  main { padding:16px; max-width:1400px; margin:0 auto; }
+  .row-title { font-size:17px; font-weight:600; margin:22px 0 10px; }
+  .grid { display:grid; gap:14px;
+          grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); }
+  .card { cursor:pointer; }
+  .card .poster { position:relative; aspect-ratio:2/3; background:#262a31;
+    border-radius:8px; overflow:hidden; }
+  .card img { width:100%; height:100%; object-fit:cover; display:block; }
+  /* Hover states, matching Emby: plain poster at rest; hovering the
+     poster lays a translucent gray shade over it and shows a gray
+     play button; hovering the button itself turns it green while
+     the shade stays. */
+  .card .poster::after { content:""; position:absolute; inset:0;
+    background:rgba(32,36,42,.55); opacity:0; pointer-events:none;
+    transition:opacity .15s ease; }
+  .card .poster:hover::after, .card:focus-within .poster::after {
+    opacity:1; }
+  .card .play-overlay { position:absolute; top:50%; left:50%; z-index:1;
+    transform:translate(-50%,-50%); width:56px; height:56px;
+    border-radius:50%; border:none; padding:0; cursor:pointer;
+    background:rgba(58,63,72,.72); opacity:0;
+    transition:opacity .15s ease, background .15s ease; display:flex;
+    align-items:center; justify-content:center; }
+  .card .play-overlay::after { content:""; margin-left:4px;
+    border-style:solid; border-width:11px 0 11px 18px;
+    border-color:transparent transparent transparent #fff; }
+  .card .poster:hover .play-overlay,
+  .card:focus-within .play-overlay { opacity:1; }
+  .card .play-overlay:hover { background:var(--accent); }
+  @media (hover:none) {
+    .card .play-overlay { opacity:.9; }
+    .card .poster::after { display:none; }
+  }
+  @media (max-width:720px) {
+    header { grid-template-columns:1fr; }
+    .header-left { flex-wrap:wrap; }
+    .header-left input { flex:1; min-width:0; }
+    .header-search { justify-self:stretch; }
+    .header-search input { flex:1; min-width:0; }
+  }
+  .card .noimg { display:flex; align-items:center; justify-content:center;
+    height:100%; color:var(--muted); padding:8px; text-align:center; }
+  .server-badge { position:absolute; top:6px; left:6px; z-index:2;
+    background:rgba(20,22,26,.78); color:#fff; font-size:11px;
+    padding:2px 7px; border-radius:20px; max-width:calc(100% - 12px);
+    overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .card .name { margin-top:6px; font-size:14px; line-height:1.35;
+    display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;
+    overflow:hidden; }
+  .card .sub { color:var(--muted); font-size:12px; margin-top:2px; }
+  .progress { position:absolute; z-index:1; left:0; right:0; bottom:0; height:4px;
+    background:rgba(255,255,255,.25); }
+  .progress > div { height:100%; background:var(--accent); }
+  .tabs { display:flex; flex-wrap:wrap; gap:8px; margin:4px 0 6px; }
+  .tabs button.active { background:var(--accent); color:#fff;
+    border-color:var(--accent); }
+  .panel { max-width:420px; margin:40px auto; background:var(--panel);
+    border:1px solid var(--line); border-radius:10px; padding:20px; }
+  .panel h2 { margin:0 0 14px; font-size:18px; }
+  .panel label { display:block; margin:12px 0 4px; color:var(--muted);
+    font-size:13px; }
+  .panel input { width:100%; }
+  .panel input[type="checkbox"] { width:auto; flex:none; }
+  #aggregatePanel { max-width:560px; }
+  .agg-row { display:flex; gap:10px; align-items:center;
+    padding:8px 0; margin:0; cursor:pointer; color:var(--text);
+    font-size:14px; }
+  /* Same width:100% panel rule would stretch the sort rows'
+     up/down buttons across the row. */
+  #sortList button { width:auto; margin-top:0; flex:none; }
+  .agg-row .agg-name { flex:1; min-width:0; overflow:hidden;
+    text-overflow:ellipsis; white-space:nowrap; }
+  .panel button { width:100%; margin-top:18px; padding:9px; }
+  .saved { margin-top:18px; border-top:1px solid var(--line); padding-top:12px; }
+  .saved div { display:flex; justify-content:space-between; align-items:center;
+    gap:12px; padding:6px 0; font-size:14px; }
+  .saved span { white-space:nowrap; overflow:hidden;
+    text-overflow:ellipsis; min-width:0; }
+  .saved button { width:auto; margin-top:0; padding:6px 18px; flex:none; }
+  .detail { display:flex; gap:20px; flex-wrap:wrap; }
+  .detail .poster { width:220px; aspect-ratio:2/3; border-radius:10px;
+    overflow:hidden; background:#262a31; flex:none; }
+  .detail .poster img { width:100%; height:100%; object-fit:cover; }
+  .detail .info { flex:1; min-width:280px; }
+  .detail h2 { margin:0 0 8px; }
+  .detail .meta { color:var(--muted); margin-bottom:12px; }
+  .detail .overview { line-height:1.7; white-space:pre-wrap; }
+  .actions { display:flex; gap:10px; flex-wrap:wrap; margin:16px 0;
+    align-items:center; }
+  .episodes { display:flex; flex-direction:column; gap:6px; margin-top:10px; }
+  .episode { display:flex; gap:12px; align-items:center; padding:8px 10px;
+    background:var(--panel); border:1px solid var(--line); border-radius:8px;
+    cursor:pointer; }
+  .episode:hover { border-color:var(--accent); }
+  .episode img { width:120px; aspect-ratio:16/9; object-fit:cover;
+    border-radius:6px; background:#262a31; flex:none; }
+  .episode .sub { color:var(--muted); font-size:12px; margin-top:2px; }
+  .muted { color:var(--muted); }
+  #toast { position:fixed; left:50%; bottom:28px; transform:translateX(-50%);
+    background:#33373f; color:#fff; padding:10px 18px; border-radius:8px;
+    display:none; z-index:20; max-width:90vw; }
+  .hidden { display:none !important; }
+</style>
+</head>
+<body>
+<header>
+  <div class="header-left">
+    <select id="serverSelect" class="hidden"></select>
+    <button id="settingsBtn" class="hidden" title="设置"
+      aria-label="设置"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.14 12.94c.04-.3.06-.61.06-.94s-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94L14.4 2.81c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87C2.62 9.082.66 9.34 2.86 9.48l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0.59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/></svg></button>
+    <div id="settingsMenu" class="hidden">
+      <button id="editServerBtn">编辑当前服务器</button>
+      <button id="sortServersBtn">服务器排序</button>
+      <button id="aggregateSelectBtn">聚合搜索选择</button>
+      <button id="addServerBtn">添加服务器</button>
+      <button id="removeServerBtn">删除当前服务器</button>
+      <button id="refreshBtn"
+        title="清掉浏览数据缓存，重新从服务器拉取（图片缓存保留）">刷新数据</button>
+      <button id="clearCacheBtn"
+        title="清掉所有服务器的全部缓存，包括图片">清除缓存</button>
+    </div>
+    <input id="aggregateInput" class="hidden" size="16"
+      placeholder="聚合搜索"
+      title="在勾选的服务器里一起搜索（设置里选服务器）">
+  </div>
+  <div class="header-search">
+    <input id="searchInput" class="hidden" placeholder="搜索片名" size="30">
+  </div>
+  <div class="header-right">
+    <button id="favBtn" class="heart-btn hidden" title="我的收藏"
+      aria-label="我的收藏"><svg viewBox="0 0 24 24"
+      aria-hidden="true"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg></button>
+    <button id="aggFavBtn" class="heart-btn hidden" title="聚合收藏"
+      aria-label="聚合收藏"><svg viewBox="0 0 24 24"
+      aria-hidden="true"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"
+      transform="translate(-3.5 -3) scale(.72)"/><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"
+      transform="translate(7 1) scale(.6)" opacity=".75"/><path
+      d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z" transform="translate(6.5 8.5) scale(.62)"
+      opacity=".55"/></svg></button>
+  </div>
+</header>
+<div id="ctxMenu" class="hidden">
+  <button id="ctxPlay">开始播放</button>
+  <button id="ctxPlayed">标记为已看</button>
+  <button id="ctxFav">收藏</button>
+</div>
+<main>
+  <section id="loginPanel" class="panel hidden">
+    <h2>登录 Emby 服务器</h2>
+    <label>服务器名称（可选，自己好认的名字）</label>
+    <input id="loginName" placeholder="例如：家里 / 朋友的">
+    <label>服务器地址</label>
+    <input id="loginServer" placeholder="https://example.com:8096">
+    <label>用户名</label>
+    <input id="loginUser" autocomplete="username">
+    <label>密码</label>
+    <input id="loginPass" type="password" autocomplete="current-password">
+    <p id="httpWarn" class="hidden" style="color:#e0a030;font-size:13px">
+      注意：这是 http 地址，密码会明文传输到服务器（局域网内通常可接受）。</p>
+    <button id="loginBtn" class="primary">登录</button>
+    <button id="cancelAddBtn" class="hidden">返回首页</button>
+    <div id="savedServers" class="saved hidden"></div>
+    <p class="muted" style="font-size:12px;line-height:1.6">
+      浏览器只连接本机页面；登录、浏览、图片和播放请求都由
+      embyToLocalPlayer 本地程序发出，服务器看不到浏览器。
+      用户名、密码和 token 保存在本机，token 过期会自动重新登录。
+      浏览数据和图片会缓存在安装目录的 cache 文件夹里，重复打开
+      不再请求服务器；服务器有新内容时在左上角设置里点“刷新数据”。</p>
+  </section>
+  <section id="editPanel" class="panel hidden">
+    <h2>编辑当前服务器</h2>
+    <label>服务器名称</label>
+    <input id="editName">
+    <label>服务器地址</label>
+    <input id="editServer">
+    <label>用户名</label>
+    <input id="editUser" autocomplete="username">
+    <label>密码（留空表示不修改）</label>
+    <input id="editPass" type="password" autocomplete="current-password">
+    <button id="editSaveBtn" class="primary">保存</button>
+    <button id="editCancelBtn">返回首页</button>
+  </section>
+  <section id="sortPanel" class="panel hidden">
+    <h2>服务器排序</h2>
+    <p class="muted" style="font-size:13px">用上移/下移调整顺序，
+      保存后服务器下拉框按这个顺序显示。</p>
+    <div id="sortList"></div>
+    <button id="sortSaveBtn" class="primary">保存</button>
+    <button id="sortCancelBtn">返回首页</button>
+  </section>
+  <section id="aggregatePanel" class="panel hidden">
+    <h2>聚合搜索选择</h2>
+    <p class="muted" style="font-size:13px">勾选参与聚合搜索的服务器，
+      页眉的聚合搜索框会同时搜这些服务器。</p>
+    <div id="aggregateList"></div>
+    <button id="aggregateSaveBtn" class="primary">保存</button>
+    <button id="aggregateCancelBtn">返回首页</button>
+  </section>
+  <section id="browse" class="hidden">
+    <div class="tabs" id="viewTabs"></div>
+    <div id="content"></div>
+  </section>
+</main>
+<div id="toast"></div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g,
+  c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let state = null;
+let currentView = null;      // null = 首页, otherwise library id
+let listStart = 0, listTotal = 0, listParent = null, listSearch = null;
+let listSort = "added";
+let renderSeq = 0;           // drops out-of-order async renders
+let currentDetailId = null;
+let currentPage = "home";  // home|list|detail|favorites|aggregate|aggregate-favorites|panel
+function pushHistory(navState) {
+  // Tag with the current server: after switching/removing/editing a
+  // server, Back must not replay another server's item ids.
+  navState.server = state ? state.server : null;
+  try { history.pushState(navState, ""); } catch (e) { /* file:// */ }
+}
+function pushPanelHistory(kind) {
+  // A home state under every settings panel: Back from a panel
+  // always lands on the active server's home, never on the
+  // previous panel or page.
+  pushHistory({kind: "home"});
+  pushHistory({kind});
+}
+let lastPlayAt = 0, lastPlayId = null;
+
+function toast(msg) {
+  const t = $("toast"); t.textContent = msg; t.style.display = "block";
+  clearTimeout(t._timer);
+  t._timer = setTimeout(() => t.style.display = "none", 3200);
+}
+
+async function api(path, options = {}) {
+  const res = await fetch("/local/api/" + path, {
+    method: options.method || "GET",
+    headers: {"X-Etlp-Local": "1", "Content-Type": "application/json"},
+    body: options.body ? JSON.stringify(options.body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data.error || ("请求失败 HTTP " + res.status));
+    err.status = res.status;
+    if (res.status === 401 && !path.startsWith("login")) {
+      $("browse").classList.add("hidden");
+      $("loginPanel").classList.remove("hidden");
+    }
+    throw err;
+  }
+  return data;
+}
+
+function imgUrl(item, type = "Primary") {
+  let tag = item.ImageTags && item.ImageTags[type];
+  if (!tag && type === "Thumb") tag = item.ThumbImageTag;
+  if (!tag && type === "Backdrop")
+    tag = item.BackdropImageTags && item.BackdropImageTags[0];
+  if (!tag) return null;
+  let url = "/local/img?item=" + encodeURIComponent(item.Id) +
+         "&type=" + type + "&tag=" + encodeURIComponent(tag);
+  if (item._server && (!state || item._server !== state.server))
+    url += "&server=" + encodeURIComponent(item._server);
+  return url;
+}
+
+function subText(item) {
+  const parts = [];
+  if (item.Type === "Episode") {
+    if (item.SeriesName) parts.push(item.SeriesName);
+    if (item.ParentIndexNumber != null && item.IndexNumber != null)
+      parts.push("S" + item.ParentIndexNumber + "E" + item.IndexNumber);
+  }
+  if (item.ProductionYear) parts.push(item.ProductionYear);
+  const rating = Number(item.CommunityRating);
+  if (Number.isFinite(rating) && rating > 0)
+    parts.push("★ " + rating.toFixed(1));
+  return parts.join(" · ");
+}
+
+function cardHtml(item) {
+  const url = imgUrl(item) || imgUrl(item, "Thumb");
+  const ud = item.UserData || {};
+  let progress = "";
+  if (ud.PlaybackPositionTicks && item.RunTimeTicks) {
+    const pct = Math.min(100, ud.PlaybackPositionTicks / item.RunTimeTicks * 100);
+    progress = `<div class="progress"><div style="width:${pct}%"></div></div>`;
+  }
+  const badge = item._server_name
+    ? `<div class="server-badge">${esc(item._server_name)}</div>` : "";
+  return `<div class="card" data-id="${esc(item.Id)}" data-type="${esc(item.Type)}"
+      data-server="${esc(item._server || "")}"
+      data-played="${ud.Played ? "1" : ""}"
+      data-series="${esc(item.SeriesId || "")}"
+      data-fav="${ud.IsFavorite ? "1" : ""}">
+    <div class="poster">${url
+      ? `<img loading="lazy" src="${esc(url)}" alt="">`
+      : `<div class="noimg">${esc(item.Name || "")}</div>`}${progress}${badge}
+      <button class="play-overlay" title="直接播放"
+        aria-label="直接播放"></button></div>
+    <div class="name">${esc(item.Name || "")}</div>
+    <div class="sub">${esc(subText(item))}</div></div>`;
+}
+
+function bindCards(root) {
+  root.querySelectorAll(".card").forEach(el => {
+    if (el._bound) return;
+    el._bound = true;
+    // Poster (outside the button) opens the detail page; the
+    // centred play button plays straight away, like Emby.
+    el.addEventListener("click", async () => {
+      if (await ensureServer(el.dataset.server))
+        openItem(el.dataset.id, el.dataset.type);
+    });
+    const btn = el.querySelector(".play-overlay");
+    if (btn) btn.addEventListener("click", async e => {
+      e.stopPropagation();
+      if (await ensureServer(el.dataset.server))
+        playCard(el.dataset.id, el.dataset.type);
+    });
+  });
+}
+
+async function ensureServer(server) {
+  // Aggregate results may belong to another server: detail/play
+  // APIs act on the active server, so switch first (the header
+  // selector follows).  Returns false when the switch failed.
+  if (!server || (state && server === state.server)) return true;
+  try {
+    state = await api("switch", {method: "POST", body: {server}});
+    renderState();
+    await refreshTabs();
+    return true;
+  } catch (e) { toast(e.message); return false; }
+}
+
+async function playCard(id, type) {
+  if (type !== "Series") { play(id); return; }
+  // A series has nothing to play itself: play its next-up episode,
+  // falling back to the detail page when there is none.
+  try {
+    const {items} = await api("nextup?series_id=" + encodeURIComponent(id));
+    if (items && items.length) play(items[0].Id);
+    else { toast("没有下一集，进详情页看看"); openItem(id, type); }
+  } catch (e) { toast(e.message); }
+}
+
+let ctxCard = null;
+function hideCtxMenu() { $("ctxMenu").classList.add("hidden"); }
+document.addEventListener("contextmenu", e => {
+  // No browser menu on the page (inputs keep theirs for paste);
+  // posters get ours.
+  if (e.target.closest &&
+      e.target.closest("input, textarea, select")) return;
+  e.preventDefault();
+  const card = e.target.closest ? e.target.closest(".card") : null;
+  if (!card) { hideCtxMenu(); return; }
+  ctxCard = card;
+  $("ctxPlayed").textContent =
+    card.dataset.played ? "标记为未看" : "标记为已看";
+  $("ctxFav").textContent = card.dataset.type === "Episode"
+    ? (card.dataset.fav ? "取消收藏剧集" : "收藏剧集")
+    : (card.dataset.fav ? "取消收藏" : "收藏");
+  if (card.dataset.type === "Episode" && card.dataset.series &&
+      (!card.dataset.server || card.dataset.server === state.server)) {
+    api("item?id=" + encodeURIComponent(card.dataset.series))
+      .then(data => {
+        card.dataset.fav =
+          (data.item.UserData || {}).IsFavorite ? "1" : "";
+        if (ctxCard === card)
+          $("ctxFav").textContent =
+            card.dataset.fav ? "取消收藏剧集" : "收藏剧集";
+      }).catch(() => {});
+  }
+  const menu = $("ctxMenu");
+  menu.classList.remove("hidden");
+  menu.style.left = Math.min(e.clientX,
+    innerWidth - menu.offsetWidth - 8) + "px";
+  menu.style.top = Math.min(e.clientY,
+    innerHeight - menu.offsetHeight - 8) + "px";
+});
+document.addEventListener("click", e => {
+  if (!e.target.closest || !e.target.closest("#ctxMenu"))
+    hideCtxMenu();
+});
+addEventListener("scroll", hideCtxMenu, true);
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") hideCtxMenu();
+});
+$("ctxPlay").addEventListener("click", async () => {
+  hideCtxMenu();
+  if (ctxCard && await ensureServer(ctxCard.dataset.server))
+    playCard(ctxCard.dataset.id, ctxCard.dataset.type);
+});
+$("ctxPlayed").addEventListener("click", async () => {
+  hideCtxMenu();
+  if (!ctxCard || !await ensureServer(ctxCard.dataset.server)) return;
+  const played = !ctxCard.dataset.played;
+  try {
+    await api("mark_played", {method: "POST", body: {
+      item_id: ctxCard.dataset.id, played}});
+    ctxCard.dataset.played = played ? "1" : "";
+    toast(played ? "已标记为已看" : "已标记为未看");
+  } catch (e) { toast(e.message); }
+});
+$("ctxFav").addEventListener("click", async () => {
+  hideCtxMenu();
+  if (!ctxCard || !await ensureServer(ctxCard.dataset.server)) return;
+  const favorite = !ctxCard.dataset.fav;
+  // Episodes favorite their whole series, never the episode.
+  const targetId = ctxCard.dataset.type === "Episode" &&
+    ctxCard.dataset.series ? ctxCard.dataset.series
+    : ctxCard.dataset.id;
+  try {
+    await api("mark_favorite", {method: "POST", body: {
+      item_id: targetId, favorite}});
+    ctxCard.dataset.fav = favorite ? "1" : "";
+    toast(favorite ? "已收藏" : "已取消收藏");
+    if (!favorite) hideUnfavoritedCard(ctxCard);
+  } catch (e) { toast(e.message); }
+});
+
+function hideUnfavoritedCard(card) {
+  // On a favorites page, drop the card locally instead of
+  // refetching the whole list (aggregate especially).
+  const title = document.querySelector("#content .row-title");
+  if (!title || !/^(我的收藏|聚合收藏)/.test(title.textContent))
+    return;
+  const grid = card.closest(".grid");
+  if (!grid) return;
+  card.remove();
+  const left = grid.querySelectorAll(".card").length;
+  const groupTitle = grid.previousElementSibling;
+  if (groupTitle && groupTitle.classList.contains("row-title")) {
+    const span = groupTitle.querySelector("span");
+    if (span) span.textContent = " · " + left + " 个收藏";
+  }
+  if (!left) {
+    const empty = document.createElement("p");
+    empty.className = "muted";
+    empty.textContent = "没有收藏";
+    grid.replaceWith(empty);
+  }
+}
+function showBrowse() {
+  hidePanels();
+  $("browse").classList.remove("hidden");
+  currentDetailId = null;
+}
+async function renderFavorites() {
+  showBrowse();
+  currentPage = "favorites";
+  const seq = ++renderSeq;
+  $("content").innerHTML =
+    `<div class="row-title">我的收藏</div><p class="muted">正在加载…</p>`;
+  const data = await api("favorites");
+  if (seq !== renderSeq) return;
+  $("content").innerHTML =
+    `<div class="row-title">我的收藏${data.total > data.items.length
+      ? `<span class="muted" style="font-size:12px"> 显示 ${
+        data.items.length} / 共 ${data.total} 个</span>` : ""}</div>` +
+    (data.items.length
+      ? `<div class="grid">${data.items.map(cardHtml).join("")}</div>`
+      : `<p class="muted">还没有收藏，在海报上右键收藏</p>`);
+  bindCards($("content"));
+  window.scrollTo(0, 0);
+}
+async function renderAggregateFavorites() {
+  showBrowse();
+  currentPage = "aggregate-favorites";
+  const seq = ++renderSeq;
+  $("content").innerHTML =
+    `<div class="row-title">聚合收藏</div><p class="muted">正在加载…</p>`;
+  const data = await api("aggregate_favorites");
+  if (seq !== renderSeq) return;
+  let html = `<div class="row-title">聚合收藏</div>`;
+  for (const group of data.groups) {
+    html += `<div class="row-title" style="font-size:15px">${
+      esc(group.name)}<span class="muted" style="font-size:12px">
+      ${group.error ? "" : " · " + (group.total > group.items.length
+        ? "显示 " + group.items.length + " / 共 " + group.total + " 个收藏"
+        : group.items.length + " 个收藏")}</span></div>`;
+    if (group.error)
+      html += `<p class="muted">加载失败：${esc(group.error)}</p>`;
+    else if (!group.items.length)
+      html += `<p class="muted">没有收藏</p>`;
+    else
+      html += `<div class="grid">${group.items.map(cardHtml).join("")}</div>`;
+  }
+  $("content").innerHTML = html;
+  bindCards($("content"));
+  window.scrollTo(0, 0);
+}
+$("favBtn").addEventListener("click", () => {
+  pushHistory({kind: "favorites"});
+  renderFavorites().catch(e => toast(e.message));
+});
+$("aggFavBtn").addEventListener("click", () => {
+  pushHistory({kind: "aggregate-favorites"});
+  renderAggregateFavorites().catch(e => toast(e.message));
+});
+
+async function play(itemId, mediaSourceId, startTicks,
+                    audioIndex, subtitleIndex) {
+  const now = Date.now();
+  if (itemId === lastPlayId && now - lastPlayAt < 3000) return;
+  lastPlayId = itemId; lastPlayAt = now;
+  toast("正在启动 mpv…");
+  try {
+    await api("play", {method: "POST", body: {
+      item_id: itemId,
+      media_source_id: mediaSourceId || null,
+      start_ticks: startTicks === undefined ? null : startTicks,
+      audio_stream_index: audioIndex === undefined ? null : audioIndex,
+      subtitle_stream_index:
+        subtitleIndex === undefined ? null : subtitleIndex,
+    }});
+    toast("已交给 mpv 播放");
+  } catch (e) { toast(e.message); }
+}
+
+async function openItem(id, type, pushNav = true) {
+  if (pushNav) pushHistory({kind: "detail", id});
+  const seq = ++renderSeq;
+  try {
+    const data = await api("item?id=" + encodeURIComponent(id));
+    if (seq !== renderSeq) return;
+    renderDetail(data.item, data);
+  } catch (e) { toast(e.message); }
+}
+
+function versionLabel(src) {
+  const parts = [src.Name || src.Path || src.Id];
+  const video = (src.MediaStreams || []).find(x => x.Type === "Video");
+  if (video && video.Height) parts.push(video.Height + "p");
+  if (src.Container) parts.push(String(src.Container).toUpperCase());
+  if (src.Size) parts.push((src.Size / 1073741824).toFixed(1) + " GB");
+  return parts.join(" · ");
+}
+
+function streamLabel(stream) {
+  const parts = [stream.DisplayTitle || stream.Title ||
+                 stream.Language || ""];
+  if (stream.Type === "Audio" && stream.Codec)
+    parts.push(stream.Codec.toUpperCase());
+  if (stream.Type === "Subtitle")
+    parts.push(stream.IsExternal ? "外挂" : "内封");
+  return parts.filter(Boolean).join(" · ") ||
+    ("轨道 " + stream.Index);
+}
+
+function renderDetail(item, defaults = {}) {
+  const url = imgUrl(item, "Primary");
+  const sources = item.MediaSources || [];
+  const ud = item.UserData || {};
+  const resumeMin = ud.PlaybackPositionTicks
+    ? Math.floor(ud.PlaybackPositionTicks / 600000000) : 0;
+  const isSeries = item.Type === "Series";
+  const markBtn = `<button id="markPlayedBtn">${
+    ud.Played ? "标记为未看" : "标记为已看"}</button>
+    <button id="favDetailBtn">${
+    item.Type === "Episode" ? "收藏剧集"
+    : ud.IsFavorite ? "取消收藏" : "收藏"}</button>`;
+  const playButtons = isSeries ? markBtn :
+    `<button class="primary" id="playBtn">${resumeMin
+        ? "继续播放（" + resumeMin + " 分钟处）" : "播放"}</button>
+     ${resumeMin ? '<button id="playFromStartBtn">从头播放</button>' : ""}
+     ${markBtn}`;
+  const pickers = isSeries || !sources.length ? "" : `
+    <div class="actions">
+      <label class="muted">视频版本</label>
+      <select id="versionSelect" ${sources.length < 2 ? "disabled" : ""}>${
+        sources.map(src =>
+        `<option value="${esc(src.Id)}">${esc(versionLabel(src))}</option>`
+        ).join("")}</select>
+      <label class="muted">音频</label>
+      <select id="audioSelect"></select>
+      <label class="muted">字幕</label>
+      <select id="subtitleSelect"></select>
+    </div>`;
+  $("content").innerHTML = `
+    <button id="backBtn">← 返回</button>
+    <div class="detail" style="margin-top:14px">
+      <div class="poster">${url ? `<img src="${esc(url)}" alt="">` : ""}</div>
+      <div class="info">
+        <h2>${esc(item.Name || "")}</h2>
+        <div class="meta">${esc(subText(item))}${
+          item.Genres && item.Genres.length
+            ? " · " + esc(item.Genres.join(" / ")) : ""}</div>
+        <div class="actions">${playButtons}</div>
+        ${pickers}
+        ${pickers ? '<div class="muted" style="font-size:12px">' +
+          '版本/轨道信息来自本地缓存，与服务器不一致时在设置里点“刷新数据”</div>' : ""}
+        <div class="overview">${esc(item.Overview || "")}</div>
+      </div>
+    </div>
+    <div id="seriesArea"></div>`;
+  currentDetailId = item.Id;
+  currentPage = "detail";
+  $("backBtn").addEventListener("click", () => history.back());
+  if (!isSeries && sources.length) {
+    const versionSel = $("versionSelect");
+    // Preselect the configured preference (version_prefer winner);
+    // audio/subtitle defaults follow the chosen version.
+    if (defaults.preferred_source_id != null)
+      versionSel.value = String(defaults.preferred_source_id);
+    const fillStreams = () => {
+      const src = sources.find(
+        x => String(x.Id) === versionSel.value) || sources[0];
+      const streams = src.MediaStreams || [];
+      const def = (defaults.source_defaults || {})[String(src.Id)] || {};
+      const audios = streams.filter(x => x.Type === "Audio");
+      $("audioSelect").innerHTML =
+        '<option value="-1">自动</option>' + audios.map(x =>
+          `<option value="${x.Index}">${esc(streamLabel(x))}</option>`
+        ).join("");
+      $("audioSelect").value =
+        String(def.audio != null && def.audio >= 0 ? def.audio : -1);
+      const subs = streams.filter(x => x.Type === "Subtitle");
+      $("subtitleSelect").innerHTML =
+        '<option value="-1">自动</option>' +
+        '<option value="-2">无字幕</option>' + subs.map(x =>
+          `<option value="${x.Index}">${esc(streamLabel(x))}</option>`
+        ).join("");
+      $("subtitleSelect").value =
+        String(def.subtitle != null && def.subtitle >= 0
+               ? def.subtitle : -1);
+    };
+    versionSel.addEventListener("change", fillStreams);
+    fillStreams();
+  }
+  const choice = () => ({
+    source: $("versionSelect") ? $("versionSelect").value : null,
+    audio: $("audioSelect") ? Number($("audioSelect").value) : null,
+    subtitle: $("subtitleSelect")
+      ? Number($("subtitleSelect").value) : null,
+  });
+  if ($("playBtn")) $("playBtn").addEventListener("click", () => {
+    const c = choice();
+    play(item.Id, c.source, undefined, c.audio, c.subtitle);
+  });
+  if ($("playFromStartBtn"))
+    $("playFromStartBtn").addEventListener("click", () => {
+      const c = choice();
+      play(item.Id, c.source, 0, c.audio, c.subtitle);
+    });
+  if ($("markPlayedBtn"))
+    $("markPlayedBtn").addEventListener("click", async () => {
+      const btn = $("markPlayedBtn");
+      const target = !ud.Played;
+      btn.disabled = true;
+      try {
+        await api("mark_played", {method: "POST",
+          body: {item_id: item.Id, played: target}});
+        ud.Played = target;
+        btn.textContent = target ? "标记为未看" : "标记为已看";
+        toast(target ? "已标记为已看" : "已标记为未看");
+      } catch (e) { toast(e.message); }
+      btn.disabled = false;
+    });
+  if ($("favDetailBtn")) {
+    const btn = $("favDetailBtn");
+    const isEpisode = item.Type === "Episode" && item.SeriesId;
+    const favId = isEpisode ? item.SeriesId : item.Id;
+    let favState = !!ud.IsFavorite;
+    const favLabel = () => btn.textContent = isEpisode
+      ? (favState ? "取消收藏剧集" : "收藏剧集")
+      : (favState ? "取消收藏" : "收藏");
+    if (isEpisode) {
+      // Episode UserData says nothing about the series: read the
+      // series item (meta-cached) for its favorite state.
+      api("item?id=" + encodeURIComponent(favId)).then(data => {
+        favState = !!(data.item.UserData || {}).IsFavorite;
+        favLabel();
+      }).catch(() => {});
+    }
+    btn.addEventListener("click", async () => {
+      const target = !favState;
+      btn.disabled = true;
+      try {
+        await api("mark_favorite", {method: "POST",
+          body: {item_id: favId, favorite: target}});
+        favState = target;
+        favLabel();
+        toast(target ? "已收藏" : "已取消收藏");
+      } catch (e) { toast(e.message); }
+      btn.disabled = false;
+    });
+  }
+  // Series detail and episode detail both carry season/episode lists.
+  const seriesId = isSeries ? item.Id : item.SeriesId;
+  if (seriesId)
+    renderSeasons(seriesId, isSeries ? null : item.Id,
+                  isSeries ? null : item.SeasonId);
+  window.scrollTo(0, 0);
+}
+
+async function renderSeasons(seriesId, currentEpisodeId, currentSeasonId) {
+  const area = $("seriesArea");
+  const seq = renderSeq;
+  try {
+    const {items} = await api("seasons?id=" + encodeURIComponent(seriesId));
+    if (seq !== renderSeq) return;
+    if (!items.length) { area.innerHTML = '<p class="muted">没有季信息</p>'; return; }
+    let activeSeason = items.findIndex(s => s.Id === currentSeasonId);
+    if (activeSeason < 0) activeSeason = 0;
+    area.innerHTML = `<div class="row-title">选集</div>
+      <div class="tabs" id="seasonTabs">${items.map((s, i) =>
+        `<button data-id="${esc(s.Id)}" class="${
+          i === activeSeason ? "active" : ""}">
+           ${esc(s.Name || ("第 " + (s.IndexNumber ?? i + 1) + " 季"))}</button>`
+      ).join("")}</div><div class="episodes" id="episodeList"></div>`;
+    let loadSeq = 0;
+    const load = async seasonId => {
+      const mySeq = ++loadSeq;
+      const {items: eps} = await api("episodes?series_id=" +
+        encodeURIComponent(seriesId) + "&season_id=" +
+        encodeURIComponent(seasonId));
+      if (seq !== renderSeq || mySeq !== loadSeq) return;
+      $("episodeList").innerHTML = eps.map(ep => {
+        const url = imgUrl(ep, "Primary") || imgUrl(ep, "Thumb");
+        const ud = ep.UserData || {};
+        const watched = ud.Played ? " · 已看" : "";
+        const resume = ud.PlaybackPositionTicks
+          ? " · 看到 " + Math.floor(ud.PlaybackPositionTicks / 600000000) + " 分钟" : "";
+        const current = ep.Id === currentEpisodeId;
+        return `<div class="episode" data-id="${esc(ep.Id)}"
+          ${current ? 'style="border-color:var(--accent)"' : ""}>
+          ${url ? `<img loading="lazy" src="${esc(url)}" alt="">` : ""}
+          <div style="flex:1"><div>${esc(ep.IndexNumber != null ? ep.IndexNumber + ". " : "")}${
+            esc(ep.Name || "")}${current ? "（当前）" : ""}</div>
+          <div class="sub">${esc(subText(ep))}${watched}${resume}</div></div></div>`;
+      }).join("") || '<p class="muted">这一季没有集</p>';
+      $("episodeList").querySelectorAll(".episode").forEach(el =>
+        el.addEventListener("click",
+          () => openItem(el.dataset.id, "Episode")));
+    };
+    area.querySelectorAll("#seasonTabs button").forEach(btn =>
+      btn.addEventListener("click", () => {
+        area.querySelectorAll("#seasonTabs button")
+          .forEach(b => b.classList.toggle("active", b === btn));
+        load(btn.dataset.id).catch(e => toast(e.message));
+      }));
+    await load(items[activeSeason].Id);
+  } catch (e) { toast(e.message); }
+}
+
+async function renderHome(seq) {
+  $("content").innerHTML = '<p class="muted">加载中…</p>';
+  const [resume, latest] = await Promise.all([
+    api("resume?limit=24").catch(() => ({items: []})),
+    api("latest?limit=24").catch(() => ({items: []})),
+  ]);
+  let html = "";
+  if (resume.items.length)
+    html += `<div class="row-title">继续观看</div><div class="grid">${
+      resume.items.map(cardHtml).join("")}</div>`;
+  if (latest.items.length)
+    html += `<div class="row-title">最新添加</div><div class="grid">${
+      latest.items.map(cardHtml).join("")}</div>`;
+  if (seq !== undefined && seq !== renderSeq) return;
+  $("content").innerHTML = html || '<p class="muted">暂无内容</p>';
+  bindCards($("content"));
+}
+
+async function renderList(append = false) {
+  currentPage = "list";
+  const seq = renderSeq;
+  if (!append) { listStart = 0; $("content").innerHTML = `
+    <div class="actions"><label class="muted">排序</label>
+      <select id="sortSelect">
+        <option value="added">最近添加</option>
+        <option value="name">名称</option>
+        <option value="year">年份</option>
+        <option value="rating">评分</option>
+        <option value="played">最近观看</option>
+      </select></div>
+    <div class="grid" id="listGrid"></div>
+    <div class="actions"><button id="moreBtn" class="hidden">加载更多</button></div>`;
+    $("sortSelect").value = listSort;
+    $("sortSelect").addEventListener("change", e => {
+      listSort = e.target.value;
+      renderList().catch(err => toast(err.message));
+    });
+  }
+  const sort = listSort;
+  const params = new URLSearchParams({start: listStart, limit: 60, sort});
+  if (listParent) params.set("parent_id", listParent);
+  if (listSearch) params.set("search", listSearch);
+  const data = await api("items?" + params.toString());
+  if (seq !== renderSeq) return;
+  listTotal = data.total ?? (listStart + data.items.length);
+  const grid = $("listGrid");
+  const before = grid.children.length;
+  grid.insertAdjacentHTML("beforeend", data.items.map(cardHtml).join(""));
+  bindCards(grid);
+  listStart += data.items.length;
+  const more = $("moreBtn");
+  more.classList.toggle("hidden", listStart >= listTotal || !data.items.length);
+  more.onclick = () => renderList(true).catch(e => toast(e.message));
+  if (!append && !data.items.length)
+    grid.innerHTML = '<p class="muted">没有找到内容</p>';
+}
+
+async function showView(viewId, pushNav = true) {
+  currentDetailId = null;
+  if (pushNav) pushHistory(viewId
+    ? {kind: "list", view: viewId} : {kind: "home"});
+  const seq = ++renderSeq;
+  currentView = viewId;
+  currentPage = viewId === null ? "home" : "list";
+  listParent = viewId; listSearch = null;
+  document.querySelectorAll("#viewTabs button").forEach(b =>
+    b.classList.toggle("active", (b.dataset.id || null) === viewId));
+  try {
+    if (viewId === null) await renderHome(seq);
+    else await renderList();
+  } catch (e) { toast(e.message); }
+}
+
+async function goHome() {
+  // 返回首页 always lands on the active server's home, however
+  // many settings panels were stacked to get here.  Step back
+  // onto the home barrier under the panel when there is one, so
+  // no duplicate home entry piles up; replace otherwise.
+  const kind = history.state && history.state.kind;
+  // Refresh header state (server order after sorting, names
+  // after editing) before stepping back: the popstate home
+  // branch does not call renderState.
+  renderState();
+  if (["add", "edit", "sort", "aggregate-select"].includes(kind)) {
+    history.back();
+    return;
+  }
+  hidePanels();
+  try { history.replaceState(
+    {kind: "home", server: state ? state.server : null}, ""); }
+  catch (e) { /* file:// */ }
+  await showView(null, false);
+}
+function hidePanels() {
+  for (const id of ["loginPanel", "editPanel", "sortPanel",
+                    "aggregatePanel"])
+    $(id).classList.add("hidden");
+}
+
+async function refreshTabs() {
+  const {items} = await api("views");
+  $("viewTabs").innerHTML =
+    `<button data-id="" class="active">首页</button>` + items.map(v =>
+      `<button data-id="${esc(v.Id)}">${esc(v.Name || "")}</button>`).join("");
+  $("viewTabs").querySelectorAll("button").forEach(btn =>
+    btn.addEventListener("click", () => showView(btn.dataset.id || null)));
+}
+
+function renderState() {
+  const loggedIn = state && state.logged_in;
+  $("loginPanel").classList.toggle("hidden", !!loggedIn);
+  if (loggedIn) $("cancelAddBtn").classList.add("hidden");
+  $("browse").classList.toggle("hidden", !loggedIn);
+  if (loggedIn) {
+    $("editPanel").classList.add("hidden");
+    $("sortPanel").classList.add("hidden");
+    $("aggregatePanel").classList.add("hidden");
+  }
+  for (const id of ["serverSelect", "settingsBtn", "aggregateInput",
+                    "searchInput", "favBtn", "aggFavBtn"])
+    $(id).classList.toggle("hidden", !loggedIn);
+  if (!loggedIn) $("settingsMenu").classList.add("hidden");
+  $("sortServersBtn").disabled =
+    !state.servers || state.servers.length < 2;
+  if (loggedIn && state.name)
+    $("searchInput").placeholder = `在${state.name}内查找`;
+  const sel = $("serverSelect");
+  sel.innerHTML = (state.servers || []).map(s =>
+    `<option value="${esc(s.server)}" ${s.server === state.server ? "selected" : ""}>
+       ${esc(s.name)}</option>`).join("");
+  const saved = $("savedServers");
+  if (state.servers && state.servers.length) {
+    saved.classList.remove("hidden");
+    saved.innerHTML = '<div class="muted">已保存的服务器</div>' +
+      state.servers.map(s => `<div><span>${esc(s.name)}</span>
+        <button data-server="${esc(s.server)}">切换</button></div>`).join("");
+    saved.querySelectorAll("button").forEach(btn =>
+      btn.addEventListener("click", () => switchServer(btn.dataset.server)));
+  } else saved.classList.add("hidden");
+}
+
+async function switchServer(server) {
+  try {
+    state = await api("switch", {method: "POST", body: {server}});
+    renderState();
+    await refreshTabs();
+    await showView(null, false);
+  } catch (e) { toast(e.message); }
+}
+
+window.addEventListener("popstate", async e => {
+  const nav = e.state || {kind: "home"};
+  if (!state || !state.logged_in) return;
+  if (nav.kind === "aggregate-select") {
+    showAggregatePanel(); return;
+  }
+  if (nav.kind === "aggregate" && nav.term) {
+    // Aggregate results span servers; Back from a detail page on
+    // a switched-to server must land here, not on home.
+    renderAggregate(nav.term).catch(err => toast(err.message));
+    return;
+  }
+  if (nav.kind === "aggregate-favorites") {
+    renderAggregateFavorites().catch(err => toast(err.message));
+    return;
+  }
+  if (nav.kind === "favorites" &&
+      (!nav.server || nav.server === state.server)) {
+    renderFavorites().catch(err => toast(err.message));
+    return;
+  }
+  if (nav.server && nav.server !== state.server) {
+    $("editPanel").classList.add("hidden");
+    $("sortPanel").classList.add("hidden");
+    $("aggregatePanel").classList.add("hidden");
+    $("loginPanel").classList.add("hidden");
+    $("browse").classList.remove("hidden");
+    await showView(null, false);
+    return;
+  }
+  if (nav.kind === "edit") { showEditPanel(); return; }
+  if (nav.kind === "sort") { showSortPanel(); return; }
+  if (nav.kind === "add") { showAddPanel(); return; }
+  if (nav.kind === "aggregate-select") { showAggregatePanel(); return; }
+  $("editPanel").classList.add("hidden");
+  $("sortPanel").classList.add("hidden");
+    $("aggregatePanel").classList.add("hidden");
+  $("loginPanel").classList.add("hidden");
+  $("browse").classList.remove("hidden");
+  try {
+    if (nav.kind === "detail" && nav.id) {
+      await openItem(nav.id, null, false);
+    } else if (nav.kind === "list" && nav.view) {
+      await showView(nav.view, false);
+    } else if (nav.kind === "search" && nav.term) {
+      currentDetailId = null;
+      listParent = null; listSearch = nav.term;
+      renderSeq++;
+      await renderList();
+    } else {
+      await showView(null, false);
+    }
+  } catch (err) { toast(err.message); }
+});
+
+async function init() {
+  try {
+    state = await api("state");
+    renderState();
+    history.replaceState(
+      {kind: state.logged_in ? "home" : "login"}, "");
+    if (state.logged_in) { await refreshTabs(); await showView(null, false); }
+  } catch (e) { toast(e.message); }
+}
+
+for (const id of ["loginName", "loginServer", "loginUser", "loginPass"])
+  $(id).addEventListener("keydown", e => {
+    if (e.key === "Enter") $("loginBtn").click();
+  });
+$("loginServer").addEventListener("input", e => {
+  const v = e.target.value.trim().toLowerCase();
+  const isHttp = v.startsWith("http://") &&
+    !v.startsWith("http://127.0.0.1") && !v.startsWith("http://localhost");
+  $("httpWarn").classList.toggle("hidden", !isHttp);
+});
+$("cancelAddBtn").addEventListener("click", goHome);
+$("loginBtn").addEventListener("click", async () => {
+  try {
+    state = await api("login", {method: "POST", body: {
+      name: $("loginName").value,
+      server: $("loginServer").value,
+      username: $("loginUser").value,
+      password: $("loginPass").value,
+    }});
+    $("loginPass").value = "";
+    $("loginName").value = "";
+    renderState();
+    await refreshTabs();
+    await showView(null, false);
+    history.replaceState({kind: "home"}, "");
+    toast("登录成功");
+  } catch (e) { toast(e.message); }
+});
+$("serverSelect").addEventListener("change",
+  e => switchServer(e.target.value));
+$("settingsBtn").addEventListener("click", e => {
+  e.stopPropagation();
+  $("settingsMenu").classList.toggle("hidden");
+});
+$("settingsMenu").addEventListener("click",
+  () => $("settingsMenu").classList.add("hidden"));
+document.addEventListener("click", e => {
+  if (!$("settingsMenu").contains(e.target))
+    $("settingsMenu").classList.add("hidden");
+});
+function showEditPanel() {
+  currentPage = "panel";
+  $("editName").value = state.custom_name || "";
+  $("editName").placeholder = state.name || "";
+  $("editServer").value = state.server || "";
+  $("editUser").value = state.username || "";
+  $("editPass").value = "";
+  hidePanels();
+  $("browse").classList.add("hidden");
+  $("editPanel").classList.remove("hidden");
+}
+$("editServerBtn").addEventListener("click", () => {
+  pushPanelHistory("edit");
+  showEditPanel();
+});
+$("editCancelBtn").addEventListener("click", goHome);
+$("editSaveBtn").addEventListener("click", async () => {
+  try {
+    state = await api("edit", {method: "POST", body: {
+      server: state.server,
+      name: $("editName").value,
+      address: $("editServer").value,
+      username: $("editUser").value,
+      password: $("editPass").value,
+    }});
+    $("editPass").value = "";
+    $("editPanel").classList.add("hidden");
+    renderState();
+    await refreshTabs();
+    await showView(null, false);
+    history.replaceState({kind: "home"}, "");
+    toast("已保存");
+  } catch (e) { toast(e.message); }
+});
+function showAddPanel() {
+  currentPage = "panel";
+  $("cancelAddBtn").classList.remove("hidden");
+  hidePanels();
+  $("browse").classList.add("hidden");
+  $("loginPanel").classList.remove("hidden");
+}
+let sortOrder = [];
+function renderSortList() {
+  const names = Object.fromEntries(
+    (state.servers || []).map(s => [s.server, s.name]));
+  $("sortList").innerHTML = sortOrder.map((url, i) => `
+    <div draggable="true" data-i="${i}"
+      style="display:flex;gap:8px;align-items:center;padding:6px 0;
+             cursor:grab">
+      <span style="flex:1">${esc(names[url] || url)}<br>
+        <span class="muted" style="font-size:12px">${esc(url)}</span></span>
+      <button data-move="-1" data-i="${i}" ${i === 0 ? "disabled" : ""}
+        aria-label="上移">↑</button>
+      <button data-move="1" data-i="${i}"
+        ${i === sortOrder.length - 1 ? "disabled" : ""}
+        aria-label="下移">↓</button>
+    </div>`).join("");
+  $("sortList").querySelectorAll("button[data-move]").forEach(btn =>
+    btn.addEventListener("click", () => {
+      const i = Number(btn.dataset.i);
+      const j = i + Number(btn.dataset.move);
+      [sortOrder[i], sortOrder[j]] = [sortOrder[j], sortOrder[i]];
+      renderSortList();
+    }));
+  let dragFrom = null;
+  $("sortList").querySelectorAll("div[draggable]").forEach(row => {
+    row.addEventListener("dragstart", () => {
+      dragFrom = Number(row.dataset.i);
+    });
+    row.addEventListener("dragover", e => e.preventDefault());
+    row.addEventListener("drop", e => {
+      e.preventDefault();
+      const to = Number(row.dataset.i);
+      if (dragFrom === null || dragFrom === to) return;
+      const [moved] = sortOrder.splice(dragFrom, 1);
+      sortOrder.splice(to, 0, moved);
+      dragFrom = null;
+      renderSortList();
+    });
+  });
+}
+function showSortPanel() {
+  currentPage = "panel";
+  sortOrder = (state.servers || []).map(s => s.server);
+  renderSortList();
+  hidePanels();
+  $("browse").classList.add("hidden");
+  $("sortPanel").classList.remove("hidden");
+}
+$("sortServersBtn").addEventListener("click", () => {
+  pushPanelHistory("sort");
+  showSortPanel();
+});
+$("sortCancelBtn").addEventListener("click", goHome);
+$("sortSaveBtn").addEventListener("click", async () => {
+  try {
+    state = await api("reorder", {method: "POST",
+                                 body: {order: sortOrder}});
+    toast("已保存");
+    await goHome();
+  } catch (e) {
+    try {
+      state = await api("state");
+      showSortPanel();
+      toast("服务器列表已变化，请重新排序");
+    } catch (err) { toast(e.message); }
+  }
+});
+function showAggregatePanel() {
+  currentPage = "panel";
+  const picked = new Set(state.aggregate_servers || []);
+  $("aggregateList").innerHTML = (state.servers || []).map(sv => `
+    <label class="agg-row">
+      <input type="checkbox" data-server="${esc(sv.server)}"
+        ${picked.has(sv.server) ? "checked" : ""}>
+      <span class="agg-name">${esc(sv.name)}<br>
+        <span class="muted" style="font-size:12px">${esc(sv.server)}</span>
+      </span></label>`).join("");
+  hidePanels();
+  $("browse").classList.add("hidden");
+  $("aggregatePanel").classList.remove("hidden");
+}
+$("aggregateSelectBtn").addEventListener("click", () => {
+  pushPanelHistory("aggregate-select");
+  showAggregatePanel();
+});
+$("aggregateCancelBtn").addEventListener("click", goHome);
+$("aggregateSaveBtn").addEventListener("click", async () => {
+  const picked = [...$("aggregateList")
+    .querySelectorAll("input[type=checkbox]:checked")]
+    .map(el => el.dataset.server);
+  try {
+    state = await api("aggregate_select",
+      {method: "POST", body: {servers: picked}});
+    renderState();
+    toast(picked.length
+      ? `已保存，聚合搜索将搜 ${picked.length} 台服务器`
+      : "已保存，未勾选任何服务器");
+    await goHome();
+  } catch (e) { toast(e.message); }
+});
+async function renderAggregate(term) {
+  $("editPanel").classList.add("hidden");
+  $("sortPanel").classList.add("hidden");
+  $("aggregatePanel").classList.add("hidden");
+  $("loginPanel").classList.add("hidden");
+  $("browse").classList.remove("hidden");
+  currentDetailId = null;
+  currentPage = "aggregate";
+  const seq = ++renderSeq;
+  $("content").innerHTML =
+    `<div class="row-title">聚合搜索：${esc(term)}</div>
+     <p class="muted">正在搜索…</p>`;
+  const data = await api(
+    "aggregate_search?term=" + encodeURIComponent(term));
+  if (seq !== renderSeq) return;
+  let html = `<div class="row-title">聚合搜索：${esc(term)}</div>`;
+  for (const group of data.groups) {
+    html += `<div class="row-title" style="font-size:15px">${
+      esc(group.name)}<span class="muted" style="font-size:12px">
+      ${group.error ? "" : " · " + (group.total > group.items.length
+        ? "显示 " + group.items.length + " / 共 " + group.total + " 个结果"
+        : group.items.length + " 个结果")}</span></div>`;
+    if (group.error)
+      html += `<p class="muted">搜索失败：${esc(group.error)}</p>`;
+    else if (!group.items.length)
+      html += `<p class="muted">没有结果</p>`;
+    else
+      html += `<div class="grid">${group.items.map(cardHtml).join("")}</div>`;
+  }
+  $("content").innerHTML = html;
+  bindCards($("content"));
+  window.scrollTo(0, 0);
+}
+async function doAggregateSearch() {
+  const term = $("aggregateInput").value.trim();
+  if (!term) return;
+  if (!(state.aggregate_servers || []).length) {
+    toast("还没有勾选参与聚合搜索的服务器，在设置里选");
+    pushPanelHistory("aggregate-select");
+    showAggregatePanel();
+    return;
+  }
+  $("aggregateInput").value = "";
+  pushHistory({kind: "aggregate", term});
+  try { await renderAggregate(term); } catch (e) { toast(e.message); }
+}
+$("aggregateInput").addEventListener("keydown",
+  e => { if (e.key === "Enter") doAggregateSearch(); });
+$("addServerBtn").addEventListener("click", () => {
+  pushPanelHistory("add");
+  showAddPanel();
+});
+$("removeServerBtn").addEventListener("click", async () => {
+  if (!confirm("删除当前服务器的保存登录信息？")) return;
+  try {
+    state = await api("logout", {method: "POST", body: {server: state.server}});
+    renderState();
+    if (state.logged_in) { await refreshTabs(); await showView(null, false); }
+  } catch (e) { toast(e.message); }
+});
+async function doSearch() {
+  const term = $("searchInput").value.trim();
+  $("searchInput").value = "";
+  if (!term) { showView(currentView); return; }
+  pushHistory({kind: "search", term});
+  listParent = null; listSearch = term;
+  renderSeq++;
+  try { await renderList(); } catch (e) { toast(e.message); }
+}
+async function clearCache(scope, label) {
+  try {
+    const result = await api("cache_clear",
+      {method: "POST", body: {scope}});
+    toast(`${label}完成，清掉 ${result.removed} 个缓存文件`);
+    state = await api("state");
+    renderState();
+    await refreshTabs();
+    await showView(currentView, false);
+  } catch (e) { toast(e.message); }
+}
+$("refreshBtn").addEventListener("click", () => clearCache("api", "刷新"));
+$("clearCacheBtn").addEventListener("click", () => {
+  if (confirm("清掉所有服务器的全部缓存（包括图片）？"))
+    clearCache("all", "清除缓存");
+});
+$("searchInput").addEventListener("keydown",
+  e => { if (e.key === "Enter") doSearch(); });
+let resumeVersion = null;
+setInterval(async () => {
+  if (!state || !state.logged_in || document.hidden) return;
+  try {
+    const fresh = await api("version");
+    if (resumeVersion === null) {
+      resumeVersion = fresh.resume_version;
+      return;
+    }
+    if (fresh.resume_version !== resumeVersion) {
+      resumeVersion = fresh.resume_version;
+      // Background refresh landed: redraw home (cache-only reads,
+      // no server request) if that is what is on screen.
+      if (currentPage === "home" &&
+          !$("browse").classList.contains("hidden")) {
+        const y = window.scrollY;
+        await showView(null, false);
+        window.scrollTo(0, y);
+      }
+    }
+  } catch (e) { /* local service momentarily busy */ }
+}, 3000);
+init();
+</script>
+</body>
+</html>

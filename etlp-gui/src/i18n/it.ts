@@ -1,0 +1,499 @@
+import { zhCN } from "./zh-CN";
+
+export const it: typeof zhCN = {
+    ...zhCN,
+
+    // App
+    app_name: "Genshin",
+
+    // Nav
+    nav_overview: "Panoramica",
+    nav_player: "Lettore",
+    nav_version_prefer: "Versione",
+    nav_network: "Rete",
+    nav_config: "Configurazione",
+    nav_system: "Sistema",
+    nav_logs: "Log",
+    nav_sec_play: "Riproduzione",
+    nav_sec_settings: "Impostazioni",
+    nav_sec_sync: "Sincronizzazione",
+    nav_bangumi: "Bangumi",
+    nav_trakt: "Trakt",
+    nav_sec_debug: "Debug",
+    nav_download: "Download",
+
+    // Common
+    add: "Aggiungi",
+    add_placeholder: "Digita e premi Invio per aggiungere",
+    open_dir: "Apri cartella",
+    loading: "Caricamento configurazione…",
+
+    // Overview
+    page_overview: "Panoramica",
+    ov_service: "Servizio locale",
+    ov_running: "In esecuzione",
+    ov_stopped: "Arrestato",
+    ov_port: "Porta",
+    ov_port_desc: "Indirizzo di ascolto locale",
+    ov_uptime: "Tempo di attività",
+    ov_uptime_desc: "Dall'avvio del servizio",
+    ov_address: "Indirizzo",
+    ov_address_desc: "Solo localhost",
+    ov_config: "Impostazioni",
+    ov_config_file: "File di configurazione",
+    ov_config_file_desc: "Visualizza o apri in un editor esterno",
+    ov_edit_config: "Modifica configurazione",
+    ov_restart: "Riavvia servizio",
+    ov_restart_desc:
+        "Arresta il servizio, libera le risorse e riavvia con la configurazione più recente",
+    ov_about: "Informazioni",
+    ov_about_desc: "Informazioni sulla versione e crediti open source",
+    ov_view: "Visualizza",
+    ov_start: "Avvia",
+    ov_stop: "Arresta",
+
+    // Toasts
+    toast_started: "Servizio avviato sulla porta {port}",
+    toast_stopped: "Servizio arrestato",
+    toast_restarted: "Servizio riavviato sulla porta {port}",
+    toast_start_failed: "Impossibile avviare il servizio",
+    toast_stop_failed: "Impossibile arrestare il servizio",
+    toast_restart_failed: "Impossibile riavviare il servizio",
+    toast_open_failed: "Apertura non riuscita",
+    sync_not_configured: "Non ancora configurato — compila prima i campi",
+
+    // Player
+    page_player: "Lettore",
+    pl_type: "Tipo di lettore",
+    pl_type_desc: "Scegli un lettore multimediale locale",
+    pl_startup: "Opzioni di avvio",
+    pl_fullscreen: "Schermo intero",
+    pl_fullscreen_desc: "Avvia il lettore in modalità schermo intero",
+    pl_mute: "Avvia muto",
+    pl_mute_desc: "Avvia in modalità muto (mpv --mute=yes)",
+    pl_pretty_title: "Titolo elegante",
+    pl_pretty_title_desc:
+        "Anteponi il nome del server al titolo della finestra del lettore",
+    pl_kill_start: "Termina all'avvio",
+    pl_kill_start_desc: "Termina i processi del lettore esistenti all'avvio",
+    pl_path: "Percorso del lettore",
+    pl_path_desc: "Facoltativo — lascia vuoto per usare il lettore dal PATH di sistema",
+    pl_browse: "Sfoglia…",
+    pl_path_error: "Percorso non trovato — controlla l'inserimento",
+    pl_progress_support:
+        "Segnalazione progresso: mpv / IINA sono pienamente supportati — aggiornamenti in tempo reale durante la riproduzione, posizione di ripresa riscritta all'uscita, contrassegno come visto, sincronizzazione Trakt / Bangumi e tracciamento per episodio. Gli altri lettori scrivono solo la posizione finale e sincronizzano all'uscita, senza segnalazione in tempo reale durante la riproduzione; VLC riproduce l'intera stagione di seguito, MPC e dandanplay sono a singolo episodio e la rilettura della posizione di PotPlayer è solo per Windows",
+
+    // Version prefer
+    page_vp: "Preferenze versione",
+    vp_priority: "Ordine di priorità versioni",
+    vp_keywords: "Etichette versione",
+    vp_keywords_desc:
+        "Se esistono più file per lo stesso episodio, vince quello il cui percorso corrisponde all'etichetta più in alto della lista. Esempio: «TeamX → GroupA → StreamB» — se tutte e tre le versioni esistono, si sceglie TeamX; altrimenti GroupA; e così via",
+    vp_keywords_placeholder: "es. TeamX, GroupA, StreamB",
+    vp_playlist: "Applica alla playlist",
+    vp_playlist_desc: "Usa la priorità di versione durante la creazione della playlist",
+    vp_subtitle: "Preferenze sottotitoli",
+    vp_sub_priority: "Priorità sottotitoli",
+    vp_sub_priority_desc:
+        "Abbina le parole chiave delle tracce dei sottotitoli in ordine",
+    vp_sub_priority_placeholder: "es. Semplificato, CHS",
+    vp_sub_extract: "Estrazione sottotitoli tra versioni",
+    vp_sub_extract_desc:
+        "Estrai i sottotitoli da altre versioni quando non ne vengono trovati nella corrente",
+    vp_sub_extract_placeholder: "es. CHS, Semplificato",
+    vp_limits: "Limiti playlist",
+    vp_max_eps: "Episodi massimi per sessione",
+    vp_max_eps_desc:
+        "Gli episodi vengono troncati al raggiungimento di questo limite; 0 o vuoto significa illimitato (consigliato: 10–100)",
+    vp_last_ep: "Disattiva all'ultimo episodio",
+    vp_last_ep_desc:
+        "Attivo: riproducendo l'ultimo episodio della stagione, non crea alcuna playlist e apre solo quell'episodio (nulla lo segue); Disattivo: crea sempre la playlist (episodio corrente + successivi)",
+    vp_filter: "Impronta digitale versione",
+    vp_filter_desc:
+        "Estrae caratteristiche di versione dal percorso del file in riproduzione come «impronta digitale». Solo gli episodi i cui percorsi corrispondono esattamente allo stesso insieme di caratteristiche vengono aggiunti alla playlist, bloccando l'intera stagione alla stessa versione. Esempio: se il regex corrisponde a «TeamX» e «1080p» nel file attuale, vengono inclusi solo gli episodi che contengono entrambe le parole (vuoto = disabilitato)",
+    vp_filter_placeholder: "es. |TeamX|1080p|CHS",
+    vp_filter_valid: "Regex valida",
+    vp_filter_invalid: "Regex non valida",
+
+    // Network
+    page_network: "Rete",
+    net_proxy_http: "Proxy HTTP",
+    net_proxy_https: "Proxy HTTPS",
+    net_proxy_socks5: "Proxy SOCKS5",
+    net_proxy_desc:
+        "Solo host:port; incolla un URL completo per rilevare lo schema automaticamente; vuoto per disattivare",
+    net_proxy_https_desc:
+        "Usato per connessioni crittografate (HTTPS); se vuoto, ricade sul proxy HTTP; stesso formato di HTTP",
+    net_proxy_socks5_desc:
+        "Instrada tutto il traffico di protocolli; ideale per reti senza tunnel HTTP; lasciare vuoto per disabilitare",
+    net_proxy_enabled: "Abilita proxy",
+    net_proxy_enabled_desc:
+        "Se disabilitato, l'URL viene mantenuto ma tutte le connessioni sono dirette; gli IP privati (192.168.x, 10.x ecc.) vengono bypassati automaticamente",
+    net_skip_tls: "Salta verifica TLS",
+    net_skip_tls_desc: "Per server multimediali autofirmati — non sicuro",
+    net_redirect: "Rilevamento reindirizzamenti",
+    net_redirect_hosts: "Host da sondare per i reindirizzamenti",
+    net_redirect_hosts_desc:
+        "Gli URL di streaming di questi host vengono sondati per reindirizzamenti 30x prima di passarli al lettore (vuoto per impostazione predefinita)",
+
+    // System
+    page_system: "Sistema",
+    sys_appearance: "Aspetto",
+    sys_theme: "Tema",
+    sys_theme_desc: "Chiaro, scuro o segui il sistema",
+    sys_lang: "Lingua",
+    sys_lang_desc: "Lingua di visualizzazione dell'interfaccia",
+    sys_theme_system: "Sistema",
+    sys_theme_light: "Chiaro",
+    sys_theme_dark: "Scuro",
+    sys_lang_system: "Sistema",
+    sys_display: "Schermo",
+    sys_font_size: "Dimensione carattere",
+    sys_font_size_desc: "Regola la dimensione del testo dell'interfaccia",
+    sys_zoom: "Scala interfaccia",
+    sys_zoom_desc: "Zoom complessivo HiDPI / alta risoluzione — DPR attuale: {dpr}",
+    sys_font: "Carattere interfaccia",
+    sys_font_desc: "Scegli il carattere dell'interfaccia",
+    sys_font_default: "Predefinito (system-ui)",
+    sys_startup: "Avvio",
+    sys_autostart: "Avvia all'accesso",
+    sys_autostart_desc: "Avvia automaticamente l'app dopo l'accesso",
+    sys_silent_start: "Avvio silenzioso",
+    sys_silent_start_desc:
+        "Avvia nascosto nella barra delle applicazioni senza mostrare la finestra principale (più discreto con l'avvio all'accesso)",
+    sys_service: "Local Service",
+    sys_listen_port: "Listen Port",
+    sys_listen_port_desc:
+        "Port used by the browser userscript to reach the local service. Changing it restarts the service automatically and must match the userscript port.",
+    sys_listen_port_invalid: "Port must be between 1 and 65535; corrected automatically",
+    sys_logs_title: "Log",
+    sys_log_level: "Livello di log",
+    sys_log_level_desc:
+        "Imposta su Debug per un output più dettagliato durante la risoluzione dei problemi",
+    sys_log_max_size: "Dimensione massima log (MB)",
+    sys_log_max_size_desc:
+        "Ruota verso un nuovo file quando quello corrente supera questa dimensione (20–200 MB)",
+    sys_log_max_size_capped: "Limitato al massimo di 200 MB",
+    sys_log_max_size_floored: "Aumentato al minimo di 20 MB",
+    sys_log_max_files: "Numero massimo di file di log",
+    sys_log_max_files_desc:
+        "Numero di file di log ruotati da conservare (1–14); il più vecchio viene rimosso",
+    sys_log_max_files_capped: "Limitato al massimo di 14 file",
+    sys_log_mask: "Maschera token sensibili",
+    sys_log_mask_desc: "Sostituisci il testo sensibile nei log con segnaposto",
+    sys_cache: "Cache",
+    sys_cache_size: "Dimensione cache attuale",
+    sys_cache_size_desc: "Spazio su disco usato dai log e da altra cache di runtime",
+    sys_cache_clear: "Svuota cache",
+    sys_cache_clear_desc: "Svuota i file di log per liberare spazio su disco",
+    cache_confirm_title: "Svuota cache",
+    cache_confirm_message:
+        "Il servizio deve essere arrestato prima di svuotare la cache, altrimenti i log in fase di scrittura potrebbero risultare incoerenti. Confermi che il servizio è arrestato e procedi?",
+    cache_confirm_ok: "Svuota",
+    cache_confirm_cancel: "Annulla",
+    cache_stop_first: "Arresta il servizio prima di svuotare la cache",
+    cache_cleared: "Cache svuotata, liberati {size}",
+    sys_general: "Generale",
+    sys_about: "Informazioni",
+    sys_about_desc: "Informazioni sulla versione e crediti open source",
+    sys_download: "Download",
+    sys_speed_limit: "Limite di velocità (MiB/s)",
+    sys_speed_limit_desc:
+        "Limita la banda usata da download e precaricamento (MiB/s); 0 = illimitato",
+    sys_download_note:
+        "Il precaricamento e la modalità download sono attivati dai comandi dello userscript del browser, non commutati qui: «cache durante la riproduzione» dello script è il precaricamento e «solo download» è la modalità download; la modalità download richiede inoltre che l'account del tuo media server consenta i download delle risorse",
+    sys_trakt: "Scrobbling Trakt.tv",
+    sys_trakt_sync_note:
+        "Al termine della riproduzione, la tua visione viene sincronizzata automaticamente con Trakt: raggiungendo circa l'80% o più l'episodio viene contrassegnato come visto, al di sotto resta non contrassegnato; vengono contrassegnati anche gli altri episodi della stessa stagione già completati nel tuo media server, senza duplicare quelli già presenti. Sotto l'80% la tua posizione viene memorizzata per riprendere più tardi e l'episodio successivo appare in «Continua a guardare»; riguardare lo stesso episodio lo registra di nuovo — se sia consentito un breve intervallo è controllato dall'interruttore «consenti duplicati» qui sotto.",
+    sys_trakt_dashboard: "Apri la dashboard di Trakt",
+    sys_trakt_enabled: "Abilita sincronizzazione Trakt",
+    sys_trakt_enabled_desc:
+        "Se disattivato, nessun dato di visione viene sincronizzato con Trakt",
+    sys_trakt_setup_title: "Configurazione",
+    sys_trakt_setup_step1: "1. Crea un'app su Trakt: ",
+    sys_trakt_setup_link: "trakt.tv/oauth/applications",
+    sys_trakt_setup_step2:
+        "2. Imposta la «Redirect uri» dell'app sull'indirizzo seguente:",
+    sys_trakt_setup_copy: "Copia",
+    sys_trakt_setup_copied: "URI di reindirizzamento copiato",
+    sys_trakt_setup_copy_failed: "Copia non riuscita — seleziona e copia manualmente",
+    sys_trakt_id: "Client ID",
+    sys_trakt_id_desc:
+        "Ottenuto dopo aver creato un'app su trakt.tv — lascia vuoto per disabilitare",
+    sys_trakt_id_placeholder: "Lascia vuoto per disabilitare Trakt",
+    sys_trakt_secret: "Client Secret",
+    sys_trakt_secret_desc:
+        "Ottenuto dopo aver creato un'app su trakt.tv — lascia vuoto per disabilitare",
+    sys_trakt_secret_placeholder: "Lascia vuoto per disabilitare Trakt",
+    sys_trakt_user: "Nome utente",
+    sys_trakt_user_desc: "Il tuo nome utente Trakt (non il soprannome visualizzato)",
+    sys_trakt_user_placeholder: "es. your_trakt_user",
+    sys_trakt_host: "Abilita host",
+    sys_trakt_host_desc:
+        'Parole chiave host separate da virgole, vuoto per disabilitare；es. emby.local, 192.168.1；inserisci "." per abilitare tutti',
+    sys_trakt_host_placeholder: "es. localhost, 192.168., emby.example.com",
+    sys_trakt_dup: "Consenti contrassegno duplicato",
+    sys_trakt_dup_desc:
+        "Se attivo, ogni completamento ricontrassegna lo stesso episodio/film; se disattivo, si applica la deduplicazione con limitazione: lo stesso elemento completato di nuovo entro la finestra di limitazione impostata qui sotto viene contrassegnato una sola volta (gli episodi precedenti recuperati sono sempre deduplicati)",
+    sys_trakt_dup_throttle: "Limitazione contrassegno duplicato (secondi)",
+    sys_trakt_dup_throttle_desc:
+        "Attiva quando «Consenti contrassegno duplicato» è disattivo: lo stesso elemento completato di nuovo entro questi secondi viene registrato una sola volta. Minimo 120 s",
+    sys_bangumi: "Tracciamento Bangumi.tv",
+    sys_bangumi_sync_note:
+        "Al termine della riproduzione, la tua visione viene sincronizzata automaticamente con Bangumi: raggiungere ≥ 80% contrassegna l'episodio corrente come visto, al di sotto non viene contrassegnato; vengono aggiunti anche gli altri episodi della stessa stagione già completati nel tuo server multimediale, senza duplicati. Se non c'è nulla da contrassegnare (< 80% e nessuna cronologia), l'opera viene impostata su «in visione» solo se il tempo di riproduzione effettivo è ≥ 20 secondi, altrimenti viene saltata per evitare aggiunte accidentali.",
+    sys_bangumi_enabled: "Abilita sincronizzazione Bangumi",
+    sys_bangumi_enabled_desc:
+        "Se disattivato, nessun dato di visione viene sincronizzato con Bangumi",
+    sys_bangumi_host: "Abilita host",
+    sys_bangumi_host_desc:
+        'Parole chiave host separate da virgole, vuoto per disabilitare；es. emby.local, 192.168.1；inserisci "." per abilitare tutti',
+    sys_bangumi_host_placeholder: "es. localhost, 192.168., emby.example.com",
+    sys_bangumi_user: "Nome utente / UID",
+    sys_bangumi_user_desc: "Nome utente bgm.tv o le cifre in bgm.tv/user/123456",
+    sys_bangumi_user_placeholder: "es. 123456",
+    sys_bangumi_token: "Token di accesso",
+    sys_bangumi_token_desc:
+        "Generato su next.bgm.tv/demo/access-token — lascia vuoto per disabilitare",
+    sys_bangumi_token_placeholder: "Lascia vuoto per disabilitare Bangumi",
+    sys_bangumi_private: "Collezione privata",
+    sys_bangumi_private_desc:
+        "Nascondi le voci appena sincronizzate dal tuo profilo pubblico",
+    sys_bangumi_genres: "Filtro generi",
+    sys_bangumi_genres_desc:
+        "Regex confrontata con i generi della serie; vengono sincronizzate solo le serie corrispondenti",
+    sys_bangumi_genres_placeholder: "动画|anime",
+    sys_bangumi_map: "Mappatura ID",
+    sys_bangumi_map_desc:
+        "Fissa una serie o un film tmdb/imdb/tvdb a un soggetto Bangumi esatto; ha la massima priorità. Tre formati di stagione: stagione intera (S4), intervallo episodi chiuso (S5E1~S5E50, solo episodi 1–50), intervallo aperto (S5E51++, dall'episodio 51 in poi). E±N a destra sposta l'indice episodio locale al numero di ordinamento Bangumi. Esempi: tmdb:10000|type:tv|S4 -> bgm:20000|E+59; tmdb:10000|type:tv|S5E1~S5E50 -> bgm:20001; tmdb:10000|type:tv|S5E51++ -> bgm:20002; tmdb:10001|type:movie -> bgm:30000. Senza type viene dedotto dalla stagione (una stagione indica TV, altrimenti film)",
+    map_placeholder: "tmdb:10000|type:tv|S4 -> bgm:20000|E+59",
+    map_check: "Verifica e aggiungi",
+    map_remove: "Rimuovi",
+    map_copy: "Copia",
+    map_group_add: "Nuovo gruppo",
+    map_group_name_placeholder: "Nome gruppo",
+    map_group_add_confirm: "Crea",
+    map_group_delete: "Elimina gruppo",
+    map_group_delete_confirm: 'Eliminare il gruppo "{name}" e tutte le sue voci?',
+    map_item_delete_title: "Rimuovi voce",
+    map_item_delete_confirm: "Rimuovere questa voce?\n{entry}",
+    map_group_default_label: "Predefinito",
+    map_export: "Esporta",
+    map_export_done: "Mappature esportate",
+    map_import: "Importa",
+    map_import_prefer: "Preferisci importato (sovrascrivi conflitti locali)",
+    map_import_done: "Importazione completata: aggiunte {added}, sostituite {replaced}",
+    map_import_url: "Importa da URL",
+    map_import_url_placeholder: "https://example.com/bangumi_map.json",
+    map_import_url_confirm: "Importa",
+    cfg_backup_busy: "Backup in corso…",
+    cfg_importing: "Importazione…",
+    bgm_auto_mark_subject_watched: "Segna come visto automaticamente",
+    bgm_auto_mark_subject_watched_desc:
+        "Contrassegna automaticamente l'intera voce come vista quando tutti gli episodi principali sono contrassegnati come visti",
+    bgm_history_follow_media_server: "La cronologia segue il server multimediale",
+    bgm_history_follow_media_server_desc:
+        "Quando una stagione del server multimediale corrisponde a più raccolte Bangumi, vengono completate anche le raccolte precedenti contrassegnate come riprodotte dal server. Se disattivato, viene completata solo la raccolta dell'episodio in riproduzione.",
+    bgm_mark_watching: "Segna come in visione",
+    bgm_mark_watching_desc:
+        "Attivo: una visione parziale marca l'opera come in visione. Disattivo: lo stato viene aggiornato solo dopo aver completato un episodio.",
+    map_err_empty: "Inserisci una mappatura",
+    map_err_format: "Formato errato — atteso «LHS -> RHS»",
+    map_err_provider: "Origine sconosciuta; sono supportati solo tmdb / imdb / tvdb",
+    map_err_provider_id: "ID errato (tmdb/tvdb numerico, imdb inizia con tt)",
+    map_err_type: "type deve essere tv o movie",
+    map_err_season: "Stagione errata; atteso un intero positivo come S4",
+    map_err_ep_range:
+        "Intervallo episodi non valido; usa S5E106~S5E157 (chiuso) o S5E158++ (aperto); l'inizio non può essere maggiore della fine",
+    map_err_subject: "ID soggetto Bangumi errato; atteso un intero positivo",
+    map_err_offset: "Scostamento episodi errato; atteso un intero come E+59 o E-3",
+    map_err_movie_season: "Un film non può avere uno scostamento di stagione o episodi",
+    map_err_duplicate: "Esiste già una mappatura identica",
+    sync_refresh: "Aggiorna autorizzazione",
+    sync_refreshing: "Aggiornamento…",
+    sync_authorize_opened: "Pagina di autorizzazione aperta — completala nel browser",
+    sync_auth_valid: "L'autorizzazione è valida",
+    sync_start_service_first: "Avvia prima il servizio",
+    sync_refresh_confirm_title: "Aggiorna autorizzazione",
+    sync_refresh_confirm_message:
+        "Aggiornare ora manualmente l'autorizzazione? Se il token corrente non è valido, la pagina di autorizzazione si aprirà nel browser.",
+    sync_refresh_confirm_ok: "Aggiorna",
+    sync_test: "Verifica autorizzazione",
+    sync_test_desc: "Verifica se le credenziali correnti funzionano",
+    sync_testing: "Verifica in corso…",
+    sync_test_ok: "L'autorizzazione funziona",
+    sync_test_fail:
+        "Autorizzazione non riuscita — la configurazione potrebbe essere errata o non ancora autorizzata. Fai clic su «Aggiorna autorizzazione» in alto a destra.",
+    sync_incomplete:
+        "Configurazione incompleta — compila i campi obbligatori prima di verificare",
+
+    // Config tab (config file + backup / restore / reset / update)
+    page_config: "Configurazione",
+    cfg_file_title: "File di configurazione",
+    cfg_backup_title: "Backup e ripristino",
+    cfg_backup_now: "Esegui backup ora",
+    cfg_backup_now_desc:
+        "Comprimi la configurazione corrente in un backup zip con marca temporale",
+    cfg_backup_done: "Configurazione salvata",
+    cfg_backup_list: "Backup",
+    cfg_backup_list_desc: "Vengono conservati fino a 5 backup — ora {count}",
+    cfg_backup_empty: "Ancora nessun backup",
+    cfg_view: "Visualizza",
+    cfg_restore: "Ripristina",
+    cfg_delete: "Elimina",
+    cfg_import: "Importa backup",
+    cfg_import_desc: "Importa e ripristina la configurazione da un file zip esterno",
+    cfg_restore_done: "Configurazione ripristinata",
+    cfg_restore_confirm_title: "Ripristina configurazione",
+    cfg_restore_confirm_message:
+        "Sovrascrivere la configurazione corrente con il backup «{name}»? Questa operazione non può essere annullata.",
+    cfg_import_confirm_title: "Importa e ripristina configurazione",
+    cfg_import_confirm_message:
+        "Importare questo backup e sovrascrivere la configurazione corrente? Questa operazione non può essere annullata.",
+    cfg_delete_confirm_title: "Elimina backup",
+    cfg_delete_confirm_message: "Eliminare il backup «{name}»?",
+    cfg_reset_title: "Ripristino",
+    cfg_reset: "Ripristina valori predefiniti",
+    cfg_reset_desc: "Ripristina tutte le impostazioni ai valori predefiniti",
+    cfg_reset_done: "Configurazione ripristinata ai valori predefiniti",
+    cfg_reset_confirm_title: "Ripristina configurazione",
+    cfg_reset_confirm_message:
+        "Ripristinare la configurazione predefinita? La configurazione corrente verrà sovrascritta — questa operazione non può essere annullata.",
+    cfg_update_title: "Aggiornamento",
+    cfg_update_auto: "Controlla automaticamente gli aggiornamenti",
+    cfg_update_auto_desc:
+        "All'avvio controlla su GitHub nuove versioni e mostra un suggerimento nella panoramica",
+    cfg_update_check: "Controlla ora",
+    cfg_update_check_desc:
+        "Controlla ora su GitHub se è disponibile una versione più recente",
+    cfg_update_checking: "Controllo in corso…",
+    cfg_update_check_failed:
+        "Impossibile controllare gli aggiornamenti. Riprova più tardi.",
+    cfg_update_available: "Nuova versione v{version} trovata",
+    cfg_update_latest: "Stai usando la versione più recente v{version}",
+    cfg_update_current_ver: "Versione corrente",
+    cfg_update_latest_ver: "Versione più recente",
+    cfg_update_up_to_date: "Aggiornato",
+    cfg_update_install: "Scarica e installa",
+
+    // Update banner (overview)
+    ov_update_available: "Nuova versione v{version} disponibile",
+    ov_update_action: "Installa aggiornamento",
+    ov_update_dismiss: "Ignora questa versione",
+    ov_update_downloading: "Download aggiornamento in corso…",
+    ov_update_failed: "Aggiornamento fallito",
+    ov_update_extracting: "Estrazione aggiornamento…",
+    ov_update_installing: "Installazione della nuova versione…",
+    sys_privacy: "Privacy",
+    sys_no_progress: "Disabilita segnalazione progresso",
+    sys_no_progress_desc:
+        "Non segnalare il progresso di riproduzione al server Emby/Jellyfin",
+    sys_accent: "Colore accento",
+    sys_accent_desc:
+        "Colore di evidenziazione dell'interfaccia — influisce su pulsanti, stati attivi e badge",
+    sys_accent_auto: "Segui tema",
+    sys_brand_logo: "Mostra area del brand",
+    sys_brand_logo_desc:
+        "Nasconde logo e nome sopra le schede; il menu sale automaticamente",
+    sys_brand_name: "Nome del brand",
+    sys_brand_name_desc:
+        "Lascia vuoto per usare automaticamente il nome localizzato integrato",
+    sys_app_icon: "Icona personalizzata",
+    sys_app_icon_desc:
+        "Scegli un'immagine PNG per l'icona del brand nella finestra; risoluzione minima 512x512",
+    sys_app_icon_choose: "Scegli immagine",
+    sys_app_icon_reset: "Ripristina",
+    sys_app_icon_saved: "Icona aggiornata",
+    sys_app_icon_reset_done: "Icona predefinita ripristinata",
+    sys_app_icon_too_small:
+        "La risoluzione dell'immagine è troppo bassa ({size}); serve almeno 512x512",
+    sys_app_icon_invalid: "Scegli un'immagine PNG valida",
+    sys_ui_style: "Stile visivo",
+    sys_ui_style_desc: "Scegli tra le palette scure uniformi integrate",
+    sys_ui_style_classic: "Obsidian",
+    sys_ui_style_charcoal: "Charcoal",
+    sys_ui_style_slate: "Slate",
+    sys_accent_nav: "Evidenzia barra laterale con colore accento",
+    sys_accent_nav_desc:
+        "Evidenzia la voce attiva nella barra laterale con il colore accento anziché uno sfondo neutro",
+    sys_material_opacity: "Intensità del materiale",
+    sys_material_opacity_desc:
+        "0% si fonde con la base della finestra; 100% mostra il materiale del pannello più solido",
+    sys_live_backdrop: "Sfocatura sfondo in tempo reale",
+    sys_live_backdrop_desc:
+        "Disattivata usa un materiale statico per mantenere stabile lo scorrimento; attivata sfoca davvero il contenuto dietro la finestra e richiede più prestazioni",
+    sys_material_blur: "Sfocatura sfondo",
+    sys_material_blur_desc:
+        "Regola il raggio di sfocatura del materiale; valori più alti sfocano di più il contenuto sottostante",
+    sys_center_nav: "Centra barra laterale",
+    sys_center_nav_desc:
+        "Centra verticalmente le schede della barra laterale come gruppo",
+
+    // Log levels
+    log_error: "Error — solo arresti anomali",
+    log_warn: "Warn — condizioni anomale",
+    log_info: "Info — predefinito, funzionamento quotidiano",
+    log_debug: "Debug — risoluzione problemi",
+    log_trace: "Trace — dettaglio completo",
+
+    // Logs page
+    page_logs: "Log",
+    logs_app: "Log app",
+    logs_mpv: "Log mpv",
+    logs_filter: "Filtra…",
+    logs_clear: "Svuota",
+    logs_clearing: "Svuotamento…",
+    logs_bottom: "↓ In fondo",
+    logs_empty: "In attesa dell'output dei log…",
+    logs_no_mpv:
+        "Nessun log mpv trovato — fai clic su «Scegli log mpv» per caricarne uno",
+    logs_lines: "righe",
+    logs_loading_older: "Caricamento log meno recenti…",
+    logs_scroll_older: "Scorri verso l'alto per caricare i log meno recenti",
+    logs_open_folder: "Apri cartella log",
+    logs_pick_mpv: "Scegli log mpv",
+    logs_reset_mpv: "Ripristina predefinito",
+    logs_reset_mpv_title: "Torna al log mpv predefinito nella cartella dei log",
+    logs_anon: "Anonimo",
+    logs_anon_title:
+        "Nascondi ID dispositivo, token, IP, ID utente, host dell'URL e nomi utente Bangumi / Trakt solo nella vista, utile per condividere screenshot; il file di log non viene toccato — l'oscuramento del file segue ancora l'interruttore «Testo sensibile»",
+
+    // About modal
+    about_thanks: "Crediti",
+    about_thanks_desc: "per l'ispirazione infinita",
+    about_version_label: "Versione",
+
+    // Autostart toasts
+    autostart_on: "Avvio all'accesso abilitato",
+    autostart_off: "Avvio all'accesso disabilitato",
+
+    // Font size options
+    font_12: "12px (compatto)",
+    font_13: "13px (predefinito)",
+    font_14: "14px (comodo)",
+    font_15: "15px (grande)",
+    font_16: "16px (molto grande)",
+
+    // Download
+    page_download: "Download",
+    dl_folder: "Cartella download",
+    dl_folder_desc: "Lasciare vuoto per usare la cartella predefinita del sistema",
+    dl_browse: "Sfoglia…",
+    dl_placeholder: "",
+    dl_path_error: "Percorso inesistente, verifica l'input",
+
+    // Bangumi duplicate throttle
+    sys_bangumi_dup: "Consenti marcature duplicate",
+    sys_bangumi_dup_desc:
+        "Quando attivato, rimarca lo stesso episodio/film ogni volta che finisci di guardarlo; quando disattivato si attiva la deduplicazione con limitazione: lo stesso elemento viene marcato solo una volta nella finestra di limitazione impostata sotto",
+    sys_bangumi_dup_throttle: "Tempo di limitazione marcature duplicate (secondi)",
+    sys_bangumi_dup_throttle_desc:
+        "Attivo quando Consenti marcature duplicate è disattivato: lo stesso elemento viene registrato al massimo una volta entro questo numero di secondi; minimo 120 secondi",
+
+    // TMDB
+    sys_tmdb: "Integrazione TMDB",
+    sys_tmdb_key: "Chiave API",
+    sys_tmdb_key_desc:
+        "Chiave API TMDB per recuperare i metadati mancanti dal server multimediale durante la sincronizzazione.",
+    sys_tmdb_api_link: "Crea una chiave API",
+    sys_tmdb_key_placeholder: "",
+};

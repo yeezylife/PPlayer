@@ -1,0 +1,60 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.2.4"
+edition = "2024"
+rust-version = "1.89"
+license = "GPL-3.0-or-later"
+authors = ["PiliPili Team"]
+repository = "https://github.com/yeezylife/Yplayer"
+description = "Genshin-powered media-player bridge for Emby, Jellyfin and Plex"
+
+# Shared dependency versions so member crates stay in lockstep.
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "chrono"] }
+regex = "1"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls",
+    "json",
+    "stream",
+    "query",
+] }
+axum = "0.8"
+toml = "1.1"
+url = "2"
+sysinfo = "0.38"
+tempfile = "3"
+clap = { version = "4", features = ["derive"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tower = { version = "0.5", features = ["util", "make"] }
+tower-http = { version = "0.7", features = ["normalize-path", "trace"] }
+http = "1"
+uuid = { version = "1", features = ["v4"] }
+dirs = "6"
+toml_edit = "0.25"
+
+# Deny crash-prone and sloppy patterns workspace-wide. Member crates opt in via
+# `[lints] workspace = true`. Test code re-allows these locally where needed.
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"

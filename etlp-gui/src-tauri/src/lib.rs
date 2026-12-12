@@ -327,15 +327,153 @@ fn set_dock_visible(app: &tauri::AppHandle, visible: bool) {
 #[cfg(not(target_os = "macos"))]
 fn set_dock_visible(_app: &tauri::AppHandle, _visible: bool) {}
 
-/// Reveal the main window and restore the dock icon together, keeping the dock
-/// state in sync with window visibility. Used by every code path that brings the
-/// window back from the tray.
+/// Lightweight mode: after the main window stays hidden for this long,
+/// destroy the webview window (freeing WebView2 memory) and the tray
+/// icon. The backend server keeps running; running Genshin.exe again
+/// (single-instance) recreates both window and tray.
+const LIGHTWEIGHT_AFTER: std::time::Duration =
+    std::time::Duration::from_secs(180);
+static HIDE_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn schedule_lightweight(app: &tauri::AppHandle) {
+    use std::sync::atomic::Ordering;
+    let generation = HIDE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(LIGHTWEIGHT_AFTER);
+        let app2 = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if HIDE_GENERATION.load(Ordering::SeqCst) != generation {
+                return; // reopened meanwhile
+            }
+            let hidden = app2
+                .get_webview_window("main")
+                .is_none_or(|w| !w.is_visible().unwrap_or(true));
+            if hidden {
+                if let Some(w) = app2.get_webview_window("main") {
+                    let _ = w.destroy();
+                }
+                drop(app2.remove_tray_by_id(TRAY_ICON_ID));
+            }
+        });
+    });
+}
+
+fn cancel_lightweight() {
+    HIDE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Recreate the main window after lightweight destroy, mirroring
+/// tauri.conf.json and the setup-time preparation.
+fn recreate_main_window(
+    app: &tauri::AppHandle,
+) -> Option<tauri::WebviewWindow> {
+    let mut builder = tauri::WebviewWindowBuilder::new(
+        app,
+        "main",
+        tauri::WebviewUrl::App("index.html".into()),
+    )
+    .title("Genshin")
+    .inner_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
+    .min_inner_size(900.0, 650.0)
+    .visible(false)
+    .transparent(false);
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true);
+    }
+    match builder.build() {
+        Ok(window) => {
+            prepare_main_window(app, &window);
+            Some(window)
+        }
+        Err(e) => {
+            eprintln!("[etlp] recreate main window: {e}");
+            None
+        }
+    }
+}
+
+fn prepare_main_window(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    restore_window_state(app, window);
+    apply_window_frame(window);
+    #[cfg(target_os = "windows")]
+    if let Ok((icon_buf, icon_w, icon_h)) =
+        decode_png_icon(include_bytes!("../icons/icon-windows-rounded.png"))
+    {
+        let icon = tauri::image::Image::new_owned(icon_buf, icon_w, icon_h);
+        let _ = window.set_icon(icon);
+    }
+    apply_window_material(window, "classic");
+}
+
+/// Build the tray icon with its menu and handlers. Used at startup and
+/// when single-instance relaunch revives the UI after lightweight mode
+/// destroyed the tray.
+fn create_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+    let labels = TrayLabels::detect();
+    let menu = build_tray_menu(app, &labels)?;
+    let (tray_icon_bytes, tray_is_template) = tray_icon_asset();
+    let mut tray_builder = TrayIconBuilder::with_id(TRAY_ICON_ID);
+    match decode_tray_icon(tray_icon_bytes) {
+        Ok((tray_buf, tray_w, tray_h)) => {
+            let tray_img =
+                tauri::image::Image::new_owned(tray_buf, tray_w, tray_h);
+            tray_builder = tray_builder
+                .icon(tray_img)
+                .icon_as_template(tray_is_template);
+        }
+        Err(e) => eprintln!("[etlp] tray icon decode failed: {e}"),
+    }
+    let _tray = tray_builder
+        .tooltip(labels.tooltip)
+        .menu(&menu)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "show" => show_main_window(app),
+            "reload" => {
+                let app_c = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    let state = app_c.state::<GuiState>();
+                    let _ =
+                        commands::restart_server(app_c.clone(), state).await;
+                });
+            }
+            "about" => show_about_modal(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            use tauri::tray::TrayIconEvent;
+            // Left-click: bring the window to front. Do NOT rebuild the
+            // menu here — rebuilding while the menu animation is in
+            // progress causes visible flicker on macOS.
+            if let TrayIconEvent::Click {
+                button: tauri::tray::MouseButton::Left,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
 fn show_main_window(app: &tauri::AppHandle) {
+    cancel_lightweight();
     set_dock_visible(app, true);
-    if let Some(w) = app.get_webview_window("main") {
-        // Restore from a minimised state first: `show()` only un-hides a
-        // hidden window and is a no-op while the window is minimised, so a
-        // tray click would otherwise fail to bring a minimised window back.
+    if app.tray_by_id(TRAY_ICON_ID).is_none()
+        && let Err(e) = create_tray(app)
+    {
+        eprintln!("[etlp] recreate tray: {e}");
+    }
+    let window = app
+        .get_webview_window("main")
+        .or_else(|| recreate_main_window(app));
+    if let Some(w) = window {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
@@ -705,14 +843,6 @@ pub fn run() {
     eprintln!("[etlp] data   dir: {}", data_dir.display());
     eprintln!("[etlp] log    file: {}", log_file.display());
 
-    // Decode the fixed tray PNG to raw RGBA at startup. User-customized app
-    // icons intentionally do not affect the system tray/menu-bar icon.
-    let (tray_icon_bytes, tray_is_template) = tray_icon_asset();
-    let tray_rgba: Option<(Vec<u8>, u32, u32)> =
-        decode_tray_icon(tray_icon_bytes)
-            .map_err(|e| eprintln!("[etlp] tray icon decode failed: {e}"))
-            .ok();
-
     let gui_state = {
         let s = GuiState::default();
         if let Ok(mut lf) = s.log_file.lock() {
@@ -723,8 +853,6 @@ pub fn run() {
         }
         s
     };
-
-    let labels = TrayLabels::detect();
 
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -752,81 +880,13 @@ pub fn run() {
             refresh_portable_autostart(app.handle());
 
             // ── Tray icon ──────────────────────────────────────────────────────
-            let menu = build_tray_menu(app.handle(), &labels)?;
-
-            let mut tray_builder = TrayIconBuilder::with_id(TRAY_ICON_ID);
-            if let Some((tray_buf, tray_w, tray_h)) = tray_rgba {
-                let tray_img =
-                    tauri::image::Image::new_owned(tray_buf, tray_w, tray_h);
-                tray_builder = tray_builder
-                    .icon(tray_img)
-                    .icon_as_template(tray_is_template);
-            }
-
-            let _tray = tray_builder
-                .tooltip(labels.tooltip)
-                .menu(&menu)
-                .on_menu_event(|app, event| match event.id().as_ref() {
-                    "show" => show_main_window(app),
-                    "reload" => {
-                        let app_c = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            let state = app_c.state::<GuiState>();
-                            let _ =
-                                commands::restart_server(app_c.clone(), state)
-                                    .await;
-                        });
-                    }
-                    "about" => {
-                        show_about_modal(app);
-                    }
-                    "quit" => app.exit(0),
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    use tauri::tray::TrayIconEvent;
-                    // Left-click: bring the window to front.
-                    // Do NOT rebuild the menu here — rebuilding while the menu
-                    // animation is in progress causes visible flicker on macOS.
-                    if let TrayIconEvent::Click {
-                        button: tauri::tray::MouseButton::Left,
-                        ..
-                    } = event
-                    {
-                        show_main_window(tray.app_handle());
-                    }
-                })
-                .build(app)?;
+            create_tray(app.handle())?;
 
             if let Some(window) = app.get_webview_window("main") {
-                restore_window_state(app.handle(), &window);
-                // Windows owns the frame in React; macOS keeps native traffic
-                // lights and Linux keeps the native frame.
-                apply_window_frame(&window);
-                // ── Window icon (Windows) ──────────────────────
-                // Set the high-resolution squircle icon explicitly so Windows
-                // taskbar renders a sharp, matching rounded icon at all DPIs.
-                #[cfg(target_os = "windows")]
-                if let Ok((icon_buf, icon_w, icon_h)) = decode_png_icon(
-                    include_bytes!("../icons/icon-windows-rounded.png"),
-                ) {
-                    let icon = tauri::image::Image::new_owned(
-                        icon_buf, icon_w, icon_h,
-                    );
-                    let _ = window.set_icon(icon);
-                }
-                // ── Window material ───────────────────────────────────────────
-                // Default to the opaque classic dark shell on startup; the
-                // frontend syncs the user's saved `uiStyle` via
-                // `set_window_visual_style` once mounted.
-                apply_window_material(&window, "classic");
-                // Show the main window on launch; tauri.conf.json sets
-                // visible:false so the OS doesn't flash an unstyled frame.
-                // When silent start is enabled the window stays hidden and the
-                // app lives in the tray until the user opens it — so the dock
-                // icon is hidden too, keeping the dock in sync with the window.
+                prepare_main_window(app.handle(), &window);
                 if silent_start {
                     set_dock_visible(app.handle(), false);
+                    schedule_lightweight(app.handle());
                 } else {
                     let _ = window.show();
                     let _ = window.set_focus();
@@ -927,13 +987,26 @@ pub fn run() {
                     persist_window_state(window);
                     let _ = window.hide();
                     set_dock_visible(window.app_handle(), false);
+                    schedule_lightweight(window.app_handle());
                     api.prevent_close();
                 }
 
                 _ => {}
             }
         })
-        .run(tauri::generate_context!());
+        .build(tauri::generate_context!())
+        .map(|app| {
+            app.run(|_app, event| {
+                // Lightweight mode destroys the only window and the
+                // tray; keep the backend alive. Explicit quit (exit
+                // code set) still exits.
+                if let tauri::RunEvent::ExitRequested { code, api, .. } = event
+                    && code.is_none()
+                {
+                    api.prevent_exit();
+                }
+            })
+        });
 
     if let Err(e) = result {
         eprintln!("[etlp] fatal: failed to run application: {e}");

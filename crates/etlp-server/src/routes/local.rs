@@ -1125,7 +1125,7 @@ impl LocalClient {
             }
         }
         match self.get(http, server, entry, path, params, 15).await {
-            Ok(data) if data.is_object() => {
+            Ok(data) if data.is_object() || data.is_array() => {
                 self.write_cache(&file, &data);
                 Ok(data)
             }

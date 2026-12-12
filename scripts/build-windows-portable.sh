@@ -66,6 +66,21 @@ build_updater() {
     _run cargo build -p etlp-updater --release --target "${TARGET}"
 }
 
+build_launcher() {
+    _log "Building" "Player.exe (local page launcher)"
+    if ! "${DRY_RUN}"; then
+        go install github.com/akavel/rsrc@v0.10.2
+        (cd "${REPO_ROOT}/utils/launcher" && \
+            "$(go env GOPATH)/bin/rsrc" -ico \
+            "${REPO_ROOT}/etlp-gui/src-tauri/icons/icon.ico" \
+            -o rsrc.syso)
+        (cd "${REPO_ROOT}/utils/launcher" && \
+            GO111MODULE=off go build -trimpath \
+            -ldflags "-H windowsgui -s -w" \
+            -o "${DIST_DIR}/Player.exe" .)
+    fi
+}
+
 build_main_app() {
     check_node
     install_frontend_deps
@@ -93,6 +108,7 @@ package_portable() {
 
         cp "${main_exe}"    "${stage_dir}/${PRODUCT_NAME}.exe"
         cp "${updater_exe}" "${stage_dir}/updater.exe"
+        cp "${DIST_DIR}/Player.exe" "${stage_dir}/Player.exe"
 
         # portable.bin signals the Portable detection logic in dirs.rs.
         printf "" > "${stage_dir}/portable.bin"
@@ -142,6 +158,7 @@ main() {
     _log "Version" "${version}"
 
     build_updater
+    build_launcher
     build_main_app
     package_portable "${version}"
 

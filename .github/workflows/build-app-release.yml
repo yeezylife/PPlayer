@@ -91,6 +91,16 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ""
 
       # 30-day retention for per-platform artifacts (PR / branch builds)
+
+      - uses: actions/setup-go@v5
+        if: runner.os == 'Windows'
+        with:
+          go-version: "1.23"
+      - name: Build Player.exe
+        if: runner.os == 'Windows'
+        shell: bash
+        run: bash scripts/build-player.sh
+
       - uses: actions/upload-artifact@v4
         with:
           name: gui-${{ matrix.target_name }}

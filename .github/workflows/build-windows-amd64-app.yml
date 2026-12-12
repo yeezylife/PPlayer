@@ -33,9 +33,18 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ""
 
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      - name: Build Player.exe
+        shell: bash
+        run: bash scripts/build-player.sh
+
       - uses: actions/upload-artifact@v4
         with:
           name: app-windows-amd64
           path: >-
             etlp-gui/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe
+            dist/Player.exe
           retention-days: 7

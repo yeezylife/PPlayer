@@ -435,7 +435,7 @@ fn create_main_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
     if let Some(existing) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         return Some(existing);
     }
-    let mut builder = tauri::WebviewWindowBuilder::new(
+    let builder = tauri::WebviewWindowBuilder::new(
         app,
         MAIN_WINDOW_LABEL,
         tauri::WebviewUrl::App("index.html".into()),
@@ -446,11 +446,9 @@ fn create_main_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
     .visible(false)
     .transparent(false);
     #[cfg(target_os = "macos")]
-    {
-        builder = builder
-            .title_bar_style(tauri::TitleBarStyle::Overlay)
-            .hidden_title(true);
-    }
+    let builder = builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true);
     match builder.build() {
         Ok(window) => {
             prepare_main_window(app, &window);
@@ -499,7 +497,9 @@ fn create_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         .tooltip(labels.tooltip)
         .menu(&menu)
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "show" => show_main_window(app),
+            "show" => {
+                show_main_window(app);
+            }
             "reload" => {
                 let app_c = app.clone();
                 tauri::async_runtime::spawn(async move {

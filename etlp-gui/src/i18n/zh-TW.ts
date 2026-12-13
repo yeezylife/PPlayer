@@ -85,6 +85,12 @@ export const zhTW: typeof zhCN = {
     pl_completion_percent_desc:
         "觀看進度達到或超過該百分比時，標記為已播放並同步 Bangumi / Trakt；低於該百分比時保留當前播放進度用於續播（預設 90%，範圍 1–100）",
     pl_completion_percent_invalid: "已播放判定閾值必須在 1 到 100 之間",
+    pl_chapters_priority: "雲端章節注入策略（mpv）",
+    pl_chapters_priority_desc:
+        "控制 Emby/Jellyfin 片頭/片尾及章節標記如何注入 mpv：僅在原片無內嵌章節時補齊（預設）、強制用雲端章節覆蓋原片章節，或停用注入",
+    pl_chapters_priority_fallback: "原片優先（無內嵌章節時注入）",
+    pl_chapters_priority_override: "雲端優先（覆蓋原片章節）",
+    pl_chapters_priority_off: "停用",
 
     // Version prefer
     page_vp: "版本偏好",

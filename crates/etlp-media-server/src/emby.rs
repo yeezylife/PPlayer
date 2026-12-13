@@ -89,9 +89,9 @@ impl EmbyClient {
     ) -> Result<ItemList, NetError> {
         let url = self.url(&format!("Shows/{show_id}/Episodes"));
         let fields = if include_alternate {
-            "MediaSources,AlternateMediaSources,Path,ProviderIds"
+            "MediaSources,AlternateMediaSources,Path,ProviderIds,Chapters"
         } else {
-            "MediaSources,Path,ProviderIds"
+            "MediaSources,Path,ProviderIds,Chapters"
         };
         let mut params =
             vec![("Fields", fields), ("X-Emby-Token", self.api_key.as_str())];
@@ -116,7 +116,7 @@ impl EmbyClient {
     ) -> Result<ItemList, NetError> {
         let url = self.url(&format!("Shows/{show_id}/Episodes"));
         let mut params = vec![
-            ("Fields", "ProviderIds,PremiereDate,UserData"),
+            ("Fields", "ProviderIds,PremiereDate,UserData,Chapters"),
             ("UserId", self.user_id.as_str()),
             ("X-Emby-Token", self.api_key.as_str()),
         ];
@@ -143,7 +143,7 @@ impl EmbyClient {
             .get_json_with_headers(
                 &url,
                 &[
-                    ("Fields", "ProviderIds,PremiereDate"),
+                    ("Fields", "ProviderIds,PremiereDate,Chapters"),
                     ("X-Emby-Token", self.api_key.as_str()),
                 ],
                 &self.headers(),
@@ -283,6 +283,72 @@ mod tests {
             item.premiere_date.as_deref(),
             Some("2011-04-17T00:00:00.0000000Z")
         );
+    }
+
+    #[tokio::test]
+    async fn episodes_and_item_request_chapters_field() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/emby/Shows/S1/Episodes"))
+            .and(query_param(
+                "Fields",
+                "MediaSources,AlternateMediaSources,Path,ProviderIds,Chapters",
+            ))
+            .and(query_param("X-Emby-Token", "KEY"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "Items": [{
+                        "Id": "E1",
+                        "Chapters": [
+                            { "Name": "Intro Start", "MarkerType": "IntroStart", "StartPositionTicks": 900_000_000 }
+                        ]
+                    }]
+                }),
+            ))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/emby/Shows/S2/Episodes"))
+            .and(query_param(
+                "Fields",
+                "MediaSources,Path,ProviderIds,Chapters",
+            ))
+            .and(query_param("X-Emby-Token", "KEY"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "Items": [] })),
+            )
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/emby/Users/U/Items/E1"))
+            .and(query_param("Fields", "ProviderIds,PremiereDate,Chapters"))
+            .and(query_param("X-Emby-Token", "KEY"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "Id": "E1",
+                    "Chapters": [
+                        { "Name": "Credits", "MarkerType": "CreditsStart", "StartPositionTicks": 12_000_000_000_i64 }
+                    ]
+                }),
+            ))
+            .mount(&server)
+            .await;
+
+        let http = HttpClient::new().expect("client");
+        let client = EmbyClient::new(http, server.uri(), "KEY", "U");
+
+        let alt = client.episodes("S1", None, true).await.expect("alt");
+        assert_eq!(alt.items.len(), 1);
+        assert_eq!(alt.items.first().map(|i| i.chapters.len()), Some(1));
+
+        let plain = client.episodes("S2", None, false).await.expect("plain");
+        assert!(plain.items.is_empty());
+
+        let item = client.item("E1").await.expect("item");
+        assert_eq!(item.chapters.len(), 1);
     }
 
     #[test]

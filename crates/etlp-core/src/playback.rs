@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{IntroMarkers, Server, Subtitle};
+use crate::{IntroMarkers, MediaChapter, Server, Subtitle};
 
 /// Fraction of a media item's runtime required to treat playback as complete.
 pub const PLAYBACK_COMPLETION_RATIO: f64 = 0.9;
@@ -109,6 +109,8 @@ pub struct PlaybackData {
     pub audio_inner_index: Option<i64>,
     #[serde(default)]
     pub intro: IntroMarkers,
+    #[serde(default)]
+    pub chapters: Vec<MediaChapter>,
 
     // ---- sync metadata (Trakt / Bangumi) ----
     /// Emby/Jellyfin item type ("Episode", "Movie", …). Used for sync routing.

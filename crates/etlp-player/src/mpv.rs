@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use etlp_core::{IntroMarkers, Subtitle};
+use etlp_core::{IntroMarkers, MediaChapter, Subtitle};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -118,6 +118,15 @@ pub struct Chapter {
 }
 
 impl Chapter {
+    /// Convert a normalized [`MediaChapter`] into an mpv IPC chapter entry.
+    #[must_use]
+    pub fn from_media_chapter(chapter: &MediaChapter) -> Self {
+        Self {
+            title: chapter.title.clone(),
+            time: chapter.time,
+        }
+    }
+
     /// Build an `[Opening, Main]` chapter list from intro markers.
     ///
     /// Returns `None` when the markers are incomplete.
@@ -516,8 +525,9 @@ impl MpvHandle {
     /// Start mpv and return a connected handle.
     ///
     /// Spawns the process, waits for the IPC socket to appear (with retry),
-    /// injects intro chapters, and sends the `etlp-cmd-pipe` script message
-    /// that some companion Lua scripts use.
+    /// and sends the `etlp-cmd-pipe` script message that some companion Lua
+    /// scripts use. Chapter injection is handled asynchronously after
+    /// `file-loaded` by `PlayerManager`.
     pub async fn spawn(args: LaunchArgs) -> Result<Self, PlayerError> {
         let ipc = match &args.static_ipc {
             Some(p) => IpcPath::from_static(p),
@@ -546,11 +556,6 @@ impl MpvHandle {
             is_mpvnet,
             ipc_path: ipc.path.clone(),
         };
-
-        // Inject intro chapters into the first episode if available.
-        if let Some(chapters) = Chapter::from_intro(&args.intro) {
-            handle.set_chapter_list(&chapters).await?;
-        }
 
         // Notify companion Lua scripts of the IPC pipe path.
         let pipe_str = ipc.path.to_string_lossy();

@@ -29,6 +29,31 @@ impl Subtitle {
     }
 }
 
+/// A normalized chapter entry (title + start time in seconds).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaChapter {
+    pub title: String,
+    /// Chapter start time in seconds.
+    pub time: f64,
+}
+
+/// Strategy for injecting Emby/Jellyfin chapter markers into mpv.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum ChaptersPriority {
+    /// Embedded video chapters take priority; inject Emby chapters only when
+    /// the video has no embedded chapters.
+    #[default]
+    Fallback,
+    /// Emby chapters take priority; overwrite embedded chapters whenever Emby
+    /// supplies a non-empty chapter list.
+    Override,
+    /// Disabled; never inject Emby chapters.
+    Off,
+}
+
 /// Intro (opening) chapter markers, in whole seconds.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize,

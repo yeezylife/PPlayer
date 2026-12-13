@@ -23,7 +23,7 @@ pub mod subtitle;
 pub mod version;
 pub mod version_filter;
 
-pub use meta::{emby_title, intro_markers};
+pub use meta::{emby_title, intro_markers, parse_chapters};
 pub use path_map::translate_path;
 pub use resolve::{ResolveInput, StreamResolution, resolve_stream};
 pub use stream_url::{StreamUrlInput, build_stream_url, server_media_url};

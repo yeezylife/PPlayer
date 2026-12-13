@@ -56,6 +56,7 @@ interface ConfigDto {
     update_channel: string;
     disable_progress_report: boolean;
     completion_percent: number;
+    chapters_priority: string;
     trakt_client_id: string;
     trakt_client_secret: string;
     trakt_user_name: string;
@@ -1529,6 +1530,17 @@ function PlayerSection({
                     max={100}
                     onCommit={(v) => update("dev", "completion_percent", v)}
                     onClamp={() => addToast(t("pl_completion_percent_invalid"), true)}
+                />
+                <SelectRow
+                    label={t("pl_chapters_priority")}
+                    desc={t("pl_chapters_priority_desc")}
+                    value={cfg.chapters_priority || "fallback"}
+                    options={[
+                        { value: "fallback", label: t("pl_chapters_priority_fallback") },
+                        { value: "override", label: t("pl_chapters_priority_override") },
+                        { value: "off", label: t("pl_chapters_priority_off") },
+                    ]}
+                    onChange={(v) => update("dev", "chapters_priority", v)}
                 />
             </div>
         </>

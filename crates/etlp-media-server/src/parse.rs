@@ -20,12 +20,11 @@ use thiserror::Error;
 use url::Url;
 
 use crate::dto::MediaSource;
-use crate::meta::{emby_title, intro_markers};
+use crate::meta::{emby_title, intro_markers, parse_chapters};
 use crate::received::ReceivedData;
 use crate::resolve::{ResolveInput, classify_source, resolve_stream};
 use crate::stream_url::{
     StreamUrlInput, build_stream_url, external_direct_stream_url,
-    server_media_url,
 };
 use crate::subtitle::subtitle_checker;
 use crate::version::select_version_index;
@@ -291,7 +290,6 @@ fn url_netloc(url: &str) -> String {
 fn pick_source<'a>(
     sources: &'a [MediaSource],
     requested_id: Option<&str>,
-    is_emby: bool,
     version_prefer: &[String],
 ) -> Result<(&'a MediaSource, String), ParseError> {
     if let Some(id) = requested_id
@@ -303,7 +301,7 @@ fn pick_source<'a>(
             .ok_or(ParseError::NoMediaSource)?;
         return Ok((found, id.to_owned()));
     }
-    let index = if sources.len() > 1 && is_emby {
+    let index = if sources.len() > 1 {
         let http_first =
             sources.first().is_some_and(|s| s.path.starts_with("http"));
         let names: Vec<String> = sources
@@ -435,12 +433,8 @@ pub async fn parse_received_data_emby(
         .get("MediaSourceId")
         .map(String::as_str)
         .filter(|v| !v.is_empty());
-    let (source, media_source_id) = pick_source(
-        media_sources,
-        requested_id,
-        is_emby,
-        &config.version_prefer,
-    )?;
+    let (source, media_source_id) =
+        pick_source(media_sources, requested_id, &config.version_prefer)?;
     // Retarget the stream to the chosen version's own item when it differs
     // from the clicked item (multi-version). Keeps the played version in sync
     // with the user's selection.
@@ -482,11 +476,13 @@ pub async fn parse_received_data_emby(
         video_type: source.video_type.as_deref(),
         server_version,
     });
-    let server_stream_url = if is_strm && is_http_source {
-        server_media_url(scheme, netloc, source)
-    } else {
-        external_direct_stream_url(source)
-    };
+    // Browser-initiated PlaybackInfo often returns an HLS `TranscodingUrl`
+    // (e.g. `master.m3u8?TranscodeReasons=AudioCodecNotSupported`) whenever
+    // the browser lacks codec/subtitle support (EAC3/AC3/DTS/ASS). Local
+    // players decode those natively, so never let browser HLS transcoding URLs
+    // override the static direct stream — only honor an explicit external
+    // non-HLS `DirectStreamUrl` (such as a signed CDN URL).
+    let server_stream_url = external_direct_stream_url(source);
     let has_server_stream_url = server_stream_url.is_some();
     if let Some(server_url) = &server_stream_url {
         stream_url = server_url.clone();
@@ -629,6 +625,7 @@ pub async fn parse_received_data_emby(
         }));
 
     let intro = intro_markers(main_ep);
+    let chapters = parse_chapters(main_ep);
     let server = if is_emby {
         Server::Emby
     } else {
@@ -682,6 +679,7 @@ pub async fn parse_received_data_emby(
                 .map_or(audio_index, |pos| pos as i64 + 1)
         }),
         intro,
+        chapters,
         index: main_ep.index_number,
         item_type: main_ep.item_type.clone().unwrap_or_default(),
         provider_ids: main_ep.provider_ids.clone(),
@@ -913,10 +911,10 @@ mod tests {
     }
 
     #[test]
-    fn http_strm_uses_server_transcoding_url() {
+    fn http_strm_ignores_browser_transcoding_url_and_uses_static_url() {
         let payload = r#"{
             "mountDiskEnable": "false",
-            "playbackUrl": "https://e/emby/Items/1182337/PlaybackInfo?X-Emby-Token=KEY",
+            "playbackUrl": "https://e/emby/Items/423197/PlaybackInfo?X-Emby-Token=KEY",
             "ApiClient": {
                 "_serverAddress": "https://e",
                 "_serverVersion": "4.9.0.15"
@@ -926,35 +924,36 @@ mod tests {
                 "PlaySessionId": "ps-hls",
                 "MediaSources": [
                     {
-                        "Id": "src-http-strm",
+                        "Id": "mediasource_423197",
                         "Name": "Remote strm",
-                        "Path": "https://nas.example/d/alist/video.mkv",
+                        "Path": "https://nas.example/d/p115/video.mkv",
                         "Container": "mkv",
                         "RunTimeTicks": 25552550000,
                         "Size": 2746294443,
                         "SupportsDirectPlay": false,
                         "SupportsDirectStream": false,
-                        "DirectStreamUrl": "/videos/1182337/master.m3u8?direct=1",
-                        "TranscodingUrl": "/videos/1182337/master.m3u8?transcode=1",
+                        "DirectStreamUrl": "/videos/423197/master.m3u8?direct=1",
+                        "TranscodingUrl": "/videos/423197/master.m3u8?MediaSourceId=mediasource_423197&TranscodeReasons=AudioCodecNotSupported",
                         "MediaStreams": [
                             {"Type": "Video", "Index": 0, "Codec": "hevc"},
-                            {"Type": "Audio", "Index": 1, "Codec": "ac3"}
+                            {"Type": "Audio", "Index": 1, "Codec": "eac3"},
+                            {"Type": "Subtitle", "Index": 2, "Codec": "ass", "DisplayTitle": "Chinese (默认 ASS)"}
                         ]
                     }
                 ]
             },
             "extraData": {
                 "mainEpInfo": {
-                    "Id": "1182337",
-                    "Name": "第55集",
-                    "Path": "/alist/电视剧/汉武大帝/S01E55.strm",
+                    "Id": "423197",
+                    "Name": "S01E01",
+                    "Path": "/strm/Tulsa King/S01E01.strm",
                     "Type": "Episode",
                     "SeasonId": "s1",
-                    "SeriesName": "汉武大帝",
-                    "IndexNumber": 55,
+                    "SeriesName": "Tulsa King",
+                    "IndexNumber": 1,
                     "ParentIndexNumber": 1
                 },
-                "episodesInfo": [{"Id": "1182337", "IndexNumber": 55}],
+                "episodesInfo": [{"Id": "423197", "IndexNumber": 1}],
                 "playlistInfo": []
             }
         }"#;
@@ -965,21 +964,66 @@ mod tests {
         assert!(data.is_strm);
         assert!(data.is_http_source);
         assert!(!data.mount_disk_mode);
-        assert_eq!(
-            data.stream_url,
-            "https://e/videos/1182337/master.m3u8?transcode=1"
-        );
-        assert_eq!(data.media_path, data.stream_url);
         assert!(
-            !data
-                .stream_url
-                .contains("/emby/videos/1182337/original.strm"),
-            "server-provided HLS URL must not be replaced by static strm URL"
+            data.stream_url
+                .contains("/emby/videos/423197/original.mkv?"),
+            "remote strm must keep static original URL, got: {}",
+            data.stream_url
         );
+        assert!(data.stream_url.contains("Static=true"));
+        assert!(!data.stream_url.contains("master.m3u8"));
+        assert_eq!(data.media_path, data.stream_url);
     }
 
     #[test]
-    fn transcoding_url_wins_over_strm_direct_host() {
+    fn http_strm_prefers_external_non_hls_direct_stream_url() {
+        let payload = r#"{
+            "mountDiskEnable": "false",
+            "playbackUrl": "https://e/emby/Items/423198/PlaybackInfo?X-Emby-Token=KEY",
+            "ApiClient": {
+                "_serverAddress": "https://e",
+                "_serverVersion": "4.9.0.15"
+            },
+            "request": {"headers": {}},
+            "playbackData": {
+                "PlaySessionId": "ps-cdn",
+                "MediaSources": [
+                    {
+                        "Id": "src-http-cdn",
+                        "Name": "Remote strm CDN",
+                        "Path": "https://nas.example/d/alist/video.mkv",
+                        "Container": "mkv",
+                        "DirectStreamUrl": "https://cdn.example/s/signed-token/video.mkv",
+                        "TranscodingUrl": "/videos/423198/master.m3u8?TranscodeReasons=AudioCodecNotSupported"
+                    }
+                ]
+            },
+            "extraData": {
+                "mainEpInfo": {
+                    "Id": "423198",
+                    "Name": "Ep1",
+                    "Path": "/strm/Show/S01E01.strm",
+                    "Type": "Episode"
+                },
+                "episodesInfo": [{"Id": "423198", "IndexNumber": 1}],
+                "playlistInfo": []
+            }
+        }"#;
+        let received: ReceivedData =
+            serde_json::from_str(payload).expect("payload");
+        let data = parse_sample(&received);
+
+        assert!(data.is_strm);
+        assert!(data.is_http_source);
+        assert_eq!(
+            data.stream_url,
+            "https://cdn.example/s/signed-token/video.mkv"
+        );
+        assert_eq!(data.media_path, data.stream_url);
+    }
+
+    #[test]
+    fn strm_direct_host_ignores_browser_transcoding_url() {
         let payload = r#"{
             "mountDiskEnable": "false",
             "playbackUrl": "https://e/emby/Items/1/PlaybackInfo?X-Emby-Token=KEY",
@@ -995,7 +1039,7 @@ mod tests {
                         "Id": "src1",
                         "Path": "https://nas.example/media.mkv",
                         "Container": "mkv",
-                        "TranscodingUrl": "/videos/1/master.m3u8?api_key=KEY"
+                        "TranscodingUrl": "/videos/1/master.m3u8?api_key=KEY&TranscodeReasons=AudioCodecNotSupported"
                     }
                 ]
             },
@@ -1027,12 +1071,8 @@ mod tests {
             ))
             .expect("parse");
 
-        assert_eq!(
-            data.stream_url,
-            "https://e/videos/1/master.m3u8?api_key=KEY"
-        );
+        assert_eq!(data.stream_url, "https://nas.example/media.mkv");
         assert_eq!(data.media_path, data.stream_url);
-        assert_ne!(data.stream_url, "https://nas.example/media.mkv");
     }
 
     #[test]
@@ -1298,5 +1338,58 @@ mod tests {
     fn apply_translate_empty_table_is_identity() {
         let s = "unchanged";
         assert_eq!(apply_title_translate(s, &[]), s);
+    }
+
+    #[test]
+    fn jellyfin_multi_version_honors_version_prefer_when_unspecified()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let payload = r#"{
+            "mountDiskEnable": "false",
+            "playbackUrl": "https://h:8096/Items/468920/PlaybackInfo?UserId=U1",
+            "ApiClient": {"_serverAddress": "https://h:8096", "_serverVersion": "10.9.0"},
+            "request": {"headers": {"X-Emby-Authorization": "MediaBrowser Client=\"web\", DeviceId=\"DEV\", Token=\"KEY\""}},
+            "playbackData": {
+                "PlaySessionId": "ps-1",
+                "MediaSources": [
+                    {"Id": "src-baha", "ItemId": "468920", "Name": "WEB-DL·Baha",
+                     "Path": "Show/Season 1/S01E01 1080p.WEB.Baha.strm", "RunTimeTicks": 12000000000},
+                    {"Id": "src-loli", "ItemId": "468921", "Name": "简繁内封·LoliHouse",
+                     "Path": "Show/Season 1/S01E01 1080p.LoliHouse.strm", "RunTimeTicks": 12000000000}
+                ]
+            },
+            "extraData": {
+                "mainEpInfo": {"Id": "468920", "Name": "Ep1", "Path": "Show/Season 1/S01E01 1080p.WEB.Baha.strm",
+                    "Type": "Episode", "SeasonId": "s1", "IndexNumber": 1,
+                    "ParentIndexNumber": 1},
+                "episodesInfo": [],
+                "playlistInfo": []
+            }
+        }"#;
+        let received: ReceivedData = serde_json::from_str(payload)?;
+        let config = EmbyParseConfig {
+            version_prefer: vec!["LoliHouse".to_owned(), "Baha".to_owned()],
+            pretty_title: true,
+            ..EmbyParseConfig::default()
+        };
+        let http = HttpClient::new()?;
+        let cache = RedirectCache::new();
+        let rt = tokio::runtime::Builder::new_current_thread().build()?;
+        let data = rt.block_on(parse_received_data_emby(
+            &received, &config, &http, &cache,
+        ))?;
+
+        assert_eq!(data.server, Server::Jellyfin);
+        assert_eq!(data.media_source_id, "src-loli");
+        assert_eq!(data.item_id, "468921");
+
+        // Explicit MediaSourceId still overrides version_prefer.
+        let mut explicit = received;
+        explicit.playback_url = "https://h:8096/Items/468920/PlaybackInfo?UserId=U1&MediaSourceId=src-baha".to_owned();
+        let data_explicit = rt.block_on(parse_received_data_emby(
+            &explicit, &config, &http, &cache,
+        ))?;
+        assert_eq!(data_explicit.media_source_id, "src-baha");
+        assert_eq!(data_explicit.item_id, "468920");
+        Ok(())
     }
 }

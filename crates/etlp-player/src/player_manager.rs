@@ -15,19 +15,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use etlp_core::PlaybackData;
+use etlp_core::{ChaptersPriority, MediaChapter, PlaybackData};
 use etlp_net::{
     HttpClient, PlaybackEvent, mark_as_played, realtime_progress,
     update_progress,
 };
+use tokio::sync::broadcast;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{debug, info, warn};
 
 use crate::dandan::DanDanHandle;
 use crate::mpc::MpcHandle;
-use crate::mpv::MpvHandle;
+use crate::mpv::{Chapter, MpvHandle};
 use crate::pot::{PotHandle, stop_sec_pot};
-use crate::transport::MpvClient;
+use crate::protocol::Event;
+use crate::transport::{ClientError, MpvClient};
 use crate::vlc::VlcHandle;
 
 // ── PlayerHandle ──────────────────────────────────────────────────────────────
@@ -161,6 +163,8 @@ pub struct PlayerManager {
     /// When `true`, skip realtime progress reports and `update_progress`; only
     /// call `mark_as_played` after the completion threshold is reached.
     pub disable_progress_report: bool,
+    /// Strategy for injecting Emby/Jellyfin chapters into mpv on `file-loaded`.
+    pub chapters_priority: ChaptersPriority,
 }
 
 impl PlayerManager {
@@ -186,6 +190,7 @@ impl PlayerManager {
             resolved_urls: Arc::new(Mutex::new(initial_resolved)),
             realtime_started: Arc::new(AtomicBool::new(false)),
             disable_progress_report: false,
+            chapters_priority: ChaptersPriority::Fallback,
         }
     }
 
@@ -508,6 +513,17 @@ impl PlayerManager {
         let ordered_playlist = self.ordered_playlist.clone();
         let resolved_urls = self.resolved_urls.clone();
 
+        if self.chapters_priority != ChaptersPriority::Off {
+            let events = client.subscribe_events();
+            tokio::spawn(chapter_injection_loop(
+                client.clone(),
+                events,
+                self.chapters_priority,
+                playlist.clone(),
+                data.clone(),
+                resolved_urls.clone(),
+            ));
+        }
         if !disable_progress_report {
             tokio::spawn(realtime_playing_feedback_loop_inner(
                 data,
@@ -544,6 +560,241 @@ impl PlayerManager {
             http,
             resolved_urls,
         ));
+    }
+}
+
+/// Timeout for individual chapter-list IPC commands so a stalled player
+/// never blocks or interrupts playback loops.
+const CHAPTER_IPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Decide whether to inject Emby chapters into mpv, and build the payload.
+///
+/// Never merges embedded and Emby chapters: either keeps embedded chapters
+/// (`None`) or replaces `chapter-list` with the Emby chapters (`Some`).
+#[must_use]
+pub fn decide_chapters_to_inject(
+    priority: ChaptersPriority,
+    existing_count: usize,
+    emby_chapters: &[MediaChapter],
+) -> Option<Vec<Chapter>> {
+    if emby_chapters.is_empty() {
+        return None;
+    }
+    let should_inject = match priority {
+        ChaptersPriority::Off => false,
+        ChaptersPriority::Fallback => existing_count == 0,
+        ChaptersPriority::Override => true,
+    };
+    should_inject.then(|| {
+        emby_chapters
+            .iter()
+            .map(Chapter::from_media_chapter)
+            .collect()
+    })
+}
+
+/// Inspect the currently loaded mpv episode and inject its Emby chapters
+/// according to `priority`.
+///
+/// Returns `false` only when the IPC connection is closed and the caller loop
+/// should terminate. Any transient IPC error or timeout is logged and ignored.
+async fn inject_chapters_for_current_episode(
+    client: &MpvClient,
+    priority: ChaptersPriority,
+    playlist: &HashMap<String, PlaybackData>,
+    primary: &PlaybackData,
+    resolved_urls: &Mutex<HashMap<String, String>>,
+) -> bool {
+    use serde_json::json;
+
+    if priority == ChaptersPriority::Off {
+        return true;
+    }
+
+    let episode = match tokio::time::timeout(
+        CHAPTER_IPC_TIMEOUT,
+        query_current_episode(client, playlist, Some(primary), resolved_urls),
+    )
+    .await
+    {
+        Ok(ep) => ep,
+        Err(_) => {
+            warn!("chapters: timed out resolving current episode");
+            return true;
+        }
+    };
+
+    let (title, ep) = match episode {
+        PollEpisode::Matched { title, ep } => (title, ep),
+        PollEpisode::Disconnected => return false,
+        PollEpisode::Loading | PollEpisode::Unmatched => return true,
+    };
+
+    if ep.chapters.is_empty() {
+        debug!(episode = %title, "chapters: no Emby chapters available, skipping");
+        return true;
+    }
+
+    let existing_count = match priority {
+        ChaptersPriority::Off => return true,
+        ChaptersPriority::Override => 0,
+        ChaptersPriority::Fallback => {
+            match tokio::time::timeout(
+                CHAPTER_IPC_TIMEOUT,
+                client.command("get_property", &[json!("chapter-list")]),
+            )
+            .await
+            {
+                Ok(Ok(Some(serde_json::Value::Array(arr)))) => arr.len(),
+                Ok(Ok(None)) => {
+                    // File not fully loaded yet; wait for `file-loaded`.
+                    debug!(
+                        episode = %title,
+                        "chapters: chapter-list property unavailable, deferring"
+                    );
+                    return true;
+                }
+                Ok(Ok(Some(_))) => {
+                    debug!(
+                        episode = %title,
+                        "chapters: unexpected non-array chapter-list, skipping"
+                    );
+                    return true;
+                }
+                Ok(Err(ClientError::Disconnected)) => return false,
+                Ok(Err(e)) => {
+                    warn!(
+                        episode = %title,
+                        "chapters: failed to query chapter-list: {e}"
+                    );
+                    return true;
+                }
+                Err(_) => {
+                    warn!(
+                        episode = %title,
+                        "chapters: timed out querying chapter-list"
+                    );
+                    return true;
+                }
+            }
+        }
+    };
+
+    let Some(to_write) =
+        decide_chapters_to_inject(priority, existing_count, &ep.chapters)
+    else {
+        debug!(
+            episode = %title,
+            existing_count,
+            ?priority,
+            "chapters: keeping embedded chapters"
+        );
+        return true;
+    };
+
+    let payload = match serde_json::to_value(&to_write) {
+        Ok(v) => v,
+        Err(e) => {
+            warn!(episode = %title, "chapters: failed to serialize chapters: {e}");
+            return true;
+        }
+    };
+
+    match tokio::time::timeout(
+        CHAPTER_IPC_TIMEOUT,
+        client.command("set_property", &[json!("chapter-list"), payload]),
+    )
+    .await
+    {
+        Ok(Ok(_)) => {
+            debug!(
+                episode = %title,
+                count = to_write.len(),
+                ?priority,
+                "chapters: injected Emby chapter-list into mpv"
+            );
+        }
+        Ok(Err(ClientError::Disconnected)) => return false,
+        Ok(Err(e)) => {
+            warn!(
+                episode = %title,
+                "chapters: failed to set chapter-list: {e}"
+            );
+        }
+        Err(_) => {
+            warn!(episode = %title, "chapters: timed out setting chapter-list");
+        }
+    }
+
+    true
+}
+
+/// Listen for mpv `file-loaded` events and inject Emby chapters for the loaded
+/// episode according to `priority`.
+///
+/// Runs one immediate check on startup in case the first episode finished
+/// loading before `start_loops` subscribed to IPC events.
+pub async fn chapter_injection_loop(
+    client: MpvClient,
+    mut events: broadcast::Receiver<Event>,
+    priority: ChaptersPriority,
+    playlist: HashMap<String, PlaybackData>,
+    primary: PlaybackData,
+    resolved_urls: Arc<Mutex<HashMap<String, String>>>,
+) {
+    if priority == ChaptersPriority::Off {
+        return;
+    }
+
+    // Catch the first episode if `file-loaded` already fired before this loop
+    // subscribed.
+    if !inject_chapters_for_current_episode(
+        &client,
+        priority,
+        &playlist,
+        &primary,
+        &resolved_urls,
+    )
+    .await
+    {
+        return;
+    }
+
+    loop {
+        match events.recv().await {
+            Ok(ev) => {
+                if ev.event == "file-loaded"
+                    && !inject_chapters_for_current_episode(
+                        &client,
+                        priority,
+                        &playlist,
+                        &primary,
+                        &resolved_urls,
+                    )
+                    .await
+                {
+                    break;
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                debug!(
+                    skipped,
+                    "chapters: event stream lagged; re-checking current episode"
+                );
+                if !inject_chapters_for_current_episode(
+                    &client,
+                    priority,
+                    &playlist,
+                    &primary,
+                    &resolved_urls,
+                )
+                .await
+                {
+                    break;
+                }
+            }
+            Err(broadcast::error::RecvError::Closed) => break,
+        }
     }
 }
 
@@ -1698,6 +1949,7 @@ mod tests {
             sub: Subtitle::default(),
             audio_inner_index: None,
             intro: IntroMarkers::default(),
+            chapters: Vec::new(),
             order: None,
             index: None,
             is_start_file: true,
@@ -2664,6 +2916,275 @@ mod tests {
                 EP3.to_owned(),
                 String::new(),
             ]
+        );
+    }
+
+    #[test]
+    fn decide_chapters_to_inject_respects_priority_modes() {
+        let emby = vec![
+            MediaChapter {
+                title: "Opening".into(),
+                time: 90.0,
+            },
+            MediaChapter {
+                title: "Credits".into(),
+                time: 1320.5,
+            },
+        ];
+
+        // Off never injects.
+        assert!(
+            decide_chapters_to_inject(ChaptersPriority::Off, 0, &emby)
+                .is_none()
+        );
+        assert!(
+            decide_chapters_to_inject(ChaptersPriority::Off, 3, &emby)
+                .is_none()
+        );
+
+        // Fallback injects only when embedded chapter count is 0.
+        let injected =
+            decide_chapters_to_inject(ChaptersPriority::Fallback, 0, &emby);
+        assert_eq!(injected.as_ref().map(Vec::len), Some(2));
+        assert!(
+            decide_chapters_to_inject(ChaptersPriority::Fallback, 2, &emby)
+                .is_none()
+        );
+
+        // Override injects regardless of embedded chapter count.
+        let forced =
+            decide_chapters_to_inject(ChaptersPriority::Override, 4, &emby);
+        assert_eq!(forced.as_ref().map(Vec::len), Some(2));
+
+        // Empty Emby chapters never inject in any mode.
+        assert!(
+            decide_chapters_to_inject(ChaptersPriority::Override, 0, &[])
+                .is_none()
+        );
+        assert!(
+            decide_chapters_to_inject(ChaptersPriority::Fallback, 0, &[])
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn chapter_injection_loop_fallback_and_switch_on_file_loaded() {
+        use serde_json::json;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let (cr, cw) = tokio::io::split(client_io);
+        let client = MpvClient::from_halves(Box::new(cr), Box::new(cw), None);
+        let events = client.subscribe_events();
+
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.chapters = vec![
+            MediaChapter {
+                title: "Opening".into(),
+                time: 90.0,
+            },
+            MediaChapter {
+                title: "Credits".into(),
+                time: 1400.0,
+            },
+        ];
+        let mut ep2 = dummy_data("Show S1:E2", 0);
+        ep2.chapters = vec![MediaChapter {
+            title: "Opening".into(),
+            time: 60.0,
+        }];
+
+        let mut playlist = HashMap::new();
+        playlist.insert(ep1.media_title.clone(), ep1.clone());
+        playlist.insert(ep2.media_title.clone(), ep2.clone());
+        let resolved_urls = Arc::new(Mutex::new(HashMap::new()));
+
+        let written_chapters: Arc<Mutex<Vec<serde_json::Value>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let written_clone = Arc::clone(&written_chapters);
+        let stage = Arc::new(AtomicUsize::new(0));
+        let stage_clone = Arc::clone(&stage);
+
+        let server_task = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(server_io);
+            let mut reader = BufReader::new(sr);
+            let mut line = String::new();
+            let mut sent_ep2_event = false;
+
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let req: serde_json::Value =
+                    serde_json::from_str(line.trim()).unwrap_or_default();
+                line.clear();
+                let id =
+                    req.get("request_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cmd = req
+                    .get("command")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let prop = cmd.get(1).and_then(|v| v.as_str()).unwrap_or("");
+                let cur_stage = stage_clone.load(Ordering::Relaxed);
+
+                let data = match (verb, prop, cur_stage) {
+                    ("get_property", "playlist-pos", 0) => json!(0),
+                    ("get_property", "playlist/0/title", 0) => {
+                        json!("Show S1:E1")
+                    }
+                    // EP1 has no embedded chapters.
+                    ("get_property", "chapter-list", 0) => json!([]),
+                    ("set_property", "chapter-list", _) => {
+                        if let Some(val) = cmd.get(2) {
+                            written_clone.lock().unwrap().push(val.clone());
+                        }
+                        stage_clone.store(1, Ordering::Relaxed);
+                        serde_json::Value::Null
+                    }
+                    ("get_property", "playlist-pos", 1) => json!(1),
+                    ("get_property", "playlist/1/title", 1) => {
+                        json!("Show S1:E2")
+                    }
+                    // EP2 already has an embedded chapter -> fallback keeps it.
+                    ("get_property", "chapter-list", 1) => {
+                        stage_clone.store(2, Ordering::Relaxed);
+                        json!([{"title": "Native Ch1", "time": 0.0}])
+                    }
+                    _ => serde_json::Value::Null,
+                };
+
+                let resp = format!(
+                    "{}\n",
+                    json!({ "request_id": id, "error": "success", "data": data })
+                );
+                if sw.write_all(resp.as_bytes()).await.is_err() {
+                    break;
+                }
+
+                if stage_clone.load(Ordering::Relaxed) == 1 && !sent_ep2_event {
+                    sent_ep2_event = true;
+                    let ev = "{\"event\":\"file-loaded\"}\n";
+                    if sw.write_all(ev.as_bytes()).await.is_err() {
+                        break;
+                    }
+                } else if stage_clone.load(Ordering::Relaxed) == 2 {
+                    break;
+                }
+            }
+        });
+
+        chapter_injection_loop(
+            client,
+            events,
+            ChaptersPriority::Fallback,
+            playlist,
+            ep1,
+            resolved_urls,
+        )
+        .await;
+        let _ = server_task.await;
+
+        let writes = written_chapters.lock().unwrap();
+        // Only EP1 should be written; EP2 had embedded chapters.
+        assert_eq!(writes.len(), 1);
+        assert_eq!(
+            writes.first(),
+            Some(&json!([
+                {"title": "Opening", "time": 90.0},
+                {"title": "Credits", "time": 1400.0},
+            ]))
+        );
+    }
+
+    #[tokio::test]
+    async fn chapter_injection_loop_override_replaces_without_querying() {
+        use serde_json::json;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let (cr, cw) = tokio::io::split(client_io);
+        let client = MpvClient::from_halves(Box::new(cr), Box::new(cw), None);
+        let events = client.subscribe_events();
+
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.chapters = vec![MediaChapter {
+            title: "Credits".into(),
+            time: 2466.856,
+        }];
+        let mut playlist = HashMap::new();
+        playlist.insert(ep1.media_title.clone(), ep1.clone());
+        let resolved_urls = Arc::new(Mutex::new(HashMap::new()));
+
+        let queried_chapter_list = Arc::new(AtomicBool::new(false));
+        let queried_clone = Arc::clone(&queried_chapter_list);
+        let written_chapters: Arc<Mutex<Vec<serde_json::Value>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let written_clone = Arc::clone(&written_chapters);
+
+        let server_task = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(server_io);
+            let mut reader = BufReader::new(sr);
+            let mut line = String::new();
+
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let req: serde_json::Value =
+                    serde_json::from_str(line.trim()).unwrap_or_default();
+                line.clear();
+                let id =
+                    req.get("request_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cmd = req
+                    .get("command")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let prop = cmd.get(1).and_then(|v| v.as_str()).unwrap_or("");
+
+                let mut done = false;
+                let data = match (verb, prop) {
+                    ("get_property", "playlist-pos") => json!(0),
+                    ("get_property", "playlist/0/title") => json!("Show S1:E1"),
+                    ("get_property", "chapter-list") => {
+                        queried_clone.store(true, Ordering::Relaxed);
+                        json!([{"title": "Embedded", "time": 0.0}])
+                    }
+                    ("set_property", "chapter-list") => {
+                        if let Some(val) = cmd.get(2) {
+                            written_clone.lock().unwrap().push(val.clone());
+                        }
+                        done = true;
+                        serde_json::Value::Null
+                    }
+                    _ => serde_json::Value::Null,
+                };
+
+                let resp = format!(
+                    "{}\n",
+                    json!({ "request_id": id, "error": "success", "data": data })
+                );
+                if sw.write_all(resp.as_bytes()).await.is_err() || done {
+                    break;
+                }
+            }
+        });
+
+        chapter_injection_loop(
+            client,
+            events,
+            ChaptersPriority::Override,
+            playlist,
+            ep1,
+            resolved_urls,
+        )
+        .await;
+        let _ = server_task.await;
+
+        assert!(!queried_chapter_list.load(Ordering::Relaxed));
+        let writes = written_chapters.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(
+            writes.first(),
+            Some(&json!([{"title": "Credits", "time": 2466.856}]))
         );
     }
 }

@@ -137,7 +137,7 @@ pub fn assemble_episodes(
         }
     }
 
-    if base.server == Server::Emby {
+    if base.server.is_emby_like() {
         let vf_input = VersionFilterInput {
             file_path: &base.file_path,
             playlist: ctx.playlist,
@@ -231,7 +231,7 @@ pub(crate) fn finalize_playlist(
         strm_direct: base.strm_direct,
         is_http_direct_strm: base.is_http_direct_strm,
         mount_disk_mode: base.mount_disk_mode,
-        pretty_title: ctx.config.pretty_title,
+        pretty_title: ctx.config.pretty_title && !ctx.playlist,
         main_ep_basename: &base.basename,
         need_check_inner_sub,
         subtitle_priority: &ctx.config.subtitle_priority,
@@ -451,6 +451,55 @@ mod tests {
             res.first()
                 .map(|e| e.stream_url.starts_with("https://proxy"))
                 .unwrap_or(false)
+        );
+    }
+
+    #[test]
+    fn finalize_playlist_prettifies_titles_when_episodes_info_empty() {
+        let mut b = base();
+        b.series_name = "极速车魂".to_owned();
+        b.media_title = "极速车魂 S1:E1 - Ep1  |  s01e01.strm".to_owned();
+        b.file_path = "/m/s01e01.strm".to_owned();
+        b.basename = "s01e01.strm".to_owned();
+        let cfg = EmbyParseConfig {
+            pretty_title: true,
+            ..EmbyParseConfig::default()
+        };
+        let ctx = ListContext {
+            base: &b,
+            episodes_info: &[],
+            season_id: "s1",
+            playlist: false,
+            config: &cfg,
+        };
+        let mut ep1 = episode("100", 1, "/m/s01e01.strm");
+        ep1.name = Some("Ep1".to_owned());
+        ep1.series_name = Some("极速车魂".to_owned());
+        ep1.season_id = Some("s1".to_owned());
+        let mut ep2 = episode("200", 2, "/m/s01e02.strm");
+        ep2.name = Some("Ep2".to_owned());
+        ep2.series_name = Some("极速车魂".to_owned());
+        ep2.season_id = Some("s1".to_owned());
+
+        let res = finalize_playlist(&ctx, &[ep1.clone(), ep2.clone()]);
+        assert_eq!(
+            res.first().map(|e| e.media_title.as_str()),
+            Some("极速车魂 S1:E1 - Ep1  |  s01e01.strm")
+        );
+        assert_eq!(
+            res.get(1).map(|e| e.media_title.as_str()),
+            Some("极速车魂 S1:E2 - Ep2  |  s01e02.strm")
+        );
+
+        // Shuffle playlist mode must not force pretty titles.
+        let shuffle_ctx = ListContext {
+            playlist: true,
+            ..ctx
+        };
+        let shuffle = finalize_playlist(&shuffle_ctx, &[ep1, ep2]);
+        assert_eq!(
+            shuffle.get(1).map(|e| e.media_title.as_str()),
+            Some("s01e02.strm")
         );
     }
 }

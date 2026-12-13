@@ -1,14 +1,20 @@
-//! Title and intro-marker derivation.
+//! Title, intro-marker, and chapter derivation.
 //!
 //! * [`emby_title`]: pretty display title for movies and episodes.
 //! * [`intro_markers`]: extract opening start/end seconds from chapter markers.
+//! * [`parse_chapters`]: normalize all Emby/Jellyfin chapter & marker entries
+//!   into mpv-ready chapters.
 
-use etlp_core::IntroMarkers;
+use etlp_core::{IntroMarkers, MediaChapter};
 
 use crate::dto::Item;
 
 /// Tick values are 100ns; `10^7` ticks per second.
 const TICKS_PER_SEC: i64 = 10_000_000;
+const TICKS_PER_SEC_F64: f64 = 10_000_000.0;
+/// Adjacent chapters within this threshold (seconds) are deduplicated,
+/// preferring entries with an explicit structured `MarkerType`.
+const CHAPTER_DEDUP_EPSILON_SEC: f64 = 0.5;
 
 /// Build the Emby display title.
 ///
@@ -51,36 +57,125 @@ fn is_placeholder_ticks(ticks: i64) -> bool {
 #[must_use]
 pub fn intro_markers(item: &Item) -> IntroMarkers {
     let mut result = IntroMarkers::default();
-    let candidates: Vec<&crate::dto::Chapter> = item
+    let candidates: Vec<(&str, i64)> = item
         .chapters
         .iter()
         .take(5)
-        .filter(|c| {
-            let Some(marker) = c.marker_type.as_deref() else {
-                return false;
-            };
-            if is_placeholder_ticks(c.start_position_ticks) {
-                return false;
+        .filter_map(|c| {
+            let marker = c.marker_type.as_deref()?;
+            let ticks = c.start_position_ticks?;
+            if ticks < 0 || is_placeholder_ticks(ticks) {
+                return None;
             }
-            !(c.start_position_ticks == 0 && marker == "Chapter")
+            if ticks == 0 && marker == "Chapter" {
+                return None;
+            }
+            Some((marker, ticks))
         })
         .collect();
 
     if candidates.is_empty() || candidates.len() > 2 {
         return result;
     }
-    for c in candidates {
-        match c.marker_type.as_deref() {
-            Some("IntroStart") => {
-                result.start = Some(c.start_position_ticks / TICKS_PER_SEC);
+    for (marker, ticks) in candidates {
+        match marker {
+            "IntroStart" => {
+                result.start = Some(ticks / TICKS_PER_SEC);
             }
-            Some("IntroEnd") => {
-                result.end = Some(c.start_position_ticks / TICKS_PER_SEC);
+            "IntroEnd" => {
+                result.end = Some(ticks / TICKS_PER_SEC);
             }
             _ => {}
         }
     }
     result
+}
+
+/// Clean noisy Emby chapter title suffixes (e.g. `#DB` from intro/chapter DB
+/// plugins) and trim surrounding whitespace.
+fn clean_chapter_name(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    let without_suffix = trimmed
+        .strip_suffix("#DB")
+        .or_else(|| trimmed.strip_suffix("#db"))
+        .unwrap_or(trimmed)
+        .trim();
+    (!without_suffix.is_empty()).then(|| without_suffix.to_owned())
+}
+
+/// Normalize Emby/Jellyfin `Chapters` into sorted, deduplicated mpv-ready
+/// chapters.
+///
+/// Supports structured `MarkerType` values (`IntroStart`, `IntroEnd`,
+/// `CreditsStart`, `CreditsEnd`) as well as regular `Chapter` / untyped
+/// entries. Entries missing `StartPositionTicks` or with negative timestamps
+/// are discarded. Entries within 0.5 seconds of each other are deduplicated,
+/// preferring those with an explicit structured `MarkerType`.
+#[must_use]
+pub fn parse_chapters(item: &Item) -> Vec<MediaChapter> {
+    struct RawChapter {
+        title: Option<String>,
+        time: f64,
+        is_marker: bool,
+    }
+
+    let mut entries: Vec<RawChapter> = item
+        .chapters
+        .iter()
+        .filter_map(|c| {
+            let ticks = c.start_position_ticks?;
+            if ticks < 0 {
+                return None;
+            }
+            let time = ticks as f64 / TICKS_PER_SEC_F64;
+            if !time.is_finite() {
+                return None;
+            }
+            let (title, is_marker) = match c.marker_type.as_deref() {
+                Some("IntroStart") => (Some("Opening".to_owned()), true),
+                Some("IntroEnd") => (Some("Main".to_owned()), true),
+                Some("CreditsStart") => (Some("Credits".to_owned()), true),
+                Some("CreditsEnd") => (Some("Post-Credits".to_owned()), true),
+                _ => (clean_chapter_name(c.name.as_deref()), false),
+            };
+            Some(RawChapter {
+                title,
+                time,
+                is_marker,
+            })
+        })
+        .collect();
+
+    // Sort ascending by time; when timestamps tie, structured markers win.
+    entries.sort_by(|a, b| {
+        a.time
+            .total_cmp(&b.time)
+            .then_with(|| b.is_marker.cmp(&a.is_marker))
+    });
+
+    let mut deduped: Vec<RawChapter> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if let Some(last) = deduped.last_mut()
+            && (entry.time - last.time).abs() < CHAPTER_DEDUP_EPSILON_SEC
+        {
+            if entry.is_marker && !last.is_marker {
+                *last = entry;
+            }
+            continue;
+        }
+        deduped.push(entry);
+    }
+
+    deduped
+        .into_iter()
+        .enumerate()
+        .map(|(idx, entry)| MediaChapter {
+            title: entry
+                .title
+                .unwrap_or_else(|| format!("Chapter {}", idx + 1)),
+            time: entry.time,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -90,8 +185,9 @@ mod tests {
 
     fn chapter(marker: &str, ticks: i64) -> Chapter {
         Chapter {
+            name: None,
             marker_type: Some(marker.to_owned()),
-            start_position_ticks: ticks,
+            start_position_ticks: Some(ticks),
         }
     }
 
@@ -168,5 +264,133 @@ mod tests {
             ..Item::default()
         };
         assert_eq!(intro_markers(&busy), IntroMarkers::default());
+    }
+
+    #[test]
+    fn parse_chapters_handles_markers_regular_sorting_and_ticks() {
+        let item = Item {
+            chapters: vec![
+                Chapter {
+                    name: Some("Credits#DB".into()),
+                    marker_type: Some("CreditsStart".into()),
+                    start_position_ticks: Some(24_668_560_000),
+                },
+                Chapter {
+                    name: Some("Part 1#DB".into()),
+                    marker_type: Some("Chapter".into()),
+                    start_position_ticks: Some(0),
+                },
+                Chapter {
+                    name: Some("Intro Start".into()),
+                    marker_type: Some("IntroStart".into()),
+                    start_position_ticks: Some(900_000_000),
+                },
+                Chapter {
+                    name: Some("Intro End".into()),
+                    marker_type: Some("IntroEnd".into()),
+                    start_position_ticks: Some(1_800_000_000),
+                },
+                Chapter {
+                    name: None,
+                    marker_type: None,
+                    start_position_ticks: Some(12_000_000_000),
+                },
+                Chapter {
+                    name: Some("After".into()),
+                    marker_type: Some("CreditsEnd".into()),
+                    start_position_ticks: Some(25_500_000_000),
+                },
+            ],
+            ..Item::default()
+        };
+
+        let chapters = parse_chapters(&item);
+        assert_eq!(
+            chapters,
+            vec![
+                MediaChapter {
+                    title: "Part 1".into(),
+                    time: 0.0,
+                },
+                MediaChapter {
+                    title: "Opening".into(),
+                    time: 90.0,
+                },
+                MediaChapter {
+                    title: "Main".into(),
+                    time: 180.0,
+                },
+                MediaChapter {
+                    title: "Chapter 4".into(),
+                    time: 1200.0,
+                },
+                MediaChapter {
+                    title: "Credits".into(),
+                    time: 2466.856,
+                },
+                MediaChapter {
+                    title: "Post-Credits".into(),
+                    time: 2550.0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_chapters_filters_invalid_and_deduplicates_preferring_markers() {
+        let item = Item {
+            chapters: vec![
+                // Missing ticks -> ignored
+                Chapter {
+                    name: Some("NoTime".into()),
+                    marker_type: Some("Chapter".into()),
+                    start_position_ticks: None,
+                },
+                // Negative ticks -> ignored
+                Chapter {
+                    name: Some("Neg".into()),
+                    marker_type: Some("Chapter".into()),
+                    start_position_ticks: Some(-10_000_000),
+                },
+                // Regular chapter at 89.8s, IntroStart at 90.0s -> keep IntroStart
+                Chapter {
+                    name: Some("OP".into()),
+                    marker_type: Some("Chapter".into()),
+                    start_position_ticks: Some(898_000_000),
+                },
+                Chapter {
+                    name: Some("IntroStart".into()),
+                    marker_type: Some("IntroStart".into()),
+                    start_position_ticks: Some(900_000_000),
+                },
+                // CreditsStart at 1200.0s, regular at 1200.3s -> keep CreditsStart
+                Chapter {
+                    name: None,
+                    marker_type: Some("CreditsStart".into()),
+                    start_position_ticks: Some(12_000_000_000),
+                },
+                Chapter {
+                    name: Some("ED".into()),
+                    marker_type: None,
+                    start_position_ticks: Some(12_003_000_000),
+                },
+            ],
+            ..Item::default()
+        };
+
+        let chapters = parse_chapters(&item);
+        assert_eq!(
+            chapters,
+            vec![
+                MediaChapter {
+                    title: "Opening".into(),
+                    time: 90.0,
+                },
+                MediaChapter {
+                    title: "Credits".into(),
+                    time: 1200.0,
+                },
+            ]
+        );
     }
 }

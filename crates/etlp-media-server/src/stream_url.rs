@@ -46,11 +46,13 @@ pub fn absolute_media_url(
     None
 }
 
-/// Prefer the media server's prepared stream endpoint for a source.
+/// Extract the media server's prepared stream endpoint for a source.
 ///
 /// Emby may return `TranscodingUrl` or `DirectStreamUrl` in `PlaybackInfo`.
-/// Those URLs carry the server's container/bitrate decision and are safer for
-/// remote `.strm` sources than a locally constructed static stream URL.
+/// Note that web-client `PlaybackInfo` reflects the browser's codec limits
+/// (e.g. falling back to HLS `master.m3u8` when the browser lacks EAC3/ASS
+/// support), so `parse_received_data_emby` does not apply this override and
+/// instead prefers static direct streams or external non-HLS `DirectStreamUrl`.
 #[must_use]
 pub fn server_media_url(
     scheme: &str,
@@ -94,6 +96,28 @@ fn extension_with_dot(file_path: &str) -> String {
     }
 }
 
+/// Resolve the URL container extension (including leading dot) for a static
+/// stream path. When `file_path` ends with `.strm` and the server reported a
+/// single alphanumeric container (e.g. `"mkv"` or `"mp4"`), prefer that real
+/// container over `.strm` so Emby/302 proxies serve the native media container.
+#[must_use]
+pub(crate) fn resolve_container_ext(
+    file_path: &str,
+    source_container: Option<&str>,
+) -> String {
+    let ext = extension_with_dot(file_path);
+    if ext.eq_ignore_ascii_case(".strm")
+        && let Some(container) = source_container.map(str::trim).filter(|c| {
+            !c.is_empty()
+                && !c.eq_ignore_ascii_case("strm")
+                && c.chars().all(|ch| ch.is_ascii_alphanumeric())
+        })
+    {
+        return format!(".{container}");
+    }
+    ext
+}
+
 /// Build the static stream URL plus the resolved `(stream_name, container)`.
 #[must_use]
 pub fn build_stream_url(input: &StreamUrlInput) -> String {
@@ -104,7 +128,8 @@ pub fn build_stream_url(input: &StreamUrlInput) -> String {
         } else {
             "stream"
         };
-    let mut container = extension_with_dot(input.file_path);
+    let mut container =
+        resolve_container_ext(input.file_path, input.source_container);
 
     if input.source_container == Some("bluray") {
         container = ".m2ts".to_owned();
@@ -250,5 +275,28 @@ mod tests {
         vt.video_type = Some("BluRay");
         let url = build_stream_url(&vt);
         assert!(url.contains("/videos/100/main.m3u8?"));
+    }
+
+    #[test]
+    fn strm_file_uses_clean_source_container_extension() {
+        let mut input = base();
+        input.file_path = "/alist/Show/S01E01.strm";
+        input.source_container = Some("mkv");
+        assert!(build_stream_url(&input).contains("/videos/100/original.mkv?"));
+
+        input.source_container = Some("strm");
+        assert!(
+            build_stream_url(&input).contains("/videos/100/original.strm?")
+        );
+
+        input.source_container = Some("mov,mp4,m4a,3gp,3g2,mj2");
+        assert!(
+            build_stream_url(&input).contains("/videos/100/original.strm?")
+        );
+
+        input.source_container = None;
+        assert!(
+            build_stream_url(&input).contains("/videos/100/original.strm?")
+        );
     }
 }

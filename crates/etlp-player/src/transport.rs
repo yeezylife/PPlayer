@@ -16,7 +16,7 @@ use std::sync::{
 use serde_json::Value;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::oneshot;
+use tokio::sync::{broadcast, oneshot};
 
 use crate::protocol::{
     Event, LineFramer, Message, MpvError, Request, Response,
@@ -62,6 +62,10 @@ struct Inner {
     next_id: AtomicU64,
     /// Optional subscriber for unsolicited mpv events.
     event_handler: Option<EventHandler>,
+    /// Broadcast channel for unsolicited mpv events so background loops can
+    /// subscribe after connection (e.g. `file-loaded`). Cleared when
+    /// `reader_task` exits so every receiver observes `RecvError::Closed`.
+    event_tx: Arc<Mutex<Option<broadcast::Sender<Event>>>>,
 }
 
 // ── MpvClient ─────────────────────────────────────────────────────────────────
@@ -120,11 +124,14 @@ impl MpvClient {
         event_handler: Option<EventHandler>,
     ) -> Self {
         let pending: Arc<PendingMap> = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, _) = broadcast::channel(64);
+        let event_tx = Arc::new(Mutex::new(Some(tx)));
         let inner = Arc::new(Inner {
             write: tokio::sync::Mutex::new(writer),
             pending: Arc::clone(&pending),
             next_id: AtomicU64::new(1),
             event_handler,
+            event_tx: Arc::clone(&event_tx),
         });
         let client = Self { inner };
 
@@ -132,9 +139,22 @@ impl MpvClient {
         // the client handle.
         let pending_task = Arc::clone(&client.inner.pending);
         let handler_task = client.inner.event_handler.clone();
-        tokio::spawn(reader_task(reader, pending_task, handler_task));
+        tokio::spawn(reader_task(reader, pending_task, handler_task, event_tx));
 
         client
+    }
+
+    /// Subscribe to unsolicited mpv IPC events (e.g. `file-loaded`).
+    #[must_use]
+    pub fn subscribe_events(&self) -> broadcast::Receiver<Event> {
+        if let Ok(guard) = self.inner.event_tx.lock()
+            && let Some(ref tx) = *guard
+        {
+            return tx.subscribe();
+        }
+        // Connection already closed: return a closed receiver.
+        let (_, rx) = broadcast::channel(1);
+        rx
     }
 
     /// Send a command to mpv and wait for its reply.
@@ -181,6 +201,7 @@ async fn reader_task(
     mut reader: Box<dyn AsyncRead + Unpin + Send>,
     pending: Arc<PendingMap>,
     event_handler: Option<EventHandler>,
+    event_tx: Arc<Mutex<Option<broadcast::Sender<Event>>>>,
 ) {
     let mut buf = vec![0u8; 8192];
     let mut framer = LineFramer::new();
@@ -191,7 +212,7 @@ async fn reader_task(
             Ok(n) => {
                 if let Some(chunk) = buf.get(..n) {
                     for msg in framer.push(chunk) {
-                        dispatch(msg, &pending, &event_handler);
+                        dispatch(msg, &pending, &event_handler, &event_tx);
                     }
                 }
             }
@@ -204,12 +225,17 @@ async fn reader_task(
     if let Ok(mut map) = pending.lock() {
         map.clear();
     }
+    // Drop the broadcast sender so event subscribers observe `Closed`.
+    if let Ok(mut guard) = event_tx.lock() {
+        *guard = None;
+    }
 }
 
 fn dispatch(
     msg: Message,
     pending: &Arc<PendingMap>,
     event_handler: &Option<EventHandler>,
+    event_tx: &Arc<Mutex<Option<broadcast::Sender<Event>>>>,
 ) {
     match msg {
         Message::Response(resp) => {
@@ -221,6 +247,11 @@ fn dispatch(
             }
         }
         Message::Event(event) => {
+            if let Ok(guard) = event_tx.lock()
+                && let Some(ref tx) = *guard
+            {
+                let _ = tx.send(event.clone());
+            }
             if let Some(handler) = event_handler {
                 handler(event);
             }

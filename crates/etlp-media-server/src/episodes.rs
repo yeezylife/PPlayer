@@ -8,10 +8,10 @@
 
 use std::collections::BTreeMap;
 
-use etlp_core::{PlaybackData, Subtitle};
+use etlp_core::{MediaChapter, PlaybackData, Subtitle};
 
 use crate::dto::Item;
-use crate::meta::{emby_title, intro_markers};
+use crate::meta::{emby_title, intro_markers, parse_chapters};
 use crate::parse::apply_title_translate;
 use crate::path_map::translate_path;
 use crate::subtitle::subtitle_checker;
@@ -21,8 +21,8 @@ const TICKS_PER_SEC: i64 = 10_000_000;
 /// Runtime sentinel when the server reports none (24h).
 const RUNTIME_FALLBACK_SEC: i64 = 86_400;
 
-/// Pretty title and intro markers keyed by `"{parent}-{index}"`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Pretty title, intro markers, and normalized chapters keyed by `"{parent}-{index}"`.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TitleIntroMaps {
     /// Episode key → pretty display title.
     pub title: BTreeMap<String, String>,
@@ -30,6 +30,8 @@ pub struct TitleIntroMaps {
     pub start: BTreeMap<String, i64>,
     /// Episode key → intro end second.
     pub end: BTreeMap<String, i64>,
+    /// Episode key → normalized chapter markers.
+    pub chapters: BTreeMap<String, Vec<MediaChapter>>,
 }
 
 /// The episode key `"{ParentIndexNumber}-{IndexNumber}"`, with `None` rendered
@@ -86,7 +88,11 @@ pub fn build_title_intro_maps(
             maps.start.insert(key.clone(), start);
         }
         if let Some(end) = intro.end {
-            maps.end.insert(key, end);
+            maps.end.insert(key.clone(), end);
+        }
+        let chapters = parse_chapters(ep);
+        if !chapters.is_empty() {
+            maps.chapters.insert(key, chapters);
         }
     }
     (maps, fail)
@@ -145,6 +151,38 @@ fn fake_name(path: &str) -> String {
     no_drive.replace(['/', '\\'], "__")
 }
 
+/// Fallback pretty display title derived directly from the fetched episode
+/// item when the userscript-supplied `episodes_info` title map had no entry.
+fn fallback_episode_title(item: &Item, base: &PlaybackData) -> Option<String> {
+    let name = item.name.as_deref().filter(|s| !s.is_empty())?;
+    if item.season_id.is_some()
+        && item.series_name.as_deref().is_some_and(|s| !s.is_empty())
+    {
+        return Some(emby_title(item));
+    }
+    let series = item
+        .series_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            (!base.series_name.is_empty()).then_some(base.series_name.as_str())
+        });
+    let Some(series) = series else {
+        return Some(emby_title(item));
+    };
+    let (Some(parent), Some(index)) =
+        (item.parent_index_number, item.index_number)
+    else {
+        return Some(format!("{series} - {name}"));
+    };
+    match item.index_number_end {
+        Some(end) => {
+            Some(format!("{series} S{parent}:E{index}-{end} - {name}"))
+        }
+        None => Some(format!("{series} S{parent}:E{index} - {name}")),
+    }
+}
+
 /// Parse one season episode into a [`PlaybackData`] playlist entry.
 ///
 /// `base` is the currently-playing context whose connection/identity fields are
@@ -162,7 +200,10 @@ pub fn parse_episode_item(
     let file_path = item.path.clone().unwrap_or_default();
     let source_path = source.path.clone();
     let item_id = item.id.clone();
-    let container = extension_with_dot(&file_path);
+    let container = crate::stream_url::resolve_container_ext(
+        &file_path,
+        source.container.as_deref(),
+    );
     let base_name = basename(&file_path).to_owned();
     let is_current = base_name == ctx.main_ep_basename
         || (!base.item_id.is_empty() && item_id == base.item_id);
@@ -214,11 +255,19 @@ pub fn parse_episode_item(
     // The fallback handles episodes_info items that lacked ParentIndexNumber:
     // build_title_intro_maps stores their titles under just the index number.
     let idx_key = index.to_string();
-    let title = ctx
+    let mapped_title = ctx
         .maps
         .title
         .get(&unique_key)
         .or_else(|| ctx.maps.title.get(&idx_key));
+    let fallback_title = if ctx.pretty_title && mapped_title.is_none() {
+        fallback_episode_title(item, base)
+    } else {
+        None
+    };
+    let title = mapped_title
+        .map(String::as_str)
+        .or(fallback_title.as_deref());
     let raw_title = match title {
         Some(t) if ctx.pretty_title && !t.is_empty() => {
             format!("{t}  |  {base_name}")
@@ -259,6 +308,18 @@ pub fn parse_episode_item(
         0.0
     };
 
+    let item_chapters = parse_chapters(item);
+    let chapters = if !item_chapters.is_empty() {
+        item_chapters
+    } else {
+        ctx.maps
+            .chapters
+            .get(&unique_key)
+            .or_else(|| ctx.maps.chapters.get(&idx_key))
+            .cloned()
+            .unwrap_or_default()
+    };
+
     Some(PlaybackData {
         basename: base_name,
         media_basename,
@@ -278,10 +339,19 @@ pub fn parse_episode_item(
         index: Some(index),
         order: Some(order),
         is_start_file: false,
-        intro: etlp_core::IntroMarkers {
-            start: ctx.maps.start.get(&unique_key).copied(),
-            end: ctx.maps.end.get(&unique_key).copied(),
+        intro: {
+            let map_start = ctx.maps.start.get(&unique_key).copied();
+            let map_end = ctx.maps.end.get(&unique_key).copied();
+            if map_start.is_some() || map_end.is_some() {
+                etlp_core::IntroMarkers {
+                    start: map_start,
+                    end: map_end,
+                }
+            } else {
+                intro_markers(item)
+            }
         },
+        chapters,
         sub: Subtitle {
             external: if base.sub.none { None } else { sub_file },
             inner_index: (selection.sub_inner_idx > 0 && !base.sub.none)
@@ -322,12 +392,14 @@ mod tests {
         let mut e1 = season_ep(1, 1, "Pilot");
         e1.chapters = vec![
             Chapter {
+                name: None,
                 marker_type: Some("IntroStart".to_owned()),
-                start_position_ticks: 100_000_001,
+                start_position_ticks: Some(100_000_001),
             },
             Chapter {
+                name: None,
                 marker_type: Some("IntroEnd".to_owned()),
-                start_position_ticks: 900_000_001,
+                start_position_ticks: Some(900_000_001),
             },
         ];
         let e2 = season_ep(1, 2, "Second");
@@ -621,6 +693,60 @@ mod tests {
         assert!(
             d3.stream_url
                 .contains(&format!("PlaySessionId={}&", d3.play_session_id))
+        );
+    }
+
+    #[test]
+    fn strm_episode_uses_source_container_extension() {
+        let maps = TitleIntroMaps::default();
+        let context = ctx(&maps);
+        let base = PlaybackData::default();
+        let mut ep = ep_with_source("200", 2, "/strm/Show/S01E02.strm", 10);
+        if let Some(source) = ep.media_sources.first_mut() {
+            source.path = "https://cdn.example/s01e02.mkv".to_owned();
+            source.container = Some("mkv".to_owned());
+        }
+
+        let data = parse_episode_item(&context, &base, &ep, 1).expect("ep");
+        assert!(
+            data.stream_url.contains("/emby/videos/200/original.mkv?"),
+            "expected .mkv container in static URL, got: {}",
+            data.stream_url
+        );
+    }
+
+    #[test]
+    fn parse_item_falls_back_to_item_metadata_when_title_map_empty() {
+        let maps = TitleIntroMaps::default();
+        let context = ctx(&maps);
+        let base = PlaybackData {
+            series_name: "极速车魂".to_owned(),
+            ..PlaybackData::default()
+        };
+        let mut ep = ep_with_source(
+            "200",
+            2,
+            "/m/154526 S01E02 1080p.WEB.Baha.strm",
+            10,
+        );
+        ep.name = Some("Turn02「震撼的MFG新世代」".to_owned());
+        // Even if the fetched item omits season_id/series_name, base.series_name
+        // still supplies the series title for fallback formatting.
+        let data = parse_episode_item(&context, &base, &ep, 1);
+        assert_eq!(
+            data.as_ref().map(|d| d.media_title.as_str()),
+            Some(
+                "极速车魂 S1:E2 - Turn02「震撼的MFG新世代」  |  154526 S01E02 1080p.WEB.Baha.strm"
+            )
+        );
+
+        // When pretty_title is disabled (e.g. shuffle playlist), keep bare filename.
+        let mut plain_ctx = ctx(&maps);
+        plain_ctx.pretty_title = false;
+        let plain = parse_episode_item(&plain_ctx, &base, &ep, 1);
+        assert_eq!(
+            plain.as_ref().map(|d| d.media_title.as_str()),
+            Some("154526 S01E02 1080p.WEB.Baha.strm")
         );
     }
 }

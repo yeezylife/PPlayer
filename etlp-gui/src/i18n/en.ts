@@ -85,6 +85,12 @@ export const en: typeof zhCN = {
     pl_completion_percent_desc:
         "Mark item as played and sync to Bangumi / Trakt once watched progress reaches or exceeds this percentage; below this percentage the playback position is saved for resume (default 90%, range 1–100).",
     pl_completion_percent_invalid: "Completion threshold must be between 1 and 100",
+    pl_chapters_priority: "Cloud Chapter Injection (mpv)",
+    pl_chapters_priority_desc:
+        "Controls how Emby/Jellyfin intro, credits, and chapter markers are injected into mpv: keep embedded chapters and only inject when none exist (default), always overwrite with cloud chapters, or disable.",
+    pl_chapters_priority_fallback: "Embedded First (Fallback)",
+    pl_chapters_priority_override: "Cloud First (Override)",
+    pl_chapters_priority_off: "Off",
 
     // Version prefer
     page_vp: "Version Preference",

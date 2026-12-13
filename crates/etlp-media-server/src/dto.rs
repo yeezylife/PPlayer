@@ -17,13 +17,26 @@ where
     Ok(opt.unwrap_or_default())
 }
 
-/// A chapter / marker entry (used for intro detection).
+fn deserialize_null_vec_default<'de, D, T>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let opt = Option::<Vec<T>>::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
+/// A chapter / marker entry returned by Emby/Jellyfin.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Chapter {
+    #[serde(rename = "Name", default)]
+    pub name: Option<String>,
     #[serde(rename = "MarkerType", default)]
     pub marker_type: Option<String>,
     #[serde(rename = "StartPositionTicks", default)]
-    pub start_position_ticks: i64,
+    pub start_position_ticks: Option<i64>,
 }
 
 /// One media stream (video / audio / subtitle) inside a media source.
@@ -142,7 +155,11 @@ pub struct Item {
     pub run_time_ticks: Option<i64>,
     #[serde(rename = "MediaSources", default)]
     pub media_sources: Vec<MediaSource>,
-    #[serde(rename = "Chapters", default)]
+    #[serde(
+        rename = "Chapters",
+        default,
+        deserialize_with = "deserialize_null_vec_default"
+    )]
     pub chapters: Vec<Chapter>,
     #[serde(rename = "ProviderIds", default)]
     pub provider_ids: BTreeMap<String, String>,
@@ -187,6 +204,43 @@ mod tests {
         let json = r#"{"Id": "src1", "Name": "Source", "Path": null}"#;
         let ms: MediaSource = serde_json::from_str(json)?;
         assert_eq!(ms.path, "");
+        Ok(())
+    }
+
+    #[test]
+    fn item_null_chapters_deserializes_to_empty_vec()
+    -> Result<(), serde_json::Error> {
+        let json = r#"{"Id": "ep1", "Chapters": null}"#;
+        let item: Item = serde_json::from_str(json)?;
+        assert!(item.chapters.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn chapter_tolerates_missing_and_null_fields()
+    -> Result<(), serde_json::Error> {
+        let json = r#"{
+            "Id": "ep2",
+            "Chapters": [
+                {"Name": null, "MarkerType": null, "StartPositionTicks": null},
+                {"Name": "Part A", "StartPositionTicks": 1230000000},
+                {"MarkerType": "CreditsStart", "StartPositionTicks": 24668560000}
+            ]
+        }"#;
+        let item: Item = serde_json::from_str(json)?;
+        assert_eq!(item.chapters.len(), 3);
+        assert_eq!(
+            item.chapters.first().and_then(|c| c.start_position_ticks),
+            None
+        );
+        assert_eq!(
+            item.chapters.get(1).and_then(|c| c.name.as_deref()),
+            Some("Part A")
+        );
+        assert_eq!(
+            item.chapters.get(2).and_then(|c| c.marker_type.as_deref()),
+            Some("CreditsStart")
+        );
         Ok(())
     }
 }

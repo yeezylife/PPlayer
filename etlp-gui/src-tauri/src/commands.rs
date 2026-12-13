@@ -323,6 +323,7 @@ pub struct ConfigDto {
     pub mix_log: bool,
     pub disable_progress_report: bool,
     pub completion_percent: u32,
+    pub chapters_priority: String,
     // [playlist]
     pub item_limit: u32,
     pub version_filter: String,
@@ -387,6 +388,15 @@ impl From<&Config> for ConfigDto {
             mix_log: c.dev.mix_log,
             disable_progress_report: c.dev.disable_progress_report,
             completion_percent: c.dev.completion_percent,
+            chapters_priority: match c.dev.chapters_priority {
+                etlp_config::ChaptersPriority::Fallback => {
+                    "fallback".to_string()
+                }
+                etlp_config::ChaptersPriority::Override => {
+                    "override".to_string()
+                }
+                etlp_config::ChaptersPriority::Off => "off".to_string(),
+            },
             item_limit: c.playlist.item_limit,
             version_filter: c.playlist.version_filter.clone(),
             speed_limit_mb: c.gui.speed_limit_mb,

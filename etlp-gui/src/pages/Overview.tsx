@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useI18n } from "../i18n";
+import { useDocumentVisible } from "../hooks/useDocumentVisible";
 import type { UpdateInfo, UpdateInstallState, UpdateProgressEvent } from "../App";
 
 interface ServerStatus {
@@ -41,6 +42,7 @@ export default function Overview({
     updateInstall,
 }: Props) {
     const t = useI18n();
+    const documentVisible = useDocumentVisible();
     const [status, setStatus] = useState<ServerStatus>({
         running: false,
         port: 58000,
@@ -87,6 +89,7 @@ export default function Overview({
     }, [syncUptime]);
 
     useEffect(() => {
+        if (!documentVisible) return;
         // Defer the initial fetch past the synchronous effect body.
         const init = setTimeout(refreshStatus, 0);
         const iv = setInterval(refreshStatus, 5000);
@@ -94,22 +97,31 @@ export default function Overview({
             clearTimeout(init);
             clearInterval(iv);
         };
-    }, [refreshStatus]);
+    }, [refreshStatus, documentVisible]);
 
     useEffect(() => {
-        if (!startTime) return;
-        const iv = setInterval(() => {
-            const secs = Math.floor((Date.now() - startTime.getTime()) / 1000);
+        if (!startTime) {
+            const clear = setTimeout(() => setElapsed(""), 0);
+            return () => clearTimeout(clear);
+        }
+        if (!documentVisible) return;
+        const updateElapsed = () => {
+            const secs = Math.max(
+                0,
+                Math.floor((Date.now() - startTime.getTime()) / 1000),
+            );
             const h = Math.floor(secs / 3600);
             const m = Math.floor((secs % 3600) / 60);
             const s = secs % 60;
             setElapsed(h > 0 ? `${h}h ${m}m ${s}s` : m > 0 ? `${m}m ${s}s` : `${s}s`);
-        }, 1000);
-        return () => {
-            clearInterval(iv);
-            setElapsed("");
         };
-    }, [startTime]);
+        const init = setTimeout(updateElapsed, 0);
+        const iv = setInterval(updateElapsed, 1000);
+        return () => {
+            clearTimeout(init);
+            clearInterval(iv);
+        };
+    }, [startTime, documentVisible]);
 
     // Show a localized failure label plus the raw backend detail (kept for
     // diagnosis), e.g. "Failed to start service: bind ...".

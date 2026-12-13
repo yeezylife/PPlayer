@@ -228,6 +228,10 @@ pub struct GuiState {
     /// Single-flight flag preventing concurrent `download_and_apply_update`
     /// calls from racing on the update staging directory.
     pub update_in_progress: AtomicBool,
+    /// Set when the user triggers "About" from the tray before the frontend
+    /// listener is ready (window not yet created, or created but not yet
+    /// mounted); consumed once by the frontend.
+    pub pending_about: AtomicBool,
 }
 
 /// RAII guard that resets [`GuiState::update_in_progress`] when dropped.
@@ -260,6 +264,7 @@ impl Default for GuiState {
             log_read_pos: Mutex::new(0),
             log_handle: Mutex::new(None),
             update_in_progress: AtomicBool::new(false),
+            pending_about: AtomicBool::new(false),
         }
     }
 }
@@ -285,6 +290,29 @@ impl GuiState {
             .ok()
             .map(|_| UpdateInProgressGuard(&self.update_in_progress))
     }
+
+    /// Return `true` while an in-app update is actively running.
+    #[must_use]
+    pub fn is_update_in_progress(&self) -> bool {
+        self.update_in_progress.load(Ordering::Acquire)
+    }
+
+    /// Mark that the About modal should open once the frontend is ready.
+    pub fn set_pending_about(&self) {
+        self.pending_about.store(true, Ordering::Release);
+    }
+
+    /// Atomically consume and clear the pending About modal flag.
+    pub fn take_pending_about_flag(&self) -> bool {
+        self.pending_about.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// Consume whether the tray "About" action was triggered before the frontend
+/// finished mounting.
+#[tauri::command]
+pub fn take_pending_about(state: State<'_, GuiState>) -> bool {
+    state.take_pending_about_flag()
 }
 
 // ── Config DTO ─────────────────────────────────────────────────────────────────
@@ -4002,8 +4030,19 @@ mod tests {
         let state = GuiState::default();
         let guard = state.try_begin_update();
         assert!(guard.is_some());
+        assert!(state.is_update_in_progress());
         assert!(state.try_begin_update().is_none());
         drop(guard);
+        assert!(!state.is_update_in_progress());
         assert!(state.try_begin_update().is_some());
+    }
+
+    #[test]
+    fn pending_about_flag_is_consumed_once() {
+        let state = GuiState::default();
+        assert!(!state.take_pending_about_flag());
+        state.set_pending_about();
+        assert!(state.take_pending_about_flag());
+        assert!(!state.take_pending_about_flag());
     }
 }

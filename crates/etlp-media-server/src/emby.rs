@@ -116,7 +116,7 @@ impl EmbyClient {
     ) -> Result<ItemList, NetError> {
         let url = self.url(&format!("Shows/{show_id}/Episodes"));
         let mut params = vec![
-            ("Fields", "ProviderIds,PremiereDate,UserData,Chapters"),
+            ("Fields", "ProviderIds,PremiereDate,UserData"),
             ("UserId", self.user_id.as_str()),
             ("X-Emby-Token", self.api_key.as_str()),
         ];

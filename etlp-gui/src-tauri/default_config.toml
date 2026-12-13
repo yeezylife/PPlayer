@@ -133,7 +133,7 @@ speed_limit_mb = 0
 silent_start = false
 
 # Periodically check GitHub for a newer release and show an update hint.
-check_update = true
+check_update = false
 
 # Release channel for updates: "stable" (upstream official releases) or
 # "nightly" (development builds with upstream stable fallback).

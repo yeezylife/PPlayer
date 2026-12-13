@@ -20,6 +20,8 @@ import Logs from "./pages/Logs";
 
 export type { ThemeMode, LangMode, AccentColor, DisplaySettings } from "./display";
 
+let pendingAboutPromise: Promise<boolean> | null = null;
+
 // ── Icons (clean line-art, no background box) ──────────────────────────────────
 
 function IconOverview() {
@@ -571,7 +573,7 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     }, []);
 
     // Auto update check: runs once per app launch (independent of the active
-    // tab), gated by the user's `check_update` setting (default on). It is
+    // tab), gated by the user's `check_update` setting (default off). It is
     // intentionally delayed so launch-at-login proxy clients can finish their
     // own startup before we hit GitHub. A version the user dismissed stays
     // hidden until a newer one appears. The module-level `autoUpdateChecked`
@@ -752,13 +754,39 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     }, []);
 
     useEffect(() => {
+        let cancelled = false;
         let unlisten: (() => void) | undefined;
-        listen("show-about", () => setShowAbout(true))
+        // Share the initial one-shot IPC promise across React.StrictMode
+        // double-mounts so a cold-start tray "About" flag is never dropped.
+        if (!pendingAboutPromise) {
+            pendingAboutPromise = invoke<boolean>("take_pending_about").catch(
+                () => false,
+            );
+        }
+        pendingAboutPromise
+            .then((pending) => {
+                if (!cancelled && pending) {
+                    pendingAboutPromise = Promise.resolve(false);
+                    setShowAbout(true);
+                }
+            })
+            .catch(() => {});
+        listen("show-about", () => {
+            // Consume the one-shot flag the tray action set, so recreating
+            // the window later does not reopen About spuriously.
+            invoke<boolean>("take_pending_about").catch(() => false);
+            setShowAbout(true);
+        })
             .then((fn) => {
-                unlisten = fn;
+                if (cancelled) {
+                    fn();
+                } else {
+                    unlisten = fn;
+                }
             })
             .catch(() => {});
         return () => {
+            cancelled = true;
             unlisten?.();
         };
     }, []);

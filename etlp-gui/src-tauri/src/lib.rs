@@ -14,8 +14,14 @@ use tauri_plugin_autostart::MacosLauncher;
 
 use commands::GuiState;
 
+const MAIN_WINDOW_LABEL: &str = "main";
+const WINDOW_TITLE: &str = "Genshin";
 const DEFAULT_WINDOW_WIDTH: f64 = 1120.0;
 const DEFAULT_WINDOW_HEIGHT: f64 = 700.0;
+const MIN_WINDOW_WIDTH: f64 = 900.0;
+const MIN_WINDOW_HEIGHT: f64 = 650.0;
+const UPDATE_DEFER_POLL: std::time::Duration =
+    std::time::Duration::from_secs(15);
 pub const CUSTOM_APP_ICON_FILE: &str = "custom-app-icon.png";
 pub const TRAY_ICON_ID: &str = "main";
 const WINDOW_STATE_FILE: &str = "window-state.json";
@@ -339,44 +345,104 @@ static HIDE_GENERATION: std::sync::atomic::AtomicU64 =
 fn schedule_lightweight(app: &tauri::AppHandle) {
     use std::sync::atomic::Ordering;
     let generation = HIDE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    spawn_lightweight_timer(app, generation, LIGHTWEIGHT_AFTER);
+}
+
+/// Destroy the hidden window and tray once `delay` elapses, unless the
+/// window was reopened meanwhile (generation changed) or an in-app update
+/// is running — destroying the WebView mid-update would orphan the update
+/// UI, so destruction defers until the update finishes.
+fn spawn_lightweight_timer(
+    app: &tauri::AppHandle,
+    generation: u64,
+    delay: std::time::Duration,
+) {
+    use std::sync::atomic::Ordering;
     let app = app.clone();
     std::thread::spawn(move || {
-        std::thread::sleep(LIGHTWEIGHT_AFTER);
-        let app2 = app.clone();
-        let _ = app.run_on_main_thread(move || {
+        std::thread::sleep(delay);
+        loop {
             if HIDE_GENERATION.load(Ordering::SeqCst) != generation {
                 return; // reopened meanwhile
             }
-            let hidden = app2
-                .get_webview_window("main")
-                .is_none_or(|w| !w.is_visible().unwrap_or(true));
-            if hidden {
-                if let Some(w) = app2.get_webview_window("main") {
-                    let _ = w.destroy();
-                }
-                drop(app2.remove_tray_by_id(TRAY_ICON_ID));
+            if app.state::<GuiState>().is_update_in_progress() {
+                std::thread::sleep(UPDATE_DEFER_POLL);
+                continue;
             }
-        });
+            break;
+        }
+        let app2 = app.clone();
+        if let Err(e) = app.run_on_main_thread(move || {
+            // Serialize the final checks with `show_main_window` on the
+            // main thread so a freshly reopened window is never destroyed.
+            if HIDE_GENERATION.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            if app2.state::<GuiState>().is_update_in_progress() {
+                // An update started after the timer thread's last check;
+                // retry shortly instead of dropping the destroy entirely.
+                spawn_lightweight_timer(&app2, generation, UPDATE_DEFER_POLL);
+                return;
+            }
+            match app2.get_webview_window(MAIN_WINDOW_LABEL) {
+                None => {
+                    drop(app2.remove_tray_by_id(TRAY_ICON_ID));
+                }
+                Some(w) => match w.is_visible() {
+                    Ok(false) => {
+                        let _ = w.destroy();
+                        drop(app2.remove_tray_by_id(TRAY_ICON_ID));
+                    }
+                    Ok(true) => {}
+                    Err(_) => {
+                        // Visibility unknown; retry rather than either
+                        // destroying a possibly visible window or giving
+                        // up on lightweight mode entirely.
+                        spawn_lightweight_timer(
+                            &app2,
+                            generation,
+                            UPDATE_DEFER_POLL,
+                        );
+                    }
+                },
+            }
+        }) {
+            eprintln!("[etlp] schedule lightweight destroy failed: {e}");
+        }
     });
 }
+
+/// Notify the frontend whether the native window is actually visible.
+/// `document.hidden` alone is unreliable in Tauri/WebView2 (it may never
+/// flip on hide/show), so polling pauses key off this event as well.
+fn emit_window_visibility(app: &tauri::AppHandle, visible: bool) {
+    use tauri::Emitter as _;
+    let _ = app.emit("main-window-visibility", visible);
+}
+
+static WINDOW_MINIMIZED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn cancel_lightweight() {
     HIDE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Recreate the main window after lightweight destroy, mirroring
-/// tauri.conf.json and the setup-time preparation.
-fn recreate_main_window(
-    app: &tauri::AppHandle,
-) -> Option<tauri::WebviewWindow> {
+/// Create the main window on demand — at first show, or after lightweight
+/// destroy — with the geometry and frame previously declared statically in
+/// tauri.conf.json. No static window means silent startup spawns zero
+/// WebView processes until the user explicitly opens the UI.
+fn create_main_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
+    if let Some(existing) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        return Some(existing);
+    }
     let mut builder = tauri::WebviewWindowBuilder::new(
         app,
-        "main",
+        MAIN_WINDOW_LABEL,
         tauri::WebviewUrl::App("index.html".into()),
     )
-    .title("Genshin")
+    .title(WINDOW_TITLE)
     .inner_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
-    .min_inner_size(900.0, 650.0)
+    .min_inner_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
     .visible(false)
     .transparent(false);
     #[cfg(target_os = "macos")]
@@ -391,8 +457,9 @@ fn recreate_main_window(
             Some(window)
         }
         Err(e) => {
-            eprintln!("[etlp] recreate main window: {e}");
-            None
+            eprintln!("[etlp] create main window: {e}");
+            // A concurrent create may have won the race for the label.
+            app.get_webview_window(MAIN_WINDOW_LABEL)
         }
     }
 }
@@ -462,7 +529,9 @@ fn create_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-fn show_main_window(app: &tauri::AppHandle) {
+/// Reveal the main window, creating it (and the tray, after lightweight
+/// destroy) on demand. Returns whether a window exists to show.
+fn show_main_window(app: &tauri::AppHandle) -> bool {
     cancel_lightweight();
     set_dock_visible(app, true);
     if app.tray_by_id(TRAY_ICON_ID).is_none()
@@ -471,20 +540,43 @@ fn show_main_window(app: &tauri::AppHandle) {
         eprintln!("[etlp] recreate tray: {e}");
     }
     let window = app
-        .get_webview_window("main")
-        .or_else(|| recreate_main_window(app));
+        .get_webview_window(MAIN_WINDOW_LABEL)
+        .or_else(|| create_main_window(app));
     if let Some(w) = window {
+        WINDOW_MINIMIZED.store(false, std::sync::atomic::Ordering::SeqCst);
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+        emit_window_visibility(app, true);
+        true
+    } else {
+        // Creation failed and the pending lightweight timer was cancelled
+        // above; reschedule so the tray does not linger forever with no
+        // window behind it.
+        schedule_lightweight(app);
+        false
     }
 }
 
 fn show_about_modal(app: &tauri::AppHandle) {
     use tauri::Emitter as _;
 
-    show_main_window(app);
-    let _ = app.emit("show-about", ());
+    // Always set the one-shot flag first: if the window does not exist yet,
+    // or exists but the frontend has not mounted its listener, the emit
+    // below would be lost and the flag is consumed on mount instead. When
+    // the listener is live it consumes (clears) the flag itself, so a later
+    // window recreate does not reopen About spuriously.
+    let existed = app.get_webview_window(MAIN_WINDOW_LABEL).is_some();
+    app.state::<GuiState>().set_pending_about();
+    if !show_main_window(app) {
+        // No window could be created; drop the flag rather than surprising
+        // the user with About on some later, unrelated open.
+        app.state::<GuiState>().take_pending_about_flag();
+        return;
+    }
+    if existed {
+        let _ = app.emit("show-about", ());
+    }
 }
 
 fn window_state_path(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
@@ -882,15 +974,14 @@ pub fn run() {
             // ── Tray icon ──────────────────────────────────────────────────────
             create_tray(app.handle())?;
 
-            if let Some(window) = app.get_webview_window("main") {
-                prepare_main_window(app.handle(), &window);
-                if silent_start {
-                    set_dock_visible(app.handle(), false);
-                    schedule_lightweight(app.handle());
-                } else {
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
+            // No static main window: on silent start the app lives in the
+            // tray with zero WebView processes until the user opens the UI
+            // (lightweight destroy then removes the tray as before).
+            if silent_start {
+                set_dock_visible(app.handle(), false);
+                schedule_lightweight(app.handle());
+            } else {
+                show_main_window(app.handle());
             }
 
             let server_wanted = read_server_state(app.handle());
@@ -969,12 +1060,28 @@ pub fn run() {
             commands::import_bangumi_map,
             commands::import_bangumi_map_url,
             commands::validate_regex,
+            commands::take_pending_about,
             set_window_visual_style,
         ])
         .on_window_event(|window, event| {
             match event {
-                WindowEvent::Resized(_)
-                | WindowEvent::Moved(_)
+                WindowEvent::Resized(_) => {
+                    persist_window_state(window);
+                    // Minimize/restore also arrive as Resized; notify the
+                    // frontend only on an actual minimized-state change.
+                    let minimized = window.is_minimized().unwrap_or(false);
+                    if WINDOW_MINIMIZED
+                        .swap(minimized, std::sync::atomic::Ordering::SeqCst)
+                        != minimized
+                    {
+                        emit_window_visibility(
+                            window.app_handle(),
+                            !minimized && window.is_visible().unwrap_or(true),
+                        );
+                    }
+                }
+
+                WindowEvent::Moved(_)
                 | WindowEvent::ScaleFactorChanged { .. } => {
                     persist_window_state(window);
                 }
@@ -986,6 +1093,7 @@ pub fn run() {
                     // is shown again.
                     persist_window_state(window);
                     let _ = window.hide();
+                    emit_window_visibility(window.app_handle(), false);
                     set_dock_visible(window.app_handle(), false);
                     schedule_lightweight(window.app_handle());
                     api.prevent_close();

@@ -1486,20 +1486,10 @@ body.platform-windows .content {
 }
 .status-badge.running .status-dot {
     background: var(--green);
-    animation: pulse-dot 2s infinite;
+    box-shadow: 0 0 0 2px rgba(52, 199, 89, 0.25);
 }
 .status-badge.stopped .status-dot {
     background: var(--text-3);
-}
-
-@keyframes pulse-dot {
-    0%,
-    100% {
-        box-shadow: 0 0 0 2px rgba(52, 199, 89, 0.25);
-    }
-    50% {
-        box-shadow: 0 0 0 5px rgba(52, 199, 89, 0.1);
-    }
 }
 
 /* ── Button ────────────────────────────────────────────────────────────── */

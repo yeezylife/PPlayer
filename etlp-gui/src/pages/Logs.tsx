@@ -10,6 +10,7 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useI18n } from "../i18n";
+import { useDocumentVisible } from "../hooks/useDocumentVisible";
 
 interface LogResponse {
     lines: string[];
@@ -373,10 +374,12 @@ export default function Logs({
     }, [source, effectiveMpvPath]);
 
     // Initialize with the newest page, then live-poll for appended lines. Gated
-    // on `active` so the loop pauses while the tab is hidden.
+    // on `active` and `documentVisible` so the loop pauses while the tab or
+    // window is hidden.
+    const documentVisible = useDocumentVisible();
     useEffect(() => {
         const logPath = source === "mpv" ? effectiveMpvPath : null;
-        if (!active || (source === "mpv" && !logPath)) {
+        if (!active || !documentVisible || (source === "mpv" && !logPath)) {
             return;
         }
 
@@ -418,7 +421,7 @@ export default function Logs({
             clearTimeout(init);
             clearInterval(iv);
         };
-    }, [active, source, effectiveMpvPath, fetchTail]);
+    }, [active, documentVisible, source, effectiveMpvPath, fetchTail]);
 
     useEffect(() => {
         if (autoScroll && bodyRef.current) {

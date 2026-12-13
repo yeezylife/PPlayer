@@ -22,6 +22,26 @@ export type { ThemeMode, LangMode, AccentColor, DisplaySettings } from "./displa
 
 let pendingAboutPromise: Promise<boolean> | null = null;
 
+/**
+ * Consume the backend pending-About flag, deduplicating concurrent calls
+ * (React.StrictMode double-mounts share one IPC round-trip, so the flag
+ * cannot be consumed by a mount that is already cancelled while the live
+ * mount sees `false`). The cache clears once settled, so a later remount
+ * queries afresh instead of reusing a stale `false`.
+ */
+function takePendingAbout(): Promise<boolean> {
+    if (!pendingAboutPromise) {
+        const promise = invoke<boolean>("take_pending_about").catch(() => false);
+        pendingAboutPromise = promise;
+        void promise.then(() => {
+            if (pendingAboutPromise === promise) {
+                pendingAboutPromise = null;
+            }
+        });
+    }
+    return pendingAboutPromise;
+}
+
 // ── Icons (clean line-art, no background box) ──────────────────────────────────
 
 function IconOverview() {
@@ -756,35 +776,42 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     useEffect(() => {
         let cancelled = false;
         let unlisten: (() => void) | undefined;
-        // Share the initial one-shot IPC promise across React.StrictMode
-        // double-mounts so a cold-start tray "About" flag is never dropped.
-        if (!pendingAboutPromise) {
-            pendingAboutPromise = invoke<boolean>("take_pending_about").catch(
-                () => false,
-            );
-        }
-        pendingAboutPromise
-            .then((pending) => {
-                if (!cancelled && pending) {
-                    pendingAboutPromise = Promise.resolve(false);
-                    setShowAbout(true);
-                }
-            })
-            .catch(() => {});
+        // Register the listener first and only then consume the pending
+        // flag: an About click before registration completes loses its
+        // event but is compensated by the flag, and a click after
+        // registration is handled by the listener directly. Consuming
+        // first would leave a gap where both are missed.
         listen("show-about", () => {
             // Consume the one-shot flag the tray action set, so recreating
-            // the window later does not reopen About spuriously.
+            // the window later does not reopen About spuriously. This must
+            // be a fresh invoke, not the deduplicated one: the flag may
+            // have been set after an in-flight initial query started.
             invoke<boolean>("take_pending_about").catch(() => false);
             setShowAbout(true);
         })
             .then((fn) => {
                 if (cancelled) {
                     fn();
-                } else {
-                    unlisten = fn;
+                    return;
                 }
+                unlisten = fn;
+                return takePendingAbout().then((pending) => {
+                    if (!cancelled && pending) {
+                        setShowAbout(true);
+                    }
+                });
             })
-            .catch(() => {});
+            .catch(() => {
+                // Listener registration failed; still consume the flag so
+                // a cold-start About is not lost with it.
+                if (!cancelled) {
+                    void takePendingAbout().then((pending) => {
+                        if (!cancelled && pending) {
+                            setShowAbout(true);
+                        }
+                    });
+                }
+            });
         return () => {
             cancelled = true;
             unlisten?.();

@@ -1,11 +1,11 @@
 # etlp
 
-[![CI Rust](https://github.com/yeezylife/Yplayer/actions/workflows/ci-rust.yml/badge.svg)](https://github.com/yeezylife/Yplayer/actions/workflows/ci-rust.yml)
-[![CI App](https://github.com/yeezylife/Yplayer/actions/workflows/ci-app.yml/badge.svg)](https://github.com/yeezylife/Yplayer/actions/workflows/ci-app.yml)
+[![CI Rust](https://github.com/yeezylife/PPlayer/actions/workflows/ci-rust.yml/badge.svg)](https://github.com/yeezylife/PPlayer/actions/workflows/ci-rust.yml)
+[![CI App](https://github.com/yeezylife/PPlayer/actions/workflows/ci-app.yml/badge.svg)](https://github.com/yeezylife/PPlayer/actions/workflows/ci-app.yml)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
-[![Linux](https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black)](https://github.com/yeezylife/Yplayer/releases)
-[![macOS](https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=white)](https://github.com/yeezylife/Yplayer/releases)
-[![Windows](https://img.shields.io/badge/Windows-0078D4?logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9Ii0yIC0yIDI4IDI4IiBmaWxsPSJ3aGl0ZSI%2BPHBhdGggZD0iTTAgMy40NDkgOS43NSAyLjF2OS40NTFIMG0xMC45NDktOS42MDJMMjQgMHYxMS40SDEwLjk0OU0wIDEyLjZoOS43NXY5LjQ1MUwwIDIwLjY5OU0xMC45NDkgMTIuNkgyNFYyNGwtMTIuOS0xLjgwMSIvPjwvc3ZnPg==&logoColor=white)](https://github.com/yeezylife/Yplayer/releases)
+[![Linux](https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black)](https://github.com/yeezylife/PPlayer/releases)
+[![macOS](https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=white)](https://github.com/yeezylife/PPlayer/releases)
+[![Windows](https://img.shields.io/badge/Windows-0078D4?logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9Ii0yIC0yIDI4IDI4IiBmaWxsPSJ3aGl0ZSI%2BPHBhdGggZD0iTTAgMy40NDkgOS43NSAyLjF2OS40NTFIMG0xMC45NDktOS42MDJMMjQgMHYxMS40SDEwLjk0OU0wIDEyLjZoOS43NXY5LjQ1MUwwIDIwLjY5OU0xMC45NDkgMTIuNkgyNFYyNGwtMTIuOS0xLjgwMSIvPjwvc3ZnPg==&logoColor=white)](https://github.com/yeezylife/PPlayer/releases)
 
 **etlp** is a Genshin-powered media-player bridge, primarily for Emby.
 It runs a lightweight local HTTP service that receives playback requests from a
@@ -72,7 +72,7 @@ extra system dependencies on macOS and Windows.
 ### Desktop app (GUI)
 
 Download the installer for your platform from the
-[Releases](https://github.com/yeezylife/Yplayer/releases) page:
+[Releases](https://github.com/yeezylife/PPlayer/releases) page:
 
 - **macOS** — `.dmg`, drag the app into `Applications`
 - **Windows** — `.msi` / `.exe`, run the installer
@@ -124,13 +124,13 @@ consequence of the missing certificate.
 ### Pre-built binary (CLI)
 
 Prefer a headless server? Download the archive for your platform from the
-[Releases](https://github.com/yeezylife/Yplayer/releases) page, extract it,
+[Releases](https://github.com/yeezylife/PPlayer/releases) page, extract it,
 and place the `etlp` binary somewhere on your `PATH`.
 
 ### Build from source
 
 ```bash
-git clone https://github.com/yeezylife/Yplayer
+git clone https://github.com/yeezylife/PPlayer
 cd etlp
 cargo build --release
 # binary: target/release/etlp
@@ -157,7 +157,7 @@ recommended userscript for etlp and supports the current `/etlp` route while
 remaining compatible with legacy routes.
 
 Configuration is read from `config.toml` in the working directory.
-See the [Wiki](https://github.com/yeezylife/Yplayer/wiki) for the full
+See the [Wiki](https://github.com/yeezylife/PPlayer/wiki) for the full
 configuration reference and advanced settings.
 
 ---

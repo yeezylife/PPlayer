@@ -310,7 +310,7 @@ impl Default for GuiSection {
             server_cache_path: None,
             download_dir: None,
             silent_start: false,
-            check_update: true,
+            check_update: false,
             update_channel: None,
             autostart: false,
         }

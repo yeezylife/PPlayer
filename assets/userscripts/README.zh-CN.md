@@ -1,11 +1,11 @@
 # etlp 油猴脚本
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](../../LICENSE)
-[![Linux](https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black)](https://github.com/yeezylife/Yplayer/releases)
-[![macOS](https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=white)](https://github.com/yeezylife/Yplayer/releases)
-[![Windows](https://img.shields.io/badge/Windows-0078D4?logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9Ii0yIC0yIDI4IDI4IiBmaWxsPSJ3aGl0ZSI%2BPHBhdGggZD0iTTAgMy40NDkgOS43NSAyLjF2OS40NTFIMG0xMC45NDktOS42MDJMMjQgMHYxMS40SDEwLjk0OU0wIDEyLjZoOS43NXY5LjQ1MUwwIDIwLjY5OU0xMC45NDkgMTIuNkgyNFYyNGwtMTIuOS0xLjgwMSIvPjwvc3ZnPg==&logoColor=white)](https://github.com/yeezylife/Yplayer/releases)
+[![Linux](https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black)](https://github.com/yeezylife/PPlayer/releases)
+[![macOS](https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=white)](https://github.com/yeezylife/PPlayer/releases)
+[![Windows](https://img.shields.io/badge/Windows-0078D4?logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9Ii0yIC0yIDI4IDI4IiBmaWxsPSJ3aGl0ZSI%2BPHBhdGggZD0iTTAgMy40NDkgOS43NSAyLjF2OS40NTFIMG0xMC45NDktOS42MDJMMjQgMHYxMS40SDEwLjk0OU0wIDEyLjZoOS43NXY5LjQ1MUwwIDIwLjY5OU0xMC45NDkgMTIuNkgyNFYyNGwtMTIuOS0xLjgwMSIvPjwvc3ZnPg==&logoColor=white)](https://github.com/yeezylife/PPlayer/releases)
 
-GitHub：<https://github.com/yeezylife/Yplayer>
+GitHub：<https://github.com/yeezylife/PPlayer>
 
 **etlp** 是一个原神驱动的媒体播放器桥接工具，主要面向 Emby。
 它在本机运行轻量 HTTP 服务，接收浏览器油猴脚本发送的播放请求，
@@ -36,7 +36,7 @@ GitHub：<https://github.com/yeezylife/Yplayer>
 ## 安装配套 APP
 
 1. 打开 Release 页面：
-   <https://github.com/yeezylife/Yplayer/releases>
+   <https://github.com/yeezylife/PPlayer/releases>
 2. 下载对应平台的安装包。
 3. 安装并启动应用。
 4. 确保油猴脚本端口和 APP 服务端口一致。
@@ -86,4 +86,4 @@ C:\Users\<you>\Apps\etlp\
 
 完整排障内容请阅读主 README：
 
-<https://github.com/yeezylife/Yplayer/blob/main/README.md>
+<https://github.com/yeezylife/PPlayer/blob/main/README.md>

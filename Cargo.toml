@@ -8,7 +8,7 @@ edition = "2024"
 rust-version = "1.89"
 license = "GPL-3.0-or-later"
 authors = ["PiliPili Team"]
-repository = "https://github.com/yeezylife/Yplayer"
+repository = "https://github.com/yeezylife/PPlayer"
 description = "Genshin-powered media-player bridge for Emby, Jellyfin and Plex"
 
 # Shared dependency versions so member crates stay in lockstep.

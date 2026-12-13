@@ -8,7 +8,7 @@ env:
 
 jobs:
   build:
-    if: github.repository == 'yeezylife/Yplayer'
+    if: github.repository == 'yeezylife/PPlayer'
     name: ${{ matrix.target_name }}
     concurrency:
       group: build-nightly-build-${{ github.ref }}-${{ matrix.target_name }}
@@ -130,7 +130,7 @@ jobs:
           retention-days: 7
 
   release:
-    if: github.repository == 'yeezylife/Yplayer'
+    if: github.repository == 'yeezylife/PPlayer'
     name: Update Nightly Release
     needs: build
     concurrency:

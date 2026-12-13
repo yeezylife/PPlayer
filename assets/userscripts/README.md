@@ -1,11 +1,11 @@
 # etlp Userscript
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](../../LICENSE)
-[![Linux](https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black)](https://github.com/yeezylife/Yplayer/releases)
-[![macOS](https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=white)](https://github.com/yeezylife/Yplayer/releases)
-[![Windows](https://img.shields.io/badge/Windows-0078D4?logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9Ii0yIC0yIDI4IDI4IiBmaWxsPSJ3aGl0ZSI%2BPHBhdGggZD0iTTAgMy40NDkgOS43NSAyLjF2OS40NTFIMG0xMC45NDktOS42MDJMMjQgMHYxMS40SDEwLjk0OU0wIDEyLjZoOS43NXY5LjQ1MUwwIDIwLjY5OU0xMC45NDkgMTIuNkgyNFYyNGwtMTIuOS0xLjgwMSIvPjwvc3ZnPg==&logoColor=white)](https://github.com/yeezylife/Yplayer/releases)
+[![Linux](https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black)](https://github.com/yeezylife/PPlayer/releases)
+[![macOS](https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=white)](https://github.com/yeezylife/PPlayer/releases)
+[![Windows](https://img.shields.io/badge/Windows-0078D4?logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9Ii0yIC0yIDI4IDI4IiBmaWxsPSJ3aGl0ZSI%2BPHBhdGggZD0iTTAgMy40NDkgOS43NSAyLjF2OS40NTFIMG0xMC45NDktOS42MDJMMjQgMHYxMS40SDEwLjk0OU0wIDEyLjZoOS43NXY5LjQ1MUwwIDIwLjY5OU0xMC45NDkgMTIuNkgyNFYyNGwtMTIuOS0xLjgwMSIvPjwvc3ZnPg==&logoColor=white)](https://github.com/yeezylife/PPlayer/releases)
 
-GitHub: <https://github.com/yeezylife/Yplayer>
+GitHub: <https://github.com/yeezylife/PPlayer>
 
 **etlp** is a Genshin-powered media-player bridge, primarily for Emby.
 It runs a lightweight local HTTP service that receives playback requests from a
@@ -37,7 +37,7 @@ playlist construction, progress write-back, and optional watch-history sync.
 ## Install the Companion App
 
 1. Open the release page:
-   <https://github.com/yeezylife/Yplayer/releases>
+   <https://github.com/yeezylife/PPlayer/releases>
 2. Download the package for your platform.
 3. Install and start the app.
 4. Keep the userscript port the same as the app service port.
@@ -87,4 +87,4 @@ location where your user account has write permission.
 
 full troubleshooting, read the main README:
 
-<https://github.com/yeezylife/Yplayer/blob/main/README.md>
+<https://github.com/yeezylife/PPlayer/blob/main/README.md>

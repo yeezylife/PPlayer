@@ -549,6 +549,15 @@ let libraryViews = [];       // views of the current server
 let currentView = null;      // null = 首页, otherwise library id
 let listStart = 0, listTotal = 0, listParent = null, listSearch = null;
 let listSort = "added";
+// Home library rows reuse the list page's first-page parameters so
+// both share one local cache entry; keep them built in one place.
+const LIST_PAGE_LIMIT = 60;
+function listParams(parent, start, sort) {
+  const params = new URLSearchParams(
+    {start, limit: LIST_PAGE_LIMIT, sort});
+  if (parent) params.set("parent_id", parent);
+  return params;
+}
 let renderSeq = 0;           // drops out-of-order async renders
 let currentDetailId = null;
 let currentPage = "home";  // home|list|detail|favorites|aggregate|aggregate-favorites|panel
@@ -777,11 +786,22 @@ function syncRowArrows(head) {
     row.scrollLeft >= max - 4;
 }
 function bindRows(root) {
-  root.querySelectorAll(".row-link").forEach(btn =>
-    btn.addEventListener("click", () => showView(btn.dataset.lib)));
+  root.querySelectorAll(".row-link").forEach(btn => {
+    if (btn._bound) return;
+    btn._bound = true;
+    // The row is sorted by date added; open the library the same
+    // way (and on the shared cache entry), whatever sort the
+    // list page was left on.
+    btn.addEventListener("click", () => {
+      listSort = "added";
+      showView(btn.dataset.lib);
+    });
+  });
   root.querySelectorAll(".row-head").forEach(head => {
+    if (head._bound) return;
     const row = head.nextElementSibling;
     if (!row || !row.classList.contains("row-scroll")) return;
+    head._bound = true;
     syncRowArrows(head);
     row.addEventListener("scroll", () => syncRowArrows(head),
       {passive: true});
@@ -1233,45 +1253,69 @@ async function renderSeasons(seriesId, currentEpisodeId, currentSeasonId) {
 }
 
 // Two extra poster rows under 最新添加: libraries named 新番 first,
-// then 动漫, then the rest in server order.
+// then 动漫, then the rest in server order. Poster rows only make
+// sense for video libraries; the items query returns
+// Movie/Series/Video, so music/book/photo libraries would render
+// empty rows and waste the slots.
+const NON_VIDEO_LIBS = new Set(["music", "audiobooks", "books",
+  "photos", "playlists", "livetv"]);
 function homeRowLibraries() {
   const rank = v => {
     const name = v.Name || "";
     return name.includes("新番") ? 0 : name.includes("动漫") ? 1 : 2;
   };
-  // Poster rows only make sense for video libraries; the items
-  // query returns Movie/Series/Video, so music/book/photo
-  // libraries would render empty rows and waste the slots.
-  const nonVideo = new Set(["music", "audiobooks", "books",
-    "photos", "playlists", "livetv"]);
   const seen = new Set();
-  return libraryViews
-    .filter(v => v.Id && !seen.has(v.Id) && seen.add(v.Id) &&
-      !nonVideo.has(String(v.CollectionType || "").toLowerCase()))
-    .sort((a, b) => rank(a) - rank(b))
-    .slice(0, 2);
+  const candidates = [];
+  for (const v of libraryViews) {
+    if (!v.Id || seen.has(v.Id)) continue;
+    seen.add(v.Id);
+    if (NON_VIDEO_LIBS.has(
+        String(v.CollectionType || "").toLowerCase())) continue;
+    candidates.push(v);
+  }
+  return candidates.sort((a, b) => rank(a) - rank(b)).slice(0, 2);
 }
-async function renderHome(seq) {
+async function renderHome(seq, keepExisting = false) {
   const rowLibs = homeRowLibraries();
-  $("content").innerHTML =
-    rowHeadHtml("继续播放") +
-    `<div class="row-scroll">${skeletonCards(3, true)}</div>` +
-    rowHeadHtml("最新添加") +
-    `<div class="row-scroll">${skeletonCards(9)}</div>` +
-    rowLibs.map(v => rowHeadHtml(v.Name || "", v.Id) +
-      `<div class="row-scroll">${skeletonCards(9)}</div>`).join("");
-  bindRows($("content"));  // skeleton row titles are already links
-  const [resume, latest, ...libRows] = await Promise.all([
+  const libSkeleton = v =>
+    `<div data-lib-row="${esc(v.Id)}">` +
+    rowHeadHtml(v.Name || "", v.Id) +
+    `<div class="row-scroll">${skeletonCards(9)}</div></div>`;
+  // Background redraws (resume version poll) keep the current
+  // rows on screen until fresh data lands: no skeleton flash,
+  // and each row's horizontal scroll position carries over.
+  const keptSections = new Map();
+  const keptScroll = new Map();
+  if (keepExisting) {
+    $("content").querySelectorAll("[data-lib-row]").forEach(el =>
+      keptSections.set(el.dataset.libRow, el));
+    $("content").querySelectorAll(".row-head").forEach(head => {
+      const row = head.nextElementSibling;
+      if (row && row.classList.contains("row-scroll"))
+        keptScroll.set(head.textContent.trim(), row.scrollLeft);
+    });
+  } else {
+    $("content").innerHTML =
+      rowHeadHtml("继续播放") +
+      `<div class="row-scroll">${skeletonCards(3, true)}</div>` +
+      rowHeadHtml("最新添加") +
+      `<div class="row-scroll">${skeletonCards(9)}</div>` +
+      rowLibs.map(libSkeleton).join("");
+    bindRows($("content"));  // skeleton row titles are already links
+  }
+  const restoreScroll = root =>
+    root.querySelectorAll(".row-head").forEach(head => {
+      const row = head.nextElementSibling;
+      const left = keptScroll.get(head.textContent.trim());
+      if (row && left) row.scrollLeft = left;
+    });
+  // Base rows first: a slow library request must not gate
+  // 继续播放/最新添加 behind its skeleton.
+  const [resume, latest] = await Promise.all([
     api("resume?limit=24").catch(() => ({items: []})),
     api("latest?limit=24").catch(() => ({items: []})),
-    // limit=60/start=0/sort=added matches the library list page,
-    // so this shares its local cache: opening the library within
-    // the cache TTL then costs no server request. Only the first
-    // 16 render (a row shows ~10, the rest is arrow scroll).
-    ...rowLibs.map(v => api("items?" + new URLSearchParams(
-      {start: 0, limit: 60, sort: "added", parent_id: v.Id}))
-      .catch(() => ({items: []}))),
   ]);
+  if (seq !== undefined && seq !== renderSeq) return;
   let html = "";
   if (resume.items.length)
     html += rowHeadHtml("继续播放") +
@@ -1280,16 +1324,45 @@ async function renderHome(seq) {
   if (latest.items.length)
     html += rowHeadHtml("最新添加") +
       `<div class="row-scroll">${latest.items.map(cardHtml).join("")}</div>`;
-  rowLibs.forEach((v, i) => {
-    const items = libRows[i].items.slice(0, 16);
-    if (items.length)
-      html += rowHeadHtml(v.Name || "", v.Id) +
-        `<div class="row-scroll">${items.map(cardHtml).join("")}</div>`;
-  });
-  if (seq !== undefined && seq !== renderSeq) return;
-  $("content").innerHTML = html || '<p class="muted">暂无内容</p>';
+  $("content").innerHTML = html;
+  for (const v of rowLibs) {
+    const kept = keptSections.get(v.Id);
+    if (kept) { $("content").append(kept); continue; }
+    const tpl = document.createElement("template");
+    tpl.innerHTML = libSkeleton(v);
+    $("content").append(tpl.content.firstElementChild);
+  }
   bindCards($("content"));
   bindRows($("content"));
+  restoreScroll($("content"));
+  if (!rowLibs.length) {
+    if (!html) $("content").innerHTML = '<p class="muted">暂无内容</p>';
+    return;
+  }
+  // Same parameters as the library list's first page (listParams),
+  // so this shares its local cache entry, list-tier TTL included:
+  // rows refresh on 刷新数据 or TTL expiry, like the list page,
+  // and opening the library from the row title costs no server
+  // request while cached. Render 24 of the 60 (a row shows ~10,
+  // the rest is arrow scroll, images lazy-load).
+  const libRows = await Promise.all(rowLibs.map(v =>
+    api("items?" + listParams(v.Id, 0, "added"))
+      .catch(() => ({items: []}))));
+  if (seq !== undefined && seq !== renderSeq) return;
+  rowLibs.forEach((v, i) => {
+    const section = $("content").querySelector(
+      `[data-lib-row="${CSS.escape(v.Id)}"]`);
+    if (!section) return;
+    const items = libRows[i].items.slice(0, 24);
+    if (!items.length) { section.remove(); return; }
+    section.innerHTML = rowHeadHtml(v.Name || "", v.Id) +
+      `<div class="row-scroll">${items.map(cardHtml).join("")}</div>`;
+    bindCards(section);
+    bindRows(section);
+    restoreScroll(section);
+  });
+  if (!$("content").querySelector(".card"))
+    $("content").innerHTML = '<p class="muted">暂无内容</p>';
 }
 
 async function renderList(append = false) {
@@ -1321,8 +1394,7 @@ async function renderList(append = false) {
     });
   }
   const sort = listSort;
-  const params = new URLSearchParams({start: listStart, limit: 60, sort});
-  if (listParent) params.set("parent_id", listParent);
+  const params = listParams(listParent, listStart, sort);
   if (listSearch) params.set("search", listSearch);
   const data = await api("items?" + params.toString());
   if (seq !== renderSeq) return;
@@ -1340,7 +1412,7 @@ async function renderList(append = false) {
     grid.innerHTML = '<p class="muted">没有找到内容</p>';
 }
 
-async function showView(viewId, pushNav = true) {
+async function showView(viewId, pushNav = true, keepExisting = false) {
   currentDetailId = null;
   if (pushNav) pushHistory(viewId
     ? {kind: "list", view: viewId} : {kind: "home"});
@@ -1356,7 +1428,7 @@ async function showView(viewId, pushNav = true) {
   });
   setSideActive(null);
   try {
-    if (viewId === null) await renderHome(seq);
+    if (viewId === null) await renderHome(seq, keepExisting);
     else await renderList();
   } catch (e) { toast(e.message); }
 }
@@ -1853,7 +1925,7 @@ setInterval(async () => {
       if (currentPage === "home" &&
           !$("browse").classList.contains("hidden")) {
         const y = window.scrollY;
-        await showView(null, false);
+        await showView(null, false, true);
         window.scrollTo(0, y);
       }
     }

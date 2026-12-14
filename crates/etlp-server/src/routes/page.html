@@ -167,7 +167,11 @@
   /* ---------- rows & cards ---------- */
   .row-head { display:flex; align-items:center; gap:10px;
     margin:22px 0 13px; }
-  .row-head:first-child { margin-top:10px; }
+  #content > .row-head:first-child,
+  #content > [data-lib-row]:first-child > .row-head,
+  #content > [data-lib-row]:empty:first-child
+    + [data-lib-row] > .row-head {
+    margin-top:10px; }
   .row-title { font-size:20px; font-weight:600; letter-spacing:.01em;
     display:flex; align-items:center; gap:8px; }
   .row-title .muted { font-weight:400; }
@@ -546,6 +550,7 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g,
   c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 let state = null;
 let libraryViews = [];       // views of the current server
+const emptyLibRows = new Set();  // home rows known to be empty
 let currentView = null;      // null = 首页, otherwise library id
 let listStart = 0, listTotal = 0, listParent = null, listSearch = null;
 let listSort = "added";
@@ -757,12 +762,13 @@ function bindCards(root) {
   });
 }
 
-function rowHeadHtml(title, libId = null) {
+function rowHeadHtml(title, libId = null, key = null) {
   const heading = libId
     ? `<button class="row-title row-link" data-lib="${esc(libId)}"
          title="打开${esc(title)}">${esc(title)}</button>`
     : `<div class="row-title">${esc(title)}</div>`;
-  return `<div class="row-head">${heading}
+  key = key || (libId ? "lib:" + libId : title);
+  return `<div class="row-head" data-row-key="${esc(key)}">${heading}
     <div class="row-arrows hidden">
       <button data-dir="-1" title="向左滚动" aria-label="向左滚动">
         <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -1277,28 +1283,31 @@ function homeRowLibraries() {
 }
 async function renderHome(seq, keepExisting = false) {
   const rowLibs = homeRowLibraries();
-  const libSkeleton = v =>
-    `<div data-lib-row="${esc(v.Id)}">` +
-    rowHeadHtml(v.Name || "", v.Id) +
-    `<div class="row-scroll">${skeletonCards(9)}</div></div>`;
+  const libSkeleton = v => emptyLibRows.has(v.Id)
+    ? `<div data-lib-row="${esc(v.Id)}"></div>`
+    : `<div data-lib-row="${esc(v.Id)}">` +
+      rowHeadHtml(v.Name || "", v.Id) +
+      `<div class="row-scroll">${skeletonCards(9)}</div></div>`;
   // Background redraws (resume version poll) keep the current
   // rows on screen until fresh data lands: no skeleton flash,
   // and each row's horizontal scroll position carries over.
   const keptSections = new Map();
   const keptScroll = new Map();
-  if (keepExisting) {
-    $("content").querySelectorAll("[data-lib-row]").forEach(el =>
-      keptSections.set(el.dataset.libRow, el));
+  const captureScroll = () =>
     $("content").querySelectorAll(".row-head").forEach(head => {
       const row = head.nextElementSibling;
       if (row && row.classList.contains("row-scroll"))
-        keptScroll.set(head.textContent.trim(), row.scrollLeft);
+        keptScroll.set(head.dataset.rowKey, row.scrollLeft);
     });
+  if (keepExisting) {
+    $("content").querySelectorAll("[data-lib-row]").forEach(el =>
+      keptSections.set(el.dataset.libRow, el));
+    captureScroll();
   } else {
     $("content").innerHTML =
-      rowHeadHtml("继续播放") +
+      rowHeadHtml("继续播放", null, "resume") +
       `<div class="row-scroll">${skeletonCards(3, true)}</div>` +
-      rowHeadHtml("最新添加") +
+      rowHeadHtml("最新添加", null, "latest") +
       `<div class="row-scroll">${skeletonCards(9)}</div>` +
       rowLibs.map(libSkeleton).join("");
     bindRows($("content"));  // skeleton row titles are already links
@@ -1306,24 +1315,43 @@ async function renderHome(seq, keepExisting = false) {
   const restoreScroll = root =>
     root.querySelectorAll(".row-head").forEach(head => {
       const row = head.nextElementSibling;
-      const left = keptScroll.get(head.textContent.trim());
+      const left = keptScroll.get(head.dataset.rowKey);
       if (row && left) row.scrollLeft = left;
     });
-  // Base rows first: a slow library request must not gate
-  // 继续播放/最新添加 behind its skeleton.
+  // Library rows fetch in parallel with the base rows but render
+  // after them: a slow library request must not gate
+  // 继续播放/最新添加 behind its skeleton. Same parameters as
+  // the library list's first page (listParams), so this shares
+  // its local cache entry, list-tier TTL included: rows refresh
+  // on 刷新数据 or TTL expiry, like the list page, and opening
+  // the library from the row title costs no server request
+  // while cached. Render 24 of the 60 (a row shows ~10, the
+  // rest is arrow scroll, images lazy-load).
+  const libRequest = Promise.all(rowLibs.map(v =>
+    api("items?" + listParams(v.Id, 0, "added"))
+      .then(r => ({ok: true, items: r.items}))
+      .catch(() => ({ok: false, items: []}))));
   const [resume, latest] = await Promise.all([
-    api("resume?limit=24").catch(() => ({items: []})),
-    api("latest?limit=24").catch(() => ({items: []})),
+    api("resume?limit=24")
+      .then(r => ({ok: true, items: r.items}))
+      .catch(() => ({ok: false, items: []})),
+    api("latest?limit=24")
+      .then(r => ({ok: true, items: r.items}))
+      .catch(() => ({ok: false, items: []})),
   ]);
   if (seq !== undefined && seq !== renderSeq) return;
+  // A failed background redraw keeps the rows already on screen
+  // rather than deleting them.
+  if (keepExisting && (!resume.ok || !latest.ok)) return;
   let html = "";
   if (resume.items.length)
-    html += rowHeadHtml("继续播放") +
+    html += rowHeadHtml("继续播放", null, "resume") +
       `<div class="row-scroll">${resume.items
         .map(item => cardHtml(item, "wide")).join("")}</div>`;
   if (latest.items.length)
-    html += rowHeadHtml("最新添加") +
+    html += rowHeadHtml("最新添加", null, "latest") +
       `<div class="row-scroll">${latest.items.map(cardHtml).join("")}</div>`;
+  captureScroll();  // the user may have scrolled during the fetch
   $("content").innerHTML = html;
   for (const v of rowLibs) {
     const kept = keptSections.get(v.Id);
@@ -1339,22 +1367,28 @@ async function renderHome(seq, keepExisting = false) {
     if (!html) $("content").innerHTML = '<p class="muted">暂无内容</p>';
     return;
   }
-  // Same parameters as the library list's first page (listParams),
-  // so this shares its local cache entry, list-tier TTL included:
-  // rows refresh on 刷新数据 or TTL expiry, like the list page,
-  // and opening the library from the row title costs no server
-  // request while cached. Render 24 of the 60 (a row shows ~10,
-  // the rest is arrow scroll, images lazy-load).
-  const libRows = await Promise.all(rowLibs.map(v =>
-    api("items?" + listParams(v.Id, 0, "added"))
-      .catch(() => ({items: []}))));
+  const libRows = await libRequest;
   if (seq !== undefined && seq !== renderSeq) return;
   rowLibs.forEach((v, i) => {
     const section = $("content").querySelector(
       `[data-lib-row="${CSS.escape(v.Id)}"]`);
     if (!section) return;
-    const items = libRows[i].items.slice(0, 24);
-    if (!items.length) { section.remove(); return; }
+    const res = libRows[i];
+    if (!res.ok) {
+      // Failure is not emptiness: keep a row that is already
+      // showing posters, drop only a skeleton.
+      if (!section.querySelector(".card")) section.remove();
+      return;
+    }
+    const items = res.items.slice(0, 24);
+    if (!items.length) {
+      emptyLibRows.add(v.Id);
+      section.innerHTML = "";  // placeholder, no skeleton flash
+      return;
+    }
+    emptyLibRows.delete(v.Id);
+    const row0 = section.querySelector(".row-scroll");
+    if (row0) keptScroll.set("lib:" + v.Id, row0.scrollLeft);
     section.innerHTML = rowHeadHtml(v.Name || "", v.Id) +
       `<div class="row-scroll">${items.map(cardHtml).join("")}</div>`;
     bindCards(section);

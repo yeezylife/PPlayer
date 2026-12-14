@@ -31,7 +31,12 @@ const RELOGIN_COOLDOWN_SEC: f64 = 60.0;
 /// timeout, relogin included); 10 min is generous headroom, and
 /// a fresh server response after the hide clears the entry
 /// sooner (see filter_hidden_resume), so an item the user
-/// resumes in another client comes back.
+/// resumes in another client comes back. Exception: an entry
+/// is pinned (no TTL) when the resume cache file could be
+/// neither scrubbed nor deleted, so the stale file (7-day TTL)
+/// cannot resurrect the poster once the memory expires; a
+/// fresh server response still clears a pinned entry through
+/// the same restored path.
 const HIDDEN_RESUME_TTL_SEC: f64 = 600.0;
 const HIDDEN_RESUME_CAP: usize = 128;
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
@@ -710,10 +715,13 @@ pub struct LocalClient {
     /// scrubs (or a scrub racing a refresh write) cannot
     /// overwrite each other with stale read-modify-write data.
     cache_lock: Mutex<()>,
-    /// prefix -> [(item id, hidden-at epoch)], see
-    /// HIDDEN_RESUME_TTL_SEC.
-    hidden_resume: Mutex<HashMap<String, Vec<(String, f64)>>>,
+    /// prefix -> [(item id, hidden-at epoch, pinned)], see
+    /// HIDDEN_RESUME_TTL_SEC. Pinned entries skip the TTL.
+    hidden_resume: Mutex<HiddenResume>,
 }
+
+/// prefix -> [(item id, hidden-at epoch, pinned)]
+type HiddenResume = HashMap<String, Vec<(String, f64, bool)>>;
 
 type Params = Vec<(String, String)>;
 
@@ -739,7 +747,14 @@ impl LocalClient {
         Self {
             store: SessionStore::new(dir),
             cache_root,
-            resume_version: AtomicU64::new(0),
+            // Seed with the start epoch, not 0: a tab left open
+            // across a backend restart holds the old version,
+            // and a counter restarting from small numbers could
+            // climb back to exactly that value before the tab's
+            // next poll, silently swallowing one sync. Epoch
+            // seconds stay far inside JS safe integers; only a
+            // clock rollback across restarts could still collide.
+            resume_version: AtomicU64::new(now_epoch() as u64),
             relogin_lock: tokio::sync::Mutex::new(()),
             last_relogin: Mutex::new(HashMap::new()),
             pruned: AtomicBool::new(false),
@@ -2143,9 +2158,10 @@ impl LocalClient {
                 .entry(server)
                 .filter(Value::is_object)
                 .map(|entry| (server.to_owned(), entry))
-                .ok_or_else(|| {
-                    LocalError::new("该服务器未登录，请重新登录", 401)
-                }),
+                // 404, not 401: the named server is gone, the
+                // current session is fine — a 401 would make the
+                // page drop into the login panel.
+                .ok_or_else(|| LocalError::new("该服务器已移除", 404)),
             _ => self.session(),
         }
     }
@@ -2182,19 +2198,40 @@ impl LocalClient {
                 &json!({}),
             )
             .await?;
+        self.finish_hide(&server, &entry, &id, series.as_deref());
+        Ok(json!({"ok": true}))
+    }
+
+    /// Local bookkeeping after a successful HideFromResume.
+    /// Split out so tests can pin the version bump without a
+    /// live server. Only reached on success: failures return
+    /// earlier and leave the version untouched.
+    fn finish_hide(
+        &self,
+        server: &str,
+        entry: &Value,
+        id: &str,
+        series: Option<&str>,
+    ) {
         // Remember the hide before scrubbing so a resume
         // refresh already in flight cannot resurrect the item
         // when its stale response lands (see resume()).
-        self.note_hidden_resume(&server, &entry, &id);
-        self.scrub_resume_cache(&server, &entry, &id);
+        self.note_hidden_resume(server, entry, id);
+        self.scrub_resume_cache(server, entry, id);
         // Tsukimi invalidates its next-up cache for the series;
         // drop exactly that series' file (no request now, only
         // if next-up is asked for again). Movies have no
         // series and nothing to drop.
-        if let Some(series) = &series {
-            self.drop_nextup_cache(&server, &entry, series);
+        if let Some(series) = series {
+            self.drop_nextup_cache(server, entry, series);
         }
-        Ok(json!({"ok": true}))
+        // Signal other tabs to redraw from the scrubbed cache.
+        // A bare bump, not refresh_resume(): no server request
+        // (the redraw reads local cache; only an expired cache
+        // or api_days=0 refetches, as any home redraw would).
+        // The version is global, so a tab viewing another
+        // server redraws locally once — harmless.
+        self.resume_version.fetch_add(1, Ordering::AcqRel);
     }
 
     fn note_hidden_resume(&self, server: &str, entry: &Value, id: &str) {
@@ -2205,12 +2242,30 @@ impl LocalClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let list = map.entry(prefix).or_default();
-        list.retain(|(old, at)| old != id && now - at <= HIDDEN_RESUME_TTL_SEC);
-        list.push((id.to_owned(), now));
-        if list.len() > HIDDEN_RESUME_CAP {
-            let excess = list.len() - HIDDEN_RESUME_CAP;
-            list.drain(..excess);
+        list.retain(|(old, at, pinned)| {
+            old != id && (*pinned || now - at <= HIDDEN_RESUME_TTL_SEC)
+        });
+        list.push((id.to_owned(), now, false));
+        enforce_hidden_cap(list);
+    }
+
+    /// Pin a hidden id past its TTL: the resume cache file
+    /// could be neither scrubbed nor deleted (or not even
+    /// scanned), so only this in-memory filter stands between
+    /// the stale file and a resurrecting poster. The original
+    /// hidden-at is kept, so a fresh server response listing
+    /// the item still clears the entry as restored.
+    fn pin_hidden_resume(&self, prefix: &str, id: &str) {
+        let mut map = self
+            .hidden_resume
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = map.entry(prefix.to_owned()).or_default();
+        match list.iter_mut().find(|(old, _, _)| old == id) {
+            Some(entry) => entry.2 = true,
+            None => list.push((id.to_owned(), now_epoch(), true)),
         }
+        enforce_hidden_cap(list);
     }
 
     /// Filter just-hidden ids out of a resume payload and
@@ -2231,11 +2286,13 @@ impl LocalClient {
         let Some(list) = map.get_mut(prefix) else {
             return Vec::new();
         };
-        list.retain(|(_, at)| now - at <= HIDDEN_RESUME_TTL_SEC);
+        list.retain(|(_, at, pinned)| {
+            *pinned || now - at <= HIDDEN_RESUME_TTL_SEC
+        });
         let (scrubbed, restored) =
             filter_hidden_resume(data, list, fetch_start, from_network);
         if !restored.is_empty() {
-            list.retain(|(id, _)| !restored.contains(id));
+            list.retain(|(id, _, _)| !restored.contains(id));
         }
         scrubbed
     }
@@ -2282,19 +2339,55 @@ impl LocalClient {
     /// under cache_lock so parallel scrubs and refresh writes
     /// serialize instead of overwriting each other.
     fn scrub_resume_cache(&self, server: &str, entry: &Value, id: &str) {
+        self.scrub_resume_cache_with(
+            server,
+            entry,
+            id,
+            write_cache_payload,
+            |file| std::fs::remove_file(file),
+        );
+    }
+
+    /// scrub_resume_cache with the payload writer and the
+    /// fallback deleter injectable so tests can force the
+    /// write/delete-failure paths (permission tricks do not
+    /// fail reliably, e.g. under root or on Windows).
+    fn scrub_resume_cache_with(
+        &self,
+        server: &str,
+        entry: &Value,
+        id: &str,
+        write: impl Fn(&Path, &Value) -> std::io::Result<()>,
+        remove: impl Fn(&Path) -> std::io::Result<()>,
+    ) {
         let _guard = self
             .cache_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let prefix = format!("{}_resume_", Self::prefix(server, entry));
+        let key = Self::prefix(server, entry);
+        let prefix = format!("{key}_resume_");
         let entries = match std::fs::read_dir(self.api_dir()) {
             Ok(entries) => entries,
+            // No cache dir, no stale file to resurrect from.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
             Err(e) => {
+                // Cannot tell whether a stale file exists; pin
+                // the hide so the in-memory filter keeps
+                // covering it past the TTL.
                 tracing::warn!("local resume cache scrub scan failed: {e}");
+                self.pin_hidden_resume(&key, id);
                 return;
             }
         };
-        for e in entries.flatten() {
+        let mut scan_failed = false;
+        for e in entries {
+            let e = match e {
+                Ok(e) => e,
+                Err(_) => {
+                    scan_failed = true;
+                    continue;
+                }
+            };
             if !e.file_name().to_string_lossy().starts_with(&prefix) {
                 continue;
             }
@@ -2306,15 +2399,32 @@ impl LocalClient {
                 continue;
             }
             let payload = json!({"fetched_at": fetched, "data": data});
-            if let Err(err) = write_cache_payload(&file, &payload) {
+            if let Err(err) = write(&file, &payload) {
                 // The poster is already gone from the page; a
-                // failed scrub means it can reappear on redraw,
-                // so at least leave a trace.
+                // stale file would resurrect it on redraw once
+                // the hidden memory expires. Delete the file
+                // instead: the next redraw refetches clean data
+                // (one request, failure path only). If even the
+                // delete fails, pin the hide past its TTL.
                 tracing::warn!(
                     "local resume cache scrub write failed {}: {err}",
                     file.display()
                 );
+                match remove(&file) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        tracing::warn!(
+                            "local resume cache delete failed {}: {e}",
+                            file.display()
+                        );
+                        self.pin_hidden_resume(&key, id);
+                    }
+                }
             }
+        }
+        if scan_failed {
+            self.pin_hidden_resume(&key, id);
         }
     }
 }
@@ -2351,8 +2461,21 @@ fn scrub_resume_data(data: &mut Value, id: &str) -> bool {
     true
 }
 
+/// Bound one prefix's hidden list, evicting the oldest
+/// unpinned entries first: a pinned entry is the only guard
+/// against an undeletable stale cache file, so it goes last.
+fn enforce_hidden_cap(list: &mut Vec<(String, f64, bool)>) {
+    while list.len() > HIDDEN_RESUME_CAP {
+        let idx = list.iter().position(|(_, _, pinned)| !pinned).unwrap_or(0);
+        list.remove(idx);
+    }
+}
+
 /// Decide which just-hidden ids to scrub from a resume payload
-/// and which to forget. `hidden` is (id, hidden-at epoch).
+/// and which to forget. `hidden` is (id, hidden-at epoch,
+/// pinned); pinning only affects TTL retention, not this
+/// decision — a pinned entry whose item a fresh response
+/// still lists is restored and forgotten like any other.
 /// - Hidden after the fetch started: the payload may predate
 ///   the hide (in-flight refresh race) — scrub.
 /// - Hidden before the fetch started and the payload is a
@@ -2363,13 +2486,13 @@ fn scrub_resume_data(data: &mut Value, id: &str) -> bool {
 ///   Returns (scrubbed ids, restored ids).
 fn filter_hidden_resume(
     data: &mut Value,
-    hidden: &[(String, f64)],
+    hidden: &[(String, f64, bool)],
     fetch_start: f64,
     from_network: bool,
 ) -> (Vec<String>, Vec<String>) {
     let mut scrubbed = Vec::new();
     let mut restored = Vec::new();
-    for (id, at) in hidden {
+    for (id, at, _) in hidden {
         let present = items_of(data).iter().any(|it| str_field(it, "Id") == id);
         if !present {
             continue;
@@ -3496,7 +3619,7 @@ mod tests {
 
     #[test]
     fn filter_hidden_resume_race_restored_and_stale() {
-        let hidden = vec![("b".to_string(), 100.0)];
+        let hidden = vec![("b".to_string(), 100.0, false)];
         // Hidden while the fetch was in flight: scrub even a
         // fresh network payload.
         let mut race = json!({"Items": [{"Id": "a"}, {"Id": "b"}],
@@ -3600,11 +3723,187 @@ mod tests {
         let (server, _) = client.resolve_write_target(&json!({})).unwrap();
         assert_eq!(server, "https://a");
         // Unknown server: rejected, never sent with some other
-        // server's token.
+        // server's token. 404, not 401: the session is fine,
+        // so the page must toast instead of dropping into the
+        // login panel. No side effects either.
+        let version = client.resume_version.load(Ordering::Acquire);
         let err = client
             .resolve_write_target(&json!({"server": "https://evil"}))
             .unwrap_err();
-        assert_eq!(err.status, 401);
+        assert_eq!(err.status, 404);
+        assert_eq!(err.message, "该服务器已移除");
+        assert_eq!(client.resume_version.load(Ordering::Acquire), version);
+        assert!(client.hidden_resume.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_hide_bumps_resume_version() {
+        let (client, dir) = test_client("finish-hide");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        // Seeded from the start epoch, not 0, so a tab left
+        // open across a backend restart cannot see the counter
+        // climb back to the value it already holds.
+        let v0 = client.resume_version.load(Ordering::Acquire);
+        assert!(v0 > 1_600_000_000 && v0 <= now_epoch() as u64);
+        client.finish_hide("https://a", &entry, "item1", None);
+        // Other tabs poll this version and redraw from the
+        // scrubbed cache; without the bump they keep showing
+        // the hidden card until a manual refresh.
+        assert_eq!(client.resume_version.load(Ordering::Acquire), v0 + 1);
+        client.finish_hide("https://a", &entry, "item2", Some("s1"));
+        assert_eq!(client.resume_version.load(Ordering::Acquire), v0 + 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_resume_cache(
+        client: &LocalClient,
+        server: &str,
+        entry: &Value,
+    ) -> PathBuf {
+        let file = client.cache_file(
+            server,
+            entry,
+            "resume",
+            "resume",
+            &p(&[("Limit", "24")]),
+        );
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let payload = json!({
+            "fetched_at": now_epoch(),
+            "data": {"Items": [{"Id": "a"}, {"Id": "b"}],
+                     "TotalRecordCount": 2},
+        });
+        std::fs::write(&file, payload.to_string()).unwrap();
+        file
+    }
+
+    fn failing_write(_: &Path, _: &Value) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "injected",
+        ))
+    }
+
+    fn failing_remove(_: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "injected",
+        ))
+    }
+
+    #[test]
+    fn scrub_write_failure_deletes_cache_file() {
+        let (client, dir) = test_client("scrub-delete");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        let file = write_resume_cache(&client, "https://a", &entry);
+        client.note_hidden_resume("https://a", &entry, "b");
+        client.scrub_resume_cache_with(
+            "https://a",
+            &entry,
+            "b",
+            failing_write,
+            |file| std::fs::remove_file(file),
+        );
+        // Deleted, so the next redraw refetches clean data
+        // instead of resurrecting b from the stale file once
+        // the hidden memory expires. No pin needed.
+        assert!(!file.exists());
+        let map = client.hidden_resume.lock().unwrap();
+        let list = map.get(&LocalClient::prefix("https://a", &entry)).unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(!list.first().unwrap().2);
+        drop(map);
+        // Success path unchanged: file rewritten in place,
+        // item gone, fetched_at preserved.
+        let file = write_resume_cache(&client, "https://a", &entry);
+        let (fetched, _) = client.read_cache(&file).unwrap();
+        client.scrub_resume_cache("https://a", &entry, "b");
+        let (fetched2, data) = client.read_cache(&file).unwrap();
+        assert_eq!(fetched, fetched2);
+        assert_eq!(data.get("Items").unwrap(), &json!([{"Id": "a"}]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scrub_delete_failure_pins_hidden_past_ttl() {
+        let (client, dir) = test_client("scrub-pin");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        let file = write_resume_cache(&client, "https://a", &entry);
+        client.note_hidden_resume("https://a", &entry, "b");
+        client.note_hidden_resume("https://a", &entry, "c");
+        client.scrub_resume_cache_with(
+            "https://a",
+            &entry,
+            "b",
+            failing_write,
+            failing_remove,
+        );
+        assert!(file.exists());
+        let prefix = LocalClient::prefix("https://a", &entry);
+        {
+            let map = client.hidden_resume.lock().unwrap();
+            let list = map.get(&prefix).unwrap();
+            assert!(list.iter().any(|(id, _, pinned)| id == "b" && *pinned));
+            assert!(list.iter().any(|(id, _, pinned)| id == "c" && !pinned));
+        }
+        // Age both entries far past the TTL: pinned b still
+        // filters stale cache data, unpinned c is forgotten.
+        {
+            let mut map = client.hidden_resume.lock().unwrap();
+            for e in map.get_mut(&prefix).unwrap() {
+                e.1 = now_epoch() - 10_000.0;
+            }
+        }
+        // Another server's prefix is unaffected by the pin.
+        let other = LocalClient::prefix("https://other", &entry);
+        let mut payload = json!({"Items": [{"Id": "b"}]});
+        assert!(
+            client
+                .apply_hidden_resume(&other, &mut payload, now_epoch(), false)
+                .is_empty()
+        );
+        assert_eq!(payload.get("Items").unwrap(), &json!([{"Id": "b"}]));
+        let mut stale =
+            json!({"Items": [{"Id": "b"}, {"Id": "c"}], "TotalRecordCount": 2});
+        let scrubbed =
+            client.apply_hidden_resume(&prefix, &mut stale, now_epoch(), false);
+        assert_eq!(scrubbed, ["b"]);
+        assert_eq!(stale.get("Items").unwrap(), &json!([{"Id": "c"}]));
+        // A fresh server response still listing b means it was
+        // resumed elsewhere: restored clears even the pin.
+        let mut fresh = json!({"Items": [{"Id": "b"}]});
+        let scrubbed =
+            client.apply_hidden_resume(&prefix, &mut fresh, now_epoch(), true);
+        assert!(scrubbed.is_empty());
+        assert_eq!(fresh.get("Items").unwrap(), &json!([{"Id": "b"}]));
+        let map = client.hidden_resume.lock().unwrap();
+        assert!(map.get(&prefix).unwrap().is_empty());
+        drop(map);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hidden_cap_evicts_unpinned_before_pinned() {
+        let (client, dir) = test_client("hidden-cap");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        let prefix = LocalClient::prefix("https://a", &entry);
+        client.pin_hidden_resume(&prefix, "pinned");
+        for i in 0..(HIDDEN_RESUME_CAP + 5) {
+            client.note_hidden_resume("https://a", &entry, &format!("i{i}"));
+        }
+        let map = client.hidden_resume.lock().unwrap();
+        let list = map.get(&prefix).unwrap();
+        assert_eq!(list.len(), HIDDEN_RESUME_CAP);
+        assert!(list.iter().any(|(id, _, pinned)| id == "pinned" && *pinned));
+        drop(map);
+        // All pinned: cap still bounds the list, oldest goes.
+        let mut all: Vec<(String, f64, bool)> = (0..HIDDEN_RESUME_CAP + 2)
+            .map(|i| (format!("p{i}"), 0.0, true))
+            .collect();
+        enforce_hidden_cap(&mut all);
+        assert_eq!(all.len(), HIDDEN_RESUME_CAP);
+        assert_eq!(all.first().unwrap().0, "p2");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

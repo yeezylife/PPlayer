@@ -198,6 +198,7 @@
     grid-template-columns:repeat(auto-fill,164px);
     justify-content:start; }
   .card { cursor:pointer; min-width:0; }
+  .card.hiding { opacity:.45; pointer-events:none; }
   .row-scroll .card { flex:0 0 165px; }
   .row-scroll .card.wide { flex-basis:255px; }
   .card .poster { position:relative; aspect-ratio:2/3;
@@ -541,6 +542,7 @@
   <button id="ctxPlay">开始播放</button>
   <button id="ctxPlayed">标记为已看</button>
   <button id="ctxFav">收藏</button>
+  <button id="ctxHide" style="display:none">从继续播放中隐藏</button>
 </div>
 <div id="toast"></div>
 <script>
@@ -694,7 +696,7 @@ function skeletonCards(n, wide = false) {
     aria-hidden="true"></div>`.repeat(n);
 }
 
-function cardHtml(item, variant) {
+function cardHtml(item, variant, resume = false) {
   const wide = variant === "wide";
   const url = wide && item.Type !== "Episode"
     ? imgUrl(item, "Thumb") || imgUrl(item, "Backdrop") || imgUrl(item)
@@ -732,6 +734,7 @@ function cardHtml(item, variant) {
       data-played="${ud.Played ? "1" : ""}"
       data-series="${esc(item.SeriesId || "")}"
       data-fav="${ud.IsFavorite ? "1" : ""}"
+      data-resume="${resume ? "1" : ""}"
       title="${esc(pill ? title + " · " + pill : title)}">
     <div class="poster"><div class="noimg">▶</div>${url
       ? `<img loading="lazy" src="${esc(url)}" alt="">` : ""}
@@ -859,6 +862,7 @@ document.addEventListener("contextmenu", e => {
     card.dataset.played ? "标记为未看" : "标记为已看";
   $("ctxFav").style.display =
     card.classList.contains("episode") ? "none" : "";
+  $("ctxHide").style.display = card.dataset.resume ? "" : "none";
   $("ctxFav").textContent = card.dataset.type === "Episode"
     ? (card.dataset.fav ? "取消收藏剧集" : "收藏剧集")
     : (card.dataset.fav ? "取消收藏" : "收藏");
@@ -927,6 +931,52 @@ $("ctxFav").addEventListener("click", async () => {
     toast(favorite ? "已收藏" : "已取消收藏");
     if (!favorite) hideUnfavoritedCard(ctxCard);
   } catch (e) { toast(e.message); }
+});
+
+$("ctxHide").addEventListener("click", async () => {
+  hideCtxMenu();
+  const card = ctxCard;
+  if (!card || card.dataset.hiding) return;
+  // Mark at entry (before any await) so a fast second
+  // right-click cannot send a duplicate POST; dim the card
+  // while the request is in flight.
+  card.dataset.hiding = "1";
+  card.classList.add("hiding");
+  const id = card.dataset.id;
+  try {
+    // No ensureServer switch: the backend sends the hide to
+    // the server the item belongs to (resume items carry
+    // _server), so this stays exactly one server request and
+    // never changes the active server.
+    await api("hide_resume", {method: "POST", body: {
+      item_id: id,
+      series_id: card.dataset.series || undefined,
+      server: card.dataset.server || undefined}});
+    // Server confirmed: drop every matching resume poster
+    // locally, no refetch (the backend scrubbed the resume
+    // cache to match). Querying by id also catches a card
+    // redrawn by the version poll while the request was in
+    // flight, when `card` itself is detached from the DOM.
+    const rows = new Set();
+    document.querySelectorAll('.card[data-resume="1"]').forEach(el => {
+      if (el.dataset.id !== id) return;
+      const row = el.closest(".row-scroll");
+      if (row) rows.add(row);
+      el.remove();
+    });
+    card.remove();
+    rows.forEach(row => {
+      if (row.querySelector(".card")) return;
+      const head = row.previousElementSibling;
+      if (head && head.classList.contains("row-head")) head.remove();
+      row.remove();
+    });
+    toast("已从继续播放中隐藏");
+  } catch (e) {
+    card.dataset.hiding = "";
+    card.classList.remove("hiding");
+    toast(e.message);
+  }
 });
 
 function hideUnfavoritedCard(card) {
@@ -1347,7 +1397,7 @@ async function renderHome(seq, keepExisting = false) {
   if (resume.items.length)
     html += rowHeadHtml("继续播放", null, "resume") +
       `<div class="row-scroll">${resume.items
-        .map(item => cardHtml(item, "wide")).join("")}</div>`;
+        .map(item => cardHtml(item, "wide", true)).join("")}</div>`;
   if (latest.items.length)
     html += rowHeadHtml("最新添加", null, "latest") +
       `<div class="row-scroll">${latest.items.map(cardHtml).join("")}</div>`;

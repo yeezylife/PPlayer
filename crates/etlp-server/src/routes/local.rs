@@ -24,6 +24,16 @@ const SESSION_FILENAME: &str = "local_browser_session.json";
 const LIST_CACHE_DAYS: i64 = 30;
 const RESUME_CACHE_DAYS: i64 = 7;
 const RELOGIN_COOLDOWN_SEC: f64 = 60.0;
+/// How long a just-hidden resume id is remembered locally so a
+/// resume refresh that was already in flight when the hide landed
+/// cannot resurrect the poster from its stale response. The
+/// window only has to outlast one in-flight refresh (15 s
+/// timeout, relogin included); 10 min is generous headroom, and
+/// a fresh server response after the hide clears the entry
+/// sooner (see filter_hidden_resume), so an item the user
+/// resumes in another client comes back.
+const HIDDEN_RESUME_TTL_SEC: f64 = 600.0;
+const HIDDEN_RESUME_CAP: usize = 128;
 const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 const IMAGE_TYPES: [&str; 6] =
     ["Primary", "Backdrop", "Thumb", "Logo", "Banner", "Art"];
@@ -696,6 +706,13 @@ pub struct LocalClient {
     last_relogin: Mutex<HashMap<String, f64>>,
     pruned: AtomicBool,
     timer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Serializes cache file writes/scrubs/deletes so parallel
+    /// scrubs (or a scrub racing a refresh write) cannot
+    /// overwrite each other with stale read-modify-write data.
+    cache_lock: Mutex<()>,
+    /// prefix -> [(item id, hidden-at epoch)], see
+    /// HIDDEN_RESUME_TTL_SEC.
+    hidden_resume: Mutex<HashMap<String, Vec<(String, f64)>>>,
 }
 
 type Params = Vec<(String, String)>;
@@ -727,6 +744,8 @@ impl LocalClient {
             last_relogin: Mutex::new(HashMap::new()),
             pruned: AtomicBool::new(false),
             timer: Mutex::new(None),
+            cache_lock: Mutex::new(()),
+            hidden_resume: Mutex::new(HashMap::new()),
         }
     }
 
@@ -742,6 +761,7 @@ impl LocalClient {
         h
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn request(
         &self,
         http: &HttpClient,
@@ -754,6 +774,28 @@ impl LocalClient {
         timeout: u64,
         method: &str,
         retry: u32,
+    ) -> LResult<Value> {
+        self.request_inner(
+            http, server, path, token, user_id, params, body, timeout, method,
+            retry, true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn request_inner(
+        &self,
+        http: &HttpClient,
+        server: &str,
+        path: &str,
+        token: Option<&str>,
+        user_id: Option<&str>,
+        params: &Params,
+        body: Option<&Value>,
+        timeout: u64,
+        method: &str,
+        retry: u32,
+        get_json: bool,
     ) -> LResult<Value> {
         let url = format!("{server}/emby/{path}");
         let pref: Vec<(&str, &str)> = params
@@ -774,19 +816,13 @@ impl LocalClient {
             .map_err(|e| {
                 LocalError::new(format!("连不上服务器：{}", err_kind(&e)), 502)
             })?;
-        if status == 401 || status == 403 {
-            return Err(LocalError::new(
-                "登录已失效或账号无权访问，请重新登录",
-                401,
-            ));
+        if let Some(e) = status_error(status) {
+            return Err(e);
         }
-        if !(200..300).contains(&status) {
-            return Err(LocalError::new(
-                format!("服务器返回 HTTP {status}"),
-                502,
-            ));
-        }
-        if bytes.is_empty() {
+        // Write replies (HideFromResume etc.) are not JSON-parsed:
+        // 204/empty/plain bodies are success, only the status
+        // counts. Tsukimi's post() likewise ignores the body.
+        if !get_json || bytes.is_empty() {
             return Ok(Value::Null);
         }
         serde_json::from_slice(&bytes)
@@ -981,54 +1017,105 @@ impl LocalClient {
         }
     }
 
+    /// Write via the caller's already-resolved (server, entry):
+    /// resolving the session again here could send the request
+    /// to a different server than the caller computed the path
+    /// and cache prefix for (another tab switching servers in
+    /// between). The path is built per attempt from the current
+    /// entry's uid, so a relogin that changes the uid still
+    /// produces a matching path. Returns the entry actually
+    /// used. Retry is 1 on both attempts (minimum requests);
+    /// only idempotent writes may use this (401 relogin resend).
     async fn send(
         &self,
         http: &HttpClient,
-        path: &str,
+        server: &str,
+        entry: &Value,
+        path: impl Fn(&str) -> String,
         method: &str,
-    ) -> LResult<()> {
-        let (server, entry) = self.session()?;
-        let mut entry = entry;
+    ) -> LResult<Value> {
+        let mut entry = entry.clone();
         if str_field(&entry, "token").is_empty() {
-            entry = self.relogin(http, &server, &entry).await?;
+            entry = self.relogin(http, server, &entry).await?;
         }
-        let token = str_field(&entry, "token").to_owned();
-        let uid = str_field(&entry, "user_id").to_owned();
-        match self
-            .request(
-                http,
-                &server,
-                path,
-                Some(&token),
-                Some(&uid),
-                &vec![],
-                None,
-                15,
-                method,
-                1,
-            )
-            .await
-        {
-            Err(e) if e.status == 401 => {
-                let entry = self.relogin(http, &server, &entry).await?;
-                let token = str_field(&entry, "token").to_owned();
-                let uid = str_field(&entry, "user_id").to_owned();
+        let attempt = |entry: &Value| {
+            let token = str_field(entry, "token").to_owned();
+            let uid = str_field(entry, "user_id").to_owned();
+            let path = path(&uid);
+            async move {
                 self.request(
                     http,
-                    &server,
-                    path,
+                    server,
+                    &path,
                     Some(&token),
                     Some(&uid),
                     &vec![],
                     None,
                     15,
                     method,
-                    2,
+                    1,
                 )
-                .await?;
-                Ok(())
+                .await
             }
-            Ok(_) => Ok(()),
+        };
+        match attempt(&entry).await {
+            Err(e) if e.status == 401 => {
+                let entry = self.relogin(http, server, &entry).await?;
+                attempt(&entry).await?;
+                Ok(entry)
+            }
+            Ok(_) => Ok(entry),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// POST a write whose reply body carries nothing (Tsukimi's
+    /// post() shape): params + JSON body, status-only success,
+    /// one relogin retry on 401 (403 does not retry). Takes the
+    /// caller's resolved (server, entry) and builds path+params
+    /// per attempt from the current uid, like send(). Returns
+    /// the entry actually used. Callers must only use it for
+    /// idempotent writes, since a 401 retry re-sends the request.
+    async fn send_write(
+        &self,
+        http: &HttpClient,
+        server: &str,
+        entry: &Value,
+        request: impl Fn(&str) -> (String, Params),
+        body: &Value,
+    ) -> LResult<Value> {
+        let mut entry = entry.clone();
+        if str_field(&entry, "token").is_empty() {
+            entry = self.relogin(http, server, &entry).await?;
+        }
+        let attempt = |entry: &Value| {
+            let token = str_field(entry, "token").to_owned();
+            let uid = str_field(entry, "user_id").to_owned();
+            let (path, params) = request(&uid);
+            async move {
+                self.request_inner(
+                    http,
+                    server,
+                    &path,
+                    Some(&token),
+                    Some(&uid),
+                    &params,
+                    Some(body),
+                    15,
+                    "POST",
+                    1,
+                    false,
+                )
+                .await
+            }
+        };
+        match attempt(&entry).await {
+            Err(e) if e.status == 401 => {
+                let entry = self.relogin(http, server, &entry).await?;
+                attempt(&entry).await?;
+                Ok(entry)
+            }
+            Ok(_) => Ok(entry),
             Err(e) => Err(e),
         }
     }
@@ -1087,16 +1174,16 @@ impl LocalClient {
         Some((fetched, data.get("data")?.clone()))
     }
     fn write_cache(&self, file: &Path, data: &Value) {
-        if let Some(parent) = file.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
+        let _guard = self
+            .cache_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let payload = json!({"fetched_at": now_epoch(), "data": data});
-        let tmp = file
-            .with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
-        if std::fs::write(&tmp, payload.to_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, file);
+        if let Err(e) = write_cache_payload(file, &payload) {
+            tracing::warn!("local cache write failed {}: {e}", file.display());
         }
     }
+    #[allow(clippy::too_many_arguments)]
     async fn cached_get(
         &self,
         http: &HttpClient,
@@ -1109,9 +1196,37 @@ impl LocalClient {
         params: &Params,
         force: bool,
     ) -> LResult<Value> {
+        Ok(self
+            .cached_get_sourced(
+                http, cfg, server, entry, kind, tier, path, params, force,
+            )
+            .await?
+            .0)
+    }
+    /// cached_get plus whether the payload came from the server
+    /// just now (true) or from the disk cache / stale fallback
+    /// (false). Resume filtering needs the distinction: a fresh
+    /// server response is authoritative, a cache file may
+    /// predate a hide.
+    #[allow(clippy::too_many_arguments)]
+    async fn cached_get_sourced(
+        &self,
+        http: &HttpClient,
+        cfg: &LocalCfg,
+        server: &str,
+        entry: &Value,
+        kind: &str,
+        tier: &str,
+        path: &str,
+        params: &Params,
+        force: bool,
+    ) -> LResult<(Value, bool)> {
         let ttl = Self::tier_ttl(cfg, tier);
         if ttl == 0.0 {
-            return self.get(http, server, entry, path, params, 15).await;
+            return Ok((
+                self.get(http, server, entry, path, params, 15).await?,
+                true,
+            ));
         }
         self.prune_once(cfg);
         let file = self.cache_file(server, entry, kind, path, params);
@@ -1120,25 +1235,25 @@ impl LocalClient {
             if let Some((fetched, data)) = &cached {
                 let age = now_epoch() - fetched;
                 if (0.0..ttl).contains(&age) {
-                    return Ok(data.clone());
+                    return Ok((data.clone(), false));
                 }
             }
         }
         match self.get(http, server, entry, path, params, 15).await {
             Ok(data) if data.is_object() || data.is_array() => {
                 self.write_cache(&file, &data);
-                Ok(data)
+                Ok((data, true))
             }
             Ok(_) => {
                 if let Some((_, data)) = cached {
-                    return Ok(data);
+                    return Ok((data, false));
                 }
                 Err(LocalError::new("服务器返回的不是 JSON", 502))
             }
             Err(e) => {
                 if e.status == 502 {
                     if let Some((_, data)) = cached {
-                        return Ok(data);
+                        return Ok((data, false));
                     }
                 }
                 Err(e)
@@ -1158,6 +1273,10 @@ impl LocalClient {
         });
     }
     fn delete_files(&self, dir: &Path, pred: impl Fn(&str) -> bool) -> i64 {
+        let _guard = self
+            .cache_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut removed = 0;
         if let Ok(entries) = std::fs::read_dir(dir) {
             for e in entries.flatten() {
@@ -1328,8 +1447,9 @@ impl LocalClient {
             ("MediaTypes", "Video"),
             ("EnableImageTypes", "Primary,Backdrop,Thumb"),
         ]);
-        let data = self
-            .cached_get(
+        let fetch_start = now_epoch();
+        let (mut data, from_network) = self
+            .cached_get_sourced(
                 http,
                 cfg,
                 &server,
@@ -1341,7 +1461,31 @@ impl LocalClient {
                 force,
             )
             .await?;
-        Ok(json!({"items": items_of(&data)}))
+        // A hide that landed while this fetch was in flight (or
+        // after the cache file was written) must not resurrect
+        // from the stale payload; a fresh server response that
+        // still lists an item hidden before the fetch started
+        // means it was resumed elsewhere and clears the memory.
+        let prefix = Self::prefix(&server, &entry);
+        let scrubbed = self.apply_hidden_resume(
+            &prefix,
+            &mut data,
+            fetch_start,
+            from_network,
+        );
+        for id in &scrubbed {
+            self.scrub_resume_cache(&server, &entry, id);
+        }
+        let items: Vec<Value> = items_of(&data)
+            .into_iter()
+            .map(|mut it| {
+                if let Some(obj) = it.as_object_mut() {
+                    obj.insert("_server".into(), json!(server));
+                }
+                it
+            })
+            .collect();
+        Ok(json!({"items": items}))
     }
     async fn latest(
         &self,
@@ -1576,12 +1720,7 @@ impl LocalClient {
         let uid = str_field(&entry, "user_id").to_owned();
         let series =
             valid_id(series.map(|s| Value::String(s.into())).as_ref())?;
-        let params = p(&[
-            ("UserId", &uid),
-            ("SeriesId", &series),
-            ("Fields", EPISODE_FIELDS),
-            ("Limit", "1"),
-        ]);
+        let params = nextup_params(&uid, &series);
         let data = self
             .cached_get(
                 http,
@@ -1930,14 +2069,16 @@ impl LocalClient {
             .and_then(Value::as_bool)
             .ok_or_else(|| LocalError::bad("played 参数不对"))?;
         let (server, entry) = self.session()?;
-        let uid = str_field(&entry, "user_id").to_owned();
         let id = valid_id(body.get("item_id"))?;
-        self.send(
-            http,
-            &format!("Users/{uid}/PlayedItems/{id}"),
-            if played { "POST" } else { "DELETE" },
-        )
-        .await?;
+        let entry = self
+            .send(
+                http,
+                &server,
+                &entry,
+                |uid| format!("Users/{uid}/PlayedItems/{id}"),
+                if played { "POST" } else { "DELETE" },
+            )
+            .await?;
         let prefix = format!("{}_", Self::prefix(&server, &entry));
         self.delete_files(&self.api_dir(), |n| {
             ["resume_", "nextup_", "item_", "episodes_"]
@@ -1956,14 +2097,23 @@ impl LocalClient {
             .and_then(Value::as_bool)
             .ok_or_else(|| LocalError::bad("favorite 参数不对"))?;
         let (server, entry) = self.session()?;
-        let uid = str_field(&entry, "user_id").to_owned();
         let id = valid_id(body.get("item_id"))?;
-        let path = if favorite {
-            format!("Users/{uid}/FavoriteItems/{id}")
-        } else {
-            format!("Users/{uid}/FavoriteItems/{id}/Delete")
-        };
-        self.send(http, &path, "POST").await?;
+        let entry = self
+            .send(
+                http,
+                &server,
+                &entry,
+                |uid| {
+                    if favorite {
+                        format!("Users/{uid}/FavoriteItems/{id}")
+                    } else {
+                        format!("Users/{uid}/FavoriteItems/{id}/Delete")
+                    }
+                },
+                "POST",
+            )
+            .await?;
+        let uid = str_field(&entry, "user_id").to_owned();
         let prefix = format!("{}_", Self::prefix(&server, &entry));
         self.delete_files(&self.api_dir(), |n| {
             n.starts_with(&format!("{prefix}favorites_"))
@@ -1979,6 +2129,300 @@ impl LocalClient {
         let _ = std::fs::remove_file(file);
         Ok(json!({"ok": true, "favorite": favorite}))
     }
+
+    /// Resolve the (server, entry) a write should go to: the
+    /// server the item belongs to when the page names one
+    /// (resume items are tagged _server), else the active
+    /// server. A named server must be a saved one — the entry
+    /// (and its token) only ever comes from the session store,
+    /// never from the request body.
+    fn resolve_write_target(&self, body: &Value) -> LResult<(String, Value)> {
+        match body.get("server").and_then(Value::as_str) {
+            Some(server) if !server.is_empty() => self
+                .store
+                .entry(server)
+                .filter(Value::is_object)
+                .map(|entry| (server.to_owned(), entry))
+                .ok_or_else(|| {
+                    LocalError::new("该服务器未登录，请重新登录", 401)
+                }),
+            _ => self.session(),
+        }
+    }
+
+    /// Hide an item from continue-watching, exactly as Tsukimi
+    /// does (jellyfin_client.rs hide_from_resume):
+    /// POST Users/{uid}/Items/{id}/HideFromResume?Hide=true
+    /// with an empty JSON body. One server request total: the
+    /// resume cache is scrubbed locally instead of invalidated,
+    /// so the home redraw stays cache-only. Hide=true is
+    /// idempotent, so send_write's relogin retry is safe.
+    async fn hide_from_resume(
+        &self,
+        http: &HttpClient,
+        body: &Value,
+    ) -> LResult<Value> {
+        let (server, entry) = self.resolve_write_target(body)?;
+        let id = valid_id(body.get("item_id"))?;
+        let series = match body.get("series_id") {
+            Some(v)
+                if !matches!(v, Value::Null)
+                    && v.as_str().is_none_or(|t| !t.is_empty()) =>
+            {
+                Some(valid_id(Some(v))?)
+            }
+            _ => None,
+        };
+        let entry = self
+            .send_write(
+                http,
+                &server,
+                &entry,
+                |uid| hide_from_resume_request(uid, &id),
+                &json!({}),
+            )
+            .await?;
+        // Remember the hide before scrubbing so a resume
+        // refresh already in flight cannot resurrect the item
+        // when its stale response lands (see resume()).
+        self.note_hidden_resume(&server, &entry, &id);
+        self.scrub_resume_cache(&server, &entry, &id);
+        // Tsukimi invalidates its next-up cache for the series;
+        // drop exactly that series' file (no request now, only
+        // if next-up is asked for again). Movies have no
+        // series and nothing to drop.
+        if let Some(series) = &series {
+            self.drop_nextup_cache(&server, &entry, series);
+        }
+        Ok(json!({"ok": true}))
+    }
+
+    fn note_hidden_resume(&self, server: &str, entry: &Value, id: &str) {
+        let prefix = Self::prefix(server, entry);
+        let now = now_epoch();
+        let mut map = self
+            .hidden_resume
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let list = map.entry(prefix).or_default();
+        list.retain(|(old, at)| old != id && now - at <= HIDDEN_RESUME_TTL_SEC);
+        list.push((id.to_owned(), now));
+        if list.len() > HIDDEN_RESUME_CAP {
+            let excess = list.len() - HIDDEN_RESUME_CAP;
+            list.drain(..excess);
+        }
+    }
+
+    /// Filter just-hidden ids out of a resume payload and
+    /// maintain the hidden set. Returns ids scrubbed from the
+    /// payload (caller scrubs the cache file to match).
+    fn apply_hidden_resume(
+        &self,
+        prefix: &str,
+        data: &mut Value,
+        fetch_start: f64,
+        from_network: bool,
+    ) -> Vec<String> {
+        let now = now_epoch();
+        let mut map = self
+            .hidden_resume
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(list) = map.get_mut(prefix) else {
+            return Vec::new();
+        };
+        list.retain(|(_, at)| now - at <= HIDDEN_RESUME_TTL_SEC);
+        let (scrubbed, restored) =
+            filter_hidden_resume(data, list, fetch_start, from_network);
+        if !restored.is_empty() {
+            list.retain(|(id, _)| !restored.contains(id));
+        }
+        scrubbed
+    }
+
+    /// The exact cache file next_up() writes for a series:
+    /// same kind, path and params, so the key recomputes
+    /// identically (cache_file sorts params before hashing).
+    fn nextup_cache_file(
+        &self,
+        server: &str,
+        entry: &Value,
+        series: &str,
+    ) -> PathBuf {
+        let uid = str_field(entry, "user_id");
+        self.cache_file(
+            server,
+            entry,
+            "nextup",
+            "Shows/NextUp",
+            &nextup_params(uid, series),
+        )
+    }
+    fn drop_nextup_cache(&self, server: &str, entry: &Value, series: &str) {
+        let file = self.nextup_cache_file(server, entry, series);
+        let _guard = self
+            .cache_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match std::fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!(
+                    "local nextup cache delete failed {}: {e}",
+                    file.display()
+                );
+            }
+        }
+    }
+
+    /// Remove one item from every cached resume list of this
+    /// server in place, preserving fetched_at so the TTL and
+    /// the no-refetch redraw behavior are unchanged. Runs
+    /// under cache_lock so parallel scrubs and refresh writes
+    /// serialize instead of overwriting each other.
+    fn scrub_resume_cache(&self, server: &str, entry: &Value, id: &str) {
+        let _guard = self
+            .cache_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prefix = format!("{}_resume_", Self::prefix(server, entry));
+        let entries = match std::fs::read_dir(self.api_dir()) {
+            Ok(entries) => entries,
+            Err(e) => {
+                tracing::warn!("local resume cache scrub scan failed: {e}");
+                return;
+            }
+        };
+        for e in entries.flatten() {
+            if !e.file_name().to_string_lossy().starts_with(&prefix) {
+                continue;
+            }
+            let file = e.path();
+            let Some((fetched, mut data)) = self.read_cache(&file) else {
+                continue;
+            };
+            if !scrub_resume_data(&mut data, id) {
+                continue;
+            }
+            let payload = json!({"fetched_at": fetched, "data": data});
+            if let Err(err) = write_cache_payload(&file, &payload) {
+                // The poster is already gone from the page; a
+                // failed scrub means it can reappear on redraw,
+                // so at least leave a trace.
+                tracing::warn!(
+                    "local resume cache scrub write failed {}: {err}",
+                    file.display()
+                );
+            }
+        }
+    }
+}
+
+/// Tsukimi's hide_from_resume request shape, kept pure for tests.
+fn hide_from_resume_request(uid: &str, id: &str) -> (String, Params) {
+    (
+        format!("Users/{uid}/Items/{id}/HideFromResume"),
+        p(&[("Hide", "true")]),
+    )
+}
+
+/// Drop `id` from a cached resume payload ({"Items": [...]} or a
+/// bare array). Returns whether anything was removed.
+fn scrub_resume_data(data: &mut Value, id: &str) -> bool {
+    let items = match data {
+        Value::Array(a) => Some(a),
+        Value::Object(o) => o.get_mut("Items").and_then(Value::as_array_mut),
+        _ => None,
+    };
+    let Some(items) = items else { return false };
+    let before = items.len();
+    items.retain(|it| str_field(it, "Id") != id);
+    let removed = before - items.len();
+    if removed == 0 {
+        return false;
+    }
+    if let Value::Object(o) = data
+        && let Some(total) = o.get("TotalRecordCount").and_then(Value::as_i64)
+    {
+        let total = total.saturating_sub(removed as i64).max(0);
+        o.insert("TotalRecordCount".into(), json!(total));
+    }
+    true
+}
+
+/// Decide which just-hidden ids to scrub from a resume payload
+/// and which to forget. `hidden` is (id, hidden-at epoch).
+/// - Hidden after the fetch started: the payload may predate
+///   the hide (in-flight refresh race) — scrub.
+/// - Hidden before the fetch started and the payload is a
+///   fresh server response still listing it: the user resumed
+///   it elsewhere — forget the hide, keep the item.
+/// - Hidden before, payload from disk cache: the cache may
+///   predate the hide — scrub, keep remembering.
+///   Returns (scrubbed ids, restored ids).
+fn filter_hidden_resume(
+    data: &mut Value,
+    hidden: &[(String, f64)],
+    fetch_start: f64,
+    from_network: bool,
+) -> (Vec<String>, Vec<String>) {
+    let mut scrubbed = Vec::new();
+    let mut restored = Vec::new();
+    for (id, at) in hidden {
+        let present = items_of(data).iter().any(|it| str_field(it, "Id") == id);
+        if !present {
+            continue;
+        }
+        if from_network && *at <= fetch_start {
+            restored.push(id.clone());
+        } else if scrub_resume_data(data, id) {
+            scrubbed.push(id.clone());
+        }
+    }
+    (scrubbed, restored)
+}
+
+/// HTTP status -> local error. 401 means the token is dead
+/// (callers relogin once, the page shows the login panel);
+/// 403 means authenticated but not allowed — relogin cannot
+/// fix it, so it must not be mapped to 401.
+fn status_error(status: u16) -> Option<LocalError> {
+    match status {
+        200..=299 => None,
+        401 => {
+            Some(LocalError::new("登录已失效或账号无权访问，请重新登录", 401))
+        }
+        403 => Some(LocalError::new("账号无权执行此操作", 403)),
+        _ => Some(LocalError::new(format!("服务器返回 HTTP {status}"), 502)),
+    }
+}
+
+/// next_up()'s cache-key params, shared with the hide path so
+/// the file dropped on hide is exactly the file written here.
+fn nextup_params(uid: &str, series: &str) -> Params {
+    p(&[
+        ("UserId", uid),
+        ("SeriesId", series),
+        ("Fields", EPISODE_FIELDS),
+        ("Limit", "1"),
+    ])
+}
+
+/// Atomic cache payload write (tmp + rename). Callers hold
+/// cache_lock.
+fn write_cache_payload(file: &Path, payload: &Value) -> std::io::Result<()> {
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp =
+        file.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+    let result = std::fs::write(&tmp, payload.to_string())
+        .and_then(|()| std::fs::rename(&tmp, file));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 fn is_true(v: Option<&Value>) -> bool {
@@ -2464,8 +2908,7 @@ impl LocalClient {
                 .and_then(|a| {
                     a.iter().find(|src| {
                         src.get("Id").is_some_and(|id| {
-                            id_key(id)
-                                == id_key(&Value::String(msid.clone()))
+                            id_key(id) == id_key(&Value::String(msid.clone()))
                         })
                     })
                 })
@@ -2478,9 +2921,7 @@ impl LocalClient {
                             a.iter().any(|src| {
                                 src.get("Id").is_some_and(|id| {
                                     id_key(id)
-                                        == id_key(&Value::String(
-                                            msid.clone(),
-                                        ))
+                                        == id_key(&Value::String(msid.clone()))
                                 })
                             })
                         })
@@ -2902,6 +3343,10 @@ pub async fn local_api(
                     Err(e) => Err(e),
                 },
                 "mark_favorite" => client.mark_favorite(&http, &body).await,
+                // No resume refresh spawn here (unlike mark_played):
+                // the cache was scrubbed locally, so redrawing home
+                // costs no server request.
+                "hide_resume" => client.hide_from_resume(&http, &body).await,
                 "play" => {
                     match client.build_play_payload(&http, &cfg, &body).await {
                         Ok(payload) => {
@@ -3009,5 +3454,157 @@ mod tests {
         let d = source_defaults(&cfg, &source);
         assert_eq!(d["audio"], 1);
         assert_eq!(d["subtitle"], 3);
+    }
+
+    #[test]
+    fn hide_from_resume_request_matches_tsukimi() {
+        let (path, params) = hide_from_resume_request("user1", "item2");
+        assert_eq!(path, "Users/user1/Items/item2/HideFromResume");
+        assert_eq!(params, vec![("Hide".to_string(), "true".to_string())]);
+        // Injection-shaped ids never reach the path.
+        assert!(valid_id(Some(&json!("../PlayedItems"))).is_err());
+        assert!(valid_id(Some(&json!("a/b"))).is_err());
+        assert!(valid_id(Some(&json!(""))).is_err());
+    }
+
+    #[test]
+    fn scrub_resume_data_removes_only_the_item() {
+        let mut data = json!({"Items": [
+            {"Id": "a"}, {"Id": "b"}, {"Id": "c"}], "TotalRecordCount": 3});
+        assert!(scrub_resume_data(&mut data, "b"));
+        assert_eq!(data["Items"], json!([{"Id": "a"}, {"Id": "c"}]));
+        assert_eq!(data["TotalRecordCount"], 2);
+        // Already gone: no change, caller leaves the file alone.
+        assert!(!scrub_resume_data(&mut data, "b"));
+        let mut bare = json!([{"Id": "x"}, {"Id": "y"}]);
+        assert!(scrub_resume_data(&mut bare, "x"));
+        assert_eq!(bare, json!([{"Id": "y"}]));
+        let mut other = json!({"nope": true});
+        assert!(!scrub_resume_data(&mut other, "x"));
+    }
+
+    #[test]
+    fn status_error_distinguishes_403_from_401() {
+        assert!(status_error(200).is_none());
+        assert!(status_error(204).is_none());
+        assert_eq!(status_error(401).unwrap().status, 401);
+        // 403 must not become 401: no relogin retry, no login
+        // panel on the page.
+        assert_eq!(status_error(403).unwrap().status, 403);
+        assert_eq!(status_error(500).unwrap().status, 502);
+    }
+
+    #[test]
+    fn filter_hidden_resume_race_restored_and_stale() {
+        let hidden = vec![("b".to_string(), 100.0)];
+        // Hidden while the fetch was in flight: scrub even a
+        // fresh network payload.
+        let mut race = json!({"Items": [{"Id": "a"}, {"Id": "b"}],
+            "TotalRecordCount": 2});
+        let (scrubbed, restored) =
+            filter_hidden_resume(&mut race, &hidden, 50.0, true);
+        assert_eq!(scrubbed, ["b"]);
+        assert!(restored.is_empty());
+        assert_eq!(race["Items"], json!([{"Id": "a"}]));
+        assert_eq!(race["TotalRecordCount"], 1);
+        // Hidden before the fetch and a fresh server response
+        // still lists it: resumed elsewhere, forget the hide.
+        let mut back = json!({"Items": [{"Id": "b"}]});
+        let (scrubbed, restored) =
+            filter_hidden_resume(&mut back, &hidden, 200.0, true);
+        assert!(scrubbed.is_empty());
+        assert_eq!(restored, ["b"]);
+        assert_eq!(back["Items"], json!([{"Id": "b"}]));
+        // Same timing but payload from disk cache: the cache
+        // may predate the hide, so scrub and keep remembering.
+        let mut stale = json!({"Items": [{"Id": "b"}]});
+        let (scrubbed, restored) =
+            filter_hidden_resume(&mut stale, &hidden, 200.0, false);
+        assert_eq!(scrubbed, ["b"]);
+        assert!(restored.is_empty());
+        assert_eq!(stale["Items"], json!([]));
+    }
+
+    fn test_client(tag: &str) -> (LocalClient, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "pplayer-local-test-{tag}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        (LocalClient::new(&dir), dir)
+    }
+
+    #[test]
+    fn nextup_drop_removes_only_target_series() {
+        // Params pinned literally: the delete-side recomputation
+        // must match what next_up() writes, Fields included.
+        assert_eq!(
+            nextup_params("u1", "s1"),
+            vec![
+                ("UserId".to_string(), "u1".to_string()),
+                ("SeriesId".to_string(), "s1".to_string()),
+                (
+                    "Fields".to_string(),
+                    "MediaSources,Path,ProviderIds,Overview,RunTimeTicks,AlternateMediaSources,Chapters"
+                        .to_string()
+                ),
+                ("Limit".to_string(), "1".to_string()),
+            ]
+        );
+        let (client, dir) = test_client("nextup");
+        let entry = json!({"user_id": "u1"});
+        let f1 = client.nextup_cache_file("https://a", &entry, "s1");
+        let f2 = client.nextup_cache_file("https://a", &entry, "s2");
+        assert_ne!(f1, f2);
+        // The write side (next_up) computes the same file.
+        assert_eq!(
+            f1,
+            client.cache_file(
+                "https://a",
+                &entry,
+                "nextup",
+                "Shows/NextUp",
+                &nextup_params("u1", "s1")
+            )
+        );
+        std::fs::create_dir_all(f1.parent().unwrap()).unwrap();
+        std::fs::write(&f1, "{}").unwrap();
+        std::fs::write(&f2, "{}").unwrap();
+        client.drop_nextup_cache("https://a", &entry, "s1");
+        assert!(!f1.exists());
+        assert!(f2.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_write_target_uses_named_server() {
+        let (client, dir) = test_client("resolve");
+        client.store.put(
+            "https://a",
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        client.store.put(
+            "https://b",
+            json!({"user_id": "ub", "token": "tb"}),
+            false,
+        );
+        // Named server wins over the active one (multi-tab
+        // switch cannot misdirect the write).
+        let (server, entry) = client
+            .resolve_write_target(&json!({"server": "https://b"}))
+            .unwrap();
+        assert_eq!(server, "https://b");
+        assert_eq!(str_field(&entry, "user_id"), "ub");
+        // No server named: active server.
+        let (server, _) = client.resolve_write_target(&json!({})).unwrap();
+        assert_eq!(server, "https://a");
+        // Unknown server: rejected, never sent with some other
+        // server's token.
+        let err = client
+            .resolve_write_target(&json!({"server": "https://evil"}))
+            .unwrap_err();
+        assert_eq!(err.status, 401);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -3,161 +3,454 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>embyToLocalPlayer</title>
+<title>PPlayer</title>
 <link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAADaElEQVR4nDXTzW8UdRzA4c9vZjr7MrNsuy1skbZA2rigxfRSQ0iMIZgYpYkHCRpfYpSaSMLZK571QKgeGw8avZioBBuSelGC0NiCkCKlpYW6bNvdzna7u7Mz+zazXy/6/A+PEhGllBLx/SFisfHaxnK/V96Jpo+MQtAiREOPmCwu5rjx+83G+Qsf5YF5pVRWRBQAQbM+KWG7JOKJSFVEKiISikgg/3uQ9eTs+Wn57OKUPH28XBKpTgIo8XODoYqu6tGkubu1Hsb3JIlYPbilPILCTvZSLDp8+/1tlu5t4OwUuXL1ol7aeNhau39rxMC0j+t6zAQJvY11XclBIvFetLDNzsp9VGYM20rw1qv9rPft4OhjBM1GaCCm5nrHNdDTYEqrXiXS8fGdTVCCaSXo2deLarmEfhnT7mZk9CCnRi2c5T+JtH3JjI2nNehEAFXZ2iC5fwAldfJ/z6HMOHrPfuykjdHxKWcfEcR68JodivPXaTubKigVIlqtUgGg5Zb5auprzpy/xMKtBWrZFZr1OvWSwy8//czM7CyaW8A+PIqR6qP0ZAV3ewPDLRexU4NUCjmOPX+EVV7Ci6XpfiZF4LVAj3H6tVPEjZDco3XK2RW6hw6jBTXqtQZGzEoAUNt1OZFJ0j88RCJmgdLQDYPQrRKzE9D2cRsdMi+/CAiFuzfwmhW0mGUBAdJ/mL8ebHJsOOTQ0Rjtsku7VKDj7qKiJtubDl5sL0oZNGtVAjQi3Sm0ZqOJtKsorYvW4Bj3F7doObt0WRpmMkHY3cPa3DwLD/PsGziAUl24ziaBAFYSI5/LNekMSDJexfNDCspm6bcl7i0s8XS7TiFf5MnqKq+cfIHX332fUv4xP3z3I2+cOS2NVqdpuPWwMKg3VObQIzKjEb68tMYXU3ewoxZKOnQk4MBQmnMXPmTxzm0mz33CyRPj9KXTqriWKxhedXfu2rW1lqk3TemshztVG9//h7C9h6HBYXzf5ehzw1y+/A1Xrs7g1St8/MF7+szsXGtvqm9OAQwNjE0mE6nPH66s9+hdAe+8/SYjI8PYdpztbYe4ZfHr7HVu/jFH5tlDdEW6dh1n59Ns7u608V/n6YmJidlWOzW+vLrZv7z8OBqNmuS3tjEjETpBG5GA7mS8kerdk2/7jfls7m5WRNS/2lTFTY1wdh0AAAAASUVORK5CYII=">
 <style>
-  :root { color-scheme: dark; --bg:#14161a; --panel:#1d2026; --line:#2c3038;
-          --text:#e8eaed; --muted:#9aa0a6; --accent:#52b54b; }
+  :root { color-scheme: light; --bg:#f8f4f4; --sidebar:#f4eeee;
+          --line:#e4dbdb; --line-soft:#ece4e4;
+          --text:#262222; --muted:#837a7a; --accent:#2f7de1;
+          --hover:#ece4e4; --active:#e9e1e1; }
   * { box-sizing: border-box; }
+  html, body { height:100%; }
   body { margin:0; background:var(--bg); color:var(--text);
-         font-family: system-ui, "Microsoft YaHei", sans-serif; }
-  header { display:grid; grid-template-columns:1fr auto 1fr; gap:8px;
-           align-items:center; padding:10px 16px; background:var(--panel);
-           border-bottom:1px solid var(--line); position:sticky; top:0; z-index:5; }
-  .header-left { display:flex; gap:8px; align-items:center;
-                 justify-self:start; position:relative; }
-  .header-search { display:flex; gap:8px; align-items:center;
-                   justify-self:center; }
-  #settingsBtn { padding:5px 8px; line-height:0; }
-  #settingsBtn svg { width:18px; height:18px; fill:var(--muted); }
-  #settingsBtn:hover svg { fill:var(--text); }
-  .header-right { display:flex; gap:8px; align-items:center;
-                  justify-self:end; }
-  .heart-btn { padding:5px 8px; line-height:0; }
-  .heart-btn svg { width:18px; height:18px; fill:var(--muted); }
-  .heart-btn:hover svg { fill:var(--text); }
-  #ctxMenu { position:fixed; z-index:30; min-width:150px;
-    background:var(--panel); border:1px solid var(--line);
-    border-radius:10px; padding:6px;
-    box-shadow:0 10px 28px rgba(0,0,0,.45);
+         font-family:"Segoe UI","Microsoft YaHei UI","Microsoft YaHei",
+           "PingFang SC",system-ui,sans-serif;
+         font-size:14px; -webkit-font-smoothing:antialiased; }
+  button, input, select { font:inherit; color:inherit; }
+  button { cursor:pointer; background:none; border:none; padding:0; }
+  button:disabled { cursor:default; opacity:.45; }
+  svg { display:block; }
+  .hidden { display:none !important; }
+  .muted { color:var(--muted); }
+
+  .app { display:grid; grid-template-columns:276px minmax(0,1fr);
+         min-height:100vh; min-height:100dvh; }
+  /* Logged out: no sidebar content to show, login card centres. */
+  .app.logged-out { grid-template-columns:1fr; }
+  .app.logged-out .sidebar { position:static; height:auto;
+    border-right:none; background:transparent; padding-bottom:0; }
+  .app.logged-out .sidebar-foot { display:none; }
+  .app.logged-out header { display:none; }
+
+  /* ---------- sidebar (layout follows the reference app) ---------- */
+  .sidebar { position:sticky; top:0; height:100vh; height:100dvh;
+    overflow:hidden;
+    background:var(--sidebar);
+    border-right:1px solid var(--line-soft);
+    display:flex; flex-direction:column; padding:14px 14px 10px;
+    scrollbar-width:thin; scrollbar-color:#d8cdcd transparent; }
+  .brand { display:flex; align-items:center; gap:9px; width:100%;
+    text-align:left; padding:2px 6px 16px; font-size:16px;
+    font-weight:600; letter-spacing:.02em; }
+  ::-webkit-scrollbar { width:10px; height:10px; }
+  ::-webkit-scrollbar-thumb { background:#d9cece; border-radius:5px;
+    border:2px solid transparent; background-clip:content-box; }
+  ::-webkit-scrollbar-track { background:transparent; }
+  .brand svg { width:22px; height:22px; }
+  .online-card { display:flex; align-items:center; gap:10px;
+    width:100%; text-align:left; background:#fdfbfb;
+    border:1px solid var(--line); border-radius:8px;
+    padding:10px 11px; box-shadow:0 1px 2px rgba(80,60,60,.05); }
+  .online-card:hover { background:#fff; }
+  .online-icon { flex:none; width:40px; height:40px; border-radius:7px;
+    background:#fbe9dd; display:flex; align-items:center;
+    justify-content:center; }
+  .online-icon svg { width:20px; height:20px; fill:#e86a2a; }
+  .online-text { flex:1; min-width:0; }
+  .online-text b { display:block; font-size:15px; font-weight:600; }
+  .online-text span { display:block; color:var(--muted);
+    font-size:12px; margin-top:2px; white-space:nowrap;
+    overflow:hidden; text-overflow:ellipsis; }
+  #aggregateInput { width:100%; height:38px; margin-top:10px;
+    background:#fdfbfb; border:1px solid var(--line);
+    border-radius:6px; padding:0 12px; outline:none;
+    box-shadow:0 1px 2px rgba(80,60,60,.05); }
+  #aggregateInput::placeholder { color:#8d8383; }
+  #aggregateInput:focus, #searchInput:focus, .panel input:focus {
+    border-color:#b9cdf0; box-shadow:0 0 0 3px rgba(47,125,225,.14); }
+  .side-nav { margin:14px -8px 0 -14px; padding:0 8px 6px 14px;
+    flex:1; min-height:0; overflow-y:auto; overflow-x:hidden;
+    scrollbar-width:thin; scrollbar-color:#d8cdcd transparent; }
+  .side-item { display:flex; align-items:center; gap:13px;
+    width:100%; text-align:left; padding:11px 10px; border-radius:7px;
+    font-size:15px; line-height:1.25; position:relative; }
+  .side-item:hover { background:var(--hover); }
+  .side-item.active { background:var(--active); }
+  .side-item .side-icon { flex:none; width:20px; height:20px;
+    color:#4c4444; display:flex; align-items:center;
+    justify-content:center; }
+  .side-item .side-icon svg { width:19px; height:19px; fill:none;
+    stroke:currentColor; stroke-width:1.7; stroke-linecap:round;
+    stroke-linejoin:round; }
+  .side-item .side-label { flex:1; min-width:0; overflow:hidden;
+    text-overflow:ellipsis; white-space:nowrap; }
+  .side-section { display:flex; align-items:center; gap:8px;
+    margin:22px 4px 8px 10px; color:#8d8383; font-size:14px; }
+  .side-section .grow { flex:1; min-width:0; overflow:hidden;
+    text-overflow:ellipsis; white-space:nowrap; }
+  .side-section > svg { width:15px; height:15px; color:#9a8f8f; }
+  .service-tools { display:flex; align-items:center; gap:2px; }
+  .service-tools button { width:28px; height:28px; border-radius:6px;
+    display:flex; align-items:center; justify-content:center;
+    color:#4c4444; }
+  .service-tools button:hover { background:var(--hover); }
+  .service-tools svg { width:17px; height:17px; fill:none;
+    stroke:currentColor; stroke-width:1.7; stroke-linecap:round;
+    stroke-linejoin:round; }
+  .server-item { display:flex; align-items:center; gap:11px;
+    width:100%; text-align:left; padding:9px 10px; border-radius:7px;
+    font-size:15px; position:relative; }
+  .server-item:hover { background:var(--hover); }
+  .server-item.active { background:var(--active); }
+  .server-item.active::before { content:""; position:absolute;
+    left:-14px; top:8px; bottom:8px; width:3px; border-radius:2px;
+    background:var(--accent); }
+  .server-item svg { width:19px; height:19px; flex:none; }
+  .server-item span { flex:1; min-width:0; overflow:hidden;
+    text-overflow:ellipsis; white-space:nowrap; }
+  .sidebar-foot { flex:none; padding-top:10px; position:relative; }
+  #settingsBtn { display:flex; align-items:center; gap:13px;
+    width:100%; text-align:left; padding:9px 10px; border-radius:7px;
+    font-size:15px; }
+  #settingsBtn:hover { background:var(--hover); }
+  #settingsBtn svg { width:19px; height:19px; fill:#4c4444; }
+  #settingsMenu { position:absolute; left:0; bottom:calc(100% - 6px);
+    min-width:210px; background:#fff; border:1px solid var(--line);
+    border-radius:10px; padding:6px; z-index:30;
+    box-shadow:0 14px 36px rgba(70,50,50,.18);
     display:flex; flex-direction:column; }
-  #ctxMenu button { text-align:left; border:none;
-    background:transparent; padding:9px 10px; border-radius:6px; }
-  #ctxMenu button:hover { background:#2a2f37; }
-  #settingsMenu { position:absolute; top:calc(100% + 8px); left:0;
-    min-width:190px; background:var(--panel);
-    border:1px solid var(--line); border-radius:10px; padding:6px;
-    box-shadow:0 10px 28px rgba(0,0,0,.45); z-index:10;
+  #settingsMenu button { text-align:left; padding:9px 11px;
+    border-radius:6px; font-size:14px; }
+  #settingsMenu button:hover:not(:disabled) { background:#f3eded; }
+  #ctxMenu { position:fixed; z-index:40; min-width:160px;
+    background:#fff; border:1px solid var(--line); border-radius:10px;
+    padding:6px; box-shadow:0 14px 36px rgba(70,50,50,.2);
     display:flex; flex-direction:column; }
-  #settingsMenu button { text-align:left; border:none;
-    background:transparent; padding:9px 10px; border-radius:6px; }
-  #settingsMenu button:hover { background:#262a31; }
-  select, input, button { background:#262a31; color:var(--text);
-    border:1px solid var(--line); border-radius:6px; padding:6px 10px;
-    font-size:14px; }
-  button { cursor:pointer; }
-  button:hover { border-color:var(--accent); }
-  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
-  main { padding:16px; max-width:1400px; margin:0 auto; }
-  .row-title { font-size:17px; font-weight:600; margin:22px 0 10px; }
-  .grid { display:grid; gap:14px;
-          grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); }
-  .card { cursor:pointer; }
-  .card .poster { position:relative; aspect-ratio:2/3; background:#262a31;
-    border-radius:8px; overflow:hidden; }
-  .card img { width:100%; height:100%; object-fit:cover; display:block; }
-  /* Hover states, matching Emby: plain poster at rest; hovering the
-     poster lays a translucent gray shade over it and shows a gray
-     play button; hovering the button itself turns it green while
-     the shade stays. */
-  .card .poster::after { content:""; position:absolute; inset:0;
-    background:rgba(32,36,42,.55); opacity:0; pointer-events:none;
-    transition:opacity .15s ease; }
-  .card .poster:hover::after, .card:focus-within .poster::after {
-    opacity:1; }
-  .card .play-overlay { position:absolute; top:50%; left:50%; z-index:1;
-    transform:translate(-50%,-50%); width:56px; height:56px;
-    border-radius:50%; border:none; padding:0; cursor:pointer;
-    background:rgba(58,63,72,.72); opacity:0;
-    transition:opacity .15s ease, background .15s ease; display:flex;
-    align-items:center; justify-content:center; }
-  .card .play-overlay::after { content:""; margin-left:4px;
-    border-style:solid; border-width:11px 0 11px 18px;
-    border-color:transparent transparent transparent #fff; }
-  .card .poster:hover .play-overlay,
-  .card:focus-within .play-overlay { opacity:1; }
-  .card .play-overlay:hover { background:var(--accent); }
-  @media (hover:none) {
-    .card .play-overlay { opacity:.9; }
-    .card .poster::after { display:none; }
-  }
-  @media (max-width:720px) {
-    header { grid-template-columns:1fr; }
-    .header-left { flex-wrap:wrap; }
-    .header-left input { flex:1; min-width:0; }
-    .header-search { justify-self:stretch; }
-    .header-search input { flex:1; min-width:0; }
-  }
-  .card .noimg { display:flex; align-items:center; justify-content:center;
-    height:100%; color:var(--muted); padding:8px; text-align:center; }
-  .server-badge { position:absolute; top:6px; left:6px; z-index:2;
-    background:rgba(20,22,26,.78); color:#fff; font-size:11px;
-    padding:2px 7px; border-radius:20px; max-width:calc(100% - 12px);
+  #ctxMenu button { text-align:left; padding:9px 11px;
+    border-radius:6px; font-size:14px; }
+  #ctxMenu button:hover { background:#f3eded; }
+
+  /* ---------- stage / top bar ---------- */
+  .stage { min-width:0; min-height:100vh; min-height:100dvh;
+    background:linear-gradient(180deg,#fbf8f8 0,#f7f2f2 340px); }
+  header { position:sticky; top:0; z-index:20; display:flex;
+    align-items:center; min-height:50px; padding:10px 28px 2px;
+    background:rgba(250,247,247,.88); backdrop-filter:blur(10px); }
+  .server-pill { display:flex; align-items:center; gap:7px;
+    background:#fdfbfb; border:1px solid var(--line);
+    border-radius:7px; height:34px; padding:0 8px 0 10px;
+    max-width:240px;
+    box-shadow:0 1px 2px rgba(80,60,60,.05); }
+  .server-pill:focus-within { border-color:#b9cdf0;
+    box-shadow:0 0 0 3px rgba(47,125,225,.14); }
+  .server-pill > svg { width:16px; height:16px; flex:none; }
+  #serverSelect { border:none; background:transparent; outline:none;
+    font-size:13.5px; max-width:190px; min-width:0; height:100%;
+    cursor:pointer; text-overflow:ellipsis; }
+  .header-search { position:absolute; left:50%;
+    transform:translateX(-50%); }
+  #searchInput { width:362px; max-width:44vw; height:36px;
+    background:#fdfbfb; border:1px solid var(--line);
+    border-radius:6px; padding:0 12px; outline:none;
+    box-shadow:0 1px 3px rgba(80,60,60,.06); }
+  #searchInput::placeholder { color:#8d8383; }
+  .header-right { margin-left:auto; display:flex; gap:4px; }
+  .icon-btn { width:34px; height:34px; border-radius:50%;
+    display:flex; align-items:center; justify-content:center;
+    color:#5a5151; }
+  .icon-btn:hover { background:#efe7e7; }
+  .icon-btn svg { width:18px; height:18px; fill:none;
+    stroke:currentColor; stroke-width:1.7; stroke-linecap:round;
+    stroke-linejoin:round; }
+  main { padding:4px 28px 44px; }
+
+  /* ---------- rows & cards ---------- */
+  .row-head { display:flex; align-items:center; gap:10px;
+    margin:22px 0 13px; }
+  .row-head:first-child { margin-top:10px; }
+  .row-title { font-size:20px; font-weight:600; letter-spacing:.01em;
+    display:flex; align-items:center; gap:8px; }
+  .row-title .muted { font-weight:400; }
+  .row-refresh { width:28px; height:28px; color:var(--accent); }
+  .row-refresh svg { width:16px; height:16px; }
+  #content > .row-title, #seriesArea .row-title {
+    margin:16px 0 14px; }
+  .row-arrows { margin-left:auto; display:flex; gap:10px; }
+  .row-arrows button { width:34px; height:34px; border-radius:50%;
+    background:#fdfbfb; border:1px solid var(--line);
+    display:flex; align-items:center; justify-content:center;
+    color:#6b6060; box-shadow:0 1px 2px rgba(80,60,60,.05); }
+  .row-arrows button:hover:not(:disabled) { background:#fff;
+    color:var(--text); }
+  .row-arrows button:disabled { opacity:.38; cursor:default; }
+  .row-arrows svg { width:16px; height:16px; fill:none;
+    stroke:currentColor; stroke-width:1.8; stroke-linecap:round;
+    stroke-linejoin:round; }
+  .row-scroll { display:flex; gap:12px; overflow-x:auto;
+    scroll-behavior:smooth; scrollbar-width:none;
+    padding:3px 2px 12px; margin:-3px -2px -6px; }
+  .row-scroll::-webkit-scrollbar { display:none; }
+  .grid { display:grid; gap:16px 12px;
+    grid-template-columns:repeat(auto-fill,164px);
+    justify-content:start; }
+  .card { cursor:pointer; min-width:0; }
+  .row-scroll .card { flex:0 0 165px; }
+  .row-scroll .card.wide { flex-basis:255px; }
+  .card .poster { position:relative; aspect-ratio:2/3;
+    background:linear-gradient(160deg,#e9e1e1,#d9cfcf);
+    border-radius:10px; overflow:hidden;
+    box-shadow:0 2px 8px rgba(70,50,50,.1);
+    transition:transform .16s ease, box-shadow .16s ease; }
+  .card.wide .poster { aspect-ratio:16/9; }
+  .card:hover .poster { transform:translateY(-3px);
+    box-shadow:0 10px 24px rgba(70,50,50,.18); }
+  .card img { position:absolute; inset:0; width:100%; height:100%;
+    object-fit:cover; display:block; transition:transform .25s ease; }
+  .card:hover img { transform:scale(1.03); }
+  .card .noimg { height:100%; display:flex; align-items:center;
+    justify-content:center; color:#a29494; font-size:34px; }
+  .card-shade { position:absolute; inset:auto 0 0; height:46%;
+    background:linear-gradient(180deg,transparent,
+      rgba(20,14,14,.62)); pointer-events:none; }
+  .card-meta { position:absolute; left:11px; right:11px; bottom:10px;
+    z-index:2; pointer-events:none; }
+  .card .name { color:#fff; font-size:15px; font-weight:600;
+    line-height:1.3; text-shadow:0 1px 4px rgba(0,0,0,.45);
+    display:-webkit-box; -webkit-line-clamp:1;
+    -webkit-box-orient:vertical; overflow:hidden; }
+  .card.wide .name { font-size:14.5px; }
+  .card .pill { display:inline-block; margin-top:6px; max-width:100%;
+    background:rgba(246,242,242,.82); color:#3d3636;
+    font-size:12.5px; line-height:1.25; padding:4px 10px;
+    border-radius:5px; white-space:nowrap; overflow:hidden;
+    text-overflow:ellipsis; vertical-align:top; }
+  .rating-badge { position:absolute; top:8px; left:8px; z-index:2;
+    display:flex; align-items:center; gap:4px;
+    background:rgba(246,242,242,.85); color:#3d3636;
+    font-size:12.5px; font-weight:600; padding:3px 8px;
+    border-radius:5px; }
+  .rating-badge .star { color:var(--accent); font-size:12px; }
+  .server-badge { position:absolute; top:8px; right:8px; z-index:2;
+    background:rgba(38,32,32,.68); color:#fff; font-size:11.5px;
+    padding:3px 8px; border-radius:20px; max-width:58%;
     overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .card .name { margin-top:6px; font-size:14px; line-height:1.35;
-    display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;
-    overflow:hidden; }
-  .card .sub { color:var(--muted); font-size:12px; margin-top:2px; }
-  .progress { position:absolute; z-index:1; left:0; right:0; bottom:0; height:4px;
-    background:rgba(255,255,255,.25); }
-  .progress > div { height:100%; background:var(--accent); }
-  .tabs { display:flex; flex-wrap:wrap; gap:8px; margin:4px 0 6px; }
-  .tabs button.active { background:var(--accent); color:#fff;
-    border-color:var(--accent); }
-  .panel { max-width:420px; margin:40px auto; background:var(--panel);
-    border:1px solid var(--line); border-radius:10px; padding:20px; }
-  .panel h2 { margin:0 0 14px; font-size:18px; }
-  .panel label { display:block; margin:12px 0 4px; color:var(--muted);
-    font-size:13px; }
-  .panel input { width:100%; }
-  .panel input[type="checkbox"] { width:auto; flex:none; }
+  .progress { position:absolute; z-index:3; left:12px; right:12px;
+    bottom:8px; height:3px; border-radius:2px;
+    background:rgba(255,255,255,.45); }
+  .card.has-progress .card-meta { bottom:17px; }
+  .progress > div { height:100%; border-radius:2px;
+    background:#35a7e8; }
+  .card .play-overlay { position:absolute; top:50%; left:50%; z-index:4;
+    transform:translate(-50%,-50%) scale(.92); width:52px; height:52px;
+    border-radius:50%; background:rgba(255,255,255,.92); opacity:0;
+    transition:opacity .15s ease, transform .15s ease;
+    display:flex; align-items:center; justify-content:center;
+    box-shadow:0 6px 18px rgba(40,25,25,.25); }
+  .card .play-overlay::after { content:""; margin-left:4px;
+    border-style:solid; border-width:10px 0 10px 16px;
+    border-color:transparent transparent transparent #3d3636; }
+  .card .poster:hover .play-overlay,
+  .card:focus-within .play-overlay { opacity:1;
+    transform:translate(-50%,-50%) scale(1); }
+  .card .play-overlay:focus-visible { outline:none;
+    box-shadow:0 0 0 3px var(--accent); }
+  .skeleton { border-radius:10px; aspect-ratio:2/3;
+    background:linear-gradient(100deg,#e9e1e1 40%,#f4eeee 50%,
+      #e9e1e1 60%); background-size:200% 100%;
+    animation:shimmer 1.4s ease-in-out infinite; }
+  .skeleton.wide { aspect-ratio:16/9; }
+  .row-scroll .skeleton { flex:0 0 165px; }
+  .row-scroll .skeleton.wide { flex-basis:255px; }
+  @keyframes shimmer {
+    from { background-position:120% 0; }
+    to { background-position:-80% 0; } }
+  @media (prefers-reduced-motion:reduce) {
+    .row-scroll { scroll-behavior:auto; }
+    .card .poster, .card img, .card .play-overlay {
+      transition:none; }
+    .card:hover .poster, .card:hover img { transform:none; }
+    .skeleton { animation:none; }
+  }
+  @media (hover:none) {
+    .card .play-overlay { opacity:.92;
+      transform:translate(-50%,-50%) scale(1); }
+  }
+
+  /* ---------- panels / detail / episodes ---------- */
+  .panel { max-width:440px; margin:36px auto; background:#fdfbfb;
+    border:1px solid var(--line); border-radius:14px; padding:24px;
+    box-shadow:0 10px 30px rgba(80,60,60,.08); }
+  .panel h2 { margin:0 0 16px; font-size:19px; font-weight:600; }
+  .panel label { display:block; margin:13px 0 5px;
+    color:var(--muted); font-size:13px; }
+  .panel input { width:100%; height:38px; background:#fff;
+    border:1px solid var(--line); border-radius:7px; padding:0 11px;
+    outline:none; }
+  .panel input[type="checkbox"] { width:auto; height:auto; flex:none;
+    accent-color:var(--accent); }
   #aggregatePanel { max-width:560px; }
   .agg-row { display:flex; gap:10px; align-items:center;
-    padding:8px 0; margin:0; cursor:pointer; color:var(--text);
-    font-size:14px; }
-  /* Same width:100% panel rule would stretch the sort rows'
-     up/down buttons across the row. */
+    padding:9px 0; margin:0; cursor:pointer; color:var(--text);
+    font-size:14.5px; }
   #sortList button { width:auto; margin-top:0; flex:none; }
   .agg-row .agg-name { flex:1; min-width:0; overflow:hidden;
     text-overflow:ellipsis; white-space:nowrap; }
-  .panel button { width:100%; margin-top:18px; padding:9px; }
-  .saved { margin-top:18px; border-top:1px solid var(--line); padding-top:12px; }
-  .saved div { display:flex; justify-content:space-between; align-items:center;
-    gap:12px; padding:6px 0; font-size:14px; }
+  .panel button { width:100%; margin-top:16px; padding:10px;
+    background:#fff; border:1px solid var(--line); border-radius:8px;
+    font-size:14.5px; }
+  .panel button:hover { background:#f6f0f0; }
+  .panel button.primary, button.primary { background:var(--accent);
+    color:#fff; border:1px solid var(--accent); }
+  .panel button.primary:hover, button.primary:hover {
+    background:#2a72cf; }
+  .saved { margin-top:20px; border-top:1px solid var(--line-soft);
+    padding-top:14px; }
+  .saved div { display:flex; justify-content:space-between;
+    align-items:center; gap:12px; padding:6px 0; font-size:14.5px; }
   .saved span { white-space:nowrap; overflow:hidden;
     text-overflow:ellipsis; min-width:0; }
-  .saved button { width:auto; margin-top:0; padding:6px 18px; flex:none; }
-  .detail { display:flex; gap:20px; flex-wrap:wrap; }
-  .detail .poster { width:220px; aspect-ratio:2/3; border-radius:10px;
-    overflow:hidden; background:#262a31; flex:none; }
-  .detail .poster img { width:100%; height:100%; object-fit:cover; }
-  .detail .info { flex:1; min-width:280px; }
-  .detail h2 { margin:0 0 8px; }
-  .detail .meta { color:var(--muted); margin-bottom:12px; }
-  .detail .overview { line-height:1.7; white-space:pre-wrap; }
+  .saved button { width:auto; margin-top:0; padding:6px 18px;
+    flex:none; }
+  .tabs { display:flex; flex-wrap:wrap; gap:8px; margin:4px 0 12px; }
+  .tabs button { background:#fdfbfb; border:1px solid var(--line);
+    border-radius:20px; padding:6px 16px; font-size:14px; }
+  .tabs button:hover { background:#fff; }
+  .tabs button.active { background:var(--active);
+    border-color:#ddd0d0; font-weight:600; }
   .actions { display:flex; gap:10px; flex-wrap:wrap; margin:16px 0;
     align-items:center; }
-  .episodes { display:flex; flex-direction:column; gap:6px; margin-top:10px; }
-  .episode { display:flex; gap:12px; align-items:center; padding:8px 10px;
-    background:var(--panel); border:1px solid var(--line); border-radius:8px;
+  .actions button, .actions select, #backBtn {
+    background:#fdfbfb; border:1px solid var(--line);
+    border-radius:8px; padding:8px 16px; font-size:14px; }
+  .actions button:hover, #backBtn:hover { background:#fff; }
+  .actions button.primary { background:var(--accent); color:#fff;
+    border-color:var(--accent); padding:8px 22px; }
+  .actions select { max-width:min(520px,100%); }
+  .list-head { margin-top:10px; }
+  .list-sort { margin:0 0 0 auto; }
+  .detail { display:flex; gap:26px; flex-wrap:wrap; margin-top:18px; }
+  .detail .poster { width:220px; aspect-ratio:2/3; border-radius:12px;
+    overflow:hidden; background:#e9e1e1; flex:none;
+    box-shadow:0 8px 24px rgba(70,50,50,.16); }
+  .detail .poster img { width:100%; height:100%; object-fit:cover;
+    display:block; }
+  .detail .info { flex:1; min-width:280px; }
+  .detail h2 { margin:2px 0 8px; font-size:26px; font-weight:600; }
+  .detail .meta { color:var(--muted); margin-bottom:12px; }
+  .detail .overview { line-height:1.75; white-space:pre-wrap;
+    max-width:880px; }
+  .episodes { display:flex; flex-direction:column; gap:8px;
+    margin-top:10px; }
+  .episode { display:flex; gap:14px; align-items:center;
+    padding:9px 12px; background:#fdfbfb;
+    border:1px solid var(--line-soft); border-radius:10px;
     cursor:pointer; }
-  .episode:hover { border-color:var(--accent); }
-  .episode img { width:120px; aspect-ratio:16/9; object-fit:cover;
-    border-radius:6px; background:#262a31; flex:none; }
-  .episode .sub { color:var(--muted); font-size:12px; margin-top:2px; }
-  .muted { color:var(--muted); }
-  #toast { position:fixed; left:50%; bottom:28px; transform:translateX(-50%);
-    background:#33373f; color:#fff; padding:10px 18px; border-radius:8px;
-    display:none; z-index:20; max-width:90vw; }
-  .hidden { display:none !important; }
+  .episode:hover { background:#fff; border-color:var(--line); }
+  .episode img { width:132px; aspect-ratio:16/9; object-fit:cover;
+    border-radius:7px; background:#e9e1e1; flex:none; }
+  .episode .sub { color:var(--muted); font-size:12.5px;
+    margin-top:3px; }
+  #toast { position:fixed; left:50%; bottom:30px;
+    transform:translateX(-50%); background:rgba(44,38,38,.92);
+    color:#fff; padding:11px 20px; border-radius:9px; display:none;
+    z-index:50; max-width:90vw; box-shadow:0 10px 28px rgba(0,0,0,.25); }
+
+  @media (max-width:1240px) {
+    #searchInput { width:320px; }
+  }
+  @media (max-width:1080px) {
+    .app { grid-template-columns:232px minmax(0,1fr); }
+    #searchInput { width:300px; }
+    #serverSelect { max-width:150px; }
+  }
+  @media (max-width:1024px) {
+    header { flex-wrap:wrap; gap:8px 12px; }
+    .header-search { position:static; transform:none; order:3;
+      width:100%; }
+    #searchInput { width:100%; max-width:none; }
+  }
+  @media (max-width:760px) {
+    .app { grid-template-columns:1fr; }
+    .sidebar { position:static; height:auto; overflow:visible;
+      border-right:none; border-bottom:1px solid var(--line-soft);
+      padding-bottom:14px; }
+    .brand { padding-bottom:10px; }
+    .side-nav { display:flex; flex-wrap:wrap; gap:2px 6px;
+      align-items:center; overflow:visible; margin:14px 0 0;
+      padding:0; }
+    .side-item, .server-item { width:auto; }
+    .server-item.active::before { left:0; top:auto; bottom:2px;
+      width:auto; right:0; height:3px; }
+    .side-section { width:100%; margin:14px 4px 4px 10px; }
+    #viewTabs, #serverList { display:flex; flex-wrap:wrap;
+      gap:2px 6px; }
+    .sidebar-foot { margin-top:10px; padding-top:6px; }
+    #settingsMenu { bottom:auto; top:calc(100% + 4px); }
+    header { flex-wrap:wrap; gap:10px; padding:12px 16px 4px; }
+    .header-search { position:static; transform:none; order:3;
+      width:100%; }
+    #searchInput { width:100%; max-width:none; }
+    main { padding:6px 16px 36px; }
+    .grid { grid-template-columns:repeat(auto-fill,minmax(132px,1fr)); }
+    .row-scroll .card { flex-basis:142px; }
+    .row-scroll .card.wide { flex-basis:232px; }
+    .detail .poster { width:168px; }
+    .episode img { width:104px; }
+  }
 </style>
 </head>
 <body>
-<header>
-  <div class="header-left">
-    <select id="serverSelect" class="hidden"></select>
+<div class="app">
+<aside class="sidebar">
+  <button class="brand" id="brandBtn" title="返回首页"
+    aria-label="返回首页"><svg viewBox="0 0 24 24" aria-hidden="true">
+    <defs><linearGradient id="brandGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7b3fe4"/>
+      <stop offset=".55" stop-color="#c93a8f"/>
+      <stop offset="1" stop-color="#f27059"/></linearGradient></defs>
+    <path d="M5 3.6v16.8c0 1.2 1.3 1.9 2.3 1.3l13-8.4c.9-.6.9-2 0-2.6'
+      'l-13-8.4C6.3 1.7 5 2.4 5 3.6Z" fill="url(#brandGrad)"/></svg>
+    <span>PPlayer</span></button>
+  <button id="homeBtn" class="online-card hidden" title="返回首页"
+    aria-label="返回首页">
+    <span class="online-icon"><svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M7 4.8v14.4c0 .9 1 1.5 1.8 1L20 13a1.15 1.15 0 0 0 0-2'
+        'L8.8 3.8C8 3.3 7 3.9 7 4.8Z"/></svg></span>
+    <span class="online-text"><b>在线媒体</b>
+      <span>媒体服务器与在线视频平台</span></span>
+  </button>
+  <input id="aggregateInput" class="hidden" size="16"
+    placeholder="聚合搜索" aria-label="聚合搜索"
+    title="在勾选的服务器里一起搜索（设置里选服务器）">
+  <nav id="sideNav" class="side-nav hidden">
+    <button id="aggFavBtn" class="side-item" title="聚合收藏">
+      <span class="side-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.5 12.6 12 20l-7.5-7.4A5 5 0 1 1 12 6.2a5 5 0 1 1 7.5 6.4Z"/><path d="M4 12h4l1.6-2.6 2.4 4.4L13.8 12H20"/></svg></span>
+      <span class="side-label">聚合收藏</span></button>
+    <div class="side-section"><span class="grow" id="partitionLabel">分区</span>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
+        stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"
+        aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg></div>
+    <button id="favBtn" class="side-item" title="我的收藏">
+      <span class="side-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.5 12.6 12 20l-7.5-7.4A5 5 0 1 1 12 6.2a5 5 0 1 1 7.5 6.4Z"/></svg></span>
+      <span class="side-label">我的收藏</span></button>
+    <div id="viewTabs"></div>
+    <div class="side-section"><span class="grow">服务列表</span>
+      <span class="service-tools">
+        <button id="sideAddBtn" title="添加服务器" aria-label="添加服务器">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 5v14M5 12h14"/></svg></button>
+        <button id="sideSortBtn" title="服务器排序" aria-label="服务器排序">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M8 4v13M5 14l3 3 3-3M16 20V7M13 10l3-3 3 3"/></svg></button>
+        <button id="sideRefreshBtn" title="刷新数据（清缓存）"
+          aria-label="刷新数据（清缓存）">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 3v4h-4"/></svg></button>
+      </span></div>
+    <div id="serverList"></div>
+  </nav>
+  <div class="sidebar-foot">
     <button id="settingsBtn" class="hidden" title="设置"
-      aria-label="设置"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.14 12.94c.04-.3.06-.61.06-.94s-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94L14.4 2.81c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87C2.62 9.082.66 9.34 2.86 9.48l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0.59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/></svg></button>
+      aria-label="设置"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.14 12.94c.04-.3.06-.61.06-.94s-.02-.64-.07-.94l2.03-1.58c.18-.14.23-.41.12-.61l-1.92-3.32c-.12-.22-.37-.29-.59-.22l-2.39.96c-.5-.38-1.03-.7-1.62-.94L14.4 2.81c-.04-.24-.24-.41-.48-.41h-3.84c-.24 0-.43.17-.47.41l-.36 2.54c-.59.24-1.13.57-1.62.94l-2.39-.96c-.22-.08-.47 0-.59.22L2.74 8.87C2.62 9.08 2.62 9.34 2.86 9.48l2.03 1.58c-.05.3-.09.63-.09.94s.02.64.07.94l-2.03 1.58c-.18.14-.23.41-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5.38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44-.17.47-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08.47 0 .59-.22l1.92-3.32c.12-.22.07-.47-.12-.61l-2.01-1.58zM12 15.6c-1.98 0-3.6-1.62-3.6-3.6s1.62-3.6 3.6-3.6 3.6 1.62 3.6 3.6-1.62 3.6-3.6 3.6z"/></svg><span>设置</span></button>
     <div id="settingsMenu" class="hidden">
       <button id="editServerBtn">编辑当前服务器</button>
       <button id="sortServersBtn">服务器排序</button>
@@ -169,31 +462,21 @@
       <button id="clearCacheBtn"
         title="清掉所有服务器的全部缓存，包括图片">清除缓存</button>
     </div>
-    <input id="aggregateInput" class="hidden" size="16"
-      placeholder="聚合搜索"
-      title="在勾选的服务器里一起搜索（设置里选服务器）">
   </div>
+</aside>
+<div class="stage">
+<header>
+  <div class="server-pill hidden" id="serverPill"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 1.8 22.2 12 12 22.2 1.8 12Z" fill="#52b54b"/><path d="M9.8 8.2v7.6L16.4 12Z" fill="#fff"/></svg>
+    <select id="serverSelect" aria-label="切换服务器"></select></div>
   <div class="header-search">
-    <input id="searchInput" class="hidden" placeholder="搜索片名" size="30">
+    <input id="searchInput" class="hidden" placeholder="搜索片名"
+      aria-label="搜索片名" size="30">
   </div>
   <div class="header-right">
-    <button id="favBtn" class="heart-btn hidden" title="我的收藏"
-      aria-label="我的收藏"><svg viewBox="0 0 24 24"
-      aria-hidden="true"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg></button>
-    <button id="aggFavBtn" class="heart-btn hidden" title="聚合收藏"
-      aria-label="聚合收藏"><svg viewBox="0 0 24 24"
-      aria-hidden="true"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"
-      transform="translate(-3.5 -3) scale(.72)"/><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"
-      transform="translate(7 1) scale(.6)" opacity=".75"/><path
-      d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z" transform="translate(6.5 8.5) scale(.62)"
-      opacity=".55"/></svg></button>
+    <button id="topRefreshBtn" class="icon-btn hidden"
+      title="刷新数据（清缓存）" aria-label="刷新数据（清缓存）"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 3v4h-4"/></svg></button>
   </div>
 </header>
-<div id="ctxMenu" class="hidden">
-  <button id="ctxPlay">开始播放</button>
-  <button id="ctxPlayed">标记为已看</button>
-  <button id="ctxFav">收藏</button>
-</div>
 <main>
   <section id="loginPanel" class="panel hidden">
     <h2>登录 Emby 服务器</h2>
@@ -212,10 +495,10 @@
     <div id="savedServers" class="saved hidden"></div>
     <p class="muted" style="font-size:12px;line-height:1.6">
       浏览器只连接本机页面；登录、浏览、图片和播放请求都由
-      embyToLocalPlayer 本地程序发出，服务器看不到浏览器。
+      PPlayer 本地程序发出，服务器看不到浏览器。
       用户名、密码和 token 保存在本机，token 过期会自动重新登录。
       浏览数据和图片会缓存在安装目录的 cache 文件夹里，重复打开
-      不再请求服务器；服务器有新内容时在左上角设置里点“刷新数据”。</p>
+      不再请求服务器；服务器有新内容时在左下角设置里点“刷新数据”。</p>
   </section>
   <section id="editPanel" class="panel hidden">
     <h2>编辑当前服务器</h2>
@@ -241,16 +524,22 @@
   <section id="aggregatePanel" class="panel hidden">
     <h2>聚合搜索选择</h2>
     <p class="muted" style="font-size:13px">勾选参与聚合搜索的服务器，
-      页眉的聚合搜索框会同时搜这些服务器。</p>
+      左侧的聚合搜索框会同时搜这些服务器。</p>
     <div id="aggregateList"></div>
     <button id="aggregateSaveBtn" class="primary">保存</button>
     <button id="aggregateCancelBtn">返回首页</button>
   </section>
   <section id="browse" class="hidden">
-    <div class="tabs" id="viewTabs"></div>
     <div id="content"></div>
   </section>
 </main>
+</div>
+</div>
+<div id="ctxMenu" class="hidden">
+  <button id="ctxPlay">开始播放</button>
+  <button id="ctxPlayed">标记为已看</button>
+  <button id="ctxFav">收藏</button>
+</div>
 <div id="toast"></div>
 <script>
 "use strict";
@@ -331,28 +620,115 @@ function subText(item) {
   return parts.join(" · ");
 }
 
-function cardHtml(item) {
-  const url = imgUrl(item) || imgUrl(item, "Thumb");
+const ICON_PATHS = {
+  movie: '<rect x="3" y="9" width="18" height="11" rx="2"/>' +
+    '<path d="m3.5 9 1.6-4.2A1.6 1.6 0 0 1 7.1 3.6l12 2.6A1.6 1.6 0 ' +
+    '0 1 20.4 8L20 9M8 4.2 9.6 8M13 5.2l1.6 3.8M18 6.2l1.4 2.8"/>',
+  tv: '<rect x="3" y="5" width="18" height="12" rx="2"/>' +
+    '<path d="M9 21h6"/>',
+  box: '<rect x="3" y="5" width="18" height="14" rx="2"/>' +
+    '<path d="m10.5 9.5 4.5 2.5-4.5 2.5Z"/>',
+  music: '<path d="M9 18V6l10-2v11"/><circle cx="6.5" cy="18" r="2.5"/>' +
+    '<circle cx="16.5" cy="15" r="2.5"/>',
+  book: '<path d="M5 4h13a1 1 0 0 1 1 1v15H6a1 1 0 0 1-1-1Z"/>' +
+    '<path d="M5 16a1 1 0 0 1 1-1h13"/>',
+  image: '<rect x="3" y="5" width="18" height="14" rx="2"/>' +
+    '<circle cx="9" cy="10" r="1.6"/><path d="m5 18 5-5 3 3 3-3 3 3"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0' +
+    ' 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
+};
+function libIcon(view) {
+  // CollectionType decides; the name only breaks ties for mixed or
+  // unknown libraries (a boxset named 电影合集 is still a boxset).
+  const byType = {movies: "movie", tvshows: "tv", boxsets: "box",
+    music: "music", audiobooks: "book", books: "book",
+    photos: "image", homevideos: "image", playlists: "music",
+    livetv: "tv"};
+  let name = byType[String(view.CollectionType || "").toLowerCase()];
+  if (!name) {
+    const key = String(view.Name || "").toLowerCase();
+    name = /合集|收藏集|系列/.test(key) ? "box"
+      : /电影|影片/.test(key) ? "movie"
+      : /电视剧|剧集|电视|动漫|动画|纪录片/.test(key) ? "tv"
+      : /音乐/.test(key) ? "music"
+      : /有声|图书|书籍|小说/.test(key) ? "book"
+      : /图片|照片|相册/.test(key) ? "image" : "folder";
+  }
+  return '<svg viewBox="0 0 24 24" aria-hidden="true">' +
+    ICON_PATHS[name] + "</svg>";
+}
+const SERVER_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true">' +
+  '<path d="M12 1.8 22.2 12 12 22.2 1.8 12Z" fill="#52b54b"/>' +
+  '<path d="M9.8 8.2v7.6L16.4 12Z" fill="#fff"/></svg>';
+function setSideActive(which) {
+  for (const [id, key] of [["favBtn", "fav"],
+                           ["aggFavBtn", "agg-fav"]]) {
+    const on = which === key;
+    $(id).classList.toggle("active", on);
+    if (on) $(id).setAttribute("aria-current", "true");
+    else $(id).removeAttribute("aria-current");
+  }
+  if (which) clearViewActive();
+}
+function clearViewActive() {
+  document.querySelectorAll("#viewTabs button").forEach(b => {
+    b.classList.remove("active");
+    b.removeAttribute("aria-current");
+  });
+}
+function skeletonCards(n, wide = false) {
+  return `<div class="skeleton${wide ? " wide" : ""}"
+    aria-hidden="true"></div>`.repeat(n);
+}
+
+function cardHtml(item, variant) {
+  const wide = variant === "wide";
+  const url = wide && item.Type !== "Episode"
+    ? imgUrl(item, "Thumb") || imgUrl(item, "Backdrop") || imgUrl(item)
+    : imgUrl(item) || imgUrl(item, "Thumb");
   const ud = item.UserData || {};
   let progress = "";
   if (ud.PlaybackPositionTicks && item.RunTimeTicks) {
     const pct = Math.min(100, ud.PlaybackPositionTicks / item.RunTimeTicks * 100);
     progress = `<div class="progress"><div style="width:${pct}%"></div></div>`;
   }
+  const rating = Number(item.CommunityRating);
+  const ratingBadge = !wide && Number.isFinite(rating) && rating > 0
+    ? `<div class="rating-badge"><span class="star">★</span>${rating.toFixed(1)}</div>`
+    : "";
   const badge = item._server_name
     ? `<div class="server-badge">${esc(item._server_name)}</div>` : "";
-  return `<div class="card" data-id="${esc(item.Id)}" data-type="${esc(item.Type)}"
+  const isEpisode = item.Type === "Episode";
+  const title = isEpisode && item.SeriesName
+    ? item.SeriesName : (item.Name || "");
+  let pill = "";
+  if (isEpisode && item.ParentIndexNumber != null &&
+      item.IndexNumber != null) {
+    pill = "S" + item.ParentIndexNumber + ":E" + item.IndexNumber +
+      (item.SeriesName && item.Name && item.Name !== item.SeriesName
+        ? " - " + item.Name : "");
+  } else if (item.ProductionYear) {
+    pill = String(item.ProductionYear);
+  } else if (isEpisode && item.SeriesName) {
+    pill = item.SeriesName;
+  }
+  return `<div class="card${wide ? " wide" : ""}${
+        progress ? " has-progress" : ""}" data-id="${esc(item.Id)}"
+      data-type="${esc(item.Type)}"
       data-server="${esc(item._server || "")}"
       data-played="${ud.Played ? "1" : ""}"
       data-series="${esc(item.SeriesId || "")}"
-      data-fav="${ud.IsFavorite ? "1" : ""}">
-    <div class="poster">${url
-      ? `<img loading="lazy" src="${esc(url)}" alt="">`
-      : `<div class="noimg">${esc(item.Name || "")}</div>`}${progress}${badge}
+      data-fav="${ud.IsFavorite ? "1" : ""}"
+      title="${esc(pill ? title + " · " + pill : title)}">
+    <div class="poster"><div class="noimg">▶</div>${url
+      ? `<img loading="lazy" src="${esc(url)}" alt=""
+           onerror="this.remove()">` : ""}
+      <div class="card-shade"></div>${ratingBadge}${badge}
+      <div class="card-meta"><div class="name">${esc(title)}</div>${
+        pill ? `<span class="pill">${esc(pill)}</span>` : ""}</div>
+      ${progress}
       <button class="play-overlay" title="直接播放"
-        aria-label="直接播放"></button></div>
-    <div class="name">${esc(item.Name || "")}</div>
-    <div class="sub">${esc(subText(item))}</div></div>`;
+        aria-label="直接播放"></button></div></div>`;
 }
 
 function bindCards(root) {
@@ -373,6 +749,46 @@ function bindCards(root) {
     });
   });
 }
+
+function rowHeadHtml(title, extra = "") {
+  return `<div class="row-head"><div class="row-title">${title}${extra}</div>
+    <div class="row-arrows hidden">
+      <button data-dir="-1" title="向左滚动" aria-label="向左滚动">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="m14.5 5.5-6.5 6.5 6.5 6.5"/></svg></button>
+      <button data-dir="1" title="向右滚动" aria-label="向右滚动">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path d="m9.5 5.5 6.5 6.5-6.5 6.5"/></svg></button>
+    </div></div>`;
+}
+function syncRowArrows(head) {
+  const row = head.nextElementSibling;
+  const arrows = head.querySelector(".row-arrows");
+  if (!row || !row.classList.contains("row-scroll") || !arrows)
+    return;
+  arrows.classList.toggle("hidden",
+    row.scrollWidth <= row.clientWidth + 4);
+  const max = row.scrollWidth - row.clientWidth;
+  arrows.querySelector('[data-dir="-1"]').disabled =
+    row.scrollLeft <= 4;
+  arrows.querySelector('[data-dir="1"]').disabled =
+    row.scrollLeft >= max - 4;
+}
+function bindRows(root) {
+  root.querySelectorAll(".row-head").forEach(head => {
+    const row = head.nextElementSibling;
+    if (!row || !row.classList.contains("row-scroll")) return;
+    syncRowArrows(head);
+    row.addEventListener("scroll", () => syncRowArrows(head),
+      {passive: true});
+    head.querySelectorAll(".row-arrows button").forEach(btn =>
+      btn.addEventListener("click", () => row.scrollBy({
+        left: Number(btn.dataset.dir) * row.clientWidth * 0.9,
+        behavior: "smooth"})));
+  });
+}
+addEventListener("resize", () =>
+  document.querySelectorAll(".row-head").forEach(syncRowArrows));
 
 async function ensureServer(server) {
   // Aggregate results may belong to another server: detail/play
@@ -440,7 +856,10 @@ document.addEventListener("click", e => {
 });
 addEventListener("scroll", hideCtxMenu, true);
 document.addEventListener("keydown", e => {
-  if (e.key === "Escape") hideCtxMenu();
+  if (e.key === "Escape") {
+    hideCtxMenu();
+    $("settingsMenu").classList.add("hidden");
+  }
 });
 $("ctxPlay").addEventListener("click", async () => {
   hideCtxMenu();
@@ -504,10 +923,12 @@ function showBrowse() {
 }
 async function renderFavorites() {
   showBrowse();
+  setSideActive("fav");
   currentPage = "favorites";
   const seq = ++renderSeq;
   $("content").innerHTML =
-    `<div class="row-title">我的收藏</div><p class="muted">正在加载…</p>`;
+    `<div class="row-title">我的收藏</div>
+     <div class="grid">${skeletonCards(10)}</div>`;
   const data = await api("favorites");
   if (seq !== renderSeq) return;
   $("content").innerHTML =
@@ -522,10 +943,12 @@ async function renderFavorites() {
 }
 async function renderAggregateFavorites() {
   showBrowse();
+  setSideActive("agg-fav");
   currentPage = "aggregate-favorites";
   const seq = ++renderSeq;
   $("content").innerHTML =
-    `<div class="row-title">聚合收藏</div><p class="muted">正在加载…</p>`;
+    `<div class="row-title">聚合收藏</div>
+     <div class="grid">${skeletonCards(10)}</div>`;
   const data = await api("aggregate_favorites");
   if (seq !== renderSeq) return;
   let html = `<div class="row-title">聚合收藏</div>`;
@@ -801,36 +1224,50 @@ async function renderSeasons(seriesId, currentEpisodeId, currentSeasonId) {
 }
 
 async function renderHome(seq) {
-  $("content").innerHTML = '<p class="muted">加载中…</p>';
+  $("content").innerHTML =
+    rowHeadHtml("继续播放") +
+    `<div class="row-scroll">${skeletonCards(3, true)}</div>` +
+    rowHeadHtml("最新添加") +
+    `<div class="row-scroll">${skeletonCards(9)}</div>`;
   const [resume, latest] = await Promise.all([
     api("resume?limit=24").catch(() => ({items: []})),
     api("latest?limit=24").catch(() => ({items: []})),
   ]);
   let html = "";
   if (resume.items.length)
-    html += `<div class="row-title">继续观看</div><div class="grid">${
-      resume.items.map(cardHtml).join("")}</div>`;
+    html += rowHeadHtml("继续播放") +
+      `<div class="row-scroll">${resume.items
+        .map(item => cardHtml(item, "wide")).join("")}</div>`;
   if (latest.items.length)
-    html += `<div class="row-title">最新添加</div><div class="grid">${
-      latest.items.map(cardHtml).join("")}</div>`;
+    html += rowHeadHtml("最新添加") +
+      `<div class="row-scroll">${latest.items.map(cardHtml).join("")}</div>`;
   if (seq !== undefined && seq !== renderSeq) return;
   $("content").innerHTML = html || '<p class="muted">暂无内容</p>';
   bindCards($("content"));
+  bindRows($("content"));
 }
 
 async function renderList(append = false) {
   currentPage = "list";
   const seq = renderSeq;
-  if (!append) { listStart = 0; $("content").innerHTML = `
-    <div class="actions"><label class="muted">排序</label>
+  if (!append) { listStart = 0;
+    if (listSearch) { setSideActive(null); clearViewActive(); }
+    const libBtn = document.querySelector(
+      `#viewTabs button[data-id="${CSS.escape(listParent || "")}"]`);
+    const listTitle = listSearch ? "搜索：" + listSearch
+      : (libBtn ? libBtn.textContent.trim() : "媒体库");
+    $("content").innerHTML = `
+    <div class="row-head list-head">
+      <div class="row-title">${esc(listTitle)}</div>
+      <div class="actions list-sort"><label class="muted">排序</label>
       <select id="sortSelect">
         <option value="added">最近添加</option>
         <option value="name">名称</option>
         <option value="year">年份</option>
         <option value="rating">评分</option>
         <option value="played">最近观看</option>
-      </select></div>
-    <div class="grid" id="listGrid"></div>
+      </select></div></div>
+    <div class="grid" id="listGrid">${skeletonCards(18)}</div>
     <div class="actions"><button id="moreBtn" class="hidden">加载更多</button></div>`;
     $("sortSelect").value = listSort;
     $("sortSelect").addEventListener("change", e => {
@@ -846,6 +1283,7 @@ async function renderList(append = false) {
   if (seq !== renderSeq) return;
   listTotal = data.total ?? (listStart + data.items.length);
   const grid = $("listGrid");
+  if (!append) grid.innerHTML = "";
   const before = grid.children.length;
   grid.insertAdjacentHTML("beforeend", data.items.map(cardHtml).join(""));
   bindCards(grid);
@@ -865,8 +1303,13 @@ async function showView(viewId, pushNav = true) {
   currentView = viewId;
   currentPage = viewId === null ? "home" : "list";
   listParent = viewId; listSearch = null;
-  document.querySelectorAll("#viewTabs button").forEach(b =>
-    b.classList.toggle("active", (b.dataset.id || null) === viewId));
+  document.querySelectorAll("#viewTabs button").forEach(b => {
+    const on = (b.dataset.id || null) === viewId;
+    b.classList.toggle("active", on);
+    if (on) b.setAttribute("aria-current", "true");
+    else b.removeAttribute("aria-current");
+  });
+  setSideActive(null);
   try {
     if (viewId === null) await renderHome(seq);
     else await renderList();
@@ -901,15 +1344,21 @@ function hidePanels() {
 
 async function refreshTabs() {
   const {items} = await api("views");
-  $("viewTabs").innerHTML =
-    `<button data-id="" class="active">首页</button>` + items.map(v =>
-      `<button data-id="${esc(v.Id)}">${esc(v.Name || "")}</button>`).join("");
+  $("viewTabs").innerHTML = items.map(v =>
+      `<button data-id="${esc(v.Id)}" class="side-item"
+         title="${esc(v.Name || "")}">
+         <span class="side-icon">${libIcon(v)}</span>
+         <span class="side-label">${esc(v.Name || "")}</span></button>`)
+      .join("");
   $("viewTabs").querySelectorAll("button").forEach(btn =>
     btn.addEventListener("click", () => showView(btn.dataset.id || null)));
 }
 
+let lastActiveServer = null;
 function renderState() {
   const loggedIn = state && state.logged_in;
+  document.querySelector(".app").classList.toggle(
+    "logged-out", !loggedIn);
   $("loginPanel").classList.toggle("hidden", !!loggedIn);
   if (loggedIn) $("cancelAddBtn").classList.add("hidden");
   $("browse").classList.toggle("hidden", !loggedIn);
@@ -922,10 +1371,41 @@ function renderState() {
                     "searchInput", "favBtn", "aggFavBtn"])
     $(id).classList.toggle("hidden", !loggedIn);
   if (!loggedIn) $("settingsMenu").classList.add("hidden");
+  for (const id of ["homeBtn", "sideNav", "serverPill", "topRefreshBtn"])
+    $(id).classList.toggle("hidden", !loggedIn);
+  $("partitionLabel").textContent =
+    state.name ? state.name + "分区" : "分区";
+  $("partitionLabel").title = $("partitionLabel").textContent;
+  $("sideSortBtn").disabled =
+    !state.servers || state.servers.length < 2;
+  const focusedServer = $("serverList").contains(document.activeElement)
+    ? document.activeElement.dataset.server : null;
+  $("serverList").innerHTML = (state.servers || []).map(sv =>
+    `<button class="server-item${sv.server === state.server
+        ? " active" : ""}" data-server="${esc(sv.server)}"
+       ${sv.server === state.server ? 'aria-current="true"' : ""}
+       title="${esc(sv.name)}">${SERVER_ICON}<span>${esc(sv.name)}</span>
+     </button>`).join("");
+  $("serverList").querySelectorAll("button").forEach(btn =>
+    btn.addEventListener("click", () => {
+      if (btn.dataset.server === state.server) goHomeView();
+      else switchServer(btn.dataset.server);
+    }));
+  if (focusedServer) {
+    const btn = $("serverList").querySelector(
+      `button[data-server="${CSS.escape(focusedServer)}"]`);
+    if (btn) btn.focus();
+  }
+  if (loggedIn && state.server !== lastActiveServer) {
+    lastActiveServer = state.server;
+    const active = $("serverList").querySelector(".server-item.active");
+    if (active) active.scrollIntoView({block: "nearest"});
+  }
   $("sortServersBtn").disabled =
     !state.servers || state.servers.length < 2;
-  if (loggedIn && state.name)
-    $("searchInput").placeholder = `在${state.name}内查找`;
+  $("searchInput").placeholder = loggedIn && state.name
+    ? `在${state.name}内查找` : "搜索片名";
+  $("serverSelect").title = state.name || "";
   const sel = $("serverSelect");
   sel.innerHTML = (state.servers || []).map(s =>
     `<option value="${esc(s.server)}" ${s.server === state.server ? "selected" : ""}>
@@ -1049,12 +1529,38 @@ $("settingsBtn").addEventListener("click", e => {
   e.stopPropagation();
   $("settingsMenu").classList.toggle("hidden");
 });
-$("settingsMenu").addEventListener("click",
-  () => $("settingsMenu").classList.add("hidden"));
-document.addEventListener("click", e => {
-  if (!$("settingsMenu").contains(e.target))
+$("settingsMenu").addEventListener("click", e => {
+  if (e.target.closest("button"))
     $("settingsMenu").classList.add("hidden");
 });
+document.addEventListener("click", e => {
+  if (!$("settingsMenu").contains(e.target) &&
+      !$("settingsBtn").contains(e.target))
+    $("settingsMenu").classList.add("hidden");
+});
+function goHomeView() {
+  if (!state || !state.logged_in) return;
+  const panelOpen = ["loginPanel", "editPanel", "sortPanel",
+    "aggregatePanel"].some(
+      id => !$(id).classList.contains("hidden"));
+  // From a settings panel, step back over the home barrier under
+  // it (goHome) so Back does not reopen the panel.
+  if (panelOpen) { goHome(); return; }
+  if (currentPage === "home" &&
+      !$("browse").classList.contains("hidden")) {
+    window.scrollTo({top: 0, behavior: "smooth"});
+    return;
+  }
+  hidePanels();
+  $("browse").classList.remove("hidden");
+  showView(null);
+}
+for (const id of ["homeBtn", "brandBtn"])
+  $(id).addEventListener("click", goHomeView);
+$("sideAddBtn").addEventListener("click", () => $("addServerBtn").click());
+$("sideSortBtn").addEventListener("click", () => $("sortServersBtn").click());
+$("sideRefreshBtn").addEventListener("click", () => $("refreshBtn").click());
+$("topRefreshBtn").addEventListener("click", () => $("refreshBtn").click());
 function showEditPanel() {
   currentPage = "panel";
   $("editName").value = state.custom_name || "";
@@ -1204,10 +1710,12 @@ async function renderAggregate(term) {
   $("browse").classList.remove("hidden");
   currentDetailId = null;
   currentPage = "aggregate";
+  setSideActive(null);
+  clearViewActive();
   const seq = ++renderSeq;
   $("content").innerHTML =
     `<div class="row-title">聚合搜索：${esc(term)}</div>
-     <p class="muted">正在搜索…</p>`;
+     <div class="grid">${skeletonCards(10)}</div>`;
   const data = await api(
     "aggregate_search?term=" + encodeURIComponent(term));
   if (seq !== renderSeq) return;

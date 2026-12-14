@@ -2227,10 +2227,12 @@ impl LocalClient {
         }
         // Signal other tabs to redraw from the scrubbed cache.
         // A bare bump, not refresh_resume(): no server request
-        // (the redraw reads local cache; only an expired cache
-        // or api_days=0 refetches, as any home redraw would).
-        // The version is global, so a tab viewing another
-        // server redraws locally once — harmless.
+        // of its own. The version is global, so every home tab
+        // redraws once, including one viewing another server;
+        // with fresh cache that is local reads only, but an
+        // expired cache or api_days=0 makes the redraw refetch
+        // (a few requests, possibly to that other server) —
+        // the same pattern mark/playback bumps already cause.
         self.resume_version.fetch_add(1, Ordering::AcqRel);
     }
 
@@ -2464,9 +2466,19 @@ fn scrub_resume_data(data: &mut Value, id: &str) -> bool {
 /// Bound one prefix's hidden list, evicting the oldest
 /// unpinned entries first: a pinned entry is the only guard
 /// against an undeletable stale cache file, so it goes last.
+/// One exception: when the only unpinned entry is the newest
+/// (last) one — a hide just noted against a list full of
+/// pinned entries — evict the oldest pinned instead, or the
+/// new hide would lose its in-flight-refresh guard at once.
 fn enforce_hidden_cap(list: &mut Vec<(String, f64, bool)>) {
     while list.len() > HIDDEN_RESUME_CAP {
-        let idx = list.iter().position(|(_, _, pinned)| !pinned).unwrap_or(0);
+        let last = list.len() - 1;
+        let idx = list
+            .iter()
+            .enumerate()
+            .position(|(i, (_, _, pinned))| !pinned && i != last)
+            .or_else(|| list.iter().position(|(_, _, pinned)| *pinned))
+            .unwrap_or(0);
         list.remove(idx);
     }
 }
@@ -3904,6 +3916,38 @@ mod tests {
         enforce_hidden_cap(&mut all);
         assert_eq!(all.len(), HIDDEN_RESUME_CAP);
         assert_eq!(all.first().unwrap().0, "p2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hidden_cap_protects_newest_against_all_pinned() {
+        let (client, dir) = test_client("hidden-cap-newest");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        let prefix = LocalClient::prefix("https://a", &entry);
+        for i in 0..HIDDEN_RESUME_CAP {
+            client.pin_hidden_resume(&prefix, &format!("p{i}"));
+        }
+        // The new hide is the only unpinned entry: it must not
+        // be the one evicted, or an in-flight resume refresh
+        // could resurrect it. Oldest pinned goes instead.
+        client.note_hidden_resume("https://a", &entry, "new");
+        {
+            let map = client.hidden_resume.lock().unwrap();
+            let list = map.get(&prefix).unwrap();
+            assert_eq!(list.len(), HIDDEN_RESUME_CAP);
+            assert!(list.iter().any(|(id, _, pinned)| id == "new" && !pinned));
+            assert!(!list.iter().any(|(id, _, _)| id == "p0"));
+            assert!(list.iter().any(|(id, _, pinned)| id == "p1" && *pinned));
+        }
+        // Scrub then fails and pins the new hide in place: no
+        // growth, no further eviction.
+        client.pin_hidden_resume(&prefix, "new");
+        let map = client.hidden_resume.lock().unwrap();
+        let list = map.get(&prefix).unwrap();
+        assert_eq!(list.len(), HIDDEN_RESUME_CAP);
+        assert!(list.iter().any(|(id, _, pinned)| id == "new" && *pinned));
+        assert!(list.iter().any(|(id, _, _)| id == "p1"));
+        drop(map);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

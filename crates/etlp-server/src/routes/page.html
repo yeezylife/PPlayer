@@ -551,6 +551,7 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g,
   c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 let state = null;
+let resumeVersion = null;    // baseline for the version poll
 let libraryViews = [];       // views of the current server
 const emptyLibRows = new Set();  // home rows known to be empty
 let currentView = null;      // null = 首页, otherwise library id
@@ -1626,6 +1627,10 @@ function renderState() {
 async function switchServer(server) {
   try {
     state = await api("switch", {method: "POST", body: {server}});
+    // Full home redraw follows, so re-baseline like init/login:
+    // a pending bump from the previous server must not redraw
+    // this one, and the render below reads post-change cache.
+    resumeVersion = state.resume_version ?? null;
     renderState();
     await refreshTabs();
     await showView(null, false);
@@ -1690,6 +1695,11 @@ window.addEventListener("popstate", async e => {
 async function init() {
   try {
     state = await api("state");
+    // Baseline from state (no extra request): otherwise the
+    // first version poll only establishes the baseline and
+    // swallows a hide/mark that landed before it, leaving a
+    // stale poster until the next bump or manual refresh.
+    resumeVersion = state.resume_version ?? null;
     renderState();
     history.replaceState(
       {kind: state.logged_in ? "home" : "login"}, "");
@@ -1718,6 +1728,9 @@ $("loginBtn").addEventListener("click", async () => {
     }});
     $("loginPass").value = "";
     $("loginName").value = "";
+    // Same baseline as init: home renders right after, and a
+    // hide in another tab before the first poll must redraw.
+    resumeVersion = state.resume_version ?? null;
     renderState();
     await refreshTabs();
     await showView(null, false);
@@ -1993,7 +2006,6 @@ $("clearCacheBtn").addEventListener("click", () => {
 });
 $("searchInput").addEventListener("keydown",
   e => { if (e.key === "Enter") doSearch(); });
-let resumeVersion = null;
 setInterval(async () => {
   if (!state || !state.logged_in || document.hidden) return;
   try {

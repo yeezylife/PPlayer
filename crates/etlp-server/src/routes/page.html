@@ -735,7 +735,7 @@ function cardHtml(item, variant, resume = false) {
       data-played="${ud.Played ? "1" : ""}"
       data-series="${esc(item.SeriesId || "")}"
       data-fav="${ud.IsFavorite ? "1" : ""}"
-      data-resume="${resume ? "1" : ""}"
+      data-resume="${resume === true ? "1" : ""}"
       title="${esc(pill ? title + " · " + pill : title)}">
     <div class="poster"><div class="noimg">▶</div>${url
       ? `<img loading="lazy" src="${esc(url)}" alt="">` : ""}
@@ -1022,7 +1022,7 @@ async function renderFavorites() {
       ? `<span class="muted" style="font-size:12px"> 显示 ${
         data.items.length} / 共 ${data.total} 个</span>` : ""}</div>` +
     (data.items.length
-      ? `<div class="grid">${data.items.map(cardHtml).join("")}</div>`
+      ? `<div class="grid">${data.items.map(item => cardHtml(item)).join("")}</div>`
       : `<p class="muted">还没有收藏，在海报上右键收藏</p>`);
   bindCards($("content"));
   window.scrollTo(0, 0);
@@ -1049,7 +1049,7 @@ async function renderAggregateFavorites() {
     else if (!group.items.length)
       html += `<p class="muted">没有收藏</p>`;
     else
-      html += `<div class="grid">${group.items.map(cardHtml).join("")}</div>`;
+      html += `<div class="grid">${group.items.map(item => cardHtml(item)).join("")}</div>`;
   }
   $("content").innerHTML = html;
   bindCards($("content"));
@@ -1469,7 +1469,7 @@ async function renderHome(seq, keepExisting = false,
         .map(item => cardHtml(item, "wide", true)).join("")}</div>`;
   if (latest.items.length)
     html += rowHeadHtml("最新添加", null, "latest") +
-      `<div class="row-scroll">${latest.items.map(cardHtml).join("")}</div>`;
+      `<div class="row-scroll">${latest.items.map(item => cardHtml(item)).join("")}</div>`;
   captureScroll();  // the user may have scrolled during the fetch
   $("content").innerHTML = html;
   if (!latest.ok && keptLatest)
@@ -1519,7 +1519,7 @@ async function renderHome(seq, keepExisting = false,
     const row0 = section.querySelector(".row-scroll");
     if (row0) keptScroll.set("lib:" + v.Id, row0.scrollLeft);
     section.innerHTML = rowHeadHtml(v.Name || "", v.Id) +
-      `<div class="row-scroll">${items.map(cardHtml).join("")}</div>`;
+      `<div class="row-scroll">${items.map(item => cardHtml(item)).join("")}</div>`;
     bindCards(section);
     bindRows(section);
     restoreScroll(section);
@@ -1572,7 +1572,7 @@ async function renderList(append = false) {
   const grid = $("listGrid");
   if (!append) grid.innerHTML = "";
   const before = grid.children.length;
-  grid.insertAdjacentHTML("beforeend", data.items.map(cardHtml).join(""));
+  grid.insertAdjacentHTML("beforeend", data.items.map(item => cardHtml(item)).join(""));
   bindCards(grid);
   listStart += data.items.length;
   const more = $("moreBtn");
@@ -2041,7 +2041,7 @@ async function renderAggregate(term) {
     else if (!group.items.length)
       html += `<p class="muted">没有结果</p>`;
     else
-      html += `<div class="grid">${group.items.map(cardHtml).join("")}</div>`;
+      html += `<div class="grid">${group.items.map(item => cardHtml(item)).join("")}</div>`;
   }
   $("content").innerHTML = html;
   bindCards($("content"));

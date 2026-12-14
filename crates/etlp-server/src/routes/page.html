@@ -171,6 +171,8 @@
   .row-title { font-size:20px; font-weight:600; letter-spacing:.01em;
     display:flex; align-items:center; gap:8px; }
   .row-title .muted { font-weight:400; }
+  .row-link { padding:0; text-align:left; }
+  .row-link:hover { color:var(--accent); }
   #content > .row-title, #seriesArea .row-title {
     margin:16px 0 14px; }
   .row-arrows { margin-left:auto; display:flex; gap:10px; }
@@ -543,6 +545,7 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g,
   c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 let state = null;
+let libraryViews = [];       // views of the current server
 let currentView = null;      // null = 首页, otherwise library id
 let listStart = 0, listTotal = 0, listParent = null, listSearch = null;
 let listSort = "added";
@@ -745,8 +748,12 @@ function bindCards(root) {
   });
 }
 
-function rowHeadHtml(title, extra = "") {
-  return `<div class="row-head"><div class="row-title">${title}${extra}</div>
+function rowHeadHtml(title, libId = null) {
+  const heading = libId
+    ? `<button class="row-title row-link" data-lib="${esc(libId)}"
+         title="打开${esc(title)}">${esc(title)}</button>`
+    : `<div class="row-title">${esc(title)}</div>`;
+  return `<div class="row-head">${heading}
     <div class="row-arrows hidden">
       <button data-dir="-1" title="向左滚动" aria-label="向左滚动">
         <svg viewBox="0 0 24 24" aria-hidden="true">
@@ -770,6 +777,8 @@ function syncRowArrows(head) {
     row.scrollLeft >= max - 4;
 }
 function bindRows(root) {
+  root.querySelectorAll(".row-link").forEach(btn =>
+    btn.addEventListener("click", () => showView(btn.dataset.lib)));
   root.querySelectorAll(".row-head").forEach(head => {
     const row = head.nextElementSibling;
     if (!row || !row.classList.contains("row-scroll")) return;
@@ -1223,15 +1232,45 @@ async function renderSeasons(seriesId, currentEpisodeId, currentSeasonId) {
   } catch (e) { toast(e.message); }
 }
 
+// Two extra poster rows under 最新添加: libraries named 新番 first,
+// then 动漫, then the rest in server order.
+function homeRowLibraries() {
+  const rank = v => {
+    const name = v.Name || "";
+    return name.includes("新番") ? 0 : name.includes("动漫") ? 1 : 2;
+  };
+  // Poster rows only make sense for video libraries; the items
+  // query returns Movie/Series/Video, so music/book/photo
+  // libraries would render empty rows and waste the slots.
+  const nonVideo = new Set(["music", "audiobooks", "books",
+    "photos", "playlists", "livetv"]);
+  const seen = new Set();
+  return libraryViews
+    .filter(v => v.Id && !seen.has(v.Id) && seen.add(v.Id) &&
+      !nonVideo.has(String(v.CollectionType || "").toLowerCase()))
+    .sort((a, b) => rank(a) - rank(b))
+    .slice(0, 2);
+}
 async function renderHome(seq) {
+  const rowLibs = homeRowLibraries();
   $("content").innerHTML =
     rowHeadHtml("继续播放") +
     `<div class="row-scroll">${skeletonCards(3, true)}</div>` +
     rowHeadHtml("最新添加") +
-    `<div class="row-scroll">${skeletonCards(9)}</div>`;
-  const [resume, latest] = await Promise.all([
+    `<div class="row-scroll">${skeletonCards(9)}</div>` +
+    rowLibs.map(v => rowHeadHtml(v.Name || "", v.Id) +
+      `<div class="row-scroll">${skeletonCards(9)}</div>`).join("");
+  bindRows($("content"));  // skeleton row titles are already links
+  const [resume, latest, ...libRows] = await Promise.all([
     api("resume?limit=24").catch(() => ({items: []})),
     api("latest?limit=24").catch(() => ({items: []})),
+    // limit=60/start=0/sort=added matches the library list page,
+    // so this shares its local cache: opening the library within
+    // the cache TTL then costs no server request. Only the first
+    // 16 render (a row shows ~10, the rest is arrow scroll).
+    ...rowLibs.map(v => api("items?" + new URLSearchParams(
+      {start: 0, limit: 60, sort: "added", parent_id: v.Id}))
+      .catch(() => ({items: []}))),
   ]);
   let html = "";
   if (resume.items.length)
@@ -1241,6 +1280,12 @@ async function renderHome(seq) {
   if (latest.items.length)
     html += rowHeadHtml("最新添加") +
       `<div class="row-scroll">${latest.items.map(cardHtml).join("")}</div>`;
+  rowLibs.forEach((v, i) => {
+    const items = libRows[i].items.slice(0, 16);
+    if (items.length)
+      html += rowHeadHtml(v.Name || "", v.Id) +
+        `<div class="row-scroll">${items.map(cardHtml).join("")}</div>`;
+  });
   if (seq !== undefined && seq !== renderSeq) return;
   $("content").innerHTML = html || '<p class="muted">暂无内容</p>';
   bindCards($("content"));
@@ -1344,6 +1389,7 @@ function hidePanels() {
 
 async function refreshTabs() {
   const {items} = await api("views");
+  libraryViews = items;
   $("viewTabs").innerHTML = items.map(v =>
       `<button data-id="${esc(v.Id)}" class="side-item"
          title="${esc(v.Name || "")}">

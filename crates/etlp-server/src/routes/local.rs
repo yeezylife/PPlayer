@@ -23,6 +23,14 @@ const PAGE_HTML: &str = include_str!("page.html");
 const SESSION_FILENAME: &str = "local_browser_session.json";
 const LIST_CACHE_DAYS: i64 = 30;
 const RESUME_CACHE_DAYS: i64 = 7;
+/// Short-window coalescing for resume fetches: a foreground
+/// home render reuses a cache fetched this recently instead of
+/// sending another identical request (mark/play/switch
+/// background refreshes and rapid home returns land inside the
+/// window). Data served is at most this old, and it was just
+/// fetched from the server, so it is not the 7-day stale cache
+/// the home refresh exists to bypass.
+const RESUME_COALESCE_SEC: f64 = 10.0;
 const RELOGIN_COOLDOWN_SEC: f64 = 60.0;
 /// How long a just-hidden resume id is remembered locally so a
 /// resume refresh that was already in flight when the hide landed
@@ -718,6 +726,113 @@ pub struct LocalClient {
     /// prefix -> [(item id, hidden-at epoch, pinned)], see
     /// HIDDEN_RESUME_TTL_SEC. Pinned entries skip the TTL.
     hidden_resume: Mutex<HiddenResume>,
+    /// Serializes resume network fetches so concurrent home
+    /// renders / background refreshes merge into one request:
+    /// waiters re-check the cache after acquiring it and usually
+    /// find it just refreshed. Cache hits never take this lock.
+    resume_fetch_lock: tokio::sync::Mutex<()>,
+    /// (cache file, fetch-start epoch) of the last resume
+    /// fetch that actually reached the server. Keyed by cache
+    /// file, not just server: different resume params are
+    /// different payloads, and one must not cover for another.
+    /// A background refresh may reuse that fetch's cache only
+    /// if it started at or after the event that triggered the
+    /// refresh (mark completed, playback progress settled,
+    /// server switched); a fetch already in flight before the
+    /// event may carry pre-event data even though it lands
+    /// after it.
+    last_resume_fetch: Mutex<Option<(PathBuf, f64)>>,
+}
+
+/// Why a resume payload is being read; decides whether the
+/// local cache may answer instead of the server.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ResumeFetch {
+    /// Background redraw / plain read: cache within its TTL.
+    Cached,
+    /// Foreground home render (page open, returning home):
+    /// refetch unless the cache was fetched within
+    /// RESUME_COALESCE_SEC.
+    Home,
+    /// Background refresh after mark/play/switch: refetch
+    /// unless a fetch that started at or after `not_before`
+    /// already refreshed the cache (concurrent merge).
+    Background,
+}
+
+/// Where a cached_get payload actually came from. The
+/// stale-fallback state matters: the network was attempted
+/// and failed, so a caller must not retry the same fetch
+/// (the page's stale-while-revalidate second phase) and must
+/// not treat the payload as authoritative for hidden items.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PayloadSource {
+    Cache,
+    Network,
+    StaleFallback,
+}
+
+impl PayloadSource {
+    fn from_network(self) -> bool {
+        self == PayloadSource::Network
+    }
+    fn attempted_network(self) -> bool {
+        self != PayloadSource::Cache
+    }
+}
+
+/// Whether the cached resume payload may answer this read.
+/// `age` is the cache file's age in seconds, `ttl` its tier
+/// TTL (0 = caching disabled, never serve), `last_fetch` the
+/// start epoch of the last network fetch for this cache file, and
+/// `not_before` the triggering event's epoch (Background only).
+fn resume_serve_cache(
+    mode: ResumeFetch,
+    age: Option<f64>,
+    ttl: f64,
+    last_fetch: Option<f64>,
+    not_before: f64,
+) -> bool {
+    if ttl <= 0.0 {
+        return false;
+    }
+    let Some(age) = age else { return false };
+    match mode {
+        ResumeFetch::Cached => (0.0..ttl).contains(&age),
+        ResumeFetch::Home => (0.0..RESUME_COALESCE_SEC).contains(&age),
+        ResumeFetch::Background => {
+            (0.0..RESUME_COALESCE_SEC).contains(&age)
+                && last_fetch.is_some_and(|start| start >= not_before)
+        }
+    }
+}
+
+/// Bump `version` for a completed network resume fetch and
+/// return the new value for the requesting tab to adopt as
+/// its poll baseline — but only if the version still equals
+/// `before` (recorded before the fetch started). If another
+/// bump landed meanwhile (a hide in another tab, a background
+/// refresh), the returned value would silently include it:
+/// the tab would adopt a baseline covering a change its
+/// rendered data predates, and the poll would never redraw
+/// it. In that case still bump (other tabs need the sync for
+/// this fetch) but return None, leaving the tab's baseline
+/// behind so its next poll redraws from the current cache.
+/// The compare-exchange closes the window between checking
+/// and bumping; a lost race is exactly the changed case.
+fn bump_resume_version(version: &AtomicU64, before: u64) -> Option<u64> {
+    match version.compare_exchange(
+        before,
+        before + 1,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => Some(before + 1),
+        Err(_) => {
+            version.fetch_add(1, Ordering::AcqRel);
+            None
+        }
+    }
 }
 
 /// prefix -> [(item id, hidden-at epoch, pinned)]
@@ -761,6 +876,8 @@ impl LocalClient {
             timer: Mutex::new(None),
             cache_lock: Mutex::new(()),
             hidden_resume: Mutex::new(HashMap::new()),
+            resume_fetch_lock: tokio::sync::Mutex::new(()),
+            last_resume_fetch: Mutex::new(None),
         }
     }
 
@@ -1218,11 +1335,9 @@ impl LocalClient {
             .await?
             .0)
     }
-    /// cached_get plus whether the payload came from the server
-    /// just now (true) or from the disk cache / stale fallback
-    /// (false). Resume filtering needs the distinction: a fresh
-    /// server response is authoritative, a cache file may
-    /// predate a hide.
+    /// cached_get plus the payload's source. Resume filtering
+    /// needs the distinction: a fresh server response is
+    /// authoritative, a cache file may predate a hide.
     #[allow(clippy::too_many_arguments)]
     async fn cached_get_sourced(
         &self,
@@ -1235,12 +1350,12 @@ impl LocalClient {
         path: &str,
         params: &Params,
         force: bool,
-    ) -> LResult<(Value, bool)> {
+    ) -> LResult<(Value, PayloadSource)> {
         let ttl = Self::tier_ttl(cfg, tier);
         if ttl == 0.0 {
             return Ok((
                 self.get(http, server, entry, path, params, 15).await?,
-                true,
+                PayloadSource::Network,
             ));
         }
         self.prune_once(cfg);
@@ -1250,25 +1365,25 @@ impl LocalClient {
             if let Some((fetched, data)) = &cached {
                 let age = now_epoch() - fetched;
                 if (0.0..ttl).contains(&age) {
-                    return Ok((data.clone(), false));
+                    return Ok((data.clone(), PayloadSource::Cache));
                 }
             }
         }
         match self.get(http, server, entry, path, params, 15).await {
             Ok(data) if data.is_object() || data.is_array() => {
                 self.write_cache(&file, &data);
-                Ok((data, true))
+                Ok((data, PayloadSource::Network))
             }
             Ok(_) => {
                 if let Some((_, data)) = cached {
-                    return Ok((data, false));
+                    return Ok((data, PayloadSource::StaleFallback));
                 }
                 Err(LocalError::new("服务器返回的不是 JSON", 502))
             }
             Err(e) => {
                 if e.status == 502 {
                     if let Some((_, data)) = cached {
-                        return Ok((data, false));
+                        return Ok((data, PayloadSource::StaleFallback));
                     }
                 }
                 Err(e)
@@ -1451,8 +1566,14 @@ impl LocalClient {
         http: &HttpClient,
         cfg: &LocalCfg,
         limit: Option<&str>,
-        force: bool,
-    ) -> LResult<Value> {
+        mode: ResumeFetch,
+        not_before: f64,
+    ) -> LResult<(Value, PayloadSource)> {
+        // The source lets callers bump resume_version only for
+        // a real refresh, and lets the page skip its
+        // stale-while-revalidate second phase when the first
+        // phase already attempted the network (fresh data or
+        // stale fallback after a failure).
         let (server, entry) = self.session()?;
         let uid = str_field(&entry, "user_id").to_owned();
         let limit = clamp_str(limit, 1, 100, 24).to_string();
@@ -1462,31 +1583,87 @@ impl LocalClient {
             ("MediaTypes", "Video"),
             ("EnableImageTypes", "Primary,Backdrop,Thumb"),
         ]);
-        let fetch_start = now_epoch();
-        let (mut data, from_network) = self
-            .cached_get_sourced(
-                http,
-                cfg,
-                &server,
-                &entry,
-                "resume",
-                "resume",
-                &format!("Users/{uid}/Items/Resume"),
-                &params,
-                force,
+        let path = format!("Users/{uid}/Items/Resume");
+        let prefix = Self::prefix(&server, &entry);
+        let ttl = Self::tier_ttl(cfg, "resume");
+        let file = self.cache_file(&server, &entry, "resume", &path, &params);
+        // May the cache answer without a server request? Checked
+        // once lock-free (the common case: poll redraws and
+        // coalesced home returns never wait), then again under
+        // the fetch lock, where a concurrent fetch that just
+        // landed turns this read into a cache hit instead of a
+        // second identical request.
+        let serve_cache = |this: &Self| -> Option<Value> {
+            let (fetched, data) = this.read_cache(&file)?;
+            let last_fetch = {
+                let last = this
+                    .last_resume_fetch
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match &*last {
+                    Some((f, start)) if *f == file => Some(*start),
+                    _ => None,
+                }
+            };
+            resume_serve_cache(
+                mode,
+                Some(now_epoch() - fetched),
+                ttl,
+                last_fetch,
+                not_before,
             )
-            .await?;
+            .then_some(data)
+        };
+        // fetch_start is when the network request actually
+        // starts (after any lock wait), and the same value
+        // feeds last_resume_fetch and the hidden filter below:
+        // a hide that landed while waiting for the lock is
+        // "before the fetch", so a fresh response still listing
+        // the item means it was resumed elsewhere. Cache hits
+        // never reach the filter's restore branch, so their
+        // timestamp is inert.
+        let (mut data, source, fetch_start) =
+            if let Some(data) = serve_cache(self) {
+                (data, PayloadSource::Cache, now_epoch())
+            } else {
+                let _guard = self.resume_fetch_lock.lock().await;
+                if let Some(data) = serve_cache(self) {
+                    (data, PayloadSource::Cache, now_epoch())
+                } else {
+                    let fetch_start = now_epoch();
+                    let result = self
+                        .cached_get_sourced(
+                            http,
+                            cfg,
+                            &server,
+                            &entry,
+                            "resume",
+                            "resume",
+                            &path,
+                            &params,
+                            mode != ResumeFetch::Cached,
+                        )
+                        .await?;
+                    if result.1.from_network() {
+                        let mut last = self
+                            .last_resume_fetch
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        *last = Some((file.clone(), fetch_start));
+                    }
+                    (result.0, result.1, fetch_start)
+                }
+            };
         // A hide that landed while this fetch was in flight (or
         // after the cache file was written) must not resurrect
         // from the stale payload; a fresh server response that
         // still lists an item hidden before the fetch started
         // means it was resumed elsewhere and clears the memory.
-        let prefix = Self::prefix(&server, &entry);
         let scrubbed = self.apply_hidden_resume(
             &prefix,
             &mut data,
             fetch_start,
-            from_network,
+            source.from_network(),
         );
         for id in &scrubbed {
             self.scrub_resume_cache(&server, &entry, id);
@@ -1500,7 +1677,7 @@ impl LocalClient {
                 it
             })
             .collect();
-        Ok(json!({"items": items}))
+        Ok((json!({"items": items}), source))
     }
     async fn latest(
         &self,
@@ -1751,12 +1928,29 @@ impl LocalClient {
             .await?;
         Ok(json!({"items": items_of(&data)}))
     }
-    async fn refresh_resume(&self, http: &HttpClient, cfg: &LocalCfg) -> bool {
+    /// Background resume refresh after an event at `not_before`
+    /// (epoch): a concurrent fetch that started at or after the
+    /// event already carries post-event data and is reused
+    /// instead of sending a second identical request.
+    async fn refresh_resume(
+        &self,
+        http: &HttpClient,
+        cfg: &LocalCfg,
+        not_before: f64,
+    ) -> bool {
         if cfg.api_days == 0 {
             self.resume_version.fetch_add(1, Ordering::AcqRel);
             return true;
         }
-        match self.resume(http, cfg, None, true).await {
+        match self
+            .resume(http, cfg, None, ResumeFetch::Background, not_before)
+            .await
+        {
+            // Bump even when coalesced into another fetch: that
+            // fetch may not have bumped (a plain cache-miss
+            // read), and this refresh is the sync signal other
+            // home tabs wait for. A duplicate bump only costs a
+            // local redraw.
             Ok(_) => {
                 self.resume_version.fetch_add(1, Ordering::AcqRel);
                 true
@@ -1771,13 +1965,18 @@ impl LocalClient {
     ) {
         let (active, _) = self.store.active();
         let Some(active) = active else { return };
+        // The delay exists so playback progress settles on the
+        // server before fetching; only a fetch starting at or
+        // after that point may substitute for this refresh.
+        let not_before = now_epoch() + delay as f64;
         let me = self.clone();
         let handle = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(delay)).await;
             let (current, _) = me.store.active();
             if current.as_deref() == Some(active.as_str()) {
                 let cfg = LocalCfg::from_state(&state);
-                me.refresh_resume(&state.http_client(), &cfg).await;
+                me.refresh_resume(&state.http_client(), &cfg, not_before)
+                    .await;
             }
         });
         let mut timer = self
@@ -3185,6 +3384,13 @@ fn query_map(uri: &Uri) -> HashMap<String, String> {
     }
     map
 }
+/// Only the exact `force=1` the page sends bypasses the resume
+/// cache; anything else (absent, `force=0`, `force=true`) keeps
+/// the cached path, so a stray parameter cannot turn every
+/// background redraw into a server request.
+fn resume_force(q: &HashMap<String, String>) -> bool {
+    q.get("force").map_or(false, |v| v == "1")
+}
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::new();
@@ -3316,14 +3522,79 @@ pub async fn local_api(
                 client.resume_version.load(Ordering::Acquire)})),
             "views" => client.views(&http, &cfg).await,
             "resume" => {
-                client
+                // force=1 (foreground home render: page open or
+                // returning home) bypasses the resume cache TTL
+                // with one server request, coalesced with any
+                // fetch from the last RESUME_COALESCE_SEC (see
+                // ResumeFetch::Home); a network/5xx failure
+                // still falls back to the cached payload inside
+                // cached_get_sourced, so home never blanks just
+                // because the server is unreachable. Background
+                // redraws omit force and read the local cache.
+                let force = resume_force(&q);
+                let mode = if force {
+                    ResumeFetch::Home
+                } else {
+                    ResumeFetch::Cached
+                };
+                let version_before =
+                    client.resume_version.load(Ordering::Acquire);
+                match client
                     .resume(
                         &http,
                         &cfg,
                         q.get("limit").map(String::as_str),
-                        false,
+                        mode,
+                        0.0,
                     )
                     .await
+                {
+                    Ok((mut v, source)) => {
+                        // Bump only for a real network refresh,
+                        // forced or cache-miss: a coalesced cache
+                        // hit or stale fallback changed nothing,
+                        // and waking other home tabs to redraw
+                        // the same cache is churn (the fetch that
+                        // filled the cache bumped, or a background
+                        // refresh is about to). attempted_network
+                        // lets the page's stale-while-revalidate
+                        // render skip its second phase when the
+                        // first phase already tried the network,
+                        // whether it got fresh data or fell back
+                        // to stale cache after a failure.
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert(
+                                "from_network".into(),
+                                json!(source.from_network()),
+                            );
+                            obj.insert(
+                                "attempted_network".into(),
+                                json!(source.attempted_network()),
+                            );
+                            if source.from_network() {
+                                // Sync other home tabs to the
+                                // refreshed cache; the returned
+                                // version lets the requesting tab
+                                // adopt it as its poll baseline
+                                // instead of redrawing itself.
+                                // Withheld when another bump
+                                // landed during the fetch (see
+                                // bump_resume_version).
+                                if let Some(version) = bump_resume_version(
+                                    &client.resume_version,
+                                    version_before,
+                                ) {
+                                    obj.insert(
+                                        "resume_version".into(),
+                                        json!(version),
+                                    );
+                                }
+                            }
+                        }
+                        Ok(v)
+                    }
+                    Err(e) => Err(e),
+                }
             }
             "latest" => {
                 client
@@ -3428,10 +3699,15 @@ pub async fn local_api(
                         Ok(()) => {
                             let me = client.clone();
                             let st = state.clone();
+                            let not_before = now_epoch();
                             tokio::spawn(async move {
                                 let cfg = LocalCfg::from_state(&st);
-                                me.refresh_resume(&st.http_client(), &cfg)
-                                    .await;
+                                me.refresh_resume(
+                                    &st.http_client(),
+                                    &cfg,
+                                    not_before,
+                                )
+                                .await;
                             });
                             Ok(state_with_cache(client, None))
                         }
@@ -3469,9 +3745,17 @@ pub async fn local_api(
                     Ok(v) => {
                         let me = client.clone();
                         let st = state.clone();
+                        // Only a fetch starting after the mark
+                        // landed may substitute for this refresh.
+                        let not_before = now_epoch();
                         tokio::spawn(async move {
                             let cfg = LocalCfg::from_state(&st);
-                            me.refresh_resume(&st.http_client(), &cfg).await;
+                            me.refresh_resume(
+                                &st.http_client(),
+                                &cfg,
+                                not_before,
+                            )
+                            .await;
                         });
                         Ok(v)
                     }
@@ -3627,6 +3911,93 @@ mod tests {
         // panel on the page.
         assert_eq!(status_error(403).unwrap().status, 403);
         assert_eq!(status_error(500).unwrap().status, 502);
+    }
+
+    #[test]
+    fn resume_force_only_exact_one() {
+        let q = |v: Option<&str>| {
+            let mut m = HashMap::new();
+            if let Some(v) = v {
+                m.insert("force".to_string(), v.to_string());
+            }
+            m
+        };
+        assert!(resume_force(&q(Some("1"))));
+        assert!(!resume_force(&q(None)));
+        assert!(!resume_force(&q(Some("0"))));
+        assert!(!resume_force(&q(Some("true"))));
+        assert!(!resume_force(&q(Some(""))));
+    }
+
+    #[test]
+    fn resume_serve_cache_modes() {
+        use ResumeFetch::*;
+        let ttl = 7.0 * 86400.0;
+        // Cached: TTL window only.
+        assert!(resume_serve_cache(Cached, Some(3600.0), ttl, None, 0.0));
+        assert!(!resume_serve_cache(Cached, Some(ttl), ttl, None, 0.0));
+        assert!(!resume_serve_cache(Cached, None, ttl, None, 0.0));
+        assert!(!resume_serve_cache(Cached, Some(-1.0), ttl, None, 0.0));
+        // Home: only the coalesce window, however fresh the TTL.
+        assert!(resume_serve_cache(Home, Some(9.0), ttl, None, 0.0));
+        assert!(!resume_serve_cache(Home, Some(10.0), ttl, None, 0.0));
+        assert!(!resume_serve_cache(Home, Some(3600.0), ttl, None, 0.0));
+        // Background: coalesce window AND the last fetch must
+        // have started at/after the triggering event; a fetch
+        // already in flight before it may carry pre-event data.
+        assert!(resume_serve_cache(
+            Background,
+            Some(1.0),
+            ttl,
+            Some(100.0),
+            100.0
+        ));
+        assert!(!resume_serve_cache(
+            Background,
+            Some(1.0),
+            ttl,
+            Some(99.0),
+            100.0
+        ));
+        assert!(!resume_serve_cache(Background, Some(1.0), ttl, None, 0.0));
+        assert!(!resume_serve_cache(
+            Background,
+            Some(60.0),
+            ttl,
+            Some(100.0),
+            100.0
+        ));
+        // Caching disabled: never serve, any mode.
+        for mode in [Cached, Home, Background] {
+            assert!(!resume_serve_cache(mode, Some(0.0), 0.0, Some(1.0), 0.0));
+        }
+    }
+
+    #[test]
+    fn bump_resume_version_withholds_on_intermediate_bump() {
+        // No intermediate bump: adoptable new version.
+        let v = AtomicU64::new(41);
+        assert_eq!(bump_resume_version(&v, 41), Some(42));
+        assert_eq!(v.load(Ordering::Acquire), 42);
+        // A hide/background bump landed during the fetch: still
+        // bump for other tabs, but withhold the value so the
+        // requesting tab's baseline stays behind and its poll
+        // redraws instead of swallowing that change.
+        let v = AtomicU64::new(43);
+        assert_eq!(bump_resume_version(&v, 41), None);
+        assert_eq!(v.load(Ordering::Acquire), 44);
+    }
+
+    #[test]
+    fn payload_source_states() {
+        assert!(!PayloadSource::Cache.from_network());
+        assert!(!PayloadSource::Cache.attempted_network());
+        assert!(PayloadSource::Network.from_network());
+        assert!(PayloadSource::Network.attempted_network());
+        // Stale fallback attempted the network but must not be
+        // treated as authoritative fresh data.
+        assert!(!PayloadSource::StaleFallback.from_network());
+        assert!(PayloadSource::StaleFallback.attempted_network());
     }
 
     #[test]

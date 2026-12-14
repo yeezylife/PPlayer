@@ -1332,7 +1332,47 @@ function homeRowLibraries() {
   }
   return candidates.sort((a, b) => rank(a) - rank(b)).slice(0, 2);
 }
-async function renderHome(seq, keepExisting = false) {
+// forceResume defaults to every foreground home render (page
+// open, returning home): continue-watching is refetched from
+// the server (one request, coalesced backend-side with any
+// fetch from the last 10 seconds), so progress made elsewhere
+// shows up without a manual 刷新数据. The foreground render
+// is stale-while-revalidate: cached posters paint first, then
+// the forced fetch swaps fresh data in with no skeleton, so a
+// slow or dead server never blanks home behind placeholders
+// (worst case the stale posters simply stay). Background
+// redraws (keepExisting, from the version poll) read the
+// local cache the refresh/hide already updated, costing no
+// request. Returns {ok, attemptedNetwork} for the resume
+// row, or null when the render was superseded.
+async function renderHome(seq, keepExisting = false,
+                          forceResume = !keepExisting, opts = {}) {
+  if (!keepExisting && forceResume) {
+    const first = await renderHome(seq, false, false,
+                                   {awaitLib: false});
+    // No second phase when the cached phase already attempted
+    // the network (cache miss fetched fresh data, or the
+    // fetch failed and fell back to stale cache — retrying
+    // immediately would double the request and the wait),
+    // failed outright (e.g. login panel), or the user
+    // navigated away meanwhile.
+    if (!first || !first.ok || first.attemptedNetwork)
+      return first;
+    if (seq !== undefined && seq !== renderSeq) return first;
+    const y = window.scrollY;
+    // Restore the scroll position after the swap only if the
+    // user did not scroll while the fetch was in flight.
+    let userScrolled = false;
+    const onScroll = () => { userScrolled = true; };
+    addEventListener("scroll", onScroll, {passive: true});
+    const second = await renderHome(seq, true, true,
+                                    {skipLib: true});
+    removeEventListener("scroll", onScroll);
+    if (!userScrolled &&
+        (seq === undefined || seq === renderSeq))
+      window.scrollTo(0, y);
+    return second;
+  }
   const rowLibs = homeRowLibraries();
   const libSkeleton = v => emptyLibRows.has(v.Id)
     ? `<div data-lib-row="${esc(v.Id)}"></div>`
@@ -1350,9 +1390,19 @@ async function renderHome(seq, keepExisting = false) {
       if (row && row.classList.contains("row-scroll"))
         keptScroll.set(head.dataset.rowKey, row.scrollLeft);
     });
+  // The current 最新添加 row, kept so a latest failure during
+  // a background redraw does not discard the fresh resume row
+  // with it (the two rows fail independently).
+  let keptLatest = null;
   if (keepExisting) {
     $("content").querySelectorAll("[data-lib-row]").forEach(el =>
       keptSections.set(el.dataset.libRow, el));
+    const head = $("content").querySelector(
+      '.row-head[data-row-key="latest"]');
+    const row = head && head.nextElementSibling;
+    if (row && row.classList.contains("row-scroll") &&
+        row.querySelector(".card"))
+      keptLatest = [head, row];
   } else {
     $("content").innerHTML =
       rowHeadHtml("继续播放", null, "resume") +
@@ -1377,23 +1427,41 @@ async function renderHome(seq, keepExisting = false) {
   // the library from the row title costs no server request
   // while cached. Render 24 of the 60 (a row shows ~10, the
   // rest is arrow scroll, images lazy-load).
-  const libRequest = Promise.all(rowLibs.map(v =>
-    api("items?" + listParams(v.Id, 0, "added"))
-      .then(r => ({ok: true, items: r.items}))
-      .catch(() => ({ok: false, items: []}))));
+  // skipLib (stale-while-revalidate second phase): library
+  // sections are kept as-is and the first phase's library
+  // fetch fills them; refetching here could double a server
+  // request while that fetch is still in flight.
+  const libRequest = opts.skipLib ? Promise.resolve([])
+    : Promise.all(rowLibs.map(v =>
+        api("items?" + listParams(v.Id, 0, "added"))
+          .then(r => ({ok: true, items: r.items}))
+          .catch(() => ({ok: false, items: []}))));
   const [resume, latest] = await Promise.all([
-    api("resume?limit=24")
-      .then(r => ({ok: true, items: r.items}))
+    api("resume?limit=24" + (forceResume ? "&force=1" : ""))
+      .then(r => ({ok: true, items: r.items,
+                   version: r.resume_version ?? null,
+                   attemptedNetwork: !!r.attempted_network}))
       .catch(() => ({ok: false, items: []})),
     api("latest?limit=24")
       .then(r => ({ok: true, items: r.items}))
       .catch(() => ({ok: false, items: []})),
   ]);
-  if (seq !== undefined && seq !== renderSeq) return;
-  // A failed background redraw keeps the rows already on screen
-  // rather than deleting them; fresh library-row data fetched
-  // alongside is discarded too and waits for the next redraw.
-  if (keepExisting && (!resume.ok || !latest.ok)) return;
+  if (seq !== undefined && seq !== renderSeq) return null;
+  // A failed resume read keeps the rows already on screen
+  // rather than deleting them. A failed latest read does not
+  // discard the fresh resume row: the old latest row is kept
+  // below instead, so one row's failure cannot freeze the
+  // other row's posters indefinitely.
+  if (keepExisting && !resume.ok)
+    return {ok: false, attemptedNetwork: false};
+  // The render is landing: adopt the forced refresh's version
+  // as this tab's poll baseline (the bump syncs other home
+  // tabs; this tab must not redraw itself for data it just
+  // rendered). Adopting earlier would swallow the sync when
+  // this render is discarded above (stale seq, failed
+  // background redraw), leaving stale posters on screen with
+  // a fresh cache behind them.
+  if (resume.version != null) resumeVersion = resume.version;
   let html = "";
   if (resume.items.length)
     html += rowHeadHtml("继续播放", null, "resume") +
@@ -1404,6 +1472,8 @@ async function renderHome(seq, keepExisting = false) {
       `<div class="row-scroll">${latest.items.map(cardHtml).join("")}</div>`;
   captureScroll();  // the user may have scrolled during the fetch
   $("content").innerHTML = html;
+  if (!latest.ok && keptLatest)
+    for (const el of keptLatest) $("content").append(el);
   for (const v of rowLibs) {
     const kept = keptSections.get(v.Id);
     if (kept) { $("content").append(kept); continue; }
@@ -1414,10 +1484,18 @@ async function renderHome(seq, keepExisting = false) {
   bindCards($("content"));
   bindRows($("content"));
   restoreScroll($("content"));
+  const info = {ok: resume.ok,
+                attemptedNetwork: !!resume.attemptedNetwork};
+  if (opts.skipLib) return info;
   if (!rowLibs.length) {
     if (!html) $("content").innerHTML = '<p class="muted">暂无内容</p>';
-    return;
+    return info;
   }
+  // Library rows finish in the background when awaitLib is
+  // false (stale-while-revalidate first phase), so a slow
+  // library fetch cannot delay the resume refresh phase;
+  // the seq guard inside drops the update if the user left.
+  const finishLib = async () => {
   const libRows = await libRequest;
   if (seq !== undefined && seq !== renderSeq) return;
   rowLibs.forEach((v, i) => {
@@ -1448,6 +1526,13 @@ async function renderHome(seq, keepExisting = false) {
   });
   if (!$("content").querySelector(".card"))
     $("content").innerHTML = '<p class="muted">暂无内容</p>';
+  };
+  // Fire-and-forget in the first phase: library fetches are
+  // already caught per row, but a DOM error here must not
+  // surface as an unhandled rejection.
+  if (opts.awaitLib === false) finishLib().catch(() => {});
+  else await finishLib();
+  return info;
 }
 
 async function renderList(append = false) {
@@ -1497,7 +1582,8 @@ async function renderList(append = false) {
     grid.innerHTML = '<p class="muted">没有找到内容</p>';
 }
 
-async function showView(viewId, pushNav = true, keepExisting = false) {
+async function showView(viewId, pushNav = true, keepExisting = false,
+                        forceResume = undefined) {
   currentDetailId = null;
   if (pushNav) pushHistory(viewId
     ? {kind: "list", view: viewId} : {kind: "home"});
@@ -1513,7 +1599,8 @@ async function showView(viewId, pushNav = true, keepExisting = false) {
   });
   setSideActive(null);
   try {
-    if (viewId === null) await renderHome(seq, keepExisting);
+    if (viewId === null)
+      await renderHome(seq, keepExisting, forceResume);
     else await renderList();
   } catch (e) { toast(e.message); }
 }
@@ -1633,7 +1720,11 @@ async function switchServer(server) {
     resumeVersion = state.resume_version ?? null;
     renderState();
     await refreshTabs();
-    await showView(null, false);
+    // No forced resume fetch here: the switch handler already
+    // spawned a background refresh, and its version bump
+    // redraws home from the fresh cache. Forcing in this
+    // render too would send a second resume request.
+    await showView(null, false, false, false);
   } catch (e) { toast(e.message); }
 }
 
@@ -1764,6 +1855,10 @@ function goHomeView() {
   if (currentPage === "home" &&
       !$("browse").classList.contains("hidden")) {
     window.scrollTo({top: 0, behavior: "smooth"});
+    // Already home: still refresh continue-watching (one
+    // request), keeping the current rows on screen until the
+    // fresh data lands instead of flashing skeletons.
+    showView(null, false, true, true);
     return;
   }
   hidePanels();

@@ -1302,7 +1302,6 @@ async function renderHome(seq, keepExisting = false) {
   if (keepExisting) {
     $("content").querySelectorAll("[data-lib-row]").forEach(el =>
       keptSections.set(el.dataset.libRow, el));
-    captureScroll();
   } else {
     $("content").innerHTML =
       rowHeadHtml("继续播放", null, "resume") +
@@ -1341,7 +1340,8 @@ async function renderHome(seq, keepExisting = false) {
   ]);
   if (seq !== undefined && seq !== renderSeq) return;
   // A failed background redraw keeps the rows already on screen
-  // rather than deleting them.
+  // rather than deleting them; fresh library-row data fetched
+  // alongside is discarded too and waits for the next redraw.
   if (keepExisting && (!resume.ok || !latest.ok)) return;
   let html = "";
   if (resume.items.length)

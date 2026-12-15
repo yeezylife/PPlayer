@@ -4601,6 +4601,9 @@ mod tests {
         assert!(PAGE_HTML.contains("n === 0 ? [1, 0] : [0, n]"));
         assert!(PAGE_HTML.contains("play(first.Id, null, 0)"));
         assert!(PAGE_HTML.contains("seriesPlayInFlight.get(id)"));
+        // Revival only on the same server; after a switch a
+        // re-click starts a fresh chain instead.
+        assert!(PAGE_HTML.contains("running.server === server"));
         assert!(PAGE_HTML.contains("服务器已切换，请重试"));
         assert_eq!(PAGE_HTML.matches("toast(\"正在启动 mpv…\")").count(), 3);
         assert_eq!(PAGE_HTML.matches("播放剧集").count(), 4);

@@ -874,22 +874,27 @@ function compareSeasons(a, b) {
   const [ga, na] = seasonRank(a), [gb, nb] = seasonRank(b);
   return ga - gb || na - nb;
 }
-// id -> {intent}: re-clicking a series whose resolution was
-// superseded (another play intervened) revives the running
-// chain as the latest intent instead of being swallowed by
-// the dedup guard.
+// id -> {intent, server}: re-clicking a series whose
+// resolution was superseded (another play intervened)
+// revives the running chain as the latest intent instead
+// of being swallowed by the dedup guard. Only on the same
+// server, though: a chain started before a server switch
+// is doomed to abort on switched(), so re-clicking after
+// the switch must start a fresh chain on the new server
+// (the old one then ends stale and silent; the identity
+// check in finally keeps it from deleting the new token).
 const seriesPlayInFlight = new Map();
 async function playSeriesFromStart(id) {
+  const server = state && state.server;
   const running = seriesPlayInFlight.get(id);
-  if (running) {
+  if (running && running.server === server) {
     running.intent = ++playIntent;
     toast("正在启动 mpv…");
     return;
   }
-  const token = {intent: ++playIntent};
+  const token = {intent: ++playIntent, server};
   seriesPlayInFlight.set(id, token);
   const stale = () => token.intent !== playIntent;
-  const server = state && state.server;
   const switched = () => (state && state.server) !== server;
   // Immediate feedback: resolving can take two slow fetches,
   // and play() re-toasts the same text when it launches.
@@ -901,6 +906,7 @@ async function playSeriesFromStart(id) {
     const ordered = (seasons || []).filter(s => s.Id)
       .sort(compareSeasons);
     for (const season of ordered) {
+      if (stale()) return;
       if (switched()) { toast("服务器已切换，请重试"); return; }
       const {items: eps} = await api("episodes?series_id=" +
         encodeURIComponent(id) + "&season_id=" +

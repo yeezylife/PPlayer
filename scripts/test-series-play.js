@@ -335,6 +335,36 @@ function eq(actual, expected, name) {
   await playFromCard("a", "Series", "https://b");
   eq(plays, [], "failed switch plays nothing");
 
+  // Re-click after a server switch: the in-flight chain
+  // belongs to the old server and will abort, so the
+  // re-click must start a fresh resolution on the new
+  // server instead of reviving the doomed chain.
+  reset({});
+  routes = null;
+  let seasonCalls = 0;
+  const realApi2 = api;
+  api = async p => {
+    if (p.startsWith("seasons")) {
+      seasonCalls++;
+      if (seasonCalls === 1) {
+        await new Promise(r => setTimeout(r, 40));
+        return {items: [{Id: "as1", IndexNumber: 1}]};
+      }
+      return {items: [{Id: "bs1", IndexNumber: 1}]};
+    }
+    return {items: [{Id: p.includes("bs1") ? "be1" : "ae1",
+      IndexNumber: 1}]};
+  };
+  const firstClick = playSeriesFromStart("a");
+  state = {server: "https://b"};
+  await playSeriesFromStart("a");
+  await firstClick;
+  api = realApi2;
+  eq([plays, seasonCalls,
+      toasts.includes("服务器已切换，请重试")],
+    [[["be1", null, 0]], 2, false],
+    "re-click after switch resolves on new server");
+
   // Triple click while resolving: one resolution, one play.
   reset({});
   routes = null;

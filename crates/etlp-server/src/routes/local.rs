@@ -4583,6 +4583,39 @@ mod tests {
     }
 
     #[test]
+    fn page_series_play_starts_from_first_episode() {
+        // Series posters and the series detail page play the
+        // first episode of the first season, never next-up:
+        // no nextup call and no "没有下一集" dead end in the
+        // page, and the detail 播放剧集 button is built before
+        // 标记为已看.
+        assert!(!PAGE_HTML.contains("nextup?series_id="));
+        assert!(!PAGE_HTML.contains("没有下一集"));
+        assert!(PAGE_HTML.contains("playSeriesFromStart(item.Id)"));
+        // Season 0 (specials) ranks after regular seasons,
+        // playback starts at tick 0, repeat clicks merge, a
+        // mid-resolution server switch aborts, and the click
+        // toasts immediately (series entry, revival re-click
+        // and play() all toast the same text). The logic
+        // itself is exercised by scripts/test-series-play.js.
+        assert!(PAGE_HTML.contains("n === 0 ? [1, 0] : [0, n]"));
+        assert!(PAGE_HTML.contains("play(first.Id, null, 0)"));
+        assert!(PAGE_HTML.contains("seriesPlayInFlight.get(id)"));
+        assert!(PAGE_HTML.contains("服务器已切换，请重试"));
+        assert_eq!(PAGE_HTML.matches("toast(\"正在启动 mpv…\")").count(), 3);
+        assert_eq!(PAGE_HTML.matches("播放剧集").count(), 4);
+        // Latest play intent wins: click-time registration
+        // (playFromCard), series entry, revival and play()
+        // each bump the counter exactly once.
+        assert_eq!(PAGE_HTML.matches("++playIntent").count(), 4);
+        let buttons = PAGE_HTML.find("const playButtons").unwrap();
+        let tail = &PAGE_HTML[buttons..];
+        let play_pos = tail.find("seriesPlayBtn").unwrap();
+        let mark_pos = tail.find("${markBtn}").unwrap();
+        assert!(play_pos < mark_pos && mark_pos < 500);
+    }
+
+    #[test]
     fn filter_hidden_resume_race_restored_and_stale() {
         let hidden = vec![("b".to_string(), 100.0, false)];
         // Hidden while the fetch was in flight: scrub even a

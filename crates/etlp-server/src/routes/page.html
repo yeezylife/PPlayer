@@ -586,6 +586,10 @@ function pushPanelHistory(kind) {
   pushHistory({kind});
 }
 let lastPlayAt = 0, lastPlayId = null;
+// Latest play intent wins: a series resolving its first
+// episode (two fetches) must not launch after the user has
+// already clicked something else to play.
+let playIntent = 0;
 
 function toast(msg) {
   const t = $("toast"); t.textContent = msg; t.style.display = "block";
@@ -746,8 +750,10 @@ function cardHtml(item, variant, resume = false) {
       <div class="card-meta"><div class="name">${esc(title)}</div>${
         pill ? `<span class="pill">${esc(pill)}</span>` : ""}</div>
       ${progress}
-      <button class="play-overlay" title="直接播放"
-        aria-label="直接播放"></button></div></div>`;
+      <button class="play-overlay"
+        title="${item.Type === "Series" ? "播放剧集" : "直接播放"}"
+        aria-label="${item.Type === "Series" ? "播放剧集" : "直接播放"}"
+        ></button></div></div>`;
 }
 
 function bindCards(root) {
@@ -761,10 +767,10 @@ function bindCards(root) {
         openItem(el.dataset.id, el.dataset.type);
     });
     const btn = el.querySelector(".play-overlay");
-    if (btn) btn.addEventListener("click", async e => {
+    if (btn) btn.addEventListener("click", e => {
       e.stopPropagation();
-      if (await ensureServer(el.dataset.server))
-        playCard(el.dataset.id, el.dataset.type);
+      playFromCard(el.dataset.id, el.dataset.type,
+                   el.dataset.server);
     });
   });
 }
@@ -840,15 +846,106 @@ async function ensureServer(server) {
   } catch (e) { toast(e.message); return false; }
 }
 
+// A series plays from its very first episode: the earliest
+// episode (IndexNumber 0 included) of the first regular
+// season, from the start of that episode. Season 0 is
+// specials, not the first season, so it only plays when no
+// regular season has episodes; an empty season falls through
+// to the next one. Seasons/episodes go through the same
+// cached, coalesced local APIs the detail page already used,
+// so from the detail page this normally costs no server
+// request at all. The chain acts on the backend's active
+// server, so a server switch mid-resolution (another
+// aggregate poster, the header selector) aborts it instead
+// of querying or playing this id on the wrong server.
+function itemIndex(x) {
+  return x.IndexNumber == null ||
+    !Number.isFinite(Number(x.IndexNumber))
+    ? null : Number(x.IndexNumber);
+}
+// Regular seasons first (lowest number first), then season 0
+// specials, then unnumbered seasons. Shared by series play
+// and the detail page's default season tab.
+function seasonRank(s) {
+  const n = itemIndex(s);
+  return n == null ? [2, 0] : n === 0 ? [1, 0] : [0, n];
+}
+function compareSeasons(a, b) {
+  const [ga, na] = seasonRank(a), [gb, nb] = seasonRank(b);
+  return ga - gb || na - nb;
+}
+// id -> {intent}: re-clicking a series whose resolution was
+// superseded (another play intervened) revives the running
+// chain as the latest intent instead of being swallowed by
+// the dedup guard.
+const seriesPlayInFlight = new Map();
+async function playSeriesFromStart(id) {
+  const running = seriesPlayInFlight.get(id);
+  if (running) {
+    running.intent = ++playIntent;
+    toast("正在启动 mpv…");
+    return;
+  }
+  const token = {intent: ++playIntent};
+  seriesPlayInFlight.set(id, token);
+  const stale = () => token.intent !== playIntent;
+  const server = state && state.server;
+  const switched = () => (state && state.server) !== server;
+  // Immediate feedback: resolving can take two slow fetches,
+  // and play() re-toasts the same text when it launches.
+  toast("正在启动 mpv…");
+  try {
+    const {items: seasons} =
+      await api("seasons?id=" + encodeURIComponent(id));
+    if (stale()) return;
+    const ordered = (seasons || []).filter(s => s.Id)
+      .sort(compareSeasons);
+    for (const season of ordered) {
+      if (switched()) { toast("服务器已切换，请重试"); return; }
+      const {items: eps} = await api("episodes?series_id=" +
+        encodeURIComponent(id) + "&season_id=" +
+        encodeURIComponent(season.Id));
+      if (stale()) return;
+      const first = (eps || []).filter(ep => ep.Id)
+        .sort((a, b) =>
+          (itemIndex(a) ?? Infinity) - (itemIndex(b) ?? Infinity))[0];
+      if (first) {
+        if (switched()) { toast("服务器已切换，请重试"); return; }
+        await play(first.Id, null, 0);
+        return;
+      }
+    }
+    if (!stale()) toast("这部剧还没有可播放的集");
+  } catch (e) { if (!stale()) toast(e.message); }
+  finally {
+    if (seriesPlayInFlight.get(id) === token)
+      seriesPlayInFlight.delete(id);
+  }
+}
+
 async function playCard(id, type) {
   if (type !== "Series") { play(id); return; }
-  // A series has nothing to play itself: play its next-up episode,
-  // falling back to the detail page when there is none.
-  try {
-    const {items} = await api("nextup?series_id=" + encodeURIComponent(id));
-    if (items && items.length) play(items[0].Id);
-    else { toast("没有下一集，进详情页看看"); openItem(id, type); }
-  } catch (e) { toast(e.message); }
+  playSeriesFromStart(id);
+}
+
+// Poster/context-menu play: register the intent at click
+// time and serialize the whole ensure+play step. Intent
+// alone is not enough: an earlier click's late server
+// switch would still land mid-resolution of a later click
+// on another server and abort it via switched(). Queued
+// behind it, the later click re-ensures its own server
+// after the switch settles, so the last click wins and
+// the active server ends up as its server.
+let playChain = Promise.resolve();
+function playFromCard(id, type, server) {
+  const intent = ++playIntent;
+  const run = async () => {
+    if (intent !== playIntent) return;
+    if (await ensureServer(server) && intent === playIntent)
+      playCard(id, type);
+  };
+  playChain = playChain.then(run, run);
+  return playChain;
 }
 
 let ctxCard = null;
@@ -862,6 +959,8 @@ document.addEventListener("contextmenu", e => {
   const card = e.target.closest ? e.target.closest(".card, .episode") : null;
   if (!card) { hideCtxMenu(); return; }
   ctxCard = card;
+  $("ctxPlay").textContent = card.dataset.type === "Series"
+    ? "播放剧集" : "开始播放";
   $("ctxPlayed").textContent =
     card.dataset.played ? "标记为未看" : "标记为已看";
   $("ctxFav").style.display =
@@ -904,10 +1003,11 @@ document.addEventListener("keydown", e => {
     $("settingsMenu").classList.add("hidden");
   }
 });
-$("ctxPlay").addEventListener("click", async () => {
+$("ctxPlay").addEventListener("click", () => {
   hideCtxMenu();
-  if (ctxCard && await ensureServer(ctxCard.dataset.server))
-    playCard(ctxCard.dataset.id, ctxCard.dataset.type);
+  if (ctxCard)
+    playFromCard(ctxCard.dataset.id, ctxCard.dataset.type,
+                 ctxCard.dataset.server);
 });
 $("ctxPlayed").addEventListener("click", async () => {
   hideCtxMenu();
@@ -1069,6 +1169,9 @@ $("aggFavBtn").addEventListener("click", () => {
 
 async function play(itemId, mediaSourceId, startTicks,
                     audioIndex, subtitleIndex) {
+  // Any direct play supersedes a series still resolving its
+  // first episode (the series path itself lands here last).
+  ++playIntent;
   const now = Date.now();
   if (itemId === lastPlayId && now - lastPlayAt < 3000) return;
   lastPlayId = itemId; lastPlayAt = now;
@@ -1128,7 +1231,9 @@ function renderDetail(item, defaults = {}) {
     <button id="favDetailBtn">${
     item.Type === "Episode" ? "收藏剧集"
     : ud.IsFavorite ? "取消收藏" : "收藏"}</button>`;
-  const playButtons = isSeries ? markBtn :
+  const playButtons = isSeries ?
+    `<button class="primary" id="seriesPlayBtn">播放剧集</button>
+     ${markBtn}` :
     `<button class="primary" id="playBtn">${resumeMin
         ? "继续播放（" + resumeMin + " 分钟处）" : "播放"}</button>
      ${resumeMin ? '<button id="playFromStartBtn">从头播放</button>' : ""}
@@ -1202,6 +1307,9 @@ function renderDetail(item, defaults = {}) {
     subtitle: $("subtitleSelect")
       ? Number($("subtitleSelect").value) : null,
   });
+  if ($("seriesPlayBtn"))
+    $("seriesPlayBtn").addEventListener("click",
+      () => playSeriesFromStart(item.Id));
   if ($("playBtn")) $("playBtn").addEventListener("click", () => {
     const c = choice();
     play(item.Id, c.source, undefined, c.audio, c.subtitle);
@@ -1270,7 +1378,11 @@ async function renderSeasons(seriesId, currentEpisodeId, currentSeasonId) {
     if (seq !== renderSeq) return;
     if (!items.length) { area.innerHTML = '<p class="muted">没有季信息</p>'; return; }
     let activeSeason = items.findIndex(s => s.Id === currentSeasonId);
-    if (activeSeason < 0) activeSeason = 0;
+    // Default to the first regular season (same rank series
+    // play uses), not a specials tab the server listed first.
+    if (activeSeason < 0)
+      activeSeason = items.reduce((best, s, i) =>
+        compareSeasons(s, items[best]) < 0 ? i : best, 0);
     area.innerHTML = `<div class="row-title">选集</div>
       <div class="tabs" id="seasonTabs">${items.map((s, i) =>
         `<button data-id="${esc(s.Id)}" class="${

@@ -735,6 +735,11 @@ function cardHtml(item, variant, resume = false) {
   } else if (isEpisode && item.SeriesName) {
     pill = item.SeriesName;
   }
+  // The centred button's meaning follows the row, not just
+  // the type: a series in 继续播放 continues where the user
+  // left off, a series anywhere else plays from episode one.
+  const playLabel = resume === true ? "继续播放"
+    : item.Type === "Series" ? "播放剧集" : "直接播放";
   return `<div class="card${wide ? " wide" : ""}${
         progress ? " has-progress" : ""}" data-id="${esc(item.Id)}"
       data-type="${esc(item.Type)}"
@@ -751,8 +756,7 @@ function cardHtml(item, variant, resume = false) {
         pill ? `<span class="pill">${esc(pill)}</span>` : ""}</div>
       ${progress}
       <button class="play-overlay"
-        title="${item.Type === "Series" ? "播放剧集" : "直接播放"}"
-        aria-label="${item.Type === "Series" ? "播放剧集" : "直接播放"}"
+        title="${playLabel}" aria-label="${playLabel}"
         ></button></div></div>`;
 }
 
@@ -770,7 +774,7 @@ function bindCards(root) {
     if (btn) btn.addEventListener("click", e => {
       e.stopPropagation();
       playFromCard(el.dataset.id, el.dataset.type,
-                   el.dataset.server);
+                   el.dataset.server, el.dataset.resume === "1");
     });
   });
 }
@@ -846,18 +850,21 @@ async function ensureServer(server) {
   } catch (e) { toast(e.message); return false; }
 }
 
-// A series plays from its very first episode: the earliest
-// episode (IndexNumber 0 included) of the first regular
-// season, from the start of that episode. Season 0 is
-// specials, not the first season, so it only plays when no
-// regular season has episodes; an empty season falls through
-// to the next one. Seasons/episodes go through the same
-// cached, coalesced local APIs the detail page already used,
-// so from the detail page this normally costs no server
-// request at all. The chain acts on the backend's active
-// server, so a server switch mid-resolution (another
-// aggregate poster, the header selector) aborts it instead
-// of querying or playing this id on the wrong server.
+// A series poster plays from its very first episode: the
+// earliest episode (IndexNumber 0 included) of the first
+// regular season, from the start of that episode. Season 0
+// is specials, not the first season, so it only plays when
+// no regular season has episodes; an empty season falls
+// through to the next one. Seasons/episodes go through the
+// same cached, coalesced local APIs the detail page already
+// used, so from the detail page this normally costs no
+// server request at all. The one exception is 继续播放: a
+// series there continues from its next-up episode at the
+// saved position (playSeriesResume), never episode one.
+// Both chains act on the backend's active server, so a
+// server switch mid-resolution (another aggregate poster,
+// the header selector) aborts instead of querying or
+// playing this id on the wrong server.
 function itemIndex(x) {
   return x.IndexNumber == null ||
     !Number.isFinite(Number(x.IndexNumber))
@@ -874,31 +881,41 @@ function compareSeasons(a, b) {
   const [ga, na] = seasonRank(a), [gb, nb] = seasonRank(b);
   return ga - gb || na - nb;
 }
-// id -> {intent, server}: re-clicking a series whose
-// resolution was superseded (another play intervened)
-// revives the running chain as the latest intent instead
-// of being swallowed by the dedup guard. Only on the same
-// server, though: a chain started before a server switch
-// is doomed to abort on switched(), so re-clicking after
-// the switch must start a fresh chain on the new server
-// (the old one then ends stale and silent; the identity
-// check in finally keeps it from deleting the new token).
+// id -> {intent, server}, one map per play mode so a
+// resume click and a first-episode click on the same series
+// supersede each other instead of reviving the wrong chain.
+// Re-clicking a series whose resolution was superseded
+// (another play intervened) revives the running chain as
+// the latest intent instead of being swallowed by the dedup
+// guard. Only on the same server, though: a chain started
+// before a server switch is doomed to abort on switched(),
+// so re-clicking after the switch must start a fresh chain
+// on the new server (the old one then ends stale and
+// silent; the identity check in finally keeps it from
+// deleting the new token). Returns null when revived.
 const seriesPlayInFlight = new Map();
-async function playSeriesFromStart(id) {
+const resumePlayInFlight = new Map();
+function beginSeriesPlay(inFlight, id) {
   const server = state && state.server;
-  const running = seriesPlayInFlight.get(id);
+  const running = inFlight.get(id);
   if (running && running.server === server) {
     running.intent = ++playIntent;
     toast("正在启动 mpv…");
-    return;
+    return null;
   }
   const token = {intent: ++playIntent, server};
-  seriesPlayInFlight.set(id, token);
-  const stale = () => token.intent !== playIntent;
-  const switched = () => (state && state.server) !== server;
-  // Immediate feedback: resolving can take two slow fetches,
+  inFlight.set(id, token);
+  // Immediate feedback: resolving can take slow fetches,
   // and play() re-toasts the same text when it launches.
   toast("正在启动 mpv…");
+  return {token,
+    stale: () => token.intent !== playIntent,
+    switched: () => (state && state.server) !== server};
+}
+async function playSeriesFromStart(id) {
+  const ctx = beginSeriesPlay(seriesPlayInFlight, id);
+  if (!ctx) return;
+  const {token, stale, switched} = ctx;
   try {
     const {items: seasons} =
       await api("seasons?id=" + encodeURIComponent(id));
@@ -929,9 +946,36 @@ async function playSeriesFromStart(id) {
   }
 }
 
-async function playCard(id, type) {
-  if (type !== "Series") { play(id); return; }
-  playSeriesFromStart(id);
+// 继续播放 series: play the next-up episode with no
+// start_ticks, so the backend resumes at its saved
+// position. No next-up means nothing to continue; open the
+// detail page to pick manually instead of restarting from
+// episode one. Next-up goes through the same cached,
+// coalesced local API as every other list fetch.
+async function playSeriesResume(id) {
+  const ctx = beginSeriesPlay(resumePlayInFlight, id);
+  if (!ctx) return;
+  const {token, stale, switched} = ctx;
+  try {
+    const {items} = await api("nextup?series_id=" +
+      encodeURIComponent(id));
+    if (stale()) return;
+    if (switched()) { toast("服务器已切换，请重试"); return; }
+    const next = (items || []).find(ep => ep.Id);
+    if (next) { await play(next.Id); return; }
+    toast("没有下一集，进详情页看看");
+    openItem(id, "Series");
+  } catch (e) { if (!stale()) toast(e.message); }
+  finally {
+    if (resumePlayInFlight.get(id) === token)
+      resumePlayInFlight.delete(id);
+  }
+}
+
+async function playCard(id, type, resume = false) {
+  if (type !== "Series") return play(id);
+  return resume ? playSeriesResume(id)
+    : playSeriesFromStart(id);
 }
 
 // Poster/context-menu play: register the intent at click
@@ -943,12 +987,12 @@ async function playCard(id, type) {
 // after the switch settles, so the last click wins and
 // the active server ends up as its server.
 let playChain = Promise.resolve();
-function playFromCard(id, type, server) {
+function playFromCard(id, type, server, resume = false) {
   const intent = ++playIntent;
   const run = async () => {
     if (intent !== playIntent) return;
     if (await ensureServer(server) && intent === playIntent)
-      playCard(id, type);
+      playCard(id, type, resume);
   };
   playChain = playChain.then(run, run);
   return playChain;
@@ -965,8 +1009,9 @@ document.addEventListener("contextmenu", e => {
   const card = e.target.closest ? e.target.closest(".card, .episode") : null;
   if (!card) { hideCtxMenu(); return; }
   ctxCard = card;
-  $("ctxPlay").textContent = card.dataset.type === "Series"
-    ? "播放剧集" : "开始播放";
+  $("ctxPlay").textContent = card.dataset.resume === "1"
+    ? "继续播放"
+    : card.dataset.type === "Series" ? "播放剧集" : "开始播放";
   $("ctxPlayed").textContent =
     card.dataset.played ? "标记为未看" : "标记为已看";
   $("ctxFav").style.display =
@@ -1013,7 +1058,8 @@ $("ctxPlay").addEventListener("click", () => {
   hideCtxMenu();
   if (ctxCard)
     playFromCard(ctxCard.dataset.id, ctxCard.dataset.type,
-                 ctxCard.dataset.server);
+                 ctxCard.dataset.server,
+                 ctxCard.dataset.resume === "1");
 });
 $("ctxPlayed").addEventListener("click", async () => {
   hideCtxMenu();

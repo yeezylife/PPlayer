@@ -4585,12 +4585,16 @@ mod tests {
     #[test]
     fn page_series_play_starts_from_first_episode() {
         // Series posters and the series detail page play the
-        // first episode of the first season, never next-up:
-        // no nextup call and no "没有下一集" dead end in the
-        // page, and the detail 播放剧集 button is built before
-        // 标记为已看.
-        assert!(!PAGE_HTML.contains("nextup?series_id="));
-        assert!(!PAGE_HTML.contains("没有下一集"));
+        // first episode of the first season. The one
+        // exception is 继续播放: a series there resumes via
+        // next-up, so both poster-button and context-menu
+        // entry points must pass the card's data-resume flag
+        // through, and the detail 播放剧集 button is built
+        // before 标记为已看.
+        assert!(PAGE_HTML.contains("nextup?series_id="));
+        assert!(PAGE_HTML.contains("playSeriesResume(id)"));
+        assert!(PAGE_HTML.contains("el.dataset.resume === \"1\""));
+        assert!(PAGE_HTML.contains("ctxCard.dataset.resume === \"1\""));
         assert!(PAGE_HTML.contains("playSeriesFromStart(item.Id)"));
         // Season 0 (specials) ranks after regular seasons,
         // playback starts at tick 0, repeat clicks merge, a
@@ -4600,13 +4604,16 @@ mod tests {
         // itself is exercised by scripts/test-series-play.js.
         assert!(PAGE_HTML.contains("n === 0 ? [1, 0] : [0, n]"));
         assert!(PAGE_HTML.contains("play(first.Id, null, 0)"));
-        assert!(PAGE_HTML.contains("seriesPlayInFlight.get(id)"));
+        assert!(PAGE_HTML.contains("beginSeriesPlay(seriesPlayInFlight, id)"));
+        assert!(PAGE_HTML.contains("beginSeriesPlay(resumePlayInFlight, id)"));
         // Revival only on the same server; after a switch a
         // re-click starts a fresh chain instead.
         assert!(PAGE_HTML.contains("running.server === server"));
         assert!(PAGE_HTML.contains("服务器已切换，请重试"));
         assert_eq!(PAGE_HTML.matches("toast(\"正在启动 mpv…\")").count(), 3);
-        assert_eq!(PAGE_HTML.matches("播放剧集").count(), 4);
+        // 播放剧集 labels: poster button, context menu and
+        // detail button; resume posters say 继续播放 instead.
+        assert_eq!(PAGE_HTML.matches("播放剧集").count(), 3);
         // Latest play intent wins: click-time registration
         // (playFromCard), series entry, revival and play()
         // each bump the counter exactly once.

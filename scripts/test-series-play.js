@@ -23,13 +23,14 @@ const end = html.indexOf("let ctxCard");
 if (start < 0 || end < 0) throw new Error("extract failed");
 const src = html.slice(start, end);
 
-let calls, plays, toasts, routes, state, playIntent;
+let calls, plays, toasts, routes, state, playIntent, opened;
 let ensureServer = async () => true;
 function reset(r) {
-  calls = []; plays = []; toasts = []; routes = r;
+  calls = []; plays = []; toasts = []; routes = r; opened = [];
   state = {server: "https://a"}; playIntent = 0;
   ensureServer = async () => true;
 }
+function openItem(id, type) { opened.push([id, type]); }
 async function api(p) {
   calls.push(p);
   const v = routes[p];
@@ -382,6 +383,138 @@ function eq(actual, expected, name) {
   api = realApi;
   eq([slowCalls, plays], [2, [["e1", null, 0]]],
     "triple click = one resolution, one play");
+
+  // Continue-watching series poster: resume semantics, not
+  // first-episode. NextUp picks the in-progress/next episode
+  // and play() gets no start_ticks, so the backend resumes
+  // at the saved position. No seasons/episodes fetch at all.
+  reset({
+    "nextup?series_id=s": {items: [{Id: "e7", IndexNumber: 7}]},
+  });
+  await playCard("s", "Series", true);
+  eq([calls, plays],
+    [["nextup?series_id=s"], [["e7", null, undefined]]],
+    "resume series plays next-up at saved position");
+
+  // The same series outside continue-watching still starts
+  // from the first episode.
+  reset({
+    "seasons?id=s": {items: [{Id: "s1", IndexNumber: 1}]},
+    "episodes?series_id=s&season_id=s1": {items: [
+      {Id: "e1", IndexNumber: 1}]},
+  });
+  await playCard("s", "Series", false);
+  eq(plays, [["e1", null, 0]],
+    "library series still plays first episode");
+
+  // Continue-watching episode/movie: direct play of that
+  // item (backend resumes its position), zero api calls.
+  reset({});
+  await playCard("e7", "Episode", true);
+  await playCard("m1", "Movie", true);
+  eq([calls, plays],
+    [[], [["e7", null, undefined], ["m1", null, undefined]]],
+    "resume episode/movie play directly");
+
+  // Resume series with no next-up: never fall back to the
+  // first episode; open the detail page to pick manually.
+  reset({"nextup?series_id=s": {items: []}});
+  await playCard("s", "Series", true);
+  eq([plays, opened, toasts.at(-1)],
+    [[], [["s", "Series"]], "没有下一集，进详情页看看"],
+    "resume series without next-up opens detail");
+
+  // Resume resolution superseded by a direct play stays
+  // silent; re-clicking the resume poster revives it.
+  reset({
+    "nextup?series_id=a": () => new Promise(r => setTimeout(() =>
+      r({items: [{Id: "ae7"}]}), 40)),
+  });
+  const pendingResume = playCard("a", "Series", true);
+  await play("movie1", null, undefined);
+  await playCard("a", "Series", true);
+  await pendingResume;
+  eq(plays, [["movie1", null, undefined],
+    ["ae7", null, undefined]],
+    "resume A -> movie -> resume A revives A");
+
+  // Server switched while next-up resolves: abort, never
+  // play this id on the wrong server.
+  reset({
+    "nextup?series_id=s": () => {
+      state = {server: "https://b"};
+      return {items: [{Id: "e7"}]};
+    },
+  });
+  await playCard("s", "Series", true);
+  eq([plays, toasts.at(-1)],
+    [[], "服务器已切换，请重试"],
+    "switch during next-up aborts before play");
+
+  // Cross-mode same series: resume click resolving, then
+  // the library poster (first episode) clicked after wins;
+  // the resume chain must not revive or play afterwards.
+  reset({
+    "nextup?series_id=a": () => new Promise(r => setTimeout(() =>
+      r({items: [{Id: "ae7"}]}), 40)),
+    "seasons?id=a": {items: [{Id: "as1", IndexNumber: 1}]},
+    "episodes?series_id=a&season_id=as1": {items: [
+      {Id: "ae1", IndexNumber: 1}]},
+  });
+  const pendingCross = playCard("a", "Series", true);
+  await playCard("a", "Series", false);
+  await pendingCross;
+  eq(plays, [["ae1", null, 0]],
+    "library click supersedes resolving resume click");
+
+  // And the reverse: first-episode resolving, resume click
+  // after wins with next-up.
+  reset({
+    "seasons?id=a": () => new Promise(r => setTimeout(() =>
+      r({items: [{Id: "as1", IndexNumber: 1}]}), 40)),
+    "episodes?series_id=a&season_id=as1": {items: [
+      {Id: "ae1", IndexNumber: 1}]},
+    "nextup?series_id=a": {items: [{Id: "ae7"}]},
+  });
+  const pendingCross2 = playCard("a", "Series", false);
+  await playCard("a", "Series", true);
+  await pendingCross2;
+  eq(plays, [["ae7", null, undefined]],
+    "resume click supersedes resolving library click");
+
+  // Triple click on a resume poster: one next-up, one play.
+  reset({});
+  routes = null;
+  let nextupCalls = 0;
+  const realApi3 = api;
+  api = async p => {
+    nextupCalls++;
+    await new Promise(r => setTimeout(r, 30));
+    return {items: [{Id: "e7"}]};
+  };
+  await Promise.all([playCard("s", "Series", true),
+    playCard("s", "Series", true), playCard("s", "Series", true)]);
+  api = realApi3;
+  eq([nextupCalls, plays],
+    [1, [["e7", null, undefined]]],
+    "resume triple click = one next-up, one play");
+
+  // Aggregate resume poster on another server: switch first,
+  // then next-up on that server.
+  reset({
+    "nextup?series_id=s": {items: [{Id: "e7"}]},
+  });
+  ensureServer = async server => {
+    if (server) state = {server};
+    return true;
+  };
+  await playFromCard("s", "Series", "https://b", true);
+  for (let i = 0; i < 100 && !plays.length; i++)
+    await new Promise(r => setImmediate(r));
+  eq([state.server, calls, plays],
+    ["https://b", ["nextup?series_id=s"],
+     [["e7", null, undefined]]],
+    "aggregate resume poster switches then resumes");
 
   console.log("passed", passed);
 })().catch(e => { console.error(e); process.exit(1); });

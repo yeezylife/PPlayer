@@ -742,25 +742,28 @@ pub struct LocalClient {
     /// block the user's intent — including one from a fetch
     /// that was still in flight when the invalidation landed.
     fetch_attempts: Mutex<FetchAttempts>,
-    /// Striped locks serializing latest/items fetches per
-    /// cache file, so concurrent tabs merge into one request
-    /// (waiters reuse the recorded attempt) without
-    /// serializing unrelated rows against each other: the
-    /// home page fires latest plus two library rows at once,
-    /// and a single lock would queue them behind a slow
-    /// server. A stripe collision between different files
-    /// only costs a wait, never correctness.
-    list_fetch_locks: [tokio::sync::Mutex<()>; LIST_FETCH_STRIPES],
+    /// Striped locks serializing fetches per cache file, so
+    /// concurrent tabs merge into one request (waiters reuse
+    /// the recorded attempt) without serializing unrelated
+    /// reads against each other: the home page fires latest
+    /// plus two library rows at once, and a single lock
+    /// would queue them behind a slow server. A stripe
+    /// collision between different files only costs a wait,
+    /// never correctness.
+    fetch_stripes: [tokio::sync::Mutex<()>; FETCH_STRIPES],
 }
 
-/// Number of striped locks for latest/items fetch merging.
-/// 64 keeps the chance that two of the three home rows
-/// collide on one stripe (and serialize) under ~5%.
-const LIST_FETCH_STRIPES: usize = 64;
-/// Cap on recorded latest/items attempts; expired entries
-/// are pruned on every record, this only bounds a burst of
-/// distinct files inside one coalesce window.
-const LIST_ATTEMPT_CAP: usize = 64;
+/// Number of striped locks for fetch merging. 256 keeps
+/// the chance that any two of a detail page's four
+/// concurrent fetches (item/seasons/episodes/next-up)
+/// collide on one stripe (and serialize) at ~2%.
+const FETCH_STRIPES: usize = 256;
+/// Cap on recorded shared attempts; expired entries are
+/// pruned on every record, this only bounds a burst of
+/// distinct files inside one coalesce window. 128 leaves
+/// headroom for aggregate mode, where one search or
+/// favorites read records one file per server.
+const SHARED_ATTEMPT_CAP: usize = 128;
 
 /// Recorded fetch outcomes for coalescing, plus the
 /// invalidation generation they belong to. A fetch captures
@@ -773,14 +776,15 @@ const LIST_ATTEMPT_CAP: usize = 64;
 /// slot keyed by cache file: different servers/users/limits
 /// are different payloads and must not cover for each other,
 /// so interleaved fetches for different files simply lose
-/// the merge. Latest/items get a small map instead, since
-/// the home page legitimately fetches three of them at
-/// once and each must merge independently.
+/// the merge. Every other kind shares a small map instead,
+/// since the page legitimately fetches several of them at
+/// once (home rows, detail plus seasons/episodes/next-up)
+/// and each must merge independently.
 #[derive(Default)]
 struct FetchAttempts {
     generation: u64,
     resume: Option<ResumeAttempt>,
-    list: HashMap<PathBuf, ResumeAttempt>,
+    shared: HashMap<PathBuf, ResumeAttempt>,
 }
 
 /// Why a resume payload is being read; decides whether the
@@ -987,9 +991,7 @@ impl LocalClient {
             hidden_resume: Mutex::new(HashMap::new()),
             resume_fetch_lock: tokio::sync::Mutex::new(()),
             fetch_attempts: Mutex::new(FetchAttempts::default()),
-            list_fetch_locks: std::array::from_fn(|_| {
-                tokio::sync::Mutex::new(())
-            }),
+            fetch_stripes: std::array::from_fn(|_| tokio::sync::Mutex::new(())),
         }
     }
 
@@ -1475,26 +1477,24 @@ impl LocalClient {
     /// needs the distinction: a fresh server response is
     /// authoritative, a cache file may predate a hide.
     ///
-    /// Latest/items reads (the home rows and the library list
-    /// sharing their first page) additionally coalesce like
-    /// resume: concurrent tabs merge into one request, and
-    /// the outcome — fresh, stale fallback or failure — is
-    /// shared for RESUME_COALESCE_SEC, which is what stops
+    /// Every kind except resume (which has its own slot and
+    /// lock in resume()) coalesces: concurrent tabs merge
+    /// into one request, and the outcome — fresh, stale
+    /// fallback or failure — is shared for
+    /// RESUME_COALESCE_SEC, which is what stops
     /// repeat/failed requests when the disk cache cannot
-    /// (expired cache, server down, api_days=0). Other kinds
-    /// keep the plain cache path: their invalidation
-    /// semantics (detail after favorite, episodes after mark)
-    /// would each need their own clearing rules. Explicit
-    /// invalidations clear the recorded attempts, so a
-    /// coalesced payload never outlives the user's intent
-    /// beyond what the disk cache already allowed.
+    /// (expired cache, server down, api_days=0). Explicit
+    /// invalidations clear the recorded attempts (mark,
+    /// favorite, login, edit, clear, play; hide drops the
+    /// next-up record), so a coalesced payload never
+    /// outlives the user's intent beyond what the disk
+    /// cache already allowed.
     ///
     /// A forced read bypasses the merge on purpose: force
     /// means data from after the caller's trigger, and a
     /// waiter sharing a fetch that started before its
-    /// trigger could be served pre-trigger data. No
-    /// latest/items caller forces today; revisit if one
-    /// appears.
+    /// trigger could be served pre-trigger data. Only
+    /// episodes forces today, as an explicit user refresh.
     #[allow(clippy::too_many_arguments)]
     async fn cached_get_sourced(
         &self,
@@ -1511,7 +1511,7 @@ impl LocalClient {
     ) -> LResult<(Value, PayloadSource)> {
         let ttl = Self::tier_ttl(cfg, tier);
         let file = self.cache_file(server, entry, kind, path, params);
-        let coalesce = matches!(kind, "latest" | "items");
+        let coalesce = kind != "resume";
         if ttl > 0.0 {
             self.prune_once(cfg);
             // Fast path: a fresh cache file answers without
@@ -1531,7 +1531,7 @@ impl LocalClient {
             // then re-check: a fetch that just landed turns
             // this read into a cache hit or an attempt reuse
             // instead of a second identical request.
-            let _guard = self.list_fetch_lock(&file).lock().await;
+            let _guard = self.fetch_stripe(&file).lock().await;
             if ttl > 0.0 {
                 if let Some((fetched, data)) = self.read_cache(&file) {
                     let age = now_epoch() - fetched;
@@ -1540,7 +1540,7 @@ impl LocalClient {
                     }
                 }
             }
-            if let Some(reused) = self.reuse_list_attempt(&file) {
+            if let Some(reused) = self.reuse_shared_attempt(&file) {
                 return reused;
             }
             let started = now_epoch();
@@ -1565,19 +1565,19 @@ impl LocalClient {
         }
         result
     }
-    /// The striped fetch lock for a latest/items cache file.
+    /// The striped fetch lock for a cache file.
     /// FNV-1a over the path bytes: the hash must be stable
     /// across calls (DefaultHasher is randomly keyed per
     /// instance, which would scatter one file over stripes
     /// and break the merge).
     #[allow(clippy::indexing_slicing)] // index is modulo the array length
-    fn list_fetch_lock(&self, file: &Path) -> &tokio::sync::Mutex<()> {
+    fn fetch_stripe(&self, file: &Path) -> &tokio::sync::Mutex<()> {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for byte in file.as_os_str().as_encoded_bytes() {
             hash ^= u64::from(*byte);
             hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        &self.list_fetch_locks[(hash % LIST_FETCH_STRIPES as u64) as usize]
+        &self.fetch_stripes[(hash % FETCH_STRIPES as u64) as usize]
     }
     /// One real server fetch with cache write and stale
     /// fallback. With caching disabled (ttl 0) there is no
@@ -1677,7 +1677,7 @@ impl LocalClient {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         attempts.generation = attempts.generation.wrapping_add(1);
         attempts.resume = None;
-        attempts.list.clear();
+        attempts.shared.clear();
     }
     /// The invalidation generation a fetch starting now
     /// belongs to; pass it back when recording the outcome.
@@ -1701,7 +1701,7 @@ impl LocalClient {
         file: &Path,
         started: f64,
         result: &LResult<(Value, PayloadSource)>,
-        list: bool,
+        shared: bool,
     ) {
         let outcome = match result {
             Ok((data, PayloadSource::Network)) => {
@@ -1730,18 +1730,18 @@ impl LocalClient {
             finished: now,
             outcome,
         };
-        if list {
+        if shared {
             // Prune expired entries on every record so the
             // map only ever holds one window's worth; the cap
             // then bounds a burst of distinct files.
-            attempts.list.retain(|_, a| {
+            attempts.shared.retain(|_, a| {
                 (0.0..RESUME_COALESCE_SEC).contains(&(now - a.finished))
             });
-            if attempts.list.len() >= LIST_ATTEMPT_CAP
-                && !attempts.list.contains_key(file)
+            if attempts.shared.len() >= SHARED_ATTEMPT_CAP
+                && !attempts.shared.contains_key(file)
             {
                 if let Some(oldest) = attempts
-                    .list
+                    .shared
                     .iter()
                     .min_by(|a, b| {
                         a.1.finished
@@ -1750,10 +1750,10 @@ impl LocalClient {
                     })
                     .map(|(k, _)| k.clone())
                 {
-                    attempts.list.remove(&oldest);
+                    attempts.shared.remove(&oldest);
                 }
             }
-            attempts.list.insert(file.to_path_buf(), attempt);
+            attempts.shared.insert(file.to_path_buf(), attempt);
         } else {
             attempts.resume = Some(attempt);
         }
@@ -1803,12 +1803,12 @@ impl LocalClient {
         }
         Some(Self::attempt_result(attempt))
     }
-    /// The recorded latest/items attempt for `file`, if it
+    /// The recorded shared attempt for `file`, if it
     /// finished inside the coalesce window. No mode or
     /// not_before gate: these reads have no triggering event
     /// to stay ahead of, and explicit invalidations clear
     /// the records (see clear_fetch_attempts).
-    fn reuse_list_attempt(
+    fn reuse_shared_attempt(
         &self,
         file: &Path,
     ) -> Option<LResult<(Value, PayloadSource)>> {
@@ -1816,7 +1816,7 @@ impl LocalClient {
             .fetch_attempts
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let attempt = attempts.list.get(file)?;
+        let attempt = attempts.shared.get(file)?;
         if !(0.0..RESUME_COALESCE_SEC)
             .contains(&(now_epoch() - attempt.finished))
         {
@@ -2793,7 +2793,7 @@ impl LocalClient {
             )
             .await?;
         let uid = str_field(&entry, "user_id").to_owned();
-        // A coalesced latest/items payload from before the
+        // A coalesced payload from before the
         // toggle would replay the old favorite flag for up
         // to the coalesce window (api_days=0 has no disk
         // cache to mask it); explicit writes clear attempts.
@@ -2988,6 +2988,23 @@ impl LocalClient {
     }
     fn drop_nextup_cache(&self, server: &str, entry: &Value, series: &str) {
         let file = self.nextup_cache_file(server, entry, series);
+        // Partial invalidation: drop this file's recorded
+        // attempt and bump the generation so a next-up fetch
+        // already in flight can neither record nor write its
+        // pre-hide payload back. Other records stay valid —
+        // hide must not cost the resume merge — but fetches
+        // in flight for other files also lose their record/
+        // write-back and their waiters may refetch once;
+        // hide is a rare, explicit action. Bump before
+        // deleting the file, like every invalidation.
+        {
+            let mut attempts = self
+                .fetch_attempts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            attempts.generation = attempts.generation.wrapping_add(1);
+            attempts.shared.remove(&file);
+        }
         let _guard = self
             .cache_lock
             .lock()
@@ -4960,7 +4977,7 @@ mod tests {
         {
             let attempts = client.fetch_attempts.lock().unwrap();
             assert!(attempts.resume.is_none());
-            assert!(attempts.list.is_empty());
+            assert!(attempts.shared.is_empty());
         }
         // A fetch from the current generation records normally,
         // and the next invalidation clears both stores.
@@ -4970,12 +4987,12 @@ mod tests {
         {
             let attempts = client.fetch_attempts.lock().unwrap();
             assert!(attempts.resume.is_some());
-            assert_eq!(attempts.list.len(), 1);
+            assert_eq!(attempts.shared.len(), 1);
         }
         client.clear_fetch_attempts();
         let attempts = client.fetch_attempts.lock().unwrap();
         assert!(attempts.resume.is_none());
-        assert!(attempts.list.is_empty());
+        assert!(attempts.shared.is_empty());
         drop(attempts);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5234,6 +5251,114 @@ mod tests {
         // a fourth read inside the window is served locally.
         client.latest(&http, &cfg, None, None).await.unwrap();
         assert_eq!(requests.load(Ordering::Acquire), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn detail_kinds_merge_concurrent_and_repeat_reads() {
+        // Item detail and search join the coalescing: with
+        // api_days=0 (no disk cache), concurrent opens of the
+        // same detail merge into one request, repeat reads
+        // inside the window reuse it, and a different search
+        // term is a different payload.
+        let (addr, requests) = spawn_counting_server(
+            200,
+            "{\"Id\":\"a\",\"Items\":[{\"Id\":\"a\"}]}",
+            300,
+        );
+        let (client, dir) = test_client("detail-merge");
+        let server = format!("http://{addr}");
+        client.store.put(
+            &server,
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        let http = HttpClient::new().expect("http client");
+        let cfg = LocalCfg {
+            api_days: 0,
+            ..Default::default()
+        };
+        let (a, b) = tokio::join!(
+            client.item(&http, &cfg, Some("a")),
+            client.item(&http, &cfg, Some("a")),
+        );
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(requests.load(Ordering::Acquire), 1);
+        client.item(&http, &cfg, Some("a")).await.unwrap();
+        assert_eq!(requests.load(Ordering::Acquire), 1);
+        let q = |term: &str| -> HashMap<String, String> {
+            [("search".to_string(), term.to_string())]
+                .into_iter()
+                .collect()
+        };
+        client.items(&http, &cfg, &q("x")).await.unwrap();
+        client.items(&http, &cfg, &q("x")).await.unwrap();
+        assert_eq!(requests.load(Ordering::Acquire), 2);
+        client.items(&http, &cfg, &q("y")).await.unwrap();
+        assert_eq!(requests.load(Ordering::Acquire), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn episodes_force_bypasses_merge_but_records() {
+        // Force is an explicit user refresh: each forced read
+        // really fetches, but its outcome is recorded so a
+        // following plain read inside the window reuses it.
+        let (addr, requests) =
+            spawn_counting_server(200, "{\"Items\":[{\"Id\":\"e1\"}]}", 0);
+        let (client, dir) = test_client("episodes-force");
+        let server = format!("http://{addr}");
+        client.store.put(
+            &server,
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        let http = HttpClient::new().expect("http client");
+        let cfg = LocalCfg {
+            api_days: 0,
+            ..Default::default()
+        };
+        client
+            .episodes(&http, &cfg, Some("s1"), None, true)
+            .await
+            .unwrap();
+        client
+            .episodes(&http, &cfg, Some("s1"), None, true)
+            .await
+            .unwrap();
+        assert_eq!(requests.load(Ordering::Acquire), 2);
+        client
+            .episodes(&http, &cfg, Some("s1"), None, false)
+            .await
+            .unwrap();
+        assert_eq!(requests.load(Ordering::Acquire), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn hide_drops_nextup_attempt() {
+        // Next-up coalesces like everything else, so hiding
+        // must drop its recorded attempt (and gate in-flight
+        // write-back via the generation bump) or the pre-hide
+        // payload would replay inside the window.
+        let (addr, requests) =
+            spawn_counting_server(200, "{\"Items\":[{\"Id\":\"e2\"}]}", 0);
+        let (client, dir) = test_client("hide-nextup-attempt");
+        let server = format!("http://{addr}");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        client.store.put(&server, entry.clone(), true);
+        let http = HttpClient::new().expect("http client");
+        let cfg = LocalCfg {
+            api_days: 0,
+            ..Default::default()
+        };
+        client.next_up(&http, &cfg, Some("s1")).await.unwrap();
+        client.next_up(&http, &cfg, Some("s1")).await.unwrap();
+        assert_eq!(requests.load(Ordering::Acquire), 1);
+        client.finish_hide(&server, &entry, "e1", Some("s1"));
+        client.next_up(&http, &cfg, Some("s1")).await.unwrap();
+        assert_eq!(requests.load(Ordering::Acquire), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

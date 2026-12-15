@@ -389,11 +389,11 @@ function eq(actual, expected, name) {
   // and play() gets no start_ticks, so the backend resumes
   // at the saved position. No seasons/episodes fetch at all.
   reset({
-    "nextup?series_id=s": {items: [{Id: "e7", IndexNumber: 7}]},
+    "nextup?series_id=s&force=1": {items: [{Id: "e7", IndexNumber: 7}]},
   });
   await playCard("s", "Series", true);
   eq([calls, plays],
-    [["nextup?series_id=s"], [["e7", null, undefined]]],
+    [["nextup?series_id=s&force=1"], [["e7", null, undefined]]],
     "resume series plays next-up at saved position");
 
   // The same series outside continue-watching still starts
@@ -418,7 +418,7 @@ function eq(actual, expected, name) {
 
   // Resume series with no next-up: never fall back to the
   // first episode; open the detail page to pick manually.
-  reset({"nextup?series_id=s": {items: []}});
+  reset({"nextup?series_id=s&force=1": {items: []}});
   await playCard("s", "Series", true);
   eq([plays, opened, toasts.at(-1)],
     [[], [["s", "Series"]], "没有下一集，进详情页看看"],
@@ -427,7 +427,7 @@ function eq(actual, expected, name) {
   // Resume resolution superseded by a direct play stays
   // silent; re-clicking the resume poster revives it.
   reset({
-    "nextup?series_id=a": () => new Promise(r => setTimeout(() =>
+    "nextup?series_id=a&force=1": () => new Promise(r => setTimeout(() =>
       r({items: [{Id: "ae7"}]}), 40)),
   });
   const pendingResume = playCard("a", "Series", true);
@@ -441,7 +441,7 @@ function eq(actual, expected, name) {
   // Server switched while next-up resolves: abort, never
   // play this id on the wrong server.
   reset({
-    "nextup?series_id=s": () => {
+    "nextup?series_id=s&force=1": () => {
       state = {server: "https://b"};
       return {items: [{Id: "e7"}]};
     },
@@ -455,7 +455,7 @@ function eq(actual, expected, name) {
   // the library poster (first episode) clicked after wins;
   // the resume chain must not revive or play afterwards.
   reset({
-    "nextup?series_id=a": () => new Promise(r => setTimeout(() =>
+    "nextup?series_id=a&force=1": () => new Promise(r => setTimeout(() =>
       r({items: [{Id: "ae7"}]}), 40)),
     "seasons?id=a": {items: [{Id: "as1", IndexNumber: 1}]},
     "episodes?series_id=a&season_id=as1": {items: [
@@ -474,7 +474,7 @@ function eq(actual, expected, name) {
       r({items: [{Id: "as1", IndexNumber: 1}]}), 40)),
     "episodes?series_id=a&season_id=as1": {items: [
       {Id: "ae1", IndexNumber: 1}]},
-    "nextup?series_id=a": {items: [{Id: "ae7"}]},
+    "nextup?series_id=a&force=1": {items: [{Id: "ae7"}]},
   });
   const pendingCross2 = playCard("a", "Series", false);
   await playCard("a", "Series", true);
@@ -502,7 +502,7 @@ function eq(actual, expected, name) {
   // Aggregate resume poster on another server: switch first,
   // then next-up on that server.
   reset({
-    "nextup?series_id=s": {items: [{Id: "e7"}]},
+    "nextup?series_id=s&force=1": {items: [{Id: "e7"}]},
   });
   ensureServer = async server => {
     if (server) state = {server};
@@ -512,7 +512,7 @@ function eq(actual, expected, name) {
   for (let i = 0; i < 100 && !plays.length; i++)
     await new Promise(r => setImmediate(r));
   eq([state.server, calls, plays],
-    ["https://b", ["nextup?series_id=s"],
+    ["https://b", ["nextup?series_id=s&force=1"],
      [["e7", null, undefined]]],
     "aggregate resume poster switches then resumes");
 

@@ -950,15 +950,19 @@ async function playSeriesFromStart(id) {
 // start_ticks, so the backend resumes at its saved
 // position. No next-up means nothing to continue; open the
 // detail page to pick manually instead of restarting from
-// episode one. Next-up goes through the same cached,
-// coalesced local API as every other list fetch.
+// episode one. Next-up is force-fetched: a cached copy can
+// survive a click that never played (empty next-up, server
+// switch, failed payload) while another client advances
+// progress, and the resume row the user just saw is fresh.
+// Normal clicks pay nothing extra — playing invalidates
+// the next-up cache, so they already fetched it fresh.
 async function playSeriesResume(id) {
   const ctx = beginSeriesPlay(resumePlayInFlight, id);
   if (!ctx) return;
   const {token, stale, switched} = ctx;
   try {
     const {items} = await api("nextup?series_id=" +
-      encodeURIComponent(id));
+      encodeURIComponent(id) + "&force=1");
     if (stale()) return;
     if (switched()) { toast("服务器已切换，请重试"); return; }
     const next = (items || []).find(ep => ep.Id);

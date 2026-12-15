@@ -1493,8 +1493,9 @@ impl LocalClient {
     /// A forced read bypasses the merge on purpose: force
     /// means data from after the caller's trigger, and a
     /// waiter sharing a fetch that started before its
-    /// trigger could be served pre-trigger data. Only
-    /// episodes forces today, as an explicit user refresh.
+    /// trigger could be served pre-trigger data. Episodes
+    /// and continue-watching next-up force, as explicit
+    /// user actions whose result must be current.
     #[allow(clippy::too_many_arguments)]
     async fn cached_get_sourced(
         &self,
@@ -2351,6 +2352,7 @@ impl LocalClient {
         http: &HttpClient,
         cfg: &LocalCfg,
         series: Option<&str>,
+        force: bool,
     ) -> LResult<Value> {
         let (server, entry) = self.session()?;
         let uid = str_field(&entry, "user_id").to_owned();
@@ -2367,7 +2369,7 @@ impl LocalClient {
                 "list",
                 "Shows/NextUp",
                 &params,
-                false,
+                force,
             )
             .await?;
         Ok(json!({"items": items_of(&data)}))
@@ -3871,11 +3873,12 @@ fn query_map(uri: &Uri) -> HashMap<String, String> {
     }
     map
 }
-/// Only the exact `force=1` the page sends bypasses the resume
-/// cache; anything else (absent, `force=0`, `force=true`) keeps
-/// the cached path, so a stray parameter cannot turn every
-/// background redraw into a server request.
-fn resume_force(q: &HashMap<String, String>) -> bool {
+/// Only the exact `force=1` the page sends bypasses a cache
+/// (resume row, continue-watching next-up); anything else
+/// (absent, `force=0`, `force=true`) keeps the cached path,
+/// so a stray parameter cannot turn every background redraw
+/// into a server request.
+fn force_param(q: &HashMap<String, String>) -> bool {
     q.get("force").map_or(false, |v| v == "1")
 }
 fn percent_decode(s: &str) -> String {
@@ -4018,7 +4021,7 @@ pub async fn local_api(
                 // cached_get_sourced, so home never blanks just
                 // because the server is unreachable. Background
                 // redraws omit force and read the local cache.
-                let force = resume_force(&q);
+                let force = force_param(&q);
                 let mode = if force {
                     ResumeFetch::Home
                 } else {
@@ -4122,6 +4125,7 @@ pub async fn local_api(
                         &http,
                         &cfg,
                         q.get("series_id").map(String::as_str),
+                        force_param(&q),
                     )
                     .await
             }
@@ -4402,7 +4406,7 @@ mod tests {
     }
 
     #[test]
-    fn resume_force_only_exact_one() {
+    fn force_param_only_exact_one() {
         let q = |v: Option<&str>| {
             let mut m = HashMap::new();
             if let Some(v) = v {
@@ -4410,11 +4414,11 @@ mod tests {
             }
             m
         };
-        assert!(resume_force(&q(Some("1"))));
-        assert!(!resume_force(&q(None)));
-        assert!(!resume_force(&q(Some("0"))));
-        assert!(!resume_force(&q(Some("true"))));
-        assert!(!resume_force(&q(Some(""))));
+        assert!(force_param(&q(Some("1"))));
+        assert!(!force_param(&q(None)));
+        assert!(!force_param(&q(Some("0"))));
+        assert!(!force_param(&q(Some("true"))));
+        assert!(!force_param(&q(Some(""))));
     }
 
     #[test]
@@ -4592,6 +4596,9 @@ mod tests {
         // through, and the detail 播放剧集 button is built
         // before 标记为已看.
         assert!(PAGE_HTML.contains("nextup?series_id="));
+        // Bound to the next-up call, not any "&force=1" in
+        // the page (the resume row sends one too).
+        assert!(PAGE_HTML.contains("encodeURIComponent(id) + \"&force=1\""));
         assert!(PAGE_HTML.contains("playSeriesResume(id)"));
         assert!(PAGE_HTML.contains("el.dataset.resume === \"1\""));
         assert!(PAGE_HTML.contains("ctxCard.dataset.resume === \"1\""));
@@ -5380,6 +5387,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nextup_force_bypasses_disk_cache() {
+        // Continue-watching play force-fetches next-up: a
+        // cached copy can survive a click that never played
+        // while another client advances progress. With the
+        // disk cache on, a plain read hits it, a forced read
+        // really fetches (each time), and a plain read after
+        // the forced ones adds no request. (The counting
+        // server returns one payload, so this does not
+        // distinguish refreshed cache content from the old
+        // copy; the request counts are the claim.)
+        let (addr, requests) =
+            spawn_counting_server(200, "{\"Items\":[{\"Id\":\"e2\"}]}", 0);
+        let (client, dir) = test_client("nextup-force");
+        let server = format!("http://{addr}");
+        client.store.put(
+            &server,
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        let http = HttpClient::new().expect("http client");
+        let cfg = LocalCfg {
+            api_days: 30,
+            ..Default::default()
+        };
+        client
+            .next_up(&http, &cfg, Some("s1"), false)
+            .await
+            .unwrap();
+        client
+            .next_up(&http, &cfg, Some("s1"), false)
+            .await
+            .unwrap();
+        assert_eq!(requests.load(Ordering::Acquire), 1);
+        client.next_up(&http, &cfg, Some("s1"), true).await.unwrap();
+        assert_eq!(requests.load(Ordering::Acquire), 2);
+        client.next_up(&http, &cfg, Some("s1"), true).await.unwrap();
+        assert_eq!(requests.load(Ordering::Acquire), 3);
+        client
+            .next_up(&http, &cfg, Some("s1"), false)
+            .await
+            .unwrap();
+        assert_eq!(requests.load(Ordering::Acquire), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn hide_drops_nextup_attempt() {
         // Next-up coalesces like everything else, so hiding
         // must drop its recorded attempt (and gate in-flight
@@ -5396,11 +5449,20 @@ mod tests {
             api_days: 0,
             ..Default::default()
         };
-        client.next_up(&http, &cfg, Some("s1")).await.unwrap();
-        client.next_up(&http, &cfg, Some("s1")).await.unwrap();
+        client
+            .next_up(&http, &cfg, Some("s1"), false)
+            .await
+            .unwrap();
+        client
+            .next_up(&http, &cfg, Some("s1"), false)
+            .await
+            .unwrap();
         assert_eq!(requests.load(Ordering::Acquire), 1);
         client.finish_hide(&server, &entry, "e1", Some("s1"));
-        client.next_up(&http, &cfg, Some("s1")).await.unwrap();
+        client
+            .next_up(&http, &cfg, Some("s1"), false)
+            .await
+            .unwrap();
         assert_eq!(requests.load(Ordering::Acquire), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }

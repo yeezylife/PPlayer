@@ -728,20 +728,59 @@ pub struct LocalClient {
     hidden_resume: Mutex<HiddenResume>,
     /// Serializes resume network fetches so concurrent home
     /// renders / background refreshes merge into one request:
-    /// waiters re-check the cache after acquiring it and usually
-    /// find it just refreshed. Cache hits never take this lock.
+    /// waiters re-check the cache and the last attempt's
+    /// recorded outcome after acquiring it, so a fetch that
+    /// just landed — fresh, stale fallback, or failed — turns
+    /// them into reuses instead of repeat requests. Cache
+    /// hits never take this lock.
     resume_fetch_lock: tokio::sync::Mutex<()>,
-    /// (cache file, fetch-start epoch) of the last resume
-    /// fetch that actually reached the server. Keyed by cache
-    /// file, not just server: different resume params are
-    /// different payloads, and one must not cover for another.
-    /// A background refresh may reuse that fetch's cache only
-    /// if it started at or after the event that triggered the
-    /// refresh (mark completed, playback progress settled,
-    /// server switched); a fetch already in flight before the
-    /// event may carry pre-event data even though it lands
-    /// after it.
-    last_resume_fetch: Mutex<Option<(PathBuf, f64)>>,
+    /// Outcomes of recent fetches that actually reached the
+    /// server, reusable for RESUME_COALESCE_SEC after they
+    /// finished (see FetchAttempts). Explicit invalidations
+    /// (cache clear, login, mark, play) clear them and bump
+    /// the generation so a negative-cached failure cannot
+    /// block the user's intent — including one from a fetch
+    /// that was still in flight when the invalidation landed.
+    fetch_attempts: Mutex<FetchAttempts>,
+    /// Striped locks serializing latest/items fetches per
+    /// cache file, so concurrent tabs merge into one request
+    /// (waiters reuse the recorded attempt) without
+    /// serializing unrelated rows against each other: the
+    /// home page fires latest plus two library rows at once,
+    /// and a single lock would queue them behind a slow
+    /// server. A stripe collision between different files
+    /// only costs a wait, never correctness.
+    list_fetch_locks: [tokio::sync::Mutex<()>; LIST_FETCH_STRIPES],
+}
+
+/// Number of striped locks for latest/items fetch merging.
+/// 64 keeps the chance that two of the three home rows
+/// collide on one stripe (and serialize) under ~5%.
+const LIST_FETCH_STRIPES: usize = 64;
+/// Cap on recorded latest/items attempts; expired entries
+/// are pruned on every record, this only bounds a burst of
+/// distinct files inside one coalesce window.
+const LIST_ATTEMPT_CAP: usize = 64;
+
+/// Recorded fetch outcomes for coalescing, plus the
+/// invalidation generation they belong to. A fetch captures
+/// the generation before it starts and records only if it is
+/// unchanged when it lands, so an explicit invalidation
+/// (which clears the records and bumps the generation under
+/// this same lock) cannot be undone by an in-flight fetch
+/// completing afterwards with pre-invalidation data — the
+/// stale-401-after-relogin race. Resume keeps a single
+/// slot keyed by cache file: different servers/users/limits
+/// are different payloads and must not cover for each other,
+/// so interleaved fetches for different files simply lose
+/// the merge. Latest/items get a small map instead, since
+/// the home page legitimately fetches three of them at
+/// once and each must merge independently.
+#[derive(Default)]
+struct FetchAttempts {
+    generation: u64,
+    resume: Option<ResumeAttempt>,
+    list: HashMap<PathBuf, ResumeAttempt>,
 }
 
 /// Why a resume payload is being read; decides whether the
@@ -760,32 +799,102 @@ enum ResumeFetch {
     Background,
 }
 
-/// Where a cached_get payload actually came from. The
+/// Where a resume payload actually came from. The
 /// stale-fallback state matters: the network was attempted
 /// and failed, so a caller must not retry the same fetch
 /// (the page's stale-while-revalidate second phase) and must
 /// not treat the payload as authoritative for hidden items.
+/// Coalesced is a fresh server payload fetched by a
+/// concurrent/recent attempt and shared with this caller:
+/// authoritative for hidden items like Network, but this
+/// caller did not fetch it, so it must not bump
+/// resume_version again (the fetching caller did, or a
+/// background refresh is about to).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PayloadSource {
     Cache,
     Network,
+    Coalesced,
     StaleFallback,
 }
 
 impl PayloadSource {
+    /// This very call fetched fresh data from the server;
+    /// the resume_version bump gate.
     fn from_network(self) -> bool {
         self == PayloadSource::Network
     }
+    /// The payload is a fresh server response (fetched by
+    /// this call or shared from a coalesced attempt), so a
+    /// hidden item it still lists was resumed elsewhere.
+    fn authoritative(self) -> bool {
+        matches!(self, PayloadSource::Network | PayloadSource::Coalesced)
+    }
+    /// The network was attempted for this payload, so the
+    /// page must not retry the fetch in a second phase.
     fn attempted_network(self) -> bool {
         self != PayloadSource::Cache
     }
 }
 
+/// One completed resume network attempt, recorded so
+/// concurrent waiters and requests inside the coalesce
+/// window share its outcome instead of repeating the
+/// request — including failures, which the disk cache alone
+/// cannot merge (a stale fallback leaves the cache file's
+/// timestamp untouched, an error leaves nothing, and with
+/// api_days=0 there is no cache file at all). Keyed by
+/// cache file, which encodes server, user and limit.
+/// `started` is when the request went out (the hidden
+/// filter's and Background mode's reference point),
+/// `finished` when the outcome landed (the reuse window's
+/// reference point, so a slow fetch still coalesces the
+/// requests that piled up behind it).
+#[derive(Clone)]
+struct ResumeAttempt {
+    file: PathBuf,
+    started: f64,
+    finished: f64,
+    outcome: ResumeOutcome,
+}
+
+#[derive(Clone)]
+enum ResumeOutcome {
+    /// Fresh server payload.
+    Fresh(Value),
+    /// Fetch failed; this is the stale cache payload served
+    /// instead. Not authoritative for hidden items.
+    Stale(Value),
+    /// Fetch failed with nothing to fall back to; replayed
+    /// verbatim inside the window (negative caching).
+    Failed { status: u16, message: String },
+}
+
+/// Whether `attempt` may answer a resume read for `file`
+/// instead of a new server request: same cache file,
+/// finished within the coalesce window, and — Background
+/// only — started at or after the triggering event, so
+/// pre-event data (or a pre-event failure) cannot satisfy a
+/// post-event refresh. Home/Cached reads have no event to
+/// stay ahead of and may reuse any in-window outcome.
+fn resume_attempt_reusable(
+    attempt: &ResumeAttempt,
+    file: &Path,
+    mode: ResumeFetch,
+    not_before: f64,
+    now: f64,
+) -> bool {
+    attempt.file == file
+        && (0.0..RESUME_COALESCE_SEC).contains(&(now - attempt.finished))
+        && (mode != ResumeFetch::Background || attempt.started >= not_before)
+}
+
 /// Whether the cached resume payload may answer this read.
 /// `age` is the cache file's age in seconds, `ttl` its tier
 /// TTL (0 = caching disabled, never serve), `last_fetch` the
-/// start epoch of the last network fetch for this cache file, and
-/// `not_before` the triggering event's epoch (Background only).
+/// start epoch of the last successful network fetch for this
+/// cache file, and `not_before` the triggering event's epoch
+/// (Background only).
 fn resume_serve_cache(
     mode: ResumeFetch,
     age: Option<f64>,
@@ -877,7 +986,10 @@ impl LocalClient {
             cache_lock: Mutex::new(()),
             hidden_resume: Mutex::new(HashMap::new()),
             resume_fetch_lock: tokio::sync::Mutex::new(()),
-            last_resume_fetch: Mutex::new(None),
+            fetch_attempts: Mutex::new(FetchAttempts::default()),
+            list_fetch_locks: std::array::from_fn(|_| {
+                tokio::sync::Mutex::new(())
+            }),
         }
     }
 
@@ -1305,11 +1417,27 @@ impl LocalClient {
         let fetched = data.get("fetched_at")?.as_f64()?;
         Some((fetched, data.get("data")?.clone()))
     }
-    fn write_cache(&self, file: &Path, data: &Value) {
+    /// Write a fetched payload to its cache file, unless an
+    /// explicit invalidation landed while the fetch was in
+    /// flight (generation moved on): pre-invalidation data
+    /// must not reappear with a fresh timestamp after the
+    /// invalidation deleted the file, or the refresh/mark/
+    /// login that deleted it is silently undone for the
+    /// cache TTL. The generation check and the write run
+    /// together inside cache_lock; the generation bump
+    /// itself happens under the fetch_attempts lock, and
+    /// every invalidation bumps before deleting files (the
+    /// delete takes cache_lock). That ordering closes both
+    /// races: write-then-delete removes the file,
+    /// bump-then-check skips the write.
+    fn write_cache(&self, file: &Path, data: &Value, generation: u64) {
         let _guard = self
             .cache_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.attempt_generation() != generation {
+            return;
+        }
         let payload = json!({"fetched_at": now_epoch(), "data": data});
         if let Err(e) = write_cache_payload(file, &payload) {
             tracing::warn!("local cache write failed {}: {e}", file.display());
@@ -1328,9 +1456,17 @@ impl LocalClient {
         params: &Params,
         force: bool,
     ) -> LResult<Value> {
+        // Captured at entry, before any queueing on a fetch
+        // lock: the session/entry this read resolved belongs
+        // to this generation, and an invalidation landing
+        // while it waits must discard its outcome (record
+        // and cache write alike), not let it record into the
+        // new generation with pre-invalidation credentials.
+        let generation = self.attempt_generation();
         Ok(self
             .cached_get_sourced(
                 http, cfg, server, entry, kind, tier, path, params, force,
+                generation,
             )
             .await?
             .0)
@@ -1338,6 +1474,27 @@ impl LocalClient {
     /// cached_get plus the payload's source. Resume filtering
     /// needs the distinction: a fresh server response is
     /// authoritative, a cache file may predate a hide.
+    ///
+    /// Latest/items reads (the home rows and the library list
+    /// sharing their first page) additionally coalesce like
+    /// resume: concurrent tabs merge into one request, and
+    /// the outcome — fresh, stale fallback or failure — is
+    /// shared for RESUME_COALESCE_SEC, which is what stops
+    /// repeat/failed requests when the disk cache cannot
+    /// (expired cache, server down, api_days=0). Other kinds
+    /// keep the plain cache path: their invalidation
+    /// semantics (detail after favorite, episodes after mark)
+    /// would each need their own clearing rules. Explicit
+    /// invalidations clear the recorded attempts, so a
+    /// coalesced payload never outlives the user's intent
+    /// beyond what the disk cache already allowed.
+    ///
+    /// A forced read bypasses the merge on purpose: force
+    /// means data from after the caller's trigger, and a
+    /// waiter sharing a fetch that started before its
+    /// trigger could be served pre-trigger data. No
+    /// latest/items caller forces today; revisit if one
+    /// appears.
     #[allow(clippy::too_many_arguments)]
     async fn cached_get_sourced(
         &self,
@@ -1350,28 +1507,103 @@ impl LocalClient {
         path: &str,
         params: &Params,
         force: bool,
+        generation: u64,
     ) -> LResult<(Value, PayloadSource)> {
         let ttl = Self::tier_ttl(cfg, tier);
+        let file = self.cache_file(server, entry, kind, path, params);
+        let coalesce = matches!(kind, "latest" | "items");
+        if ttl > 0.0 {
+            self.prune_once(cfg);
+            // Fast path: a fresh cache file answers without
+            // any lock, coalesced kinds included.
+            if !force {
+                if let Some((fetched, data)) = self.read_cache(&file) {
+                    let age = now_epoch() - fetched;
+                    if (0.0..ttl).contains(&age) {
+                        return Ok((data, PayloadSource::Cache));
+                    }
+                }
+            }
+        }
+        if coalesce && !force {
+            // Serialize fetches for this file (striped, so
+            // the three home rows still fetch in parallel),
+            // then re-check: a fetch that just landed turns
+            // this read into a cache hit or an attempt reuse
+            // instead of a second identical request.
+            let _guard = self.list_fetch_lock(&file).lock().await;
+            if ttl > 0.0 {
+                if let Some((fetched, data)) = self.read_cache(&file) {
+                    let age = now_epoch() - fetched;
+                    if (0.0..ttl).contains(&age) {
+                        return Ok((data, PayloadSource::Cache));
+                    }
+                }
+            }
+            if let Some(reused) = self.reuse_list_attempt(&file) {
+                return reused;
+            }
+            let started = now_epoch();
+            let result = self
+                .fetch_and_cache(
+                    http, server, entry, path, params, &file, ttl, generation,
+                )
+                .await;
+            self.record_attempt(generation, &file, started, &result, true);
+            return result;
+        }
+        let started = now_epoch();
+        let result = self
+            .fetch_and_cache(
+                http, server, entry, path, params, &file, ttl, generation,
+            )
+            .await;
+        if coalesce {
+            // A forced fetch bypasses reuse but still records,
+            // so following reads share its outcome.
+            self.record_attempt(generation, &file, started, &result, true);
+        }
+        result
+    }
+    /// The striped fetch lock for a latest/items cache file.
+    /// FNV-1a over the path bytes: the hash must be stable
+    /// across calls (DefaultHasher is randomly keyed per
+    /// instance, which would scatter one file over stripes
+    /// and break the merge).
+    #[allow(clippy::indexing_slicing)] // index is modulo the array length
+    fn list_fetch_lock(&self, file: &Path) -> &tokio::sync::Mutex<()> {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in file.as_os_str().as_encoded_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        &self.list_fetch_locks[(hash % LIST_FETCH_STRIPES as u64) as usize]
+    }
+    /// One real server fetch with cache write and stale
+    /// fallback. With caching disabled (ttl 0) there is no
+    /// cache write and no stale fallback, exactly as before.
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_and_cache(
+        &self,
+        http: &HttpClient,
+        server: &str,
+        entry: &Value,
+        path: &str,
+        params: &Params,
+        file: &Path,
+        ttl: f64,
+        generation: u64,
+    ) -> LResult<(Value, PayloadSource)> {
         if ttl == 0.0 {
             return Ok((
                 self.get(http, server, entry, path, params, 15).await?,
                 PayloadSource::Network,
             ));
         }
-        self.prune_once(cfg);
-        let file = self.cache_file(server, entry, kind, path, params);
-        let cached = self.read_cache(&file);
-        if !force {
-            if let Some((fetched, data)) = &cached {
-                let age = now_epoch() - fetched;
-                if (0.0..ttl).contains(&age) {
-                    return Ok((data.clone(), PayloadSource::Cache));
-                }
-            }
-        }
+        let cached = self.read_cache(file);
         match self.get(http, server, entry, path, params, 15).await {
             Ok(data) if data.is_object() || data.is_array() => {
-                self.write_cache(&file, &data);
+                self.write_cache(file, &data, generation);
                 Ok((data, PayloadSource::Network))
             }
             Ok(_) => {
@@ -1429,7 +1661,177 @@ impl LocalClient {
         }
         removed
     }
+    /// Drop every recorded fetch attempt: an explicit
+    /// invalidation (cache clear, login, mark, play) must not
+    /// be answered by a coalesced payload or a negative-cached
+    /// failure from before it. Bumping the generation under
+    /// the same lock also stops a fetch that was in flight
+    /// across the invalidation from recording its
+    /// pre-invalidation outcome when it lands. Losing the
+    /// merge for an unrelated server's attempt is the only
+    /// cost.
+    fn clear_fetch_attempts(&self) {
+        let mut attempts = self
+            .fetch_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        attempts.generation = attempts.generation.wrapping_add(1);
+        attempts.resume = None;
+        attempts.list.clear();
+    }
+    /// The invalidation generation a fetch starting now
+    /// belongs to; pass it back when recording the outcome.
+    fn attempt_generation(&self) -> u64 {
+        self.fetch_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .generation
+    }
+    /// Record a completed fetch for coalescing, unless an
+    /// invalidation landed while it was in flight (generation
+    /// moved on), in which case its outcome predates the
+    /// user's intent and is dropped. A Cache result attempted
+    /// no network and records nothing. The payload is cloned
+    /// into the record; each reuser clones it back out, so
+    /// hidden-item scrubbing of one caller's copy cannot
+    /// pollute the shared record.
+    fn record_attempt(
+        &self,
+        generation: u64,
+        file: &Path,
+        started: f64,
+        result: &LResult<(Value, PayloadSource)>,
+        list: bool,
+    ) {
+        let outcome = match result {
+            Ok((data, PayloadSource::Network)) => {
+                ResumeOutcome::Fresh(data.clone())
+            }
+            Ok((data, PayloadSource::StaleFallback)) => {
+                ResumeOutcome::Stale(data.clone())
+            }
+            Ok(_) => return,
+            Err(e) => ResumeOutcome::Failed {
+                status: e.status,
+                message: e.message.clone(),
+            },
+        };
+        let now = now_epoch();
+        let mut attempts = self
+            .fetch_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if attempts.generation != generation {
+            return;
+        }
+        let attempt = ResumeAttempt {
+            file: file.to_path_buf(),
+            started,
+            finished: now,
+            outcome,
+        };
+        if list {
+            // Prune expired entries on every record so the
+            // map only ever holds one window's worth; the cap
+            // then bounds a burst of distinct files.
+            attempts.list.retain(|_, a| {
+                (0.0..RESUME_COALESCE_SEC).contains(&(now - a.finished))
+            });
+            if attempts.list.len() >= LIST_ATTEMPT_CAP
+                && !attempts.list.contains_key(file)
+            {
+                if let Some(oldest) = attempts
+                    .list
+                    .iter()
+                    .min_by(|a, b| {
+                        a.1.finished
+                            .partial_cmp(&b.1.finished)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|(k, _)| k.clone())
+                {
+                    attempts.list.remove(&oldest);
+                }
+            }
+            attempts.list.insert(file.to_path_buf(), attempt);
+        } else {
+            attempts.resume = Some(attempt);
+        }
+    }
+    /// Shape a recorded attempt like a fetch result:
+    /// (payload, source, original fetch start). Fresh
+    /// payloads report Coalesced — authoritative, but no
+    /// resume_version bump for the reuser.
+    fn attempt_result(
+        attempt: &ResumeAttempt,
+    ) -> LResult<(Value, PayloadSource, f64)> {
+        match &attempt.outcome {
+            ResumeOutcome::Fresh(data) => {
+                Ok((data.clone(), PayloadSource::Coalesced, attempt.started))
+            }
+            ResumeOutcome::Stale(data) => Ok((
+                data.clone(),
+                PayloadSource::StaleFallback,
+                attempt.started,
+            )),
+            ResumeOutcome::Failed { status, message } => {
+                Err(LocalError::new(message.clone(), *status))
+            }
+        }
+    }
+    /// The recorded resume attempt's outcome, if it may
+    /// answer this read (see resume_attempt_reusable).
+    fn reuse_resume_attempt(
+        &self,
+        file: &Path,
+        mode: ResumeFetch,
+        not_before: f64,
+    ) -> Option<LResult<(Value, PayloadSource, f64)>> {
+        let attempts = self
+            .fetch_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let attempt = attempts.resume.as_ref()?;
+        if !resume_attempt_reusable(
+            attempt,
+            file,
+            mode,
+            not_before,
+            now_epoch(),
+        ) {
+            return None;
+        }
+        Some(Self::attempt_result(attempt))
+    }
+    /// The recorded latest/items attempt for `file`, if it
+    /// finished inside the coalesce window. No mode or
+    /// not_before gate: these reads have no triggering event
+    /// to stay ahead of, and explicit invalidations clear
+    /// the records (see clear_fetch_attempts).
+    fn reuse_list_attempt(
+        &self,
+        file: &Path,
+    ) -> Option<LResult<(Value, PayloadSource)>> {
+        let attempts = self
+            .fetch_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let attempt = attempts.list.get(file)?;
+        if !(0.0..RESUME_COALESCE_SEC)
+            .contains(&(now_epoch() - attempt.finished))
+        {
+            return None;
+        }
+        Some(
+            Self::attempt_result(attempt)
+                .map(|(data, source, _)| (data, source)),
+        )
+    }
     fn clear_cache(&self, scope: &str, server: Option<&str>) -> LResult<Value> {
+        // 刷新数据 / logout: the next resume read must reach
+        // the server, not a coalesced outcome from before the
+        // clear (least of all a negative-cached failure).
+        self.clear_fetch_attempts();
         let removed = if scope == "all" && server.is_none() {
             self.delete_files(&self.api_dir(), |_| true)
                 + self.delete_files(&self.image_dir(), |_| true)
@@ -1463,6 +1865,10 @@ impl LocalClient {
     }
     fn invalidate_after_play(&self) -> LResult<()> {
         let (server, entry) = self.session()?;
+        // The pre-play coalesced payload must not answer the
+        // next home render either; the background refresh's
+        // not_before gate alone would not stop a Home read.
+        self.clear_fetch_attempts();
         let prefix = format!("{}_", Self::prefix(&server, &entry));
         self.delete_files(&self.api_dir(), |n| {
             n.starts_with(&format!("{prefix}resume_"))
@@ -1575,6 +1981,13 @@ impl LocalClient {
         // phase already attempted the network (fresh data or
         // stale fallback after a failure).
         let (server, entry) = self.session()?;
+        // Captured with the session, before any queueing on
+        // the fetch lock: an invalidation landing while this
+        // read waits (or fetches) discards its outcome —
+        // attempt record and cache write alike — instead of
+        // letting pre-invalidation credentials record into
+        // the new generation.
+        let generation = self.attempt_generation();
         let uid = str_field(&entry, "user_id").to_owned();
         let limit = clamp_str(limit, 1, 100, 24).to_string();
         let params = p(&[
@@ -1592,16 +2005,27 @@ impl LocalClient {
         // coalesced home returns never wait), then again under
         // the fetch lock, where a concurrent fetch that just
         // landed turns this read into a cache hit instead of a
-        // second identical request.
+        // second identical request. Only a successful fetch's
+        // start counts as last_fetch: a stale/failed attempt
+        // must not make pre-event cache data look post-event
+        // to a Background read.
         let serve_cache = |this: &Self| -> Option<Value> {
             let (fetched, data) = this.read_cache(&file)?;
             let last_fetch = {
-                let last = this
-                    .last_resume_fetch
+                let attempts = this
+                    .fetch_attempts
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match &*last {
-                    Some((f, start)) if *f == file => Some(*start),
+                match &attempts.resume {
+                    Some(attempt)
+                        if attempt.file == file
+                            && matches!(
+                                attempt.outcome,
+                                ResumeOutcome::Fresh(_)
+                            ) =>
+                    {
+                        Some(attempt.started)
+                    }
                     _ => None,
                 }
             };
@@ -1615,13 +2039,16 @@ impl LocalClient {
             .then_some(data)
         };
         // fetch_start is when the network request actually
-        // starts (after any lock wait), and the same value
-        // feeds last_resume_fetch and the hidden filter below:
-        // a hide that landed while waiting for the lock is
-        // "before the fetch", so a fresh response still listing
-        // the item means it was resumed elsewhere. Cache hits
-        // never reach the filter's restore branch, so their
-        // timestamp is inert.
+        // started (after any lock wait), and the same value
+        // feeds the attempt record and the hidden filter
+        // below: a hide that landed while waiting for the lock
+        // is "before the fetch", so a fresh response still
+        // listing the item means it was resumed elsewhere.
+        // Cache hits never reach the filter's restore branch,
+        // so their timestamp is inert. A coalesced payload
+        // keeps the original attempt's fetch_start, so the
+        // filter judges hides against when the data was
+        // actually fetched, not when it was shared.
         let (mut data, source, fetch_start) =
             if let Some(data) = serve_cache(self) {
                 (data, PayloadSource::Cache, now_epoch())
@@ -1629,6 +2056,18 @@ impl LocalClient {
                 let _guard = self.resume_fetch_lock.lock().await;
                 if let Some(data) = serve_cache(self) {
                     (data, PayloadSource::Cache, now_epoch())
+                } else if let Some(reused) =
+                    self.reuse_resume_attempt(&file, mode, not_before)
+                {
+                    // Checked only under the fetch lock: a
+                    // waiter must share the in-flight fetch's
+                    // outcome, not an older attempt's, and a
+                    // window-fresh request takes the uncontended
+                    // lock just to read the record. This is
+                    // what merges stale fallbacks, errors and
+                    // api_days=0 successes, none of which the
+                    // disk cache can coalesce.
+                    reused?
                 } else {
                     let fetch_start = now_epoch();
                     let result = self
@@ -1642,16 +2081,21 @@ impl LocalClient {
                             &path,
                             &params,
                             mode != ResumeFetch::Cached,
+                            generation,
                         )
-                        .await?;
-                    if result.1.from_network() {
-                        let mut last = self
-                            .last_resume_fetch
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        *last = Some((file.clone(), fetch_start));
-                    }
-                    (result.0, result.1, fetch_start)
+                        .await;
+                    // Record before releasing the lock (and
+                    // before propagating an error), so every
+                    // waiter shares this outcome.
+                    self.record_attempt(
+                        generation,
+                        &file,
+                        fetch_start,
+                        &result,
+                        false,
+                    );
+                    let (data, source) = result?;
+                    (data, source, fetch_start)
                 }
             };
         // A hide that landed while this fetch was in flight (or
@@ -1663,7 +2107,7 @@ impl LocalClient {
             &prefix,
             &mut data,
             fetch_start,
-            source.from_network(),
+            source.authoritative(),
         );
         for id in &scrubbed {
             self.scrub_resume_cache(&server, &entry, id);
@@ -2059,6 +2503,13 @@ impl LocalClient {
                 obj.insert("custom_name".into(), Value::String(custom));
             }
         }
+        // A fresh login must not be answered by a coalesced
+        // outcome from before it — same server/user would key
+        // to the same cache file, failure included. Bump
+        // before deleting files and storing the session, so
+        // an in-flight pre-login fetch can neither record nor
+        // write its outcome back over the cleared state.
+        self.clear_fetch_attempts();
         if let Some(old) = &old {
             if str_field(old, "user_id") != str_field(&entry, "user_id") {
                 self.clear_for_entry(&server, old, "all");
@@ -2136,6 +2587,16 @@ impl LocalClient {
         }
         let user_changed =
             str_field(&old, "user_id") != str_field(&entry, "user_id");
+        if !name_only {
+            // Address/credentials changed: a coalesced failure
+            // from the old ones must not block the fixed
+            // server (same address+user keys to the same
+            // file). A pure rename changes nothing fetchable.
+            // Bump before deleting files and replacing the
+            // session, so an in-flight old-credentials fetch
+            // can neither record nor write back.
+            self.clear_fetch_attempts();
+        }
         self.store.replace(&server, &new_server, entry)?;
         if new_server != server || user_changed {
             self.clear_for_entry(&server, &old, "all");
@@ -2293,6 +2754,10 @@ impl LocalClient {
                 if played { "POST" } else { "DELETE" },
             )
             .await?;
+        // Pre-mark coalesced payload must not answer a Home
+        // read before the background refresh lands (its
+        // not_before gate covers only Background reads).
+        self.clear_fetch_attempts();
         let prefix = format!("{}_", Self::prefix(&server, &entry));
         self.delete_files(&self.api_dir(), |n| {
             ["resume_", "nextup_", "item_", "episodes_"]
@@ -2328,6 +2793,11 @@ impl LocalClient {
             )
             .await?;
         let uid = str_field(&entry, "user_id").to_owned();
+        // A coalesced latest/items payload from before the
+        // toggle would replay the old favorite flag for up
+        // to the coalesce window (api_days=0 has no disk
+        // cache to mask it); explicit writes clear attempts.
+        self.clear_fetch_attempts();
         let prefix = format!("{}_", Self::prefix(&server, &entry));
         self.delete_files(&self.api_dir(), |n| {
             n.starts_with(&format!("{prefix}favorites_"))
@@ -3552,7 +4022,8 @@ pub async fn local_api(
                     Ok((mut v, source)) => {
                         // Bump only for a real network refresh,
                         // forced or cache-miss: a coalesced cache
-                        // hit or stale fallback changed nothing,
+                        // hit, a shared coalesced payload, or a
+                        // stale fallback changed nothing,
                         // and waking other home tabs to redraw
                         // the same cache is churn (the fetch that
                         // filled the cache bumped, or a background
@@ -3991,13 +4462,107 @@ mod tests {
     #[test]
     fn payload_source_states() {
         assert!(!PayloadSource::Cache.from_network());
+        assert!(!PayloadSource::Cache.authoritative());
         assert!(!PayloadSource::Cache.attempted_network());
         assert!(PayloadSource::Network.from_network());
+        assert!(PayloadSource::Network.authoritative());
         assert!(PayloadSource::Network.attempted_network());
+        // Coalesced: authoritative fresh data shared from a
+        // concurrent attempt, but this caller did not fetch
+        // it, so no resume_version bump; the page still skips
+        // its second phase.
+        assert!(!PayloadSource::Coalesced.from_network());
+        assert!(PayloadSource::Coalesced.authoritative());
+        assert!(PayloadSource::Coalesced.attempted_network());
         // Stale fallback attempted the network but must not be
         // treated as authoritative fresh data.
         assert!(!PayloadSource::StaleFallback.from_network());
+        assert!(!PayloadSource::StaleFallback.authoritative());
         assert!(PayloadSource::StaleFallback.attempted_network());
+    }
+
+    #[test]
+    fn resume_attempt_reusable_modes_and_window() {
+        use ResumeFetch::*;
+        let file = PathBuf::from("/cache/a_resume_x.json");
+        let other = PathBuf::from("/cache/b_resume_x.json");
+        let attempt = |outcome| ResumeAttempt {
+            file: file.clone(),
+            started: 100.0,
+            finished: 130.0,
+            outcome,
+        };
+        // All three outcomes coalesce for Home/Cached inside
+        // the window measured from finish (a slow fetch still
+        // merges the requests that piled up behind it).
+        for outcome in [
+            ResumeOutcome::Fresh(json!({"Items": []})),
+            ResumeOutcome::Stale(json!({"Items": []})),
+            ResumeOutcome::Failed {
+                status: 502,
+                message: "down".into(),
+            },
+        ] {
+            let a = attempt(outcome);
+            for mode in [Home, Cached] {
+                assert!(resume_attempt_reusable(&a, &file, mode, 0.0, 130.0));
+                assert!(resume_attempt_reusable(&a, &file, mode, 0.0, 139.9));
+                // Window boundary: exactly 10 s after finish
+                // is out, as is a finish in the future (clock
+                // skew must not extend the negative cache).
+                assert!(!resume_attempt_reusable(&a, &file, mode, 0.0, 140.0));
+                assert!(!resume_attempt_reusable(&a, &file, mode, 0.0, 129.0));
+            }
+            // Different cache file (server/user/limit): never
+            // covers, however fresh.
+            assert!(!resume_attempt_reusable(&a, &other, Home, 0.0, 131.0));
+            // Background: only an attempt that started at or
+            // after the triggering event may substitute,
+            // whatever its outcome; a pre-event attempt must
+            // not satisfy the post-event refresh.
+            assert!(resume_attempt_reusable(
+                &a, &file, Background, 100.0, 131.0
+            ));
+            assert!(resume_attempt_reusable(
+                &a, &file, Background, 99.0, 131.0
+            ));
+            assert!(!resume_attempt_reusable(
+                &a, &file, Background, 100.1, 131.0
+            ));
+        }
+        // api_days=0 equivalence: the disk cache can never
+        // serve (ttl 0), so the attempt record is the only
+        // coalescing there is — and it still applies.
+        assert!(!resume_serve_cache(Home, Some(0.0), 0.0, Some(100.0), 0.0));
+        let a = attempt(ResumeOutcome::Fresh(json!({"Items": []})));
+        assert!(resume_attempt_reusable(&a, &file, Home, 0.0, 131.0));
+    }
+
+    #[test]
+    fn page_home_latest_decoupled_from_resume() {
+        // The resume paint and the second phase must not wait
+        // on latest: no joint Promise.all over the two, the
+        // latest fill is fire-and-forget started before the
+        // resume await, and the second phase skips requesting
+        // latest again (skipLatest), reusing the section node
+        // the first phase's fetch fills.
+        assert!(!PAGE_HTML.contains("const [resume, latest]"));
+        assert!(PAGE_HTML.contains("skipLatest: true"));
+        assert!(PAGE_HTML.contains("opts.skipLatest ? null"));
+        assert!(PAGE_HTML.contains("data-latest-row"));
+        let fill = PAGE_HTML.find("finishLatest().catch").unwrap();
+        let resume_await = PAGE_HTML.find("const resume = await api(").unwrap();
+        assert!(fill < resume_await);
+        // The second phase passes both skips at its call site
+        // (not just somewhere in the file), library rows are
+        // gated the same way, and the latest fill only runs
+        // when a latest request was actually started.
+        let phase2 = PAGE_HTML.find("const second = await renderHome").unwrap();
+        let phase2_call = PAGE_HTML.get(phase2..phase2 + 200).unwrap();
+        assert!(phase2_call.contains("skipLib: true"));
+        assert!(phase2_call.contains("skipLatest: true"));
+        assert!(PAGE_HTML.contains("opts.skipLib ? Promise.resolve([])"));
+        assert!(PAGE_HTML.contains("if (latestRequest) finishLatest()"));
     }
 
     #[test]
@@ -4136,6 +4701,569 @@ mod tests {
         assert_eq!(client.resume_version.load(Ordering::Acquire), v0 + 1);
         client.finish_hide("https://a", &entry, "item2", Some("s1"));
         assert_eq!(client.resume_version.load(Ordering::Acquire), v0 + 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The exact cache file resume() computes for limit 24,
+    /// so a preset attempt record keys to it.
+    fn resume_attempt_file(
+        client: &LocalClient,
+        server: &str,
+        entry: &Value,
+    ) -> PathBuf {
+        let uid = str_field(entry, "user_id");
+        client.cache_file(
+            server,
+            entry,
+            "resume",
+            &format!("Users/{uid}/Items/Resume"),
+            &p(&[
+                ("Limit", "24"),
+                ("Fields", ITEM_FIELDS),
+                ("MediaTypes", "Video"),
+                ("EnableImageTypes", "Primary,Backdrop,Thumb"),
+            ]),
+        )
+    }
+
+    fn preset_resume_attempt(
+        client: &LocalClient,
+        file: &Path,
+        started: f64,
+        outcome: ResumeOutcome,
+    ) {
+        client.fetch_attempts.lock().unwrap().resume = Some(ResumeAttempt {
+            file: file.to_path_buf(),
+            started,
+            finished: now_epoch(),
+            outcome,
+        });
+    }
+
+    #[tokio::test]
+    async fn resume_reuses_recorded_attempt_without_request() {
+        // Unreachable server + api_days=0: any real fetch
+        // fails 502 and there is no disk cache to serve, so
+        // a successful/coalesced answer proves the recorded
+        // attempt merged the request.
+        let (client, dir) = test_client("attempt-reuse");
+        let server = "http://127.0.0.1:9";
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        client.store.put(server, entry.clone(), true);
+        let file = resume_attempt_file(&client, server, &entry);
+        let http = HttpClient::new().expect("http client");
+        let cfg = LocalCfg {
+            api_days: 0,
+            ..Default::default()
+        };
+        let ids = |v: &Value| -> Vec<String> {
+            v.get("items")
+                .and_then(Value::as_array)
+                .unwrap()
+                .iter()
+                .map(|it| str_field(it, "Id").to_owned())
+                .collect()
+        };
+        let payload = json!({"Items": [{"Id": "a"}, {"Id": "b"}],
+                             "TotalRecordCount": 2});
+
+        // Fresh outcome: shared as Coalesced (authoritative,
+        // no bump gate), payload cloned per caller.
+        preset_resume_attempt(
+            &client,
+            &file,
+            now_epoch() - 5.0,
+            ResumeOutcome::Fresh(payload.clone()),
+        );
+        let (v, source) = client
+            .resume(&http, &cfg, None, ResumeFetch::Home, 0.0)
+            .await
+            .unwrap();
+        assert_eq!(source, PayloadSource::Coalesced);
+        assert_eq!(ids(&v), ["a", "b"]);
+
+        // Hide landed after the attempt started: the shared
+        // payload is scrubbed for this caller, and the
+        // record itself is not polluted by the scrub.
+        client.note_hidden_resume(server, &entry, "b");
+        let (v, _) = client
+            .resume(&http, &cfg, None, ResumeFetch::Home, 0.0)
+            .await
+            .unwrap();
+        assert_eq!(ids(&v), ["a"]);
+        {
+            let attempts = client.fetch_attempts.lock().unwrap();
+            match &attempts.resume.as_ref().unwrap().outcome {
+                ResumeOutcome::Fresh(data) => {
+                    assert_eq!(
+                        data.get("Items").unwrap().as_array().unwrap().len(),
+                        2
+                    )
+                }
+                _ => panic!("record must stay Fresh"),
+            }
+        }
+        // Hide predates a fresh attempt that still lists the
+        // item: resumed elsewhere, hide forgotten.
+        preset_resume_attempt(
+            &client,
+            &file,
+            now_epoch(),
+            ResumeOutcome::Fresh(payload.clone()),
+        );
+        let (v, _) = client
+            .resume(&http, &cfg, None, ResumeFetch::Home, 0.0)
+            .await
+            .unwrap();
+        assert_eq!(ids(&v), ["a", "b"]);
+        let prefix = LocalClient::prefix(server, &entry);
+        assert!(
+            client
+                .hidden_resume
+                .lock()
+                .unwrap()
+                .get(&prefix)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Stale outcome: shared as StaleFallback.
+        preset_resume_attempt(
+            &client,
+            &file,
+            now_epoch() - 5.0,
+            ResumeOutcome::Stale(payload.clone()),
+        );
+        let (v, source) = client
+            .resume(&http, &cfg, None, ResumeFetch::Cached, 0.0)
+            .await
+            .unwrap();
+        assert_eq!(source, PayloadSource::StaleFallback);
+        assert_eq!(ids(&v), ["a", "b"]);
+
+        // Failed outcome: replayed verbatim (a real fetch
+        // would be a 502 connect error, not this 403).
+        preset_resume_attempt(
+            &client,
+            &file,
+            now_epoch() - 5.0,
+            ResumeOutcome::Failed {
+                status: 403,
+                message: "账号无权执行此操作".into(),
+            },
+        );
+        let err = client
+            .resume(&http, &cfg, None, ResumeFetch::Home, 0.0)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 403);
+        assert_eq!(err.message, "账号无权执行此操作");
+
+        // Background with an event after the attempt started
+        // must not reuse it: it fetches (and fails here),
+        // and that failure replaces the record.
+        let err = client
+            .resume(
+                &http,
+                &cfg,
+                None,
+                ResumeFetch::Background,
+                now_epoch() + 60.0,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 502);
+        {
+            let attempts = client.fetch_attempts.lock().unwrap();
+            assert!(matches!(
+                attempts.resume.as_ref().unwrap().outcome,
+                ResumeOutcome::Failed { status: 502, .. }
+            ));
+        }
+
+        // Cache clear drops the record: the next read
+        // reaches the server instead of the coalesced
+        // outcome.
+        preset_resume_attempt(
+            &client,
+            &file,
+            now_epoch(),
+            ResumeOutcome::Fresh(payload),
+        );
+        client.clear_cache("api", None).unwrap();
+        assert!(client.fetch_attempts.lock().unwrap().resume.is_none());
+        let err = client
+            .resume(&http, &cfg, None, ResumeFetch::Home, 0.0)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 502);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Counting HTTP server answering every request with the
+    /// same status/body after a delay, so concurrent callers
+    /// really overlap in flight. Returns (addr, request count).
+    fn spawn_counting_server(
+        status: u16,
+        body: &'static str,
+        delay_ms: u64,
+    ) -> (std::net::SocketAddr, Arc<AtomicU64>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicU64::new(0));
+        let counter = requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                counter.fetch_add(1, Ordering::AcqRel);
+                let mut reader = BufReader::new(stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) if line == "\r\n" => break,
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                let mut stream = reader.into_inner();
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 {status} X\r\n\
+                         Content-Type: application/json\r\n\
+                         Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        (addr, requests)
+    }
+
+    #[test]
+    fn attempt_generation_discards_inflight_record() {
+        // A fetch that started before an explicit invalidation
+        // must not record its outcome over the cleared state
+        // when it lands — the stale-401-after-relogin race.
+        let (client, dir) = test_client("attempt-generation");
+        let file = dir.join("resume_x.json");
+        let ok = Ok((json!({"Items": []}), PayloadSource::Network));
+        let before = client.attempt_generation();
+        client.clear_fetch_attempts();
+        client.record_attempt(before, &file, now_epoch(), &ok, false);
+        client.record_attempt(before, &file, now_epoch(), &ok, true);
+        {
+            let attempts = client.fetch_attempts.lock().unwrap();
+            assert!(attempts.resume.is_none());
+            assert!(attempts.list.is_empty());
+        }
+        // A fetch from the current generation records normally,
+        // and the next invalidation clears both stores.
+        let current = client.attempt_generation();
+        client.record_attempt(current, &file, now_epoch(), &ok, false);
+        client.record_attempt(current, &file, now_epoch(), &ok, true);
+        {
+            let attempts = client.fetch_attempts.lock().unwrap();
+            assert!(attempts.resume.is_some());
+            assert_eq!(attempts.list.len(), 1);
+        }
+        client.clear_fetch_attempts();
+        let attempts = client.fetch_attempts.lock().unwrap();
+        assert!(attempts.resume.is_none());
+        assert!(attempts.list.is_empty());
+        drop(attempts);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resume_concurrent_success_merges_and_reuses_fresh() {
+        // The headline P2 claim with a counting server: a
+        // successful fetch records Fresh, so concurrent
+        // waiters and later reads inside the window share it
+        // even with api_days=0 (no disk cache to merge them).
+        let (addr, requests) = spawn_counting_server(
+            200,
+            "{\"Items\":[{\"Id\":\"a\"}],\"TotalRecordCount\":1}",
+            300,
+        );
+        let (client, dir) = test_client("attempt-success");
+        let server = format!("http://{addr}");
+        client.store.put(
+            &server,
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        let http = HttpClient::new().expect("http client");
+        let cfg = LocalCfg {
+            api_days: 0,
+            ..Default::default()
+        };
+        let (a, b) = tokio::join!(
+            client.resume(&http, &cfg, None, ResumeFetch::Home, 0.0),
+            client.resume(&http, &cfg, None, ResumeFetch::Home, 0.0),
+        );
+        let (a, a_source) = a.unwrap();
+        let (b, b_source) = b.unwrap();
+        assert_eq!(a.pointer("/items/0/Id"), Some(&json!("a")));
+        assert_eq!(b.pointer("/items/0/Id"), Some(&json!("a")));
+        // One caller fetched, the other shared as Coalesced.
+        assert!(
+            matches!(
+                (a_source, b_source),
+                (PayloadSource::Network, PayloadSource::Coalesced)
+                    | (PayloadSource::Coalesced, PayloadSource::Network)
+            ),
+            "sources: {a_source:?} {b_source:?}"
+        );
+        assert_eq!(requests.load(Ordering::Acquire), 1);
+        // Sequential read inside the window: still no request.
+        let (_, source) = client
+            .resume(&http, &cfg, None, ResumeFetch::Home, 0.0)
+            .await
+            .unwrap();
+        assert_eq!(source, PayloadSource::Coalesced);
+        assert_eq!(requests.load(Ordering::Acquire), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn latest_concurrent_and_repeat_reads_merge() {
+        // Latest with api_days=0: concurrent tabs merge into
+        // one request, repeat reads inside the window reuse
+        // it, a different parent is a different payload, and
+        // an explicit cache clear forces a real fetch again.
+        let (addr, requests) =
+            spawn_counting_server(200, "[{\"Id\":\"a\"}]", 300);
+        let (client, dir) = test_client("latest-merge");
+        let server = format!("http://{addr}");
+        client.store.put(
+            &server,
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        let http = HttpClient::new().expect("http client");
+        let cfg = LocalCfg {
+            api_days: 0,
+            ..Default::default()
+        };
+        let (a, b) = tokio::join!(
+            client.latest(&http, &cfg, None, None),
+            client.latest(&http, &cfg, None, None),
+        );
+        assert_eq!(a.unwrap().pointer("/items/0/Id"), Some(&json!("a")));
+        assert_eq!(b.unwrap().pointer("/items/0/Id"), Some(&json!("a")));
+        assert_eq!(requests.load(Ordering::Acquire), 1);
+        client.latest(&http, &cfg, None, None).await.unwrap();
+        assert_eq!(requests.load(Ordering::Acquire), 1);
+        // Different parent: different cache file, real fetch.
+        client
+            .latest(&http, &cfg, Some("lib1"), None)
+            .await
+            .unwrap();
+        assert_eq!(requests.load(Ordering::Acquire), 2);
+        // Explicit invalidation drops the record.
+        client.clear_cache("api", None).unwrap();
+        client.latest(&http, &cfg, None, None).await.unwrap();
+        assert_eq!(requests.load(Ordering::Acquire), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn items_failure_merges_and_replays() {
+        // Library-row items against a dead server, api_days=0:
+        // concurrent reads merge into one failed request and
+        // the failure replays inside the window instead of
+        // each tab retrying the dead server.
+        let (addr, requests) = spawn_counting_server(500, "{}", 300);
+        let (client, dir) = test_client("items-failure-merge");
+        let server = format!("http://{addr}");
+        client.store.put(
+            &server,
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        let http = HttpClient::new().expect("http client");
+        let cfg = LocalCfg {
+            api_days: 0,
+            ..Default::default()
+        };
+        let q: HashMap<String, String> = [
+            ("parent_id".to_string(), "lib1".to_string()),
+            ("sort".to_string(), "added".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let (a, b) = tokio::join!(
+            client.items(&http, &cfg, &q),
+            client.items(&http, &cfg, &q),
+        );
+        assert_eq!(a.unwrap_err().status, 502);
+        assert_eq!(b.unwrap_err().status, 502);
+        assert_eq!(requests.load(Ordering::Acquire), 1);
+        let err = client.items(&http, &cfg, &q).await.unwrap_err();
+        assert_eq!(err.status, 502);
+        assert_eq!(requests.load(Ordering::Acquire), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn latest_stale_fallback_recorded_and_shared() {
+        // Expired cache + dead server: the first read falls
+        // back to stale and records it, so the next read
+        // inside the window serves the same stale payload
+        // without another failed request.
+        let (addr, requests) = spawn_counting_server(500, "{}", 0);
+        let (client, dir) = test_client("latest-stale-merge");
+        let server = format!("http://{addr}");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        client.store.put(&server, entry.clone(), true);
+        let file = client.cache_file(
+            &server,
+            &entry,
+            "latest",
+            "Users/ua/Items/Latest",
+            &p(&[
+                ("Limit", "24"),
+                ("Fields", ITEM_FIELDS),
+                ("EnableImageTypes", "Primary,Backdrop,Thumb"),
+            ]),
+        );
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file,
+            json!({
+                "fetched_at": now_epoch() - 40.0 * 86400.0,
+                "data": [{"Id": "old"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let http = HttpClient::new().expect("http client");
+        let cfg = LocalCfg {
+            api_days: 30,
+            ..Default::default()
+        };
+        let v = client.latest(&http, &cfg, None, None).await.unwrap();
+        assert_eq!(v.pointer("/items/0/Id"), Some(&json!("old")));
+        assert_eq!(requests.load(Ordering::Acquire), 1);
+        let v = client.latest(&http, &cfg, None, None).await.unwrap();
+        assert_eq!(v.pointer("/items/0/Id"), Some(&json!("old")));
+        assert_eq!(requests.load(Ordering::Acquire), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn clear_midflight_discards_writeback_and_record() {
+        // Refresh-data during a slow latest fetch: the fetch
+        // still answers its own caller, but its payload must
+        // not be written back to the cache file the clear
+        // deleted (fresh timestamp, list TTL) nor recorded
+        // as a coalesced attempt — the next read fetches for
+        // real instead of serving pre-refresh data.
+        let (addr, requests) =
+            spawn_counting_server(200, "[{\"Id\":\"a\"}]", 300);
+        let (client, dir) = test_client("clear-midflight");
+        let server = format!("http://{addr}");
+        client.store.put(
+            &server,
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        let http = HttpClient::new().expect("http client");
+        let cfg = LocalCfg {
+            api_days: 30,
+            ..Default::default()
+        };
+        let (first, _) =
+            tokio::join!(client.latest(&http, &cfg, None, None), async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                client.clear_cache("api", None).unwrap();
+            },);
+        assert_eq!(first.unwrap().pointer("/items/0/Id"), Some(&json!("a")));
+        assert_eq!(requests.load(Ordering::Acquire), 1);
+        // No write-back, no record: this read reaches the
+        // server again rather than hitting a fresh-stamped
+        // pre-clear cache file.
+        client.latest(&http, &cfg, None, None).await.unwrap();
+        assert_eq!(requests.load(Ordering::Acquire), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn clear_while_queued_discards_waiter_outcome() {
+        // Two concurrent latest reads, clear lands while the
+        // second queues on the stripe lock. Both captured
+        // the old generation at entry, so neither outcome is
+        // recorded or written back into the new generation:
+        // the waiter fetches for itself (2 requests), and a
+        // third read still fetches (3) instead of reusing a
+        // pre-clear payload or failure.
+        let (addr, requests) =
+            spawn_counting_server(200, "[{\"Id\":\"a\"}]", 300);
+        let (client, dir) = test_client("clear-queued");
+        let server = format!("http://{addr}");
+        client.store.put(
+            &server,
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        let http = HttpClient::new().expect("http client");
+        let cfg = LocalCfg {
+            api_days: 30,
+            ..Default::default()
+        };
+        let (a, b, _) = tokio::join!(
+            client.latest(&http, &cfg, None, None),
+            client.latest(&http, &cfg, None, None),
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                client.clear_cache("api", None).unwrap();
+            },
+        );
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(requests.load(Ordering::Acquire), 2);
+        client.latest(&http, &cfg, None, None).await.unwrap();
+        assert_eq!(requests.load(Ordering::Acquire), 3);
+        // And that third, post-clear fetch records normally:
+        // a fourth read inside the window is served locally.
+        client.latest(&http, &cfg, None, None).await.unwrap();
+        assert_eq!(requests.load(Ordering::Acquire), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resume_concurrent_failure_merges_into_one_request() {
+        // Counting HTTP server that always 500s, slowly
+        // enough for the second caller to queue on the fetch
+        // lock. Old behavior: the waiter repeated the fetch
+        // (2 requests). Merged: it replays the recorded
+        // failure (1 request).
+        let (addr, requests) = spawn_counting_server(500, "{}", 300);
+        let (client, dir) = test_client("attempt-concurrent");
+        let server = format!("http://{addr}");
+        client.store.put(
+            &server,
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        let http = HttpClient::new().expect("http client");
+        let cfg = LocalCfg {
+            api_days: 0,
+            ..Default::default()
+        };
+        let (a, b) = tokio::join!(
+            client.resume(&http, &cfg, None, ResumeFetch::Home, 0.0),
+            client.resume(&http, &cfg, None, ResumeFetch::Home, 0.0),
+        );
+        assert_eq!(a.unwrap_err().status, 502);
+        assert_eq!(b.unwrap_err().status, 502);
+        assert_eq!(requests.load(Ordering::Acquire), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

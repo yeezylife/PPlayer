@@ -1377,14 +1377,97 @@ fn dl_task_id(ep: &PlaybackData) -> &str {
 /// Interval between realtime progress heartbeats during normal playback.
 const PROGRESS_INTERVAL_SECS: u64 = 240;
 
+/// Minimum interval between seek-triggered realtime progress reports.
+///
+/// The first large seek reports immediately; further large seeks inside
+/// this window are coalesced into one trailing report when the window
+/// expires, so continuous scrubbing (or very high playback speed, which
+/// also trips the seek threshold every poll) cannot turn into a stream
+/// of server requests. Pause/resume, episode switch and close reports
+/// are not gated by this.
+const SEEK_REPORT_COALESCE_SECS: u64 = 10;
+
+/// Coalesces seek-triggered progress reports to at most one per
+/// [`SEEK_REPORT_COALESCE_SECS`], with a trailing report so the settled
+/// position is never left unreported until the next heartbeat.
+#[derive(Default)]
+struct SeekReportCoalescer {
+    /// When the last seek-triggered (or trailing) report was sent.
+    last_seek_report: Option<std::time::Instant>,
+    /// A seek was suppressed inside the window and owes a trailing
+    /// report at window expiry.
+    pending_trailing: bool,
+}
+
+impl SeekReportCoalescer {
+    /// Decide whether this playing-state poll sends a progress report.
+    ///
+    /// `seeked` is the large-jump detection for this poll;
+    /// `heartbeat_due` is the periodic 240 s report, which always sends
+    /// and satisfies any pending trailing report in the same request.
+    fn on_playing_poll(
+        &mut self,
+        now: std::time::Instant,
+        seeked: bool,
+        heartbeat_due: bool,
+    ) -> bool {
+        let window = Duration::from_secs(SEEK_REPORT_COALESCE_SECS);
+        let window_expired = self
+            .last_seek_report
+            .is_none_or(|last| now.saturating_duration_since(last) >= window);
+        if heartbeat_due {
+            self.pending_trailing = false;
+            if seeked {
+                // This report also anchors the seek window.
+                self.last_seek_report = Some(now);
+            }
+            return true;
+        }
+        if seeked {
+            if window_expired {
+                self.last_seek_report = Some(now);
+                self.pending_trailing = false;
+                return true;
+            }
+            self.pending_trailing = true;
+            return false;
+        }
+        if self.pending_trailing && window_expired {
+            // Trailing report at the current position; it re-anchors
+            // the window so the one-per-window cap holds across bursts.
+            self.last_seek_report = Some(now);
+            self.pending_trailing = false;
+            return true;
+        }
+        false
+    }
+
+    /// A pause/resume transition just reported the current position, so
+    /// no trailing report is owed. The window anchor is kept: a seek
+    /// right after resuming is still coalesced against the last seek
+    /// report.
+    fn clear_pending(&mut self) {
+        self.pending_trailing = false;
+    }
+
+    /// Episode changed (or playback left the playlist): the next
+    /// episode's first large seek reports immediately again.
+    fn reset(&mut self) {
+        self.last_seek_report = None;
+        self.pending_trailing = false;
+    }
+}
+
 /// Report realtime playback position to Emby / Jellyfin.
 ///
 /// Sends `Start` when the playing episode changes, `Playing` for periodic
 /// heartbeats, and `End` when switching away from an episode.
 ///
 /// Heartbeat cadence:
-/// - Playing: every `PROGRESS_INTERVAL_SECS` (240 s); large seeks report
-///   immediately.
+/// - Playing: every `PROGRESS_INTERVAL_SECS` (240 s); the first large
+///   seek reports immediately, further large seeks within
+///   `SEEK_REPORT_COALESCE_SECS` (10 s) coalesce into one trailing
+///   report at window expiry.
 /// - Paused: transition reports once; the same paused position is never
 ///   re-reported.
 ///
@@ -1493,6 +1576,7 @@ async fn realtime_playing_feedback_loop_inner(
     let mut last_heartbeat = std::time::Instant::now();
     // Tracks when the current pause started; None while playing.
     let mut prev_pos_sec: Option<i64> = None;
+    let mut seek_gate = SeekReportCoalescer::default();
 
     loop {
         let (title, ep) = match query_current_episode(
@@ -1519,6 +1603,8 @@ async fn realtime_playing_feedback_loop_inner(
                     )
                     .await;
                     last_key = None;
+                    seek_gate.reset();
+                    prev_pos_sec = None;
                 }
                 tokio::time::sleep(poll_interval).await;
                 continue;
@@ -1577,6 +1663,11 @@ async fn realtime_playing_feedback_loop_inner(
             last_ep = Some(ep.clone());
             req_sec = start_pos;
             was_paused = paused;
+            // The seek baseline belongs to the previous episode; keeping
+            // it would read the new episode's start position as a large
+            // seek and send a redundant report right after `Start`.
+            prev_pos_sec = pos_sec_opt;
+            seek_gate.reset();
             last_heartbeat = std::time::Instant::now();
             tokio::time::sleep(poll_interval).await;
             continue;
@@ -1600,6 +1691,12 @@ async fn realtime_playing_feedback_loop_inner(
             .await;
             req_sec = pos_sec;
             was_paused = paused;
+            // This transition just reported the current position: no
+            // trailing seek report is owed, and this position is the
+            // seek baseline (a seek+pause inside one poll interval must
+            // not re-trigger as a seek after resuming).
+            prev_pos_sec = Some(pos_sec);
+            seek_gate.clear_pending();
             last_heartbeat = std::time::Instant::now();
             tokio::time::sleep(poll_interval).await;
             continue;
@@ -1615,12 +1712,27 @@ async fn realtime_playing_feedback_loop_inner(
         }
 
         // Playing: seek = jump vs previous poll (normal advance
-        // is ~0.5s/poll), not vs last reported position.
+        // is ~0.5s/poll), not vs last reported position. Seek reports
+        // are coalesced to one per SEEK_REPORT_COALESCE_SECS with a
+        // trailing report, so continuous scrubbing cannot stream
+        // requests; a suppressed seek does not reset the heartbeat
+        // timer, only an actual report does.
         let seeked =
             prev_pos_sec.is_some_and(|prev| (pos_sec - prev).abs() > 3);
         prev_pos_sec = Some(pos_sec);
         let heartbeat_due = last_heartbeat.elapsed() >= interval;
-        if seeked || heartbeat_due {
+        let report_now = seek_gate.on_playing_poll(
+            std::time::Instant::now(),
+            seeked,
+            heartbeat_due,
+        );
+        if seeked && !report_now {
+            // Coalesced away, but keep the fallback position for a
+            // possible episode-switch `End` at the scrubbed-to spot
+            // rather than where scrubbing started.
+            req_sec = pos_sec;
+        }
+        if report_now {
             let _ = realtime_progress(
                 &http,
                 ep,
@@ -1987,6 +2099,112 @@ mod tests {
         let mgr = make_mgr(data);
         // The test stub tracks no OS process, so window activation is skipped.
         assert_eq!(mgr.handle.pid(), None);
+    }
+
+    // ── SeekReportCoalescer ──────────────────────────────────────────────
+
+    fn at(base: std::time::Instant, secs: u64) -> std::time::Instant {
+        base + Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn seek_coalescer_first_seek_immediate_then_trailing() {
+        let t0 = std::time::Instant::now();
+        let mut gate = SeekReportCoalescer::default();
+        // First large seek reports immediately.
+        assert!(gate.on_playing_poll(t0, true, false));
+        // Continuous scrubbing inside the window: all suppressed.
+        for secs in 1..10 {
+            assert!(
+                !gate.on_playing_poll(at(t0, secs), true, false),
+                "seek at +{secs}s must be coalesced"
+            );
+        }
+        // Settled, no more seeks: exactly one trailing report at expiry.
+        assert!(gate.on_playing_poll(at(t0, 10), false, false));
+        assert!(!gate.on_playing_poll(at(t0, 11), false, false));
+        // The trailing report re-anchors the window: a seek 1 s later is
+        // coalesced again, not immediate.
+        assert!(!gate.on_playing_poll(at(t0, 11), true, false));
+        assert!(gate.on_playing_poll(at(t0, 20), false, false));
+    }
+
+    #[test]
+    fn seek_coalescer_single_seek_has_no_trailing() {
+        let t0 = std::time::Instant::now();
+        let mut gate = SeekReportCoalescer::default();
+        assert!(gate.on_playing_poll(t0, true, false));
+        // Normal playback afterwards: no trailing, and a seek after the
+        // window is immediate again.
+        assert!(!gate.on_playing_poll(at(t0, 10), false, false));
+        assert!(gate.on_playing_poll(at(t0, 11), true, false));
+    }
+
+    #[test]
+    fn seek_coalescer_scrub_past_window_reports_once_per_window() {
+        let t0 = std::time::Instant::now();
+        let mut gate = SeekReportCoalescer::default();
+        let mut reports = 0;
+        // Scrubbing continuously for 35 s, a seek on every poll.
+        for secs in 0..=35 {
+            if gate.on_playing_poll(at(t0, secs), true, false) {
+                reports += 1;
+            }
+        }
+        // t=0, 10, 20, 30: one per window, never a stream.
+        assert_eq!(reports, 4);
+    }
+
+    #[test]
+    fn seek_coalescer_pause_clears_pending_but_keeps_window() {
+        let t0 = std::time::Instant::now();
+        let mut gate = SeekReportCoalescer::default();
+        assert!(gate.on_playing_poll(t0, true, false));
+        assert!(!gate.on_playing_poll(at(t0, 3), true, false));
+        // Pause transition reported the position itself: no trailing owed.
+        gate.clear_pending();
+        assert!(!gate.on_playing_poll(at(t0, 10), false, false));
+        // Window anchor survives the pause: seek at +5 s still coalesces
+        // and then owes its own trailing report.
+        let mut gate = SeekReportCoalescer::default();
+        assert!(gate.on_playing_poll(t0, true, false));
+        gate.clear_pending();
+        assert!(!gate.on_playing_poll(at(t0, 5), true, false));
+        assert!(gate.on_playing_poll(at(t0, 10), false, false));
+    }
+
+    #[test]
+    fn seek_coalescer_reset_makes_next_seek_immediate() {
+        let t0 = std::time::Instant::now();
+        let mut gate = SeekReportCoalescer::default();
+        assert!(gate.on_playing_poll(t0, true, false));
+        assert!(!gate.on_playing_poll(at(t0, 2), true, false));
+        // Episode switch: pending trailing dropped, first seek immediate.
+        gate.reset();
+        assert!(!gate.on_playing_poll(at(t0, 3), false, false));
+        assert!(gate.on_playing_poll(at(t0, 3), true, false));
+    }
+
+    #[test]
+    fn seek_coalescer_heartbeat_satisfies_pending() {
+        let t0 = std::time::Instant::now();
+        let mut gate = SeekReportCoalescer::default();
+        assert!(gate.on_playing_poll(t0, true, false));
+        assert!(!gate.on_playing_poll(at(t0, 4), true, false));
+        // Heartbeat due inside the window: one report covers both, and
+        // no trailing follows at expiry.
+        assert!(gate.on_playing_poll(at(t0, 6), false, true));
+        assert!(!gate.on_playing_poll(at(t0, 10), false, false));
+        // A plain heartbeat (no seek) does not anchor the seek window:
+        // the next seek is still immediate.
+        let mut gate = SeekReportCoalescer::default();
+        assert!(gate.on_playing_poll(t0, false, true));
+        assert!(gate.on_playing_poll(at(t0, 1), true, false));
+        // Heartbeat coinciding with a seek anchors the window.
+        let mut gate = SeekReportCoalescer::default();
+        assert!(gate.on_playing_poll(t0, true, true));
+        assert!(!gate.on_playing_poll(at(t0, 5), true, false));
+        assert!(gate.on_playing_poll(at(t0, 10), false, false));
     }
 
     #[test]

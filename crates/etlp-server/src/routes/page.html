@@ -168,6 +168,9 @@
   .row-head { display:flex; align-items:center; gap:10px;
     margin:22px 0 13px; }
   #content > .row-head:first-child,
+  #content > [data-latest-row]:first-child > .row-head,
+  #content > [data-latest-row]:empty:first-child
+    + [data-lib-row] > .row-head,
   #content > [data-lib-row]:first-child > .row-head,
   #content > [data-lib-row]:empty:first-child
     + [data-lib-row] > .row-head {
@@ -1343,13 +1346,21 @@ function homeRowLibraries() {
 // (worst case the stale posters simply stay). Background
 // redraws (keepExisting, from the version poll) read the
 // local cache the refresh/hide already updated, costing no
-// request. Returns {ok, attemptedNetwork} for the resume
-// row, or null when the render was superseded.
+// request. 最新添加 and the library rows fill in
+// asynchronously like each other: neither gates the resume
+// paint nor the second phase's forced refresh, and the
+// second phase reuses the first phase's latest row instead
+// of requesting it again. Returns {ok, attemptedNetwork}
+// for the resume row, or null when the render was
+// superseded.
 async function renderHome(seq, keepExisting = false,
                           forceResume = !keepExisting, opts = {}) {
   if (!keepExisting && forceResume) {
+    // shared carries the first phase's empty-state release
+    // to the second phase (see maybeEmpty below).
+    const shared = {};
     const first = await renderHome(seq, false, false,
-                                   {awaitLib: false});
+                                   {awaitLib: false, shared});
     // No second phase when the cached phase already attempted
     // the network (cache miss fetched fresh data, or the
     // fetch failed and fell back to stale cache — retrying
@@ -1366,8 +1377,13 @@ async function renderHome(seq, keepExisting = false,
     const onScroll = () => { userScrolled = true; };
     addEventListener("scroll", onScroll, {passive: true});
     const second = await renderHome(seq, true, true,
-                                    {skipLib: true});
+                                    {skipLib: true,
+                                     skipLatest: true, shared});
     removeEventListener("scroll", onScroll);
+    // Idempotent: also covers a second phase that failed
+    // before painting (kept rows stay, empty check settles
+    // against them once latest/library land).
+    if (shared.releaseEmpty) shared.releaseEmpty();
     if (!userScrolled &&
         (seq === undefined || seq === renderSeq))
       window.scrollTo(0, y);
@@ -1390,25 +1406,21 @@ async function renderHome(seq, keepExisting = false,
       if (row && row.classList.contains("row-scroll"))
         keptScroll.set(head.dataset.rowKey, row.scrollLeft);
     });
-  // The current 最新添加 row, kept so a latest failure during
-  // a background redraw does not discard the fresh resume row
-  // with it (the two rows fail independently).
-  let keptLatest = null;
   if (keepExisting) {
     $("content").querySelectorAll("[data-lib-row]").forEach(el =>
       keptSections.set(el.dataset.libRow, el));
-    const head = $("content").querySelector(
-      '.row-head[data-row-key="latest"]');
-    const row = head && head.nextElementSibling;
-    if (row && row.classList.contains("row-scroll") &&
-        row.querySelector(".card"))
-      keptLatest = [head, row];
   } else {
+    // 最新添加 lives in its own section node, like the
+    // library rows, so the paint below can carry the node
+    // (skeleton, kept cards, or already-filled latest) into
+    // the new DOM and a still-pending latest fetch can fill
+    // it wherever it currently sits.
     $("content").innerHTML =
       rowHeadHtml("继续播放", null, "resume") +
       `<div class="row-scroll">${skeletonCards(3, true)}</div>` +
+      `<div data-latest-row>` +
       rowHeadHtml("最新添加", null, "latest") +
-      `<div class="row-scroll">${skeletonCards(9)}</div>` +
+      `<div class="row-scroll">${skeletonCards(9)}</div></div>` +
       rowLibs.map(libSkeleton).join("");
     bindRows($("content"));  // skeleton row titles are already links
   }
@@ -1436,22 +1448,89 @@ async function renderHome(seq, keepExisting = false,
         api("items?" + listParams(v.Id, 0, "added"))
           .then(r => ({ok: true, items: r.items}))
           .catch(() => ({ok: false, items: []}))));
-  const [resume, latest] = await Promise.all([
-    api("resume?limit=24" + (forceResume ? "&force=1" : ""))
-      .then(r => ({ok: true, items: r.items,
-                   version: r.resume_version ?? null,
-                   attemptedNetwork: !!r.attempted_network}))
-      .catch(() => ({ok: false, items: []})),
-    api("latest?limit=24")
-      .then(r => ({ok: true, items: r.items}))
-      .catch(() => ({ok: false, items: []})),
-  ]);
+  // 最新添加 fetches in parallel but fills its section
+  // asynchronously, exactly like the library rows: a slow
+  // or dead latest request must not gate the resume paint
+  // or the second phase's forced refresh behind it.
+  // skipLatest (second phase): the section node is carried
+  // over as-is and the first phase's fetch fills it;
+  // requesting again could double a server request (latest
+  // failure or api_days=0 leaves no cache to absorb it).
+  const latestRequest = opts.skipLatest ? null
+    : api("latest?limit=24")
+        .then(r => ({ok: true, items: r.items}))
+        .catch(() => ({ok: false, items: []}));
+  // 暂无内容 only once every row has settled: resume painted,
+  // latest and library fetches done, and — in the two-phase
+  // render — the second phase painted too (deferred until
+  // then, released via shared, so the message cannot destroy
+  // sections the second phase still has to carry over, and
+  // a pending latest/lib fill cannot be wiped by it).
+  const shared = opts.shared || {};
+  let emptyState = null;
+  let maybeEmpty = () => {};
+  if (!opts.skipLib && !opts.skipLatest) {
+    emptyState = {painted: false,
+                  deferred: opts.awaitLib === false,
+                  latestDone: false,
+                  libDone: !rowLibs.length};
+    maybeEmpty = () => {
+      if (!emptyState.painted || emptyState.deferred ||
+          !emptyState.latestDone || !emptyState.libDone)
+        return;
+      if (seq !== undefined && seq !== renderSeq) return;
+      if (!$("content").querySelector(".card"))
+        $("content").innerHTML = '<p class="muted">暂无内容</p>';
+    };
+    shared.releaseEmpty = () => {
+      emptyState.deferred = false;
+      maybeEmpty();
+    };
+  }
+  const finishLatest = async () => {
+    const latest = await latestRequest;
+    if (emptyState) emptyState.latestDone = true;
+    if (seq !== undefined && seq !== renderSeq) return;
+    // The section node travels across paints (skeleton ->
+    // first phase -> second phase), so wherever it sits now
+    // is where the result lands; row order is the node's
+    // position, unaffected by library rows finishing first.
+    const section = $("content").querySelector("[data-latest-row]");
+    if (section) {
+      if (!latest.ok) {
+        // Failure is not emptiness: keep posters already
+        // showing, drop only a skeleton.
+        if (!section.querySelector(".card")) section.innerHTML = "";
+      } else if (!latest.items.length) {
+        section.innerHTML = "";
+      } else {
+        const row0 = section.querySelector(".row-scroll");
+        if (row0) keptScroll.set("latest", row0.scrollLeft);
+        section.innerHTML =
+          rowHeadHtml("最新添加", null, "latest") +
+          `<div class="row-scroll">${latest.items.map(item => cardHtml(item)).join("")}</div>`;
+        bindCards(section);
+        bindRows(section);
+        restoreScroll(section);
+      }
+    }
+    maybeEmpty();
+  };
+  // Fire-and-forget: the fetch is already caught above, but
+  // a DOM error here must not surface as an unhandled
+  // rejection.
+  if (latestRequest) finishLatest().catch(() => {});
+  const resume = await api(
+    "resume?limit=24" + (forceResume ? "&force=1" : ""))
+    .then(r => ({ok: true, items: r.items,
+                 version: r.resume_version ?? null,
+                 attemptedNetwork: !!r.attempted_network}))
+    .catch(() => ({ok: false, items: []}));
   if (seq !== undefined && seq !== renderSeq) return null;
   // A failed resume read keeps the rows already on screen
-  // rather than deleting them. A failed latest read does not
-  // discard the fresh resume row: the old latest row is kept
-  // below instead, so one row's failure cannot freeze the
-  // other row's posters indefinitely.
+  // rather than deleting them; the pending latest fill
+  // still lands independently, so one row's failure cannot
+  // freeze the other row's posters indefinitely.
   if (keepExisting && !resume.ok)
     return {ok: false, attemptedNetwork: false};
   // The render is landing: adopt the forced refresh's version
@@ -1467,13 +1546,23 @@ async function renderHome(seq, keepExisting = false,
     html += rowHeadHtml("继续播放", null, "resume") +
       `<div class="row-scroll">${resume.items
         .map(item => cardHtml(item, "wide", true)).join("")}</div>`;
-  if (latest.items.length)
-    html += rowHeadHtml("最新添加", null, "latest") +
-      `<div class="row-scroll">${latest.items.map(item => cardHtml(item)).join("")}</div>`;
+  // Carry the latest section node over the swap — skeleton,
+  // kept posters, or a latest result that already landed —
+  // so a pending fill still finds it in the new DOM, in
+  // position between resume and the library rows. No node
+  // (previous render ended on 暂无内容): leave an empty
+  // placeholder for the pending fill to land in.
+  const latestSection =
+    $("content").querySelector("[data-latest-row]");
   captureScroll();  // the user may have scrolled during the fetch
   $("content").innerHTML = html;
-  if (!latest.ok && keptLatest)
-    for (const el of keptLatest) $("content").append(el);
+  if (latestSection) {
+    $("content").append(latestSection);
+  } else {
+    const placeholder = document.createElement("div");
+    placeholder.dataset.latestRow = "";
+    $("content").append(placeholder);
+  }
   for (const v of rowLibs) {
     const kept = keptSections.get(v.Id);
     if (kept) { $("content").append(kept); continue; }
@@ -1486,9 +1575,21 @@ async function renderHome(seq, keepExisting = false,
   restoreScroll($("content"));
   const info = {ok: resume.ok,
                 attemptedNetwork: !!resume.attemptedNetwork};
-  if (opts.skipLib) return info;
-  if (!rowLibs.length) {
-    if (!html) $("content").innerHTML = '<p class="muted">暂无内容</p>';
+  if (emptyState) {
+    emptyState.painted = true;
+    // No second phase follows a first phase that already
+    // attempted the network or failed: release the empty
+    // check now instead of waiting for a paint that will
+    // not come.
+    if (opts.awaitLib === false &&
+        !(resume.ok && !resume.attemptedNetwork))
+      shared.releaseEmpty();
+    else maybeEmpty();
+  }
+  if (opts.skipLib) {
+    // Second phase painted: the first phase's pending
+    // latest/library fills may now settle the empty state.
+    if (shared.releaseEmpty) shared.releaseEmpty();
     return info;
   }
   // Library rows finish in the background when awaitLib is
@@ -1497,6 +1598,7 @@ async function renderHome(seq, keepExisting = false,
   // the seq guard inside drops the update if the user left.
   const finishLib = async () => {
   const libRows = await libRequest;
+  if (emptyState) emptyState.libDone = true;
   if (seq !== undefined && seq !== renderSeq) return;
   rowLibs.forEach((v, i) => {
     const section = $("content").querySelector(
@@ -1524,8 +1626,7 @@ async function renderHome(seq, keepExisting = false,
     bindRows(section);
     restoreScroll(section);
   });
-  if (!$("content").querySelector(".card"))
-    $("content").innerHTML = '<p class="muted">暂无内容</p>';
+  maybeEmpty();
   };
   // Fire-and-forget in the first phase: library fetches are
   // already caught per row, but a DOM error here must not

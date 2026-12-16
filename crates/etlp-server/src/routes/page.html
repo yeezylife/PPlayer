@@ -212,6 +212,9 @@
   .card.wide .poster { aspect-ratio:16/9; }
   .card:hover .poster { transform:translateY(-3px);
     box-shadow:0 10px 24px rgba(70,50,50,.18); }
+  .card:focus-visible { outline:none; }
+  .card:focus-visible .poster {
+    box-shadow:0 0 0 3px var(--accent); }
   .card img { position:absolute; inset:0; width:100%; height:100%;
     object-fit:cover; display:block; transition:transform .25s ease; }
   .card:hover img { transform:scale(1.03); }
@@ -248,20 +251,6 @@
   .card.has-progress .card-meta { bottom:17px; }
   .progress > div { height:100%; border-radius:2px;
     background:#35a7e8; }
-  .card .play-overlay { position:absolute; top:50%; left:50%; z-index:4;
-    transform:translate(-50%,-50%) scale(.92); width:52px; height:52px;
-    border-radius:50%; background:rgba(255,255,255,.92); opacity:0;
-    transition:opacity .15s ease, transform .15s ease;
-    display:flex; align-items:center; justify-content:center;
-    box-shadow:0 6px 18px rgba(40,25,25,.25); }
-  .card .play-overlay::after { content:""; margin-left:4px;
-    border-style:solid; border-width:10px 0 10px 16px;
-    border-color:transparent transparent transparent #3d3636; }
-  .card .poster:hover .play-overlay,
-  .card:focus-within .play-overlay { opacity:1;
-    transform:translate(-50%,-50%) scale(1); }
-  .card .play-overlay:focus-visible { outline:none;
-    box-shadow:0 0 0 3px var(--accent); }
   .skeleton { border-radius:10px; aspect-ratio:2/3;
     background:linear-gradient(100deg,#e9e1e1 40%,#f4eeee 50%,
       #e9e1e1 60%); background-size:200% 100%;
@@ -274,16 +263,10 @@
     to { background-position:-80% 0; } }
   @media (prefers-reduced-motion:reduce) {
     .row-scroll { scroll-behavior:auto; }
-    .card .poster, .card img, .card .play-overlay {
-      transition:none; }
+    .card .poster, .card img { transition:none; }
     .card:hover .poster, .card:hover img { transform:none; }
     .skeleton { animation:none; }
   }
-  @media (hover:none) {
-    .card .play-overlay { opacity:.92;
-      transform:translate(-50%,-50%) scale(1); }
-  }
-
   /* ---------- panels / detail / episodes ---------- */
   .panel { max-width:440px; margin:36px auto; background:#fdfbfb;
     border:1px solid var(--line); border-radius:14px; padding:24px;
@@ -735,10 +718,6 @@ function cardHtml(item, variant, resume = false) {
   } else if (isEpisode && item.SeriesName) {
     pill = item.SeriesName;
   }
-  // Series play is NextUp resume everywhere (Emby/Tsukimi
-  // semantics); the label only reflects the row it sits in.
-  const playLabel = resume === true ? "继续播放"
-    : item.Type === "Series" ? "播放剧集" : "直接播放";
   return `<div class="card${wide ? " wide" : ""}${
         progress ? " has-progress" : ""}" data-id="${esc(item.Id)}"
       data-type="${esc(item.Type)}"
@@ -747,33 +726,33 @@ function cardHtml(item, variant, resume = false) {
       data-series="${esc(item.SeriesId || "")}"
       data-fav="${ud.IsFavorite ? "1" : ""}"
       data-resume="${resume === true ? "1" : ""}"
+      role="link" tabindex="0"
+      aria-label="${esc(pill ? title + " · " + pill : title)}"
       title="${esc(pill ? title + " · " + pill : title)}">
     <div class="poster"><div class="noimg">▶</div>${url
       ? `<img loading="lazy" src="${esc(url)}" alt="">` : ""}
       <div class="card-shade"></div>${ratingBadge}${badge}
       <div class="card-meta"><div class="name">${esc(title)}</div>${
         pill ? `<span class="pill">${esc(pill)}</span>` : ""}</div>
-      ${progress}
-      <button class="play-overlay"
-        title="${playLabel}" aria-label="${playLabel}"
-        ></button></div></div>`;
+      ${progress}</div></div>`;
 }
 
 function bindCards(root) {
   root.querySelectorAll(".card").forEach(el => {
     if (el._bound) return;
     el._bound = true;
-    // Poster (outside the button) opens the detail page; the
-    // centred play button plays straight away, like Emby.
+    // Left-click anywhere on the poster opens the detail
+    // page; direct play is context-menu only.
     el.addEventListener("click", async () => {
       if (await ensureServer(el.dataset.server))
         openItem(el.dataset.id, el.dataset.type);
     });
-    const btn = el.querySelector(".play-overlay");
-    if (btn) btn.addEventListener("click", e => {
-      e.stopPropagation();
-      playFromCard(el.dataset.id, el.dataset.type,
-                   el.dataset.server);
+    el.addEventListener("keydown", e => {
+      if (e.repeat) return;
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        el.click();
+      }
     });
   });
 }
@@ -866,7 +845,7 @@ function compareSeasons(a, b) {
   return ga - gb || na - nb;
 }
 // Series play follows Emby/Tsukimi semantics everywhere —
-// poster, context menu, detail page and 继续播放 alike:
+// context menu (incl. 继续播放 posters) and detail page:
 // Shows/NextUp picks the in-progress/next episode and play()
 // passes no start_ticks, so the backend resumes at its saved
 // position. No next-up opens the detail page to pick manually
@@ -938,7 +917,7 @@ async function playCard(id, type) {
   return playSeries(id);
 }
 
-// Poster/context-menu play: register the intent at click
+// Context-menu play: register the intent at click
 // time and serialize the whole ensure+play step. Intent
 // alone is not enough: an earlier click's late server
 // switch would still land mid-resolution of a later click

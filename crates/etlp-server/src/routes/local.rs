@@ -4588,8 +4588,8 @@ mod tests {
 
     #[test]
     fn page_series_play_uses_nextup_resume() {
-        // Series posters, context menu and the detail page all
-        // play via NextUp resume (Emby/Tsukimi semantics); no
+        // Series context menu and the detail page play via
+        // NextUp resume (Emby/Tsukimi semantics); no
         // first-episode resolution and no resume-row exception
         // remain. The detail 播放剧集 button is built before
         // 标记为已看.
@@ -4618,9 +4618,15 @@ mod tests {
         assert!(PAGE_HTML.contains("没有下一集，请选一集播放"));
         assert!(PAGE_HTML.contains("服务器已切换，请重试"));
         assert_eq!(PAGE_HTML.matches("toast(\"正在启动 mpv…\")").count(), 3);
-        // 播放剧集 labels: poster button, context menu and
-        // detail button; resume posters say 继续播放 instead.
-        assert_eq!(PAGE_HTML.matches("播放剧集").count(), 3);
+        // 播放剧集 labels: context menu and detail button;
+        // resume posters say 继续播放 in the menu instead.
+        // No hover play button on posters: left-click opens
+        // the detail page, direct play is context-menu only.
+        assert_eq!(PAGE_HTML.matches("播放剧集").count(), 2);
+        assert!(!PAGE_HTML.contains("play-overlay"));
+        // Posters stay keyboard-reachable as links to detail.
+        assert!(PAGE_HTML.contains("role=\"link\" tabindex=\"0\""));
+        assert!(PAGE_HTML.contains("el.addEventListener(\"keydown\""));
         // Latest play intent wins: click-time registration
         // (playFromCard), series entry, revival and play()
         // each bump the counter exactly once.

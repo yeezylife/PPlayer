@@ -120,15 +120,64 @@ fn valid_id(v: Option<&Value>) -> LResult<String> {
         Some(Value::Number(n)) => n.to_string(),
         _ => String::new(),
     };
+    // Underscore included: Emby media source ids look like
+    // "mediasource_<item id>", and "_" is URL-unreserved, so
+    // it cannot break out of a path segment or query value.
     let ok = !s.is_empty()
         && s.len() <= 64
         && s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
     if ok {
         Ok(s)
     } else {
         Err(LocalError::bad("条目 id 不对"))
     }
+}
+/// The optional media source a detail-page play pinned, if
+/// any. Parsed (and rejected) before any server request, so
+/// a malformed id costs no round trip. Missing, null and
+/// empty keep the old meaning of "no pin"; a number is
+/// accepted like item_id, and any other shape is rejected
+/// instead of silently playing the default version with
+/// the pinned version's track indexes applied to it.
+fn parse_media_source_id(body: &Value) -> LResult<Option<String>> {
+    match body.get("media_source_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.is_empty() => Ok(None),
+        Some(v) => valid_id(Some(v))
+            .map(Some)
+            .map_err(|_| LocalError::bad("媒体源 id 不对")),
+    }
+}
+/// Resolve a pinned media source against the item as the
+/// server returns it now. The detail page's version list
+/// can come from cache, so the pin may name a source that
+/// has since been replaced; sending it on would fail the
+/// downstream exact-id match even though the item itself
+/// is playable. Returns the source's current Id (the pin
+/// may also arrive in item-id form), or None when no
+/// current source matches and the pin should be dropped.
+fn resolve_pinned_source(main: &Value, msid: &str) -> Option<String> {
+    let sources = main.get("MediaSources")?.as_array()?;
+    let key = id_key(&Value::String(msid.to_owned()));
+    // Exact source id first, then the version's own item id.
+    for field in ["Id", "ItemId"] {
+        if let Some(src) = sources
+            .iter()
+            .find(|s| s.get(field).is_some_and(|id| id_key(id) == key))
+        {
+            let id = match src.get("Id") {
+                Some(Value::String(v)) => v.clone(),
+                Some(Value::Number(n)) => n.to_string(),
+                _ => String::new(),
+            };
+            if !id.is_empty() {
+                return Some(id);
+            }
+        }
+    }
+    None
 }
 fn clamp_int(v: Option<&Value>, lo: i64, hi: i64, fallback: i64) -> i64 {
     let n = match v {
@@ -3550,6 +3599,7 @@ impl LocalClient {
         let (server, entry) = self.session()?;
         let uid = str_field(&entry, "user_id").to_owned();
         let item_id = valid_id(body.get("item_id"))?;
+        let mut media_source_id = parse_media_source_id(body)?;
         let params = p(&[("Fields", DETAIL_FIELDS)]);
         let main = self
             .get(
@@ -3564,6 +3614,20 @@ impl LocalClient {
         if !main.is_object() || main.get("Id").is_none() {
             return Err(LocalError::new("条目不存在", 404));
         }
+        // The pin came from the detail page, whose version
+        // list may be cached; main was just fetched, so
+        // resolve against it at no extra request. A pin no
+        // current source matches is dropped (default version
+        // plays) rather than failing the whole play.
+        let pin_dropped = match &media_source_id {
+            Some(msid) => {
+                let resolved = resolve_pinned_source(&main, msid);
+                let dropped = resolved.is_none();
+                media_source_id = resolved;
+                dropped
+            }
+            None => false,
+        };
         let start_ticks = match body.get("start_ticks") {
             None | Some(Value::Null) => main
                 .get("UserData")
@@ -3573,24 +3637,30 @@ impl LocalClient {
                 .clamp(0, 1_000_000_000_000_000),
             v => clamp_int(v, 0, 1_000_000_000_000_000, 0),
         };
-        let audio = clamp_int(body.get("audio_stream_index"), -1, 999, -1);
+        // Track indexes were picked on the pinned source;
+        // when the pin dropped they would land on whatever
+        // tracks the default source happens to number the
+        // same, so fall back to auto. An explicit "no
+        // subtitles" (-2) stays meaningful on any source.
+        let audio = if pin_dropped {
+            -1
+        } else {
+            clamp_int(body.get("audio_stream_index"), -1, 999, -1)
+        };
         let subtitle =
             clamp_int(body.get("subtitle_stream_index"), -2, 999, -1);
-        let media_source_id = body
-            .get("media_source_id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let subtitle = if pin_dropped && subtitle != -2 {
+            -1
+        } else {
+            subtitle
+        };
         let mut params = p(&[
             ("UserId", &uid),
             ("StartTimeTicks", &start_ticks.to_string()),
             ("IsPlayback", "true"),
         ]);
         if let Some(msid) = &media_source_id {
-            params.push((
-                "MediaSourceId".into(),
-                valid_id(Some(&Value::String(msid.clone())))?,
-            ));
+            params.push(("MediaSourceId".into(), msid.clone()));
         }
         if audio >= 0 {
             params.push(("AudioStreamIndex".into(), audio.to_string()));
@@ -4379,6 +4449,71 @@ mod tests {
     }
 
     #[test]
+    fn media_source_id_accepts_emby_prefixed_id() {
+        // Detail-page play pins the version select's value,
+        // which on Emby is "mediasource_<item id>"; rejecting
+        // the underscore made every detail play fail while
+        // context-menu play (no pin) worked.
+        assert_eq!(
+            parse_media_source_id(
+                &json!({"media_source_id": "mediasource_285908"})
+            )
+            .unwrap()
+            .as_deref(),
+            Some("mediasource_285908")
+        );
+        // No pin keeps its old meaning.
+        for body in [
+            json!({}),
+            json!({"media_source_id": null}),
+            json!({"media_source_id": ""}),
+        ] {
+            assert_eq!(parse_media_source_id(&body).unwrap(), None);
+        }
+        // A numeric pin is accepted like item_id; other
+        // non-string shapes are rejected instead of silently
+        // playing the default version.
+        assert_eq!(
+            parse_media_source_id(&json!({"media_source_id": 285908}))
+                .unwrap()
+                .as_deref(),
+            Some("285908")
+        );
+        for body in [
+            json!({"media_source_id": true}),
+            json!({"media_source_id": {}}),
+            json!({"media_source_id": []}),
+        ] {
+            assert!(parse_media_source_id(&body).is_err());
+        }
+        // Injection shapes still rejected, named for what
+        // they are instead of blaming the item id.
+        let err = parse_media_source_id(&json!({"media_source_id": "a/b"}))
+            .unwrap_err();
+        assert_eq!(err.message, "媒体源 id 不对");
+        assert_eq!(err.status, 400);
+        // A pin resolves against the item's current sources,
+        // in source-id or item-id form; a pin naming a source
+        // that is gone resolves to nothing (dropped).
+        let main = json!({"MediaSources": [
+            {"Id": "mediasource_285908", "ItemId": "285908"},
+        ]});
+        assert_eq!(
+            resolve_pinned_source(&main, "mediasource_285908").as_deref(),
+            Some("mediasource_285908")
+        );
+        assert_eq!(
+            resolve_pinned_source(&main, "285908").as_deref(),
+            Some("mediasource_285908")
+        );
+        assert_eq!(resolve_pinned_source(&main, "mediasource_111"), None);
+        assert_eq!(
+            resolve_pinned_source(&json!({}), "mediasource_285908"),
+            None
+        );
+    }
+
+    #[test]
     fn scrub_resume_data_removes_only_the_item() {
         let mut data = json!({"Items": [
             {"Id": "a"}, {"Id": "b"}, {"Id": "c"}], "TotalRecordCount": 3});
@@ -5050,6 +5185,92 @@ mod tests {
         assert!(attempts.resume.is_none());
         assert!(attempts.shared.is_empty());
         drop(attempts);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn detail_play_pin_wiring_and_stale_pin_drop() {
+        // One body satisfies both the item fetch (Id +
+        // MediaSources) and PlaybackInfo (MediaSources).
+        let (addr, requests) = spawn_counting_server(
+            200,
+            "{\"Id\":\"285908\",\"MediaSources\":[{\"Id\":\
+             \"mediasource_285908\",\"ItemId\":\"285908\"}]}",
+            0,
+        );
+        let (client, dir) = test_client("detail-play-pin");
+        let server = format!("http://{addr}");
+        client.store.put(
+            &server,
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        let http = HttpClient::new().expect("http client");
+        let cfg = LocalCfg::default();
+        // Malformed pin: rejected before any server request.
+        let err = client
+            .build_play_payload(
+                &http,
+                &cfg,
+                &json!({"item_id": "285908",
+                        "media_source_id": "a/b"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.message, "媒体源 id 不对");
+        assert_eq!(requests.load(Ordering::Acquire), 0);
+        // Valid pin reaches PlaybackInfo and the playback
+        // URL, track indexes intact. Two requests: item +
+        // PlaybackInfo (no series, so no episodes fetch).
+        let payload = client
+            .build_play_payload(
+                &http,
+                &cfg,
+                &json!({"item_id": "285908",
+                        "media_source_id": "mediasource_285908",
+                        "audio_stream_index": 1,
+                        "subtitle_stream_index": 2}),
+            )
+            .await
+            .unwrap();
+        let url = payload["playbackUrl"].as_str().unwrap();
+        assert!(url.contains("MediaSourceId=mediasource_285908"), "{url}");
+        assert!(url.contains("AudioStreamIndex=1"), "{url}");
+        assert!(url.contains("SubtitleStreamIndex=2"), "{url}");
+        assert_eq!(requests.load(Ordering::Acquire), 2);
+        // Stale pin (source replaced since the detail page
+        // cached it): dropped, default version plays, track
+        // indexes back to auto, still no extra request.
+        let payload = client
+            .build_play_payload(
+                &http,
+                &cfg,
+                &json!({"item_id": "285908",
+                        "media_source_id": "mediasource_111",
+                        "audio_stream_index": 1,
+                        "subtitle_stream_index": 2}),
+            )
+            .await
+            .unwrap();
+        let url = payload["playbackUrl"].as_str().unwrap();
+        assert!(!url.contains("MediaSourceId="), "{url}");
+        assert!(!url.contains("AudioStreamIndex="), "{url}");
+        assert!(url.contains("SubtitleStreamIndex=-1"), "{url}");
+        assert_eq!(requests.load(Ordering::Acquire), 4);
+        // Explicit "no subtitles" survives a dropped pin.
+        let payload = client
+            .build_play_payload(
+                &http,
+                &cfg,
+                &json!({"item_id": "285908",
+                        "media_source_id": "mediasource_111",
+                        "subtitle_stream_index": -2}),
+            )
+            .await
+            .unwrap();
+        let url = payload["playbackUrl"].as_str().unwrap();
+        assert!(url.contains("SubtitleStreamIndex=-2"), "{url}");
+        assert_eq!(requests.load(Ordering::Acquire), 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

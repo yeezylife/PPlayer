@@ -221,6 +221,54 @@ fn resolve_pinned_source(main: &Value, msid: &str) -> PinResolution {
     }
     PinResolution::Stale
 }
+/// Whether a default-preselected pin should give way to
+/// the version the current source list prefers. The detail
+/// page preselects from its cached version list, which can
+/// predate a newer release of the same episode (a web-dl
+/// cached on day one, the preferred group's encode added
+/// days later); the pin still resolves, so without this
+/// the stale preselection silently beats version_prefer
+/// for the cache TTL. Only a pin the frontend marks as
+/// untouched preselection reaches here — a version picked
+/// by hand is never overridden.
+///
+/// Returns None to keep the pin (it already is the
+/// preferred version, or there is no usable source list
+/// to judge by), or Some(replacement) to switch: the
+/// preferred source's Id, or None when that source has
+/// no unique Id to pin, leaving the choice to the
+/// downstream version_prefer pick on the PlaybackInfo
+/// list instead of guessing between duplicates.
+fn default_pin_upgrade(
+    cfg: &LocalCfg,
+    main: &Value,
+    pin_id: &str,
+) -> Option<Option<String>> {
+    let sources: Vec<&Value> = main
+        .get("MediaSources")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter(|s| s.is_object()).collect())
+        .unwrap_or_default();
+    let winner = version_prefer_source(cfg, &sources)?;
+    let winner_id = match winner.get("Id") {
+        Some(Value::String(v)) => v.clone(),
+        Some(Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    let winner_key = id_key(&Value::String(winner_id.clone()));
+    if !winner_id.is_empty()
+        && winner_key == id_key(&Value::String(pin_id.to_owned()))
+    {
+        return None;
+    }
+    let unique = !winner_id.is_empty()
+        && sources
+            .iter()
+            .filter(|s| s.get("Id").is_some_and(|id| id_key(id) == winner_key))
+            .count()
+            == 1;
+    Some(unique.then_some(winner_id))
+}
 fn clamp_int(v: Option<&Value>, lo: i64, hi: i64, fallback: i64) -> i64 {
     let n = match v {
         Some(Value::Number(n)) => {
@@ -1510,6 +1558,28 @@ impl LocalClient {
         let fetched = data.get("fetched_at")?.as_f64()?;
         Some((fetched, data.get("data")?.clone()))
     }
+    /// Only the stored payload's timestamps — when its
+    /// fetch finished (`fetched_at`, the TTL anchor) and
+    /// when that fetch started (`started_at`, the write
+    /// guard's ordering key) — without materializing (or
+    /// cloning) the payload itself: the guard below runs
+    /// inside cache_lock on every cache write, including
+    /// season-sized files. Files written before
+    /// `started_at` existed fall back to `fetched_at`;
+    /// they predate any fetch that could overlap them.
+    fn read_cache_stamps(&self, file: &Path) -> Option<(f64, f64)> {
+        #[derive(serde::Deserialize)]
+        struct CacheStamp {
+            fetched_at: f64,
+            started_at: Option<f64>,
+        }
+        let text = std::fs::read_to_string(file).ok()?;
+        let stamp = serde_json::from_str::<CacheStamp>(&text).ok()?;
+        Some((
+            stamp.fetched_at,
+            stamp.started_at.unwrap_or(stamp.fetched_at),
+        ))
+    }
     /// Write a fetched payload to its cache file, unless an
     /// explicit invalidation landed while the fetch was in
     /// flight (generation moved on): pre-invalidation data
@@ -1523,7 +1593,29 @@ impl LocalClient {
     /// delete takes cache_lock). That ordering closes both
     /// races: write-then-delete removes the file,
     /// bump-then-check skips the write.
-    fn write_cache(&self, file: &Path, data: &Value, generation: u64) {
+    ///
+    /// The cache also never regresses to an earlier fetch:
+    /// when the stored payload's fetch started after this
+    /// one (`fetch_started`), a concurrent fetch that
+    /// began later has already landed newer data, so this
+    /// write is skipped. The comparison is start against
+    /// start, persisted as `started_at`: comparing against
+    /// the stored write-completion time instead would
+    /// make overlapping fetches first-finisher-wins,
+    /// blocking exactly the later-started fetch whose
+    /// snapshot is fresher. Overlapping fetches of one
+    /// file are otherwise possible wherever a writer does
+    /// not hold the fetch stripe (the play write-back, a
+    /// forced episodes read). A stored timestamp in the
+    /// future (clock skew) does not block the write; such
+    /// a file is never served as fresh.
+    fn write_cache(
+        &self,
+        file: &Path,
+        data: &Value,
+        generation: u64,
+        fetch_started: f64,
+    ) {
         let _guard = self
             .cache_lock
             .lock()
@@ -1531,7 +1623,18 @@ impl LocalClient {
         if self.attempt_generation() != generation {
             return;
         }
-        let payload = json!({"fetched_at": now_epoch(), "data": data});
+        if let Some((fetched, stored_started)) = self.read_cache_stamps(file) {
+            let now = now_epoch();
+            if fetch_started < stored_started
+                && stored_started <= now
+                && fetched <= now
+            {
+                return;
+            }
+        }
+        let payload = json!({"fetched_at": now_epoch(),
+                             "started_at": fetch_started,
+                             "data": data});
         if let Err(e) = write_cache_payload(file, &payload) {
             tracing::warn!("local cache write failed {}: {e}", file.display());
         }
@@ -1639,6 +1742,7 @@ impl LocalClient {
             let result = self
                 .fetch_and_cache(
                     http, server, entry, path, params, &file, ttl, generation,
+                    started,
                 )
                 .await;
             self.record_attempt(generation, &file, started, &result, true);
@@ -1648,6 +1752,7 @@ impl LocalClient {
         let result = self
             .fetch_and_cache(
                 http, server, entry, path, params, &file, ttl, generation,
+                started,
             )
             .await;
         if coalesce {
@@ -1685,6 +1790,7 @@ impl LocalClient {
         file: &Path,
         ttl: f64,
         generation: u64,
+        fetch_started: f64,
     ) -> LResult<(Value, PayloadSource)> {
         if ttl == 0.0 {
             return Ok((
@@ -1695,7 +1801,7 @@ impl LocalClient {
         let cached = self.read_cache(file);
         match self.get(http, server, entry, path, params, 15).await {
             Ok(data) if data.is_object() || data.is_array() => {
-                self.write_cache(file, &data, generation);
+                self.write_cache(file, &data, generation, fetch_started);
                 Ok((data, PayloadSource::Network))
             }
             Ok(_) => {
@@ -1786,7 +1892,10 @@ impl LocalClient {
     /// no network and records nothing. The payload is cloned
     /// into the record; each reuser clones it back out, so
     /// hidden-item scrubbing of one caller's copy cannot
-    /// pollute the shared record.
+    /// pollute the shared record. Like the disk cache, the
+    /// record never regresses: an earlier-started fetch
+    /// finishing after a later-started one for the same file
+    /// does not overwrite its still-reusable record.
     fn record_attempt(
         &self,
         generation: u64,
@@ -1814,6 +1923,17 @@ impl LocalClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if attempts.generation != generation {
+            return;
+        }
+        let existing = if shared {
+            attempts.shared.get(file)
+        } else {
+            attempts.resume.as_ref().filter(|a| a.file == file)
+        };
+        if existing.is_some_and(|a| {
+            a.started > started
+                && (0.0..RESUME_COALESCE_SEC).contains(&(now - a.finished))
+        }) {
             return;
         }
         let attempt = ResumeAttempt {
@@ -3179,7 +3299,15 @@ impl LocalClient {
             if !scrub_resume_data(&mut data, id) {
                 continue;
             }
-            let payload = json!({"fetched_at": fetched, "data": data});
+            // Preserve both timestamps: fetched_at anchors
+            // the TTL, started_at is the write guard's
+            // ordering key for fetches overlapping the hide.
+            let started = self
+                .read_cache_stamps(&file)
+                .map_or(fetched, |(_, started)| started);
+            let payload = json!({"fetched_at": fetched,
+                                 "started_at": started,
+                                 "data": data});
             if let Err(err) = write(&file, &payload) {
                 // The poster is already gone from the page; a
                 // stale file would resurrect it on redraw once
@@ -3631,19 +3759,48 @@ impl LocalClient {
         let uid = str_field(&entry, "user_id").to_owned();
         let item_id = valid_id(body.get("item_id"))?;
         let mut media_source_id = parse_media_source_id(body)?;
+        // The detail page marks a version it preselected
+        // from cache and the user never touched; only that
+        // pin may be upgraded to the current preferred
+        // version below. Anything else is a hand pick (or
+        // no pin at all) and stands.
+        let source_is_default = body
+            .get("media_source_is_default")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        // Captured before the fetch so an invalidation
+        // landing mid-flight (refresh, logout) also stops
+        // the cache write-back below, same as cached_get,
+        // and so the write-back cannot regress a detail
+        // cache a later-started fetch already refreshed.
+        let generation = self.attempt_generation();
+        let fetch_started = now_epoch();
         let params = p(&[("Fields", DETAIL_FIELDS)]);
+        let item_path = format!("Users/{uid}/Items/{item_id}");
         let main = self
-            .get(
-                http,
-                &server,
-                &entry,
-                &format!("Users/{uid}/Items/{item_id}"),
-                &params,
-                15,
-            )
+            .get(http, &server, &entry, &item_path, &params, 15)
             .await?;
         if !main.is_object() || main.get("Id").is_none() {
             return Err(LocalError::new("条目不存在", 404));
+        }
+        // This fetch is the same request the detail page
+        // caches, already paid for: write it back so the
+        // next detail open shows the current version list
+        // instead of the pre-play cache for the rest of
+        // the meta TTL. No extra server request; skipped
+        // when caching is disabled, like fetch_and_cache,
+        // and when the response carries no source list:
+        // some servers omit MediaSources on this GET, and
+        // writing that back would clobber a good cached
+        // version list for the whole TTL.
+        let has_sources = main
+            .get("MediaSources")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        if has_sources && Self::tier_ttl(cfg, "meta") > 0.0 {
+            let file =
+                self.cache_file(&server, &entry, "item", &item_path, &params);
+            self.write_cache(&file, &main, generation, fetch_started);
         }
         // The pin came from the detail page, whose version
         // list may be cached; main was just fetched, so
@@ -3651,12 +3808,35 @@ impl LocalClient {
         // current source list proves stale is dropped
         // (default version plays) rather than failing the
         // whole play; with no usable source list there is
-        // no such proof, so the pin stands.
+        // no such proof, so the pin stands. A pin that is
+        // only the cached preselection also gives way when
+        // the current list prefers another version (a
+        // newer release landed since the detail cache was
+        // written); the track indexes picked on the old
+        // preselection reset with it, like a dropped pin.
         let pin_dropped = match &media_source_id {
             Some(msid) => match resolve_pinned_source(&main, msid) {
                 PinResolution::Resolved(id) => {
-                    media_source_id = Some(id);
-                    false
+                    let upgrade = source_is_default
+                        .then(|| default_pin_upgrade(cfg, &main, &id))
+                        .flatten();
+                    match upgrade {
+                        Some(replacement) => {
+                            tracing::info!(
+                                "default-preselected media source \
+                                 {id} superseded by current \
+                                 preferred version {} for item \
+                                 {item_id}",
+                                replacement.as_deref().unwrap_or("(unpinned)")
+                            );
+                            media_source_id = replacement;
+                            true
+                        }
+                        None => {
+                            media_source_id = Some(id);
+                            false
+                        }
+                    }
                 }
                 PinResolution::Unknown => false,
                 PinResolution::Stale => {
@@ -4589,6 +4769,70 @@ mod tests {
     }
 
     #[test]
+    fn default_pin_upgrade_follows_current_preference() {
+        let cfg = LocalCfg {
+            version_prefer: vec!["LoliHouse".into()],
+            ..LocalCfg::default()
+        };
+        // The chase-new case: the detail cache preselected
+        // the web-dl, the preferred encode landed later.
+        // The untouched preselection gives way to it.
+        let main = json!({"MediaSources": [
+            {"Id": "mediasource_1", "ItemId": "1",
+             "Path": "/a/[WebDL] ep11.mkv"},
+            {"Id": "mediasource_2", "ItemId": "2",
+             "Path": "/a/[LoliHouse] ep11.mkv"},
+        ]});
+        assert_eq!(
+            default_pin_upgrade(&cfg, &main, "mediasource_1"),
+            Some(Some("mediasource_2".into()))
+        );
+        // Already the preferred version: keep the pin (and
+        // with it the preselected track indexes).
+        assert_eq!(default_pin_upgrade(&cfg, &main, "mediasource_2"), None);
+        // No preference configured: the first current
+        // source is the default, same as an unpinned play,
+        // so a preselection naming a later source gives
+        // way to it — and the first source itself stands.
+        let plain = LocalCfg::default();
+        assert_eq!(
+            default_pin_upgrade(&plain, &main, "mediasource_2"),
+            Some(Some("mediasource_1".into()))
+        );
+        assert_eq!(default_pin_upgrade(&plain, &main, "mediasource_1"), None);
+        // Preferred source without a unique Id to pin:
+        // drop the pin and let the downstream preference
+        // pick, instead of guessing between duplicates.
+        let no_id = json!({"MediaSources": [
+            {"Id": "mediasource_1", "Path": "/a/[WebDL] ep11.mkv"},
+            {"Path": "/a/[LoliHouse] ep11.mkv"},
+        ]});
+        assert_eq!(
+            default_pin_upgrade(&cfg, &no_id, "mediasource_1"),
+            Some(None)
+        );
+        let dup_id = json!({"MediaSources": [
+            {"Id": "mediasource_1", "Path": "/a/[WebDL] ep11.mkv"},
+            {"Id": "mediasource_9", "Path": "/a/[LoliHouse] ep11.mkv"},
+            {"Id": "mediasource_9", "Path": "/b/[LoliHouse] ep11.mkv"},
+        ]});
+        assert_eq!(
+            default_pin_upgrade(&cfg, &dup_id, "mediasource_1"),
+            Some(None)
+        );
+        // No usable source list: nothing to judge by, the
+        // preselection stands (resolve_pinned_source calls
+        // this Unknown and never reaches the upgrade).
+        for main in [
+            json!({}),
+            json!({"MediaSources": null}),
+            json!({"MediaSources": []}),
+        ] {
+            assert_eq!(default_pin_upgrade(&cfg, &main, "mediasource_1"), None);
+        }
+    }
+
+    #[test]
     fn scrub_resume_data_removes_only_the_item() {
         let mut data = json!({"Items": [
             {"Id": "a"}, {"Id": "b"}, {"Id": "c"}], "TotalRecordCount": 3});
@@ -4794,6 +5038,25 @@ mod tests {
         assert!(phase2_call.contains("skipLatest: true"));
         assert!(PAGE_HTML.contains("opts.skipLib ? Promise.resolve([])"));
         assert!(PAGE_HTML.contains("if (latestRequest) finishLatest()"));
+    }
+
+    #[test]
+    fn page_detail_marks_untouched_version_preselection() {
+        // The detail play body distinguishes the cached
+        // preselection from a hand-picked version, so the
+        // backend may upgrade only the former to a newer
+        // preferred release. The mark is set from the
+        // picker's change event; the preselection itself
+        // assigns .value, which fires no change.
+        assert!(
+            PAGE_HTML.contains("media_source_is_default: !!sourceIsDefault")
+        );
+        assert!(PAGE_HTML.contains("let versionTouched = false;"));
+        assert!(PAGE_HTML.contains("versionTouched = true;"));
+        assert!(PAGE_HTML.contains(
+            "sourceDefault: !!$(\"versionSelect\") && !versionTouched"
+        ));
+        assert_eq!(PAGE_HTML.matches("c.sourceDefault").count(), 2);
     }
 
     #[test]
@@ -5478,6 +5741,432 @@ mod tests {
         );
         assert!(sent[0].contains("AudioStreamIndex=1"), "{}", sent[0]);
         assert!(sent[0].contains("SubtitleStreamIndex=2"), "{}", sent[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn detail_play_default_pin_upgrades_to_newer_preferred() {
+        // Chase-new: the detail cache was written when
+        // only the web-dl existed, so it preselected it;
+        // the preferred encode is on the server now. An
+        // untouched preselection must not beat
+        // version_prefer, a hand pick must, and the play's
+        // already-paid item fetch refreshes the detail
+        // cache — all within the usual two requests.
+        let body = "{\"Id\":\"285908\",\"MediaSources\":[\
+            {\"Id\":\"mediasource_1\",\"ItemId\":\"1\",\
+             \"Path\":\"/a/[WebDL] ep11.mkv\"},\
+            {\"Id\":\"mediasource_2\",\"ItemId\":\"2\",\
+             \"Path\":\"/a/[LoliHouse] ep11.mkv\"}]}";
+        let (addr, lines) = spawn_recording_server(body, body);
+        let (client, dir) = test_client("detail-play-default-upgrade");
+        let server = format!("http://{addr}");
+        client.store.put(
+            &server,
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        let http = HttpClient::new().expect("http client");
+        let cfg = LocalCfg {
+            api_days: 180,
+            version_prefer: vec!["LoliHouse".into()],
+            ..LocalCfg::default()
+        };
+        let playback_lines = |lines: &Arc<Mutex<Vec<String>>>| {
+            lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|l| l.contains("/PlaybackInfo"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        // Untouched preselection of the web-dl: upgraded
+        // to the preferred encode, track indexes picked
+        // on the web-dl reset to auto, still two requests.
+        let payload = client
+            .build_play_payload(
+                &http,
+                &cfg,
+                &json!({"item_id": "285908",
+                        "media_source_id": "mediasource_1",
+                        "media_source_is_default": true,
+                        "audio_stream_index": 1,
+                        "subtitle_stream_index": 2}),
+            )
+            .await
+            .unwrap();
+        let url = payload["playbackUrl"].as_str().unwrap();
+        assert!(url.contains("MediaSourceId=mediasource_2"), "{url}");
+        assert!(!url.contains("AudioStreamIndex="), "{url}");
+        assert!(url.contains("SubtitleStreamIndex=-1"), "{url}");
+        assert_eq!(lines.lock().unwrap().len(), 2);
+        let sent = playback_lines(&lines);
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0].contains("MediaSourceId=mediasource_2"),
+            "{}",
+            sent[0]
+        );
+        // The item fetch wrote the detail cache back: the
+        // next detail open is served locally, already
+        // lists both versions and preselects the encode.
+        let detail = client.item(&http, &cfg, Some("285908")).await.unwrap();
+        assert_eq!(lines.lock().unwrap().len(), 2);
+        assert_eq!(detail["item"]["MediaSources"].as_array().unwrap().len(), 2);
+        assert_eq!(detail["preferred_source_id"], "mediasource_2");
+        // Same pin picked by hand (no default mark): the
+        // web-dl plays with its track indexes intact.
+        let payload = client
+            .build_play_payload(
+                &http,
+                &cfg,
+                &json!({"item_id": "285908",
+                        "media_source_id": "mediasource_1",
+                        "audio_stream_index": 1,
+                        "subtitle_stream_index": 2}),
+            )
+            .await
+            .unwrap();
+        let url = payload["playbackUrl"].as_str().unwrap();
+        assert!(url.contains("MediaSourceId=mediasource_1"), "{url}");
+        assert!(url.contains("AudioStreamIndex=1"), "{url}");
+        assert!(url.contains("SubtitleStreamIndex=2"), "{url}");
+        assert_eq!(lines.lock().unwrap().len(), 4);
+        // Untouched preselection that already is the
+        // preferred version: nothing changes, tracks stay.
+        let payload = client
+            .build_play_payload(
+                &http,
+                &cfg,
+                &json!({"item_id": "285908",
+                        "media_source_id": "mediasource_2",
+                        "media_source_is_default": true,
+                        "audio_stream_index": 1,
+                        "subtitle_stream_index": 2}),
+            )
+            .await
+            .unwrap();
+        let url = payload["playbackUrl"].as_str().unwrap();
+        assert!(url.contains("MediaSourceId=mediasource_2"), "{url}");
+        assert!(url.contains("AudioStreamIndex=1"), "{url}");
+        assert!(url.contains("SubtitleStreamIndex=2"), "{url}");
+        assert_eq!(lines.lock().unwrap().len(), 6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn detail_play_default_upgrade_with_cache_disabled() {
+        // api_days=0: the upgrade still applies (it rides
+        // the play's own item fetch), but no detail cache
+        // file is written, so a later detail open fetches.
+        let body = "{\"Id\":\"285908\",\"MediaSources\":[\
+            {\"Id\":\"mediasource_1\",\"ItemId\":\"1\",\
+             \"Path\":\"/a/[WebDL] ep11.mkv\"},\
+            {\"Id\":\"mediasource_2\",\"ItemId\":\"2\",\
+             \"Path\":\"/a/[LoliHouse] ep11.mkv\"}]}";
+        let (addr, lines) = spawn_recording_server(body, body);
+        let (client, dir) = test_client("detail-play-default-nocache");
+        let server = format!("http://{addr}");
+        client.store.put(
+            &server,
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        let http = HttpClient::new().expect("http client");
+        let cfg = LocalCfg {
+            api_days: 0,
+            version_prefer: vec!["LoliHouse".into()],
+            ..LocalCfg::default()
+        };
+        let payload = client
+            .build_play_payload(
+                &http,
+                &cfg,
+                &json!({"item_id": "285908",
+                        "media_source_id": "mediasource_1",
+                        "media_source_is_default": true}),
+            )
+            .await
+            .unwrap();
+        let url = payload["playbackUrl"].as_str().unwrap();
+        assert!(url.contains("MediaSourceId=mediasource_2"), "{url}");
+        assert_eq!(lines.lock().unwrap().len(), 2);
+        let _ = client.item(&http, &cfg, Some("285908")).await.unwrap();
+        assert_eq!(lines.lock().unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn detail_play_writeback_keeps_cache_without_sources() {
+        // Some servers omit MediaSources on the item GET.
+        // Writing that response back would clobber a good
+        // cached version list for the whole meta TTL, so
+        // the write-back requires a non-empty source list.
+        let (addr, lines) = spawn_recording_server(
+            "{\"Id\":\"285908\"}",
+            "{\"MediaSources\":[{\"Id\":\"mediasource_1\",\
+             \"ItemId\":\"1\"}]}",
+        );
+        let (client, dir) = test_client("detail-play-writeback-guard");
+        let server = format!("http://{addr}");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        client.store.put(&server, entry.clone(), true);
+        let http = HttpClient::new().expect("http client");
+        let cfg = LocalCfg {
+            api_days: 180,
+            ..LocalCfg::default()
+        };
+        // Seed the detail cache as an earlier detail open
+        // with a full version list would have left it.
+        let file = client.cache_file(
+            &server,
+            &entry,
+            "item",
+            "Users/ua/Items/285908",
+            &p(&[("Fields", DETAIL_FIELDS)]),
+        );
+        client.write_cache(
+            &file,
+            &json!({"Id": "285908", "MediaSources": [
+                {"Id": "mediasource_1", "ItemId": "1"}]}),
+            client.attempt_generation(),
+            now_epoch(),
+        );
+        let payload = client
+            .build_play_payload(
+                &http,
+                &cfg,
+                &json!({"item_id": "285908",
+                        "media_source_id": "mediasource_1",
+                        "media_source_is_default": true}),
+            )
+            .await
+            .unwrap();
+        let url = payload["playbackUrl"].as_str().unwrap();
+        assert!(url.contains("MediaSourceId=mediasource_1"), "{url}");
+        assert_eq!(lines.lock().unwrap().len(), 2);
+        // Detail still serves the seeded version list
+        // locally; the source-less play fetch did not
+        // overwrite it.
+        let detail = client.item(&http, &cfg, Some("285908")).await.unwrap();
+        assert_eq!(lines.lock().unwrap().len(), 2);
+        assert_eq!(detail["item"]["MediaSources"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_cache_never_regresses_to_earlier_fetch() {
+        // Overlapping fetches of one file (a detail read
+        // in flight while a play writes the same item
+        // back) order by fetch start, not by who finishes
+        // first: the later-started snapshot is fresher
+        // whichever write lands last.
+        let (client, dir) = test_client("write-cache-no-regress");
+        let file = dir.join("api").join("x.json");
+        let generation = client.attempt_generation();
+        let t0 = now_epoch() - 2.0;
+        // A starts at t0 and finishes first, writing the
+        // older snapshot; B started at t0+1 (still before
+        // A's write landed) and finishes after. B wins:
+        // comparing against A's completion time instead
+        // of its start would wrongly block B here.
+        client.write_cache(&file, &json!({"v": 1}), generation, t0);
+        client.write_cache(&file, &json!({"v": 2}), generation, t0 + 1.0);
+        assert_eq!(client.read_cache(&file).unwrap().1, json!({"v": 2}));
+        // The mirror order: A started at t0 but finishes
+        // after B's write. A is skipped, B's data stands.
+        client.write_cache(&file, &json!({"v": 1}), generation, t0);
+        assert_eq!(client.read_cache(&file).unwrap().1, json!({"v": 2}));
+        // A fetch started after both writes normally.
+        client.write_cache(&file, &json!({"v": 3}), generation, now_epoch());
+        assert_eq!(client.read_cache(&file).unwrap().1, json!({"v": 3}));
+        // A legacy file without started_at falls back to
+        // its fetched_at and does not block a fetch that
+        // started after it was written.
+        write_cache_payload(
+            &file,
+            &json!({"fetched_at": now_epoch() - 60.0,
+                    "data": {"v": 8}}),
+        )
+        .unwrap();
+        client.write_cache(&file, &json!({"v": 4}), generation, now_epoch());
+        assert_eq!(client.read_cache(&file).unwrap().1, json!({"v": 4}));
+        // A future-dated stored payload (clock skew) is
+        // never served as fresh and must not block writes
+        // until the clock catches up.
+        write_cache_payload(
+            &file,
+            &json!({"fetched_at": now_epoch() + 3600.0,
+                    "started_at": now_epoch() + 3500.0,
+                    "data": {"v": 9}}),
+        )
+        .unwrap();
+        client.write_cache(&file, &json!({"v": 5}), generation, now_epoch());
+        assert_eq!(client.read_cache(&file).unwrap().1, json!({"v": 5}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_attempt_never_regresses_to_earlier_fetch() {
+        // Same no-regress invariant as the disk cache, for
+        // the coalescing record: an earlier-started fetch
+        // finishing last must not overwrite the record a
+        // later-started fetch left for the same file, in
+        // either the shared map or the resume slot.
+        let (client, dir) = test_client("record-attempt-no-regress");
+        let file = dir.join("api").join("x.json");
+        let generation = client.attempt_generation();
+        let now = now_epoch();
+        let fresh = |v: i64| -> LResult<(Value, PayloadSource)> {
+            Ok((json!({"v": v}), PayloadSource::Network))
+        };
+        for shared in [true, false] {
+            client.record_attempt(generation, &file, now, &fresh(2), shared);
+            client.record_attempt(
+                generation,
+                &file,
+                now - 5.0,
+                &fresh(1),
+                shared,
+            );
+            let reused = if shared {
+                client.reuse_shared_attempt(&file).unwrap().unwrap().0
+            } else {
+                client
+                    .reuse_resume_attempt(&file, ResumeFetch::Home, 0.0)
+                    .unwrap()
+                    .unwrap()
+                    .0
+            };
+            assert_eq!(reused, json!({"v": 2}), "shared={shared}");
+            // A fetch started after the recorded one still
+            // replaces it.
+            client.record_attempt(
+                generation,
+                &file,
+                now + 5.0,
+                &fresh(3),
+                shared,
+            );
+            let reused = if shared {
+                client.reuse_shared_attempt(&file).unwrap().unwrap().0
+            } else {
+                client
+                    .reuse_resume_attempt(&file, ResumeFetch::Home, 0.0)
+                    .unwrap()
+                    .unwrap()
+                    .0
+            };
+            assert_eq!(reused, json!({"v": 3}), "shared={shared}");
+        }
+        // An existing record past the coalesce window no
+        // longer blocks a new record, even one whose fetch
+        // started earlier: it could not be reused anyway.
+        {
+            let mut attempts = client
+                .fetch_attempts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            attempts.shared.insert(
+                file.clone(),
+                ResumeAttempt {
+                    file: file.clone(),
+                    started: now,
+                    finished: now - RESUME_COALESCE_SEC - 1.0,
+                    outcome: ResumeOutcome::Fresh(json!({"v": 2})),
+                },
+            );
+        }
+        client.record_attempt(generation, &file, now - 5.0, &fresh(1), true);
+        let reused = client.reuse_shared_attempt(&file).unwrap().unwrap().0;
+        assert_eq!(reused, json!({"v": 1}));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn detail_play_episode_upgrade_refreshes_season_once() {
+        // The accepted request-count trade-off, pinned:
+        // an episode play whose default preselection
+        // upgrades to a version the cached season list
+        // predates pays one forced season refresh (item +
+        // PlaybackInfo + episodes = 3), so the playlist
+        // carries the new version; the refreshed cache
+        // makes the next play the usual two requests.
+        let body = "{\"Id\":\"285908\",\"SeriesId\":\"100\",\
+            \"SeasonId\":\"200\",\"MediaSources\":[\
+            {\"Id\":\"mediasource_1\",\"ItemId\":\"1\",\
+             \"Path\":\"/a/[WebDL] ep11.mkv\"},\
+            {\"Id\":\"mediasource_2\",\"ItemId\":\"2\",\
+             \"Path\":\"/a/[LoliHouse] ep11.mkv\"}],\
+            \"Items\":[{\"Id\":\"285908\",\"MediaSources\":[\
+            {\"Id\":\"mediasource_1\",\"ItemId\":\"1\"},\
+            {\"Id\":\"mediasource_2\",\"ItemId\":\"2\"}]}]}";
+        let (addr, lines) = spawn_recording_server(body, body);
+        let (client, dir) = test_client("detail-play-episode-upgrade");
+        let server = format!("http://{addr}");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        client.store.put(&server, entry.clone(), true);
+        let http = HttpClient::new().expect("http client");
+        let cfg = LocalCfg {
+            api_days: 180,
+            version_prefer: vec!["LoliHouse".into()],
+            ..LocalCfg::default()
+        };
+        // Season cache from before the encode landed:
+        // fresh, but only the web-dl in it.
+        let file = client.cache_file(
+            &server,
+            &entry,
+            "episodes",
+            "Shows/100/Episodes",
+            &p(&[
+                ("UserId", "ua"),
+                ("Fields", EPISODE_FIELDS),
+                ("SeasonId", "200"),
+            ]),
+        );
+        client.write_cache(
+            &file,
+            &json!({"Items": [{"Id": "285908", "MediaSources": [
+                {"Id": "mediasource_1", "ItemId": "1"}]}]}),
+            client.attempt_generation(),
+            now_epoch(),
+        );
+        let play_body = json!({"item_id": "285908",
+                "media_source_id": "mediasource_1",
+                "media_source_is_default": true});
+        let payload = client
+            .build_play_payload(&http, &cfg, &play_body)
+            .await
+            .unwrap();
+        let url = payload["playbackUrl"].as_str().unwrap();
+        assert!(url.contains("MediaSourceId=mediasource_2"), "{url}");
+        assert_eq!(lines.lock().unwrap().len(), 3);
+        let eps = &payload["extraData"]["episodesInfo"];
+        assert_eq!(
+            eps[0]["MediaSources"].as_array().unwrap().len(),
+            2,
+            "{eps}"
+        );
+        // The playlist entry itself carries the upgraded
+        // source, aligned to that version's item id.
+        assert!(
+            eps[0]["MediaSources"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["Id"] == "mediasource_2"),
+            "{eps}"
+        );
+        assert_eq!(eps[0]["Id"], "2", "{eps}");
+        // Second play: season cache already carries the
+        // encode, back to item + PlaybackInfo.
+        let _ = client
+            .build_play_payload(&http, &cfg, &play_body)
+            .await
+            .unwrap();
+        assert_eq!(lines.lock().unwrap().len(), 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1158,7 +1158,7 @@ $("aggFavBtn").addEventListener("click", () => {
 });
 
 async function play(itemId, mediaSourceId, startTicks,
-                    audioIndex, subtitleIndex) {
+                    audioIndex, subtitleIndex, sourceIsDefault) {
   // Any direct play supersedes a series still resolving its
   // next-up episode (the series path itself lands here last).
   ++playIntent;
@@ -1170,6 +1170,13 @@ async function play(itemId, mediaSourceId, startTicks,
     await api("play", {method: "POST", body: {
       item_id: itemId,
       media_source_id: mediaSourceId || null,
+      // True only when the detail page preselected the
+      // version and the user never touched the picker: the
+      // cached preselection may predate a newer version on
+      // the server, so the backend may upgrade it to the
+      // current version_prefer winner. A version the user
+      // picked by hand is never overridden.
+      media_source_is_default: !!sourceIsDefault,
       start_ticks: startTicks === undefined ? null : startTicks,
       audio_stream_index: audioIndex === undefined ? null : audioIndex,
       subtitle_stream_index:
@@ -1259,6 +1266,10 @@ function renderDetail(item, defaults = {}) {
     <div id="seriesArea"></div>`;
   currentDetailId = item.Id;
   currentPage = "detail";
+  // Whether the user changed the version picker by hand.
+  // Setting .value for the preselection does not fire
+  // "change", so only a real pick sets this.
+  let versionTouched = false;
   $("backBtn").addEventListener("click", () => history.back());
   if (!isSeries && sources.length) {
     const versionSel = $("versionSelect");
@@ -1288,11 +1299,15 @@ function renderDetail(item, defaults = {}) {
         String(def.subtitle != null && def.subtitle >= 0
                ? def.subtitle : -1);
     };
-    versionSel.addEventListener("change", fillStreams);
+    versionSel.addEventListener("change", () => {
+      versionTouched = true;
+      fillStreams();
+    });
     fillStreams();
   }
   const choice = () => ({
     source: $("versionSelect") ? $("versionSelect").value : null,
+    sourceDefault: !!$("versionSelect") && !versionTouched,
     audio: $("audioSelect") ? Number($("audioSelect").value) : null,
     subtitle: $("subtitleSelect")
       ? Number($("subtitleSelect").value) : null,
@@ -1302,12 +1317,14 @@ function renderDetail(item, defaults = {}) {
       () => playSeries(item.Id));
   if ($("playBtn")) $("playBtn").addEventListener("click", () => {
     const c = choice();
-    play(item.Id, c.source, undefined, c.audio, c.subtitle);
+    play(item.Id, c.source, undefined, c.audio, c.subtitle,
+         c.sourceDefault);
   });
   if ($("playFromStartBtn"))
     $("playFromStartBtn").addEventListener("click", () => {
       const c = choice();
-      play(item.Id, c.source, 0, c.audio, c.subtitle);
+      play(item.Id, c.source, 0, c.audio, c.subtitle,
+           c.sourceDefault);
     });
   if ($("markPlayedBtn"))
     $("markPlayedBtn").addEventListener("click", async () => {

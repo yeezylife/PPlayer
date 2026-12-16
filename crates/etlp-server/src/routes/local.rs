@@ -4587,35 +4587,35 @@ mod tests {
     }
 
     #[test]
-    fn page_series_play_starts_from_first_episode() {
-        // Series posters and the series detail page play the
-        // first episode of the first season. The one
-        // exception is 继续播放: a series there resumes via
-        // next-up, so both poster-button and context-menu
-        // entry points must pass the card's data-resume flag
-        // through, and the detail 播放剧集 button is built
-        // before 标记为已看.
+    fn page_series_play_uses_nextup_resume() {
+        // Series posters, context menu and the detail page all
+        // play via NextUp resume (Emby/Tsukimi semantics); no
+        // first-episode resolution and no resume-row exception
+        // remain. The detail 播放剧集 button is built before
+        // 标记为已看.
         assert!(PAGE_HTML.contains("nextup?series_id="));
         // Bound to the next-up call, not any "&force=1" in
         // the page (the resume row sends one too).
         assert!(PAGE_HTML.contains("encodeURIComponent(id) + \"&force=1\""));
-        assert!(PAGE_HTML.contains("playSeriesResume(id)"));
-        assert!(PAGE_HTML.contains("el.dataset.resume === \"1\""));
-        assert!(PAGE_HTML.contains("ctxCard.dataset.resume === \"1\""));
-        assert!(PAGE_HTML.contains("playSeriesFromStart(item.Id)"));
-        // Season 0 (specials) ranks after regular seasons,
-        // playback starts at tick 0, repeat clicks merge, a
-        // mid-resolution server switch aborts, and the click
-        // toasts immediately (series entry, revival re-click
-        // and play() all toast the same text). The logic
-        // itself is exercised by scripts/test-series-play.js.
+        assert!(PAGE_HTML.contains("playSeries(item.Id)"));
+        assert!(!PAGE_HTML.contains("playSeriesFromStart"));
+        assert!(!PAGE_HTML.contains("playSeriesResume"));
+        // Season 0 (specials) still ranks after regular
+        // seasons for the detail page's default season tab,
+        // repeat clicks merge, a mid-resolution server switch
+        // aborts, and the click toasts immediately (series
+        // entry, revival re-click and play() all toast the
+        // same text). The logic itself is exercised by
+        // scripts/test-series-play.js.
         assert!(PAGE_HTML.contains("n === 0 ? [1, 0] : [0, n]"));
-        assert!(PAGE_HTML.contains("play(first.Id, null, 0)"));
-        assert!(PAGE_HTML.contains("beginSeriesPlay(seriesPlayInFlight, id)"));
-        assert!(PAGE_HTML.contains("beginSeriesPlay(resumePlayInFlight, id)"));
+        assert!(PAGE_HTML.contains("beginSeriesPlay(id)"));
         // Revival only on the same server; after a switch a
         // re-click starts a fresh chain instead.
         assert!(PAGE_HTML.contains("running.server === server"));
+        // No next-up while already on that series' detail
+        // page stays put instead of reloading it.
+        assert!(PAGE_HTML.contains("String(currentDetailId) === String(id)"));
+        assert!(PAGE_HTML.contains("没有下一集，请选一集播放"));
         assert!(PAGE_HTML.contains("服务器已切换，请重试"));
         assert_eq!(PAGE_HTML.matches("toast(\"正在启动 mpv…\")").count(), 3);
         // 播放剧集 labels: poster button, context menu and

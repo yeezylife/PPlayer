@@ -156,8 +156,6 @@ pub enum LoadMode {
     AppendPlay,
     /// Append to the end without starting (used when `--pause` is active).
     Append,
-    /// Insert at a specific index (requires mpv ≥ 0.38 / new `loadfile` cmd).
-    InsertAt(i64),
 }
 
 impl LoadMode {
@@ -166,14 +164,6 @@ impl LoadMode {
             LoadMode::Replace => "replace",
             LoadMode::AppendPlay => "append-play",
             LoadMode::Append => "append",
-            LoadMode::InsertAt(_) => "insert-at",
-        }
-    }
-
-    fn index(self) -> i64 {
-        match self {
-            LoadMode::InsertAt(i) => i,
-            _ => -1,
         }
     }
 }
@@ -748,7 +738,7 @@ impl MpvHandle {
     ///
     /// `new_format`: pass the result of [`Self::detect_new_loadfile_format`],
     /// cached after the first call.  When `false`, the `index` argument is
-    /// omitted (old mpv compat) and `LoadMode::InsertAt` is silently ignored.
+    /// omitted (old mpv compat).
     pub async fn loadfile(
         &self,
         path: &str,
@@ -884,7 +874,8 @@ pub async fn loadfile_client(
 ) -> Result<(), PlayerError> {
     let mut args: Vec<Value> = vec![json!(path), json!(mode.as_str())];
     if new_format {
-        args.push(json!(mode.index()));
+        // Index -1: append/replace position, never insert.
+        args.push(json!(-1));
     }
     if let Some(opts_val) = opts.to_ipc_value() {
         args.push(opts_val);

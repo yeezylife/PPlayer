@@ -199,12 +199,10 @@ impl PendingPlaylist {
     }
 }
 
-/// Windowed view of an episode list around the currently playing episode.
+/// Windowed view of an episode list from the currently playing episode on.
 struct PlaylistWindow<'a> {
-    before: &'a [PlaybackData],
     after: &'a [PlaybackData],
     windowed: &'a [PlaybackData],
-    cur_in_window: usize,
 }
 
 fn episode_matches_data(ep: &PlaybackData, data: &PlaybackData) -> bool {
@@ -233,8 +231,14 @@ fn find_current_episode_index(
         })
 }
 
-/// Window the episode list around `cur_idx`: fill forward first, then backfill
-/// with earlier episodes up to `playlist_limit`.
+/// Window the episode list from `cur_idx` onward, up to
+/// `playlist_limit` entries. Earlier episodes are never
+/// included: mpv starts on a one-entry playlist, and
+/// inserting earlier episodes at index 0 before the initial
+/// episode has opened shifts the numeric current position
+/// onto them, so a resumed E02 ends up playing E01. The
+/// playlist therefore starts at the current episode; there
+/// is no playlist-prev to earlier episodes.
 fn compute_playlist_window<'a>(
     episode_list: &'a [PlaybackData],
     cur_idx: usize,
@@ -242,39 +246,19 @@ fn compute_playlist_window<'a>(
 ) -> PlaylistWindow<'a> {
     if episode_list.is_empty() {
         return PlaylistWindow {
-            before: &[],
             after: &[],
             windowed: &[],
-            cur_in_window: 0,
         };
     }
     let safe_cur = cur_idx.min(episode_list.len().saturating_sub(1));
-    let (window_start, cur_in_window) = if playlist_limit >= episode_list.len()
-    {
-        (0, safe_cur)
-    } else {
-        let limit = playlist_limit;
-        let forward =
-            (episode_list.len() - safe_cur - 1).min(limit.saturating_sub(1));
-        let backward = safe_cur.min(limit.saturating_sub(1) - forward);
-        (safe_cur - backward, backward)
-    };
-    let window_end = window_start
+    let window_end = safe_cur
         .saturating_add(playlist_limit)
         .min(episode_list.len());
-    let windowed = episode_list
-        .get(window_start..window_end)
-        .unwrap_or(episode_list);
-    let before = windowed.get(..cur_in_window).unwrap_or(&[]);
-    let after = windowed
-        .get(cur_in_window.saturating_add(1)..)
-        .unwrap_or(&[]);
-    PlaylistWindow {
-        before,
-        after,
-        windowed,
-        cur_in_window,
-    }
+    // Fallback is empty, never the full list: the window
+    // must start at the current episode (see above).
+    let windowed = episode_list.get(safe_cur..window_end).unwrap_or(&[]);
+    let after = windowed.get(1..).unwrap_or(&[]);
+    PlaylistWindow { after, windowed }
 }
 
 fn align_current_episode_entry(
@@ -776,10 +760,10 @@ async fn run_player_chain(
     };
     let play_multiple = !player_exited_early && episode_list.len() > 1;
 
-    // For mpv / iina: inject surrounding episodes via temporary M3U8 + IPC
-    // `loadlist` (`append` for later episodes, `insert-at 0` for earlier
-    // episodes when supported) so `#EXTINF` titles and full-season order are
-    // preserved without blocking launch.
+    // For mpv / iina: inject later episodes via temporary M3U8 + IPC
+    // `loadlist append` so `#EXTINF` titles and season order are
+    // preserved without blocking launch. Earlier episodes are not
+    // injected (see compute_playlist_window).
     let ordered_episodes: Vec<PlaybackData> = if play_multiple
         && kind.is_mpv_family()
         && let PlayerHandle::Mpv(ref h) = mgr.handle
@@ -844,52 +828,17 @@ async fn run_player_chain(
             }
         }
 
-        let before_inserted = if win.before.is_empty() {
-            true
-        } else if new_fmt {
-            let before_path = std::env::temp_dir()
-                .join(format!("etlp_playlist_{session_id}_before.m3u8"));
-            let ok = inject_mpv_m3u8(
-                &h.client,
-                &before_path,
-                win.before,
-                &[json!("insert-at"), json!(0)],
-            )
-            .await;
-            if ok {
-                temp_m3u8_paths.push(before_path);
-            }
-            ok
-        } else {
-            debug!(
-                before_count = win.before.len(),
-                "playlist insert-at skipped (legacy mpv without index arg)"
-            );
-            false
-        };
         metrics.m3u8_write_ms = Some(m3u8_span.finish());
 
-        let expected_count = if before_inserted {
-            win.windowed.len()
-        } else {
-            win.windowed.len().saturating_sub(win.cur_in_window)
-        };
         if let Ok(Some(cnt)) = h
             .client
             .command("get_property", &[json!("playlist-count")])
             .await
         {
-            debug!("playlist-count: {cnt} (expected {expected_count})");
+            debug!("playlist-count: {cnt} (expected {})", win.windowed.len());
         }
 
-        if before_inserted {
-            win.windowed.to_vec()
-        } else {
-            win.windowed
-                .get(win.cur_in_window..)
-                .map(<[PlaybackData]>::to_vec)
-                .unwrap_or_else(|| vec![data.clone()])
-        }
+        win.windowed.to_vec()
     } else {
         episode_list.clone()
     };
@@ -3782,45 +3731,54 @@ mod tests {
     }
 
     #[test]
-    fn compute_playlist_window_splits_before_and_after_with_limit() {
+    fn compute_playlist_window_starts_at_current_episode() {
         let eps: Vec<PlaybackData> =
             (1..=6).map(|i| make_ep(&format!("id-{i}"), i)).collect();
 
-        // Middle episode (E03, idx=2) with limit=4: fills forward (E04..E06)
-        // first, so window is [E03, E04, E05, E06].
+        // Middle episode (E03, idx=2) with limit=4: window is
+        // [E03, E04, E05, E06]; earlier episodes never appear,
+        // so nothing can be inserted before the current one.
         let w = super::compute_playlist_window(&eps, 2, 4);
-        assert_eq!(w.before.len(), 0);
+        let ids: Vec<&str> =
+            w.windowed.iter().map(|e| e.item_id.as_str()).collect();
+        assert_eq!(ids, vec!["id-3", "id-4", "id-5", "id-6"]);
         assert_eq!(w.after.len(), 3);
-        assert_eq!(w.cur_in_window, 0);
-        assert_eq!(w.windowed.len(), 4);
 
-        // Near-end episode (E05, idx=4) with limit=4: forward=1 (E06),
-        // backfill backward=2 (E03, E04) → window [E03, E04, E05, E06].
+        // Near-end episode (E05, idx=4) with limit=4: the
+        // window is just [E05, E06], not backfilled with
+        // earlier episodes to fill the limit.
         let w = super::compute_playlist_window(&eps, 4, 4);
-        let before_ids: Vec<&str> =
-            w.before.iter().map(|e| e.item_id.as_str()).collect();
-        let after_ids: Vec<&str> =
-            w.after.iter().map(|e| e.item_id.as_str()).collect();
-        assert_eq!(before_ids, vec!["id-3", "id-4"]);
-        assert_eq!(after_ids, vec!["id-6"]);
-        assert_eq!(w.cur_in_window, 2);
-        assert_eq!(w.windowed.len(), 4);
+        let ids: Vec<&str> =
+            w.windowed.iter().map(|e| e.item_id.as_str()).collect();
+        assert_eq!(ids, vec!["id-5", "id-6"]);
+        assert_eq!(w.after.len(), 1);
+
+        // Resumed second episode (idx=1), unlimited: E01 is
+        // absent, current episode is playlist index 0.
+        let w = super::compute_playlist_window(&eps, 1, usize::MAX);
+        assert_eq!(
+            w.windowed.first().map(|e| e.item_id.as_str()),
+            Some("id-2")
+        );
+        assert_eq!(w.windowed.len(), 5);
     }
 
     #[test]
-    fn compute_playlist_window_handles_unlimited_and_empty() {
+    fn compute_playlist_window_handles_empty_and_clamps() {
         let empty = super::compute_playlist_window(&[], 0, 10);
         assert!(empty.windowed.is_empty());
-        assert!(empty.before.is_empty());
         assert!(empty.after.is_empty());
 
+        // Out-of-range cur_idx clamps to the last episode.
         let eps: Vec<PlaybackData> =
             (1..=3).map(|i| make_ep(&format!("id-{i}"), i)).collect();
-        let w = super::compute_playlist_window(&eps, 1, usize::MAX);
-        assert_eq!(w.before.len(), 1);
-        assert_eq!(w.after.len(), 1);
-        assert_eq!(w.cur_in_window, 1);
-        assert_eq!(w.windowed.len(), 3);
+        let w = super::compute_playlist_window(&eps, 99, 10);
+        assert_eq!(w.windowed.len(), 1);
+        assert_eq!(
+            w.windowed.first().map(|e| e.item_id.as_str()),
+            Some("id-3")
+        );
+        assert!(w.after.is_empty());
     }
 
     #[test]

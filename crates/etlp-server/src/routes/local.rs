@@ -150,34 +150,76 @@ fn parse_media_source_id(body: &Value) -> LResult<Option<String>> {
             .map_err(|_| LocalError::bad("媒体源 id 不对")),
     }
 }
-/// Resolve a pinned media source against the item as the
-/// server returns it now. The detail page's version list
-/// can come from cache, so the pin may name a source that
-/// has since been replaced; sending it on would fail the
-/// downstream exact-id match even though the item itself
-/// is playable. Returns the source's current Id (the pin
-/// may also arrive in item-id form), or None when no
-/// current source matches and the pin should be dropped.
-fn resolve_pinned_source(main: &Value, msid: &str) -> Option<String> {
-    let sources = main.get("MediaSources")?.as_array()?;
-    let key = id_key(&Value::String(msid.to_owned()));
-    // Exact source id first, then the version's own item id.
+/// The one source matching `key` by Id, else by ItemId,
+/// when that field's match is unique. Duplicate matches
+/// on a field yield nothing from that field, but the
+/// other field may still uniquely identify a source
+/// (duplicate Ids where one source's ItemId also equals
+/// the key). Only when neither field resolves uniquely
+/// do callers fall back, instead of silently picking
+/// whichever source was listed first.
+fn unique_source_match<'a>(
+    sources: &[&'a Value],
+    key: &str,
+) -> Option<&'a Value> {
     for field in ["Id", "ItemId"] {
-        if let Some(src) = sources
+        let matches: Vec<&&Value> = sources
             .iter()
-            .find(|s| s.get(field).is_some_and(|id| id_key(id) == key))
-        {
-            let id = match src.get("Id") {
-                Some(Value::String(v)) => v.clone(),
-                Some(Value::Number(n)) => n.to_string(),
-                _ => String::new(),
-            };
-            if !id.is_empty() {
-                return Some(id);
-            }
+            .filter(|s| s.get(field).is_some_and(|id| id_key(id) == key))
+            .collect();
+        if let [src] = matches.as_slice() {
+            return Some(**src);
         }
     }
     None
+}
+/// Outcome of resolving a pinned media source against the
+/// item as the server returns it now.
+#[derive(Debug, PartialEq)]
+enum PinResolution {
+    /// The pin names a current source; carries its Id.
+    Resolved(String),
+    /// The current source list is present but the pin does
+    /// not match it uniquely: the pinned version is gone
+    /// (or ambiguous), so drop the pin and play default.
+    Stale,
+    /// The item response carries no usable source list, so
+    /// there is no evidence the pin is stale. Keep it and
+    /// let PlaybackInfo judge, as before this check existed.
+    Unknown,
+}
+/// The detail page's version list can come from cache, so
+/// the pin may name a source that has since been replaced;
+/// sending it on would fail the downstream exact-id match
+/// even though the item itself is playable. The pin may
+/// also arrive in item-id form.
+fn resolve_pinned_source(main: &Value, msid: &str) -> PinResolution {
+    let Some(sources) = main
+        .get("MediaSources")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+    else {
+        return PinResolution::Unknown;
+    };
+    if !sources
+        .iter()
+        .any(|s| s.get("Id").is_some_and(|id| !id_key(id).is_empty()))
+    {
+        return PinResolution::Unknown;
+    }
+    let key = id_key(&Value::String(msid.to_owned()));
+    let refs: Vec<&Value> = sources.iter().collect();
+    if let Some(src) = unique_source_match(&refs, &key) {
+        let id = match src.get("Id") {
+            Some(Value::String(v)) => v.clone(),
+            Some(Value::Number(n)) => n.to_string(),
+            _ => String::new(),
+        };
+        if !id.is_empty() {
+            return PinResolution::Resolved(id);
+        }
+    }
+    PinResolution::Stale
 }
 fn clamp_int(v: Option<&Value>, lo: i64, hi: i64, fallback: i64) -> i64 {
     let n = match v {
@@ -3430,19 +3472,8 @@ fn resolve_playing_source<'a>(
         .unwrap_or_default();
     if let Some(chosen) = chosen_id {
         let key = id_key(&Value::String(chosen.to_owned()));
-        let exact: Vec<&&Value> = sources
-            .iter()
-            .filter(|s| s.get("Id").is_some_and(|id| id_key(id) == key))
-            .collect();
-        if exact.len() == 1 {
-            return exact.first().copied().copied();
-        }
-        let by_item: Vec<&&Value> = sources
-            .iter()
-            .filter(|s| s.get("ItemId").is_some_and(|id| id_key(id) == key))
-            .collect();
-        if by_item.len() == 1 {
-            return by_item.first().copied().copied();
+        if let Some(src) = unique_source_match(&sources, &key) {
+            return Some(src);
         }
     }
     version_prefer_source(cfg, &sources)
@@ -3616,16 +3647,28 @@ impl LocalClient {
         }
         // The pin came from the detail page, whose version
         // list may be cached; main was just fetched, so
-        // resolve against it at no extra request. A pin no
-        // current source matches is dropped (default version
-        // plays) rather than failing the whole play.
+        // resolve against it at no extra request. A pin the
+        // current source list proves stale is dropped
+        // (default version plays) rather than failing the
+        // whole play; with no usable source list there is
+        // no such proof, so the pin stands.
         let pin_dropped = match &media_source_id {
-            Some(msid) => {
-                let resolved = resolve_pinned_source(&main, msid);
-                let dropped = resolved.is_none();
-                media_source_id = resolved;
-                dropped
-            }
+            Some(msid) => match resolve_pinned_source(&main, msid) {
+                PinResolution::Resolved(id) => {
+                    media_source_id = Some(id);
+                    false
+                }
+                PinResolution::Unknown => false,
+                PinResolution::Stale => {
+                    tracing::warn!(
+                        "pinned media source {msid} not uniquely in \
+                         current source list for item {item_id}; \
+                         playing default version"
+                    );
+                    media_source_id = None;
+                    true
+                }
+            },
             None => false,
         };
         let start_ticks = match body.get("start_ticks") {
@@ -4494,22 +4537,54 @@ mod tests {
         assert_eq!(err.status, 400);
         // A pin resolves against the item's current sources,
         // in source-id or item-id form; a pin naming a source
-        // that is gone resolves to nothing (dropped).
+        // that is gone is stale (dropped). No usable source
+        // list is not evidence of staleness: the pin stands
+        // and PlaybackInfo judges.
         let main = json!({"MediaSources": [
             {"Id": "mediasource_285908", "ItemId": "285908"},
         ]});
         assert_eq!(
-            resolve_pinned_source(&main, "mediasource_285908").as_deref(),
-            Some("mediasource_285908")
+            resolve_pinned_source(&main, "mediasource_285908"),
+            PinResolution::Resolved("mediasource_285908".into())
         );
         assert_eq!(
-            resolve_pinned_source(&main, "285908").as_deref(),
-            Some("mediasource_285908")
+            resolve_pinned_source(&main, "285908"),
+            PinResolution::Resolved("mediasource_285908".into())
         );
-        assert_eq!(resolve_pinned_source(&main, "mediasource_111"), None);
         assert_eq!(
-            resolve_pinned_source(&json!({}), "mediasource_285908"),
-            None
+            resolve_pinned_source(&main, "mediasource_111"),
+            PinResolution::Stale
+        );
+        for main in [
+            json!({}),
+            json!({"MediaSources": null}),
+            json!({"MediaSources": []}),
+            json!({"MediaSources": [{"ItemId": "285908"}]}),
+        ] {
+            assert_eq!(
+                resolve_pinned_source(&main, "mediasource_285908"),
+                PinResolution::Unknown
+            );
+        }
+        // Ambiguous duplicates are stale on either field,
+        // mirroring resolve_playing_source: the pin drops
+        // instead of picking the first listed source.
+        let dup_item = json!({"MediaSources": [
+            {"Id": "mediasource_1", "ItemId": "9"},
+            {"Id": "mediasource_2", "ItemId": "9"},
+        ]});
+        assert_eq!(resolve_pinned_source(&dup_item, "9"), PinResolution::Stale);
+        assert_eq!(
+            resolve_pinned_source(&dup_item, "mediasource_2"),
+            PinResolution::Resolved("mediasource_2".into())
+        );
+        let dup_id = json!({"MediaSources": [
+            {"Id": "mediasource_9", "ItemId": "1"},
+            {"Id": "mediasource_9", "ItemId": "2"},
+        ]});
+        assert_eq!(
+            resolve_pinned_source(&dup_id, "mediasource_9"),
+            PinResolution::Stale
         );
     }
 
@@ -5188,16 +5263,68 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Recording HTTP server: answers item fetches and
+    /// PlaybackInfo with different bodies and records every
+    /// request line, so tests can assert what parameters
+    /// actually reached the server.
+    fn spawn_recording_server(
+        item_body: &'static str,
+        playback_body: &'static str,
+    ) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let recorded = lines.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let mut reader = BufReader::new(stream);
+                let mut first = String::new();
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) if line == "\r\n" => break,
+                        Ok(_) => {
+                            if first.is_empty() {
+                                first = line.trim_end().to_owned();
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let body = if first.contains("/PlaybackInfo") {
+                    playback_body
+                } else {
+                    item_body
+                };
+                recorded
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(first);
+                let mut stream = reader.into_inner();
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 X\r\n\
+                         Content-Type: application/json\r\n\
+                         Content-Length: {}\r\n\
+                         Connection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        (addr, lines)
+    }
+
     #[tokio::test]
     async fn detail_play_pin_wiring_and_stale_pin_drop() {
-        // One body satisfies both the item fetch (Id +
-        // MediaSources) and PlaybackInfo (MediaSources).
-        let (addr, requests) = spawn_counting_server(
-            200,
-            "{\"Id\":\"285908\",\"MediaSources\":[{\"Id\":\
-             \"mediasource_285908\",\"ItemId\":\"285908\"}]}",
-            0,
-        );
+        let body = "{\"Id\":\"285908\",\"MediaSources\":[{\"Id\":\
+                    \"mediasource_285908\",\"ItemId\":\"285908\"}]}";
+        let (addr, lines) = spawn_recording_server(body, body);
         let (client, dir) = test_client("detail-play-pin");
         let server = format!("http://{addr}");
         client.store.put(
@@ -5207,6 +5334,15 @@ mod tests {
         );
         let http = HttpClient::new().expect("http client");
         let cfg = LocalCfg::default();
+        let playback_lines = |lines: &Arc<Mutex<Vec<String>>>| {
+            lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .filter(|l| l.contains("/PlaybackInfo"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
         // Malformed pin: rejected before any server request.
         let err = client
             .build_play_payload(
@@ -5218,10 +5354,11 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.message, "媒体源 id 不对");
-        assert_eq!(requests.load(Ordering::Acquire), 0);
-        // Valid pin reaches PlaybackInfo and the playback
-        // URL, track indexes intact. Two requests: item +
-        // PlaybackInfo (no series, so no episodes fetch).
+        assert!(lines.lock().unwrap().is_empty());
+        // Valid pin reaches both the PlaybackInfo request
+        // and the playback URL, track indexes intact. Two
+        // requests: item + PlaybackInfo (no series, so no
+        // episodes fetch).
         let payload = client
             .build_play_payload(
                 &http,
@@ -5237,10 +5374,20 @@ mod tests {
         assert!(url.contains("MediaSourceId=mediasource_285908"), "{url}");
         assert!(url.contains("AudioStreamIndex=1"), "{url}");
         assert!(url.contains("SubtitleStreamIndex=2"), "{url}");
-        assert_eq!(requests.load(Ordering::Acquire), 2);
+        assert_eq!(lines.lock().unwrap().len(), 2);
+        let sent = playback_lines(&lines);
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0].contains("MediaSourceId=mediasource_285908"),
+            "{}",
+            sent[0]
+        );
+        assert!(sent[0].contains("AudioStreamIndex=1"), "{}", sent[0]);
+        assert!(sent[0].contains("SubtitleStreamIndex=2"), "{}", sent[0]);
         // Stale pin (source replaced since the detail page
-        // cached it): dropped, default version plays, track
-        // indexes back to auto, still no extra request.
+        // cached it): dropped from both the PlaybackInfo
+        // request and the URL, track indexes back to auto,
+        // still no extra request.
         let payload = client
             .build_play_payload(
                 &http,
@@ -5256,8 +5403,15 @@ mod tests {
         assert!(!url.contains("MediaSourceId="), "{url}");
         assert!(!url.contains("AudioStreamIndex="), "{url}");
         assert!(url.contains("SubtitleStreamIndex=-1"), "{url}");
-        assert_eq!(requests.load(Ordering::Acquire), 4);
-        // Explicit "no subtitles" survives a dropped pin.
+        assert_eq!(lines.lock().unwrap().len(), 4);
+        let sent = playback_lines(&lines);
+        assert_eq!(sent.len(), 2);
+        assert!(!sent[1].contains("MediaSourceId="), "{}", sent[1]);
+        assert!(!sent[1].contains("AudioStreamIndex="), "{}", sent[1]);
+        assert!(sent[1].contains("SubtitleStreamIndex=-1"), "{}", sent[1]);
+        // Explicit "no subtitles" survives a dropped pin in
+        // the playback URL; the PlaybackInfo request keeps
+        // its pre-existing clamp to -1.
         let payload = client
             .build_play_payload(
                 &http,
@@ -5270,7 +5424,60 @@ mod tests {
             .unwrap();
         let url = payload["playbackUrl"].as_str().unwrap();
         assert!(url.contains("SubtitleStreamIndex=-2"), "{url}");
-        assert_eq!(requests.load(Ordering::Acquire), 6);
+        assert_eq!(lines.lock().unwrap().len(), 6);
+        let sent = playback_lines(&lines);
+        assert!(sent[2].contains("SubtitleStreamIndex=-1"), "{}", sent[2]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn detail_play_pin_kept_when_item_has_no_source_list() {
+        // Some servers omit MediaSources on the item GET
+        // while PlaybackInfo still honours the pin. No
+        // source list is no evidence of staleness, so the
+        // pin and its track indexes stand.
+        let (addr, lines) = spawn_recording_server(
+            "{\"Id\":\"285908\"}",
+            "{\"MediaSources\":[{\"Id\":\"mediasource_285908\",\
+             \"ItemId\":\"285908\"}]}",
+        );
+        let (client, dir) = test_client("detail-play-pin-unknown");
+        let server = format!("http://{addr}");
+        client.store.put(
+            &server,
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        let http = HttpClient::new().expect("http client");
+        let payload = client
+            .build_play_payload(
+                &http,
+                &LocalCfg::default(),
+                &json!({"item_id": "285908",
+                        "media_source_id": "mediasource_285908",
+                        "audio_stream_index": 1,
+                        "subtitle_stream_index": 2}),
+            )
+            .await
+            .unwrap();
+        let url = payload["playbackUrl"].as_str().unwrap();
+        assert!(url.contains("MediaSourceId=mediasource_285908"), "{url}");
+        assert!(url.contains("AudioStreamIndex=1"), "{url}");
+        let sent: Vec<String> = lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("/PlaybackInfo"))
+            .cloned()
+            .collect();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0].contains("MediaSourceId=mediasource_285908"),
+            "{}",
+            sent[0]
+        );
+        assert!(sent[0].contains("AudioStreamIndex=1"), "{}", sent[0]);
+        assert!(sent[0].contains("SubtitleStreamIndex=2"), "{}", sent[0]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

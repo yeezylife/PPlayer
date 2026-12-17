@@ -2583,7 +2583,43 @@ impl LocalClient {
                 force,
             )
             .await?;
-        Ok(json!({"items": items_of(&data)}))
+        let items = items_of(&data);
+        // Same emptiness test as the page (find(ep => ep.Id)):
+        // a next-up entry without a usable Id plays nothing
+        // there, so it takes the fallback too.
+        if items.iter().any(has_usable_id) {
+            return Ok(json!({"items": items}));
+        }
+        // Empty next-up is ambiguous: finished series, or a
+        // never-started one the server does not surface here
+        // (LegacyNextUp notwithstanding, observed on a real
+        // Emby). Resolve from the episode list instead of
+        // reporting no next episode: first unplayed episode
+        // plays, all-played stays empty so the page opens the
+        // detail view. One extra request, only on this empty
+        // path, fetched fresh (cached episode lists carry
+        // played flags up to the meta TTL old) with minimal
+        // fields; not written to the episodes cache, whose
+        // shape other readers expect.
+        // EnableUserData explicit: the pick below is decided
+        // by UserData.Played, and without user data every
+        // episode reads unplayed, so a finished series would
+        // restart from episode one. Do not rely on the
+        // server default for a correctness-critical field.
+        let ep_params = p(&[("UserId", &uid), ("EnableUserData", "true")]);
+        let episodes = self
+            .get(
+                http,
+                &server,
+                &entry,
+                &format!("Shows/{series}/Episodes"),
+                &ep_params,
+                15,
+            )
+            .await?;
+        Ok(json!({"items": first_unplayed_episode(&episodes)
+            .map(|ep| vec![ep])
+            .unwrap_or_default()}))
     }
     /// Background resume refresh after an event at `not_before`
     /// (epoch): a concurrent fetch that started at or after the
@@ -3440,13 +3476,80 @@ fn status_error(status: u16) -> Option<LocalError> {
     }
 }
 
+/// An item the page can actually play: the Id must pass
+/// valid_id (the play API's own check, so an illegal string
+/// cannot masquerade as a usable next-up) and be truthy on
+/// the page, whose find(ep => ep.Id) treats numeric 0 as
+/// absent even though valid_id accepts it as "0".
+fn has_usable_id(item: &Value) -> bool {
+    match item.get("Id") {
+        Some(Value::Number(n)) => {
+            n.as_f64().is_some_and(|v| v != 0.0)
+                && valid_id(item.get("Id")).is_ok()
+        }
+        _ => valid_id(item.get("Id")).is_ok(),
+    }
+}
+
+/// First unplayed episode of a series episode list, for
+/// next_up()'s empty-result fallback. Regular seasons before
+/// specials (season 0), then season/episode number (an E0 in
+/// a regular season sorts first, matching series play from
+/// the start); unknown season numbers sort last. Only
+/// explicitly missing entries are skipped (LocationType
+/// Virtual / IsMissing / IsVirtualItem): an empty Path alone
+/// does not prove unplayable, since playback resolves media
+/// sources through PlaybackInfo (remote .strm included), so
+/// PlaybackInfo stays the final judge. None when everything
+/// is played (finished series).
+fn first_unplayed_episode(data: &Value) -> Option<Value> {
+    let mut episodes: Vec<Value> = items_of(data)
+        .into_iter()
+        .filter(|ep| {
+            // A Type that is present but not Episode (a season
+            // entry in a malformed list) is not playable; a
+            // missing Type is accepted as before.
+            let is_episode = match ep.get("Type").and_then(Value::as_str) {
+                Some(kind) => kind == "Episode",
+                None => true,
+            };
+            let is_missing = ep
+                .get("LocationType")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind == "Virtual")
+                || is_true(ep.get("IsMissing"))
+                || is_true(ep.get("IsVirtualItem"));
+            has_usable_id(ep)
+                && is_episode
+                && !is_missing
+                && !is_true(ep.pointer("/UserData/Played"))
+        })
+        .collect();
+    episodes.sort_by_key(|ep| {
+        let season = ep.get("ParentIndexNumber").and_then(Value::as_i64);
+        let index = ep.get("IndexNumber").and_then(Value::as_i64);
+        (
+            match season {
+                Some(0) => 1,
+                Some(_) => 0,
+                None => 2,
+            },
+            season.unwrap_or(i64::MAX),
+            index.unwrap_or(i64::MAX),
+        )
+    });
+    episodes.into_iter().next()
+}
+
 /// next_up()'s cache-key params, shared with the hide path so
 /// the file dropped on hide is exactly the file written here.
 /// LegacyNextUp: Emby merged NextUp into continue watching,
 /// and without it a series the user has never started returns
-/// an empty list (right-click play then wrongly reports no
-/// next episode); Emby's own clients send it, and servers
-/// that don't know the param ignore it.
+/// an empty list on some servers (right-click play then
+/// wrongly reports no next episode); Emby's own clients send
+/// it, and servers that don't know the param ignore it. It
+/// is not sufficient everywhere, so next_up() also resolves
+/// an empty result from the episode list.
 fn nextup_params(uid: &str, series: &str) -> Params {
     p(&[
         ("UserId", uid),
@@ -3782,9 +3885,21 @@ impl LocalClient {
         let generation = self.attempt_generation();
         let fetch_started = now_epoch();
         let params = p(&[("Fields", DETAIL_FIELDS)]);
+        // The fetch asks for user data explicitly: the resume
+        // position below is read from UserData, and a response
+        // without it would restart playback from zero. The
+        // single-item endpoint does not document this
+        // parameter (its BaseItemDto carries UserData either
+        // way on current servers), so this is belt-and-braces
+        // against a server default change, not a proven
+        // requirement. The cache file further down still keys
+        // on the detail page's params, so the write-back
+        // lands where detail reads.
+        let mut fetch_params = params.clone();
+        fetch_params.push(("EnableUserData".into(), "true".into()));
         let item_path = format!("Users/{uid}/Items/{item_id}");
         let main = self
-            .get(http, &server, &entry, &item_path, &params, 15)
+            .get(http, &server, &entry, &item_path, &fetch_params, 15)
             .await?;
         if !main.is_object() || main.get("Id").is_none() {
             return Err(LocalError::new("条目不存在", 404));
@@ -5576,13 +5691,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Recording HTTP server: answers item fetches and
-    /// PlaybackInfo with different bodies and records every
-    /// request line, so tests can assert what parameters
-    /// actually reached the server.
+    /// Recording HTTP server: answers item fetches,
+    /// PlaybackInfo and episode lists with different bodies
+    /// and records every request line, so tests can assert
+    /// what parameters actually reached the server.
     fn spawn_recording_server(
         item_body: &'static str,
         playback_body: &'static str,
+        episodes_body: &'static str,
     ) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5610,6 +5726,8 @@ mod tests {
                 }
                 let body = if first.contains("/PlaybackInfo") {
                     playback_body
+                } else if first.contains("/Episodes") {
+                    episodes_body
                 } else {
                     item_body
                 };
@@ -5635,9 +5753,11 @@ mod tests {
 
     #[tokio::test]
     async fn detail_play_pin_wiring_and_stale_pin_drop() {
-        let body = "{\"Id\":\"285908\",\"MediaSources\":[{\"Id\":\
+        let body = "{\"Id\":\"285908\",\
+                    \"UserData\":{\"PlaybackPositionTicks\":12300000},\
+                    \"MediaSources\":[{\"Id\":\
                     \"mediasource_285908\",\"ItemId\":\"285908\"}]}";
-        let (addr, lines) = spawn_recording_server(body, body);
+        let (addr, lines) = spawn_recording_server(body, body, body);
         let (client, dir) = test_client("detail-play-pin");
         let server = format!("http://{addr}");
         client.store.put(
@@ -5688,6 +5808,10 @@ mod tests {
         assert!(url.contains("AudioStreamIndex=1"), "{url}");
         assert!(url.contains("SubtitleStreamIndex=2"), "{url}");
         assert_eq!(lines.lock().unwrap().len(), 2);
+        // The item fetch explicitly asks for user data: the
+        // resume position is read from it below.
+        let item_line = lines.lock().unwrap()[0].clone();
+        assert!(item_line.contains("EnableUserData=true"), "{item_line}");
         let sent = playback_lines(&lines);
         assert_eq!(sent.len(), 1);
         assert!(
@@ -5697,6 +5821,10 @@ mod tests {
         );
         assert!(sent[0].contains("AudioStreamIndex=1"), "{}", sent[0]);
         assert!(sent[0].contains("SubtitleStreamIndex=2"), "{}", sent[0]);
+        // Resume chain: UserData.PlaybackPositionTicks from
+        // the item fetch reaches PlaybackInfo as
+        // StartTimeTicks (no start_ticks in the request).
+        assert!(sent[0].contains("StartTimeTicks=12300000"), "{}", sent[0]);
         // Stale pin (source replaced since the detail page
         // cached it): dropped from both the PlaybackInfo
         // request and the URL, track indexes back to auto,
@@ -5753,6 +5881,7 @@ mod tests {
             "{\"Id\":\"285908\"}",
             "{\"MediaSources\":[{\"Id\":\"mediasource_285908\",\
              \"ItemId\":\"285908\"}]}",
+            "{\"Id\":\"285908\"}",
         );
         let (client, dir) = test_client("detail-play-pin-unknown");
         let server = format!("http://{addr}");
@@ -5808,7 +5937,7 @@ mod tests {
              \"Path\":\"/a/[WebDL] ep11.mkv\"},\
             {\"Id\":\"mediasource_2\",\"ItemId\":\"2\",\
              \"Path\":\"/a/[LoliHouse] ep11.mkv\"}]}";
-        let (addr, lines) = spawn_recording_server(body, body);
+        let (addr, lines) = spawn_recording_server(body, body, body);
         let (client, dir) = test_client("detail-play-default-upgrade");
         let server = format!("http://{addr}");
         client.store.put(
@@ -5915,7 +6044,7 @@ mod tests {
              \"Path\":\"/a/[WebDL] ep11.mkv\"},\
             {\"Id\":\"mediasource_2\",\"ItemId\":\"2\",\
              \"Path\":\"/a/[LoliHouse] ep11.mkv\"}]}";
-        let (addr, lines) = spawn_recording_server(body, body);
+        let (addr, lines) = spawn_recording_server(body, body, body);
         let (client, dir) = test_client("detail-play-default-nocache");
         let server = format!("http://{addr}");
         client.store.put(
@@ -5957,6 +6086,7 @@ mod tests {
             "{\"Id\":\"285908\"}",
             "{\"MediaSources\":[{\"Id\":\"mediasource_1\",\
              \"ItemId\":\"1\"}]}",
+            "{\"Id\":\"285908\"}",
         );
         let (client, dir) = test_client("detail-play-writeback-guard");
         let server = format!("http://{addr}");
@@ -6152,7 +6282,7 @@ mod tests {
             \"Items\":[{\"Id\":\"285908\",\"MediaSources\":[\
             {\"Id\":\"mediasource_1\",\"ItemId\":\"1\"},\
             {\"Id\":\"mediasource_2\",\"ItemId\":\"2\"}]}]}";
-        let (addr, lines) = spawn_recording_server(body, body);
+        let (addr, lines) = spawn_recording_server(body, body, body);
         let (client, dir) = test_client("detail-play-episode-upgrade");
         let server = format!("http://{addr}");
         let entry = json!({"user_id": "ua", "token": "ta"});
@@ -6574,7 +6704,7 @@ mod tests {
         // Emby returns an empty next-up for a series the
         // user has never started.)
         let body = "{\"Items\":[{\"Id\":\"e2\"}]}";
-        let (addr, lines) = spawn_recording_server(body, body);
+        let (addr, lines) = spawn_recording_server(body, body, body);
         let count = |lines: &Arc<Mutex<Vec<String>>>| {
             lines
                 .lock()
@@ -6616,6 +6746,178 @@ mod tests {
             assert!(line.contains("SeriesId=s1"), "{line}");
             assert!(line.contains("LegacyNextUp=true"), "{line}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_usable_id_matches_page_and_play_api() {
+        // Truthy on the page and valid downstream.
+        assert!(has_usable_id(&json!({"Id": "285908"})));
+        assert!(has_usable_id(&json!({"Id": 285908})));
+        // Numeric 0 is falsy on the page (find(ep => ep.Id))
+        // even though valid_id accepts it as "0".
+        assert!(!has_usable_id(&json!({"Id": 0})));
+        // Illegal strings fail the play API's own check.
+        assert!(!has_usable_id(&json!({"Id": ""})));
+        assert!(!has_usable_id(&json!({"Id": "a/b"})));
+        assert!(!has_usable_id(&json!({"Id": "-1"})));
+        assert!(!has_usable_id(&json!({})));
+        assert!(!has_usable_id(&json!({"Id": null})));
+    }
+
+    #[test]
+    fn first_unplayed_episode_picks_series_start() {
+        let ep = |id: &str, season: i64, index: i64, played: bool| {
+            json!({"Id": id, "Type": "Episode",
+                   "Path": format!("/{id}.mkv"),
+                   "ParentIndexNumber": season,
+                   "IndexNumber": index,
+                   "UserData": {"Played": played}})
+        };
+        let pick = |items: Vec<Value>| {
+            first_unplayed_episode(&json!({"Items": items})).and_then(|ep| {
+                ep.get("Id").and_then(Value::as_str).map(str::to_owned)
+            })
+        };
+        // Never started, server order shuffled: S1E1 wins,
+        // specials do not pre-empt the regular season.
+        assert_eq!(
+            pick(vec![
+                ep("s0e1", 0, 1, false),
+                ep("s1e2", 1, 2, false),
+                ep("s1e1", 1, 1, false),
+            ]),
+            Some("s1e1".to_string())
+        );
+        // An E0 inside a regular season is the start.
+        assert_eq!(
+            pick(vec![ep("s1e1", 1, 1, false), ep("s1e0", 1, 0, false)]),
+            Some("s1e0".to_string())
+        );
+        // Played and explicitly missing (Virtual) episodes
+        // are skipped.
+        let mut missing = ep("s1e2", 1, 2, false);
+        missing["LocationType"] = json!("Virtual");
+        assert_eq!(
+            pick(vec![
+                ep("s1e1", 1, 1, true),
+                missing,
+                ep("s1e3", 1, 3, false),
+            ]),
+            Some("s1e3".to_string())
+        );
+        // The other explicit missing markers skip too.
+        for key in ["IsMissing", "IsVirtualItem"] {
+            let mut flagged = ep("s1e1", 1, 1, false);
+            flagged[key] = json!(true);
+            assert_eq!(
+                pick(vec![flagged, ep("s1e2", 1, 2, false)]),
+                Some("s1e2".to_string()),
+                "{key}"
+            );
+        }
+        // A missing Type stays compatible (only a present
+        // non-Episode Type is skipped).
+        let mut untyped = ep("s1e1", 1, 1, false);
+        untyped.as_object_mut().unwrap().remove("Type");
+        assert_eq!(
+            pick(vec![untyped, ep("s1e2", 1, 2, false)]),
+            Some("s1e1".to_string())
+        );
+        // No Path alone is not missing: a remote episode
+        // PlaybackInfo can resolve stays a candidate.
+        let mut remote = ep("s1e1", 1, 1, false);
+        remote.as_object_mut().unwrap().remove("Path");
+        remote["LocationType"] = json!("Remote");
+        assert_eq!(
+            pick(vec![remote, ep("s1e2", 1, 2, false)]),
+            Some("s1e1".to_string())
+        );
+        // Specials-only series still plays; finished series
+        // stays empty so the page opens the detail view.
+        assert_eq!(
+            pick(vec![ep("s0e2", 0, 2, false), ep("s0e1", 0, 1, false)]),
+            Some("s0e1".to_string())
+        );
+        assert_eq!(pick(vec![ep("s1e1", 1, 1, true)]), None);
+        assert_eq!(pick(vec![]), None);
+        // A season entry in a malformed list is not playable;
+        // episodes without a Type are still accepted.
+        let mut season = ep("season1", 1, 0, false);
+        season["Type"] = json!("Season");
+        assert_eq!(
+            pick(vec![season, ep("s1e1", 1, 1, false)]),
+            Some("s1e1".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn nextup_empty_falls_back_to_first_unplayed() {
+        // Real Emby observed returning an empty next-up for a
+        // never-started series even with LegacyNextUp: the
+        // empty result resolves from the episode list (one
+        // extra fresh request), while an all-played series
+        // stays empty. Non-empty next-up pays nothing extra
+        // (pinned by nextup_force_bypasses_disk_cache).
+        let episodes = "{\"Items\":[\
+            {\"Id\":\"e2\",\"Path\":\"/e2.mkv\",\
+             \"ParentIndexNumber\":1,\"IndexNumber\":2,\
+             \"UserData\":{\"Played\":false}},\
+            {\"Id\":\"e1\",\"Path\":\"/e1.mkv\",\
+             \"ParentIndexNumber\":1,\"IndexNumber\":1,\
+             \"UserData\":{\"Played\":false}}]}";
+        let (addr, lines) =
+            spawn_recording_server("{\"Items\":[]}", "{}", episodes);
+        let (client, dir) = test_client("nextup-fallback");
+        let server = format!("http://{addr}");
+        client.store.put(
+            &server,
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        let http = HttpClient::new().expect("http client");
+        let cfg = LocalCfg::default();
+        let data = client.next_up(&http, &cfg, Some("s1"), true).await.unwrap();
+        assert_eq!(data["items"][0]["Id"], "e1");
+        let sent = lines.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert!(sent[0].contains("/Shows/NextUp?"), "{}", sent[0]);
+        assert!(sent[1].contains("/Shows/s1/Episodes?"), "{}", sent[1]);
+        assert!(sent[1].contains("EnableUserData=true"), "{}", sent[1]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // All played: still empty, detail view opens.
+        let played = "{\"Items\":[{\"Id\":\"e1\",\
+            \"Path\":\"/e1.mkv\",\"ParentIndexNumber\":1,\
+            \"IndexNumber\":1,\
+            \"UserData\":{\"Played\":true}}]}";
+        let (addr, _lines) =
+            spawn_recording_server("{\"Items\":[]}", "{}", played);
+        let (client, dir) = test_client("nextup-fallback-played");
+        let server = format!("http://{addr}");
+        client.store.put(
+            &server,
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        let data = client.next_up(&http, &cfg, Some("s1"), true).await.unwrap();
+        assert_eq!(data["items"].as_array().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A next-up entry without a usable Id plays nothing
+        // on the page, so it falls back the same way.
+        let (addr, lines) =
+            spawn_recording_server("{\"Items\":[{}]}", "{}", episodes);
+        let (client, dir) = test_client("nextup-fallback-noid");
+        let server = format!("http://{addr}");
+        client.store.put(
+            &server,
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        let data = client.next_up(&http, &cfg, Some("s1"), true).await.unwrap();
+        assert_eq!(data["items"][0]["Id"], "e1");
+        assert_eq!(lines.lock().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

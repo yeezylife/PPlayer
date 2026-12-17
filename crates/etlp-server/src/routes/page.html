@@ -545,7 +545,9 @@ let listStart = 0, listTotal = 0, listParent = null, listSearch = null;
 let listSort = "added";
 // Home library rows reuse the list page's first-page parameters so
 // both share one local cache entry; keep them built in one place.
-const LIST_PAGE_LIMIT = 60;
+// Must stay >= 24: home rows render 24 of this first page, so a
+// smaller limit would silently shorten them.
+const LIST_PAGE_LIMIT = 36;
 function listParams(parent, start, sort) {
   const params = new URLSearchParams(
     {start, limit: LIST_PAGE_LIMIT, sort});
@@ -1556,7 +1558,7 @@ async function renderHome(seq, keepExisting = false,
   // its local cache entry, list-tier TTL included: rows refresh
   // on 刷新数据 or TTL expiry, like the list page, and opening
   // the library from the row title costs no server request
-  // while cached. Render 24 of the 60 (a row shows ~10, the
+  // while cached. Render 24 of the 36 (a row shows ~10, the
   // rest is arrow scroll, images lazy-load).
   // skipLib (stale-while-revalidate second phase): library
   // sections are kept as-is and the first phase's library

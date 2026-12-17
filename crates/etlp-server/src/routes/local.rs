@@ -2386,7 +2386,7 @@ impl LocalClient {
             sorts(q.get("sort").map_or("added", String::as_str));
         let start = clamp_str(q.get("start").map(String::as_str), 0, 100000, 0)
             .to_string();
-        let limit = clamp_str(q.get("limit").map(String::as_str), 1, 200, 60)
+        let limit = clamp_str(q.get("limit").map(String::as_str), 1, 200, 36)
             .to_string();
         let mut params = p(&[
             ("Recursive", "true"),
@@ -2897,7 +2897,7 @@ impl LocalClient {
             let params = p(&[
                 ("Recursive", "true"),
                 ("StartIndex", "0"),
-                ("Limit", "60"),
+                ("Limit", "36"),
                 ("Fields", ITEM_FIELDS),
                 ("SortBy", "SortName"),
                 ("SortOrder", "Ascending"),
@@ -5011,6 +5011,17 @@ mod tests {
         assert!(!resume_serve_cache(Home, Some(0.0), 0.0, Some(100.0), 0.0));
         let a = attempt(ResumeOutcome::Fresh(json!({"Items": []})));
         assert!(resume_attempt_reusable(&a, &file, Home, 0.0, 131.0));
+    }
+
+    #[test]
+    fn page_list_page_limit_is_36() {
+        // Category pages and single-server search load 36
+        // posters per page (home library rows render 24 of
+        // the same first page, so the limit must stay >= 24).
+        // Pin the value so a merge cannot silently restore
+        // the old 60.
+        assert!(PAGE_HTML.contains("const LIST_PAGE_LIMIT = 36;"));
+        assert!(PAGE_HTML.contains("limit: LIST_PAGE_LIMIT"));
     }
 
     #[test]

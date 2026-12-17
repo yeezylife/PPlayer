@@ -3442,12 +3442,18 @@ fn status_error(status: u16) -> Option<LocalError> {
 
 /// next_up()'s cache-key params, shared with the hide path so
 /// the file dropped on hide is exactly the file written here.
+/// LegacyNextUp: Emby merged NextUp into continue watching,
+/// and without it a series the user has never started returns
+/// an empty list (right-click play then wrongly reports no
+/// next episode); Emby's own clients send it, and servers
+/// that don't know the param ignore it.
 fn nextup_params(uid: &str, series: &str) -> Params {
     p(&[
         ("UserId", uid),
         ("SeriesId", series),
         ("Fields", EPISODE_FIELDS),
         ("Limit", "1"),
+        ("LegacyNextUp", "true"),
     ])
 }
 
@@ -5209,6 +5215,7 @@ mod tests {
                         .to_string()
                 ),
                 ("Limit".to_string(), "1".to_string()),
+                ("LegacyNextUp".to_string(), "true".to_string()),
             ]
         );
         let (client, dir) = test_client("nextup");
@@ -6559,12 +6566,21 @@ mod tests {
         // while another client advances progress. With the
         // disk cache on, a plain read hits it, a forced read
         // really fetches (each time), and a plain read after
-        // the forced ones adds no request. (The counting
+        // the forced ones adds no request. (The recording
         // server returns one payload, so this does not
         // distinguish refreshed cache content from the old
-        // copy; the request counts are the claim.)
-        let (addr, requests) =
-            spawn_counting_server(200, "{\"Items\":[{\"Id\":\"e2\"}]}", 0);
+        // copy; the request counts are the claim. It also
+        // pins what reached the wire: without LegacyNextUp
+        // Emby returns an empty next-up for a series the
+        // user has never started.)
+        let body = "{\"Items\":[{\"Id\":\"e2\"}]}";
+        let (addr, lines) = spawn_recording_server(body, body);
+        let count = |lines: &Arc<Mutex<Vec<String>>>| {
+            lines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len()
+        };
         let (client, dir) = test_client("nextup-force");
         let server = format!("http://{addr}");
         client.store.put(
@@ -6585,16 +6601,21 @@ mod tests {
             .next_up(&http, &cfg, Some("s1"), false)
             .await
             .unwrap();
-        assert_eq!(requests.load(Ordering::Acquire), 1);
+        assert_eq!(count(&lines), 1);
         client.next_up(&http, &cfg, Some("s1"), true).await.unwrap();
-        assert_eq!(requests.load(Ordering::Acquire), 2);
+        assert_eq!(count(&lines), 2);
         client.next_up(&http, &cfg, Some("s1"), true).await.unwrap();
-        assert_eq!(requests.load(Ordering::Acquire), 3);
+        assert_eq!(count(&lines), 3);
         client
             .next_up(&http, &cfg, Some("s1"), false)
             .await
             .unwrap();
-        assert_eq!(requests.load(Ordering::Acquire), 3);
+        assert_eq!(count(&lines), 3);
+        for line in lines.lock().unwrap().iter() {
+            assert!(line.contains("/Shows/NextUp?"), "{line}");
+            assert!(line.contains("SeriesId=s1"), "{line}");
+            assert!(line.contains("LegacyNextUp=true"), "{line}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

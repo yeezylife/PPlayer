@@ -5025,6 +5025,38 @@ mod tests {
     }
 
     #[test]
+    fn page_renders_at_90_percent_zoom() {
+        // The page bakes in the 90% size instead of relying on
+        // a per-site browser zoom. Viewport units and the
+        // context menu's fixed offsets do not scale with zoom,
+        // so they divide by .9; pin both halves so neither is
+        // dropped alone.
+        assert!(PAGE_HTML.contains("--page-zoom:.9;"));
+        assert!(PAGE_HTML.contains("html { zoom:var(--page-zoom); }"));
+        assert!(PAGE_HTML.contains("calc(100dvh/var(--page-zoom))"));
+        assert!(PAGE_HTML.contains("menu.offsetWidth * PAGE_ZOOM"));
+        // Media queries cannot use var() and compare against
+        // the unzoomed window width, so the breakpoints
+        // multiply by the literal zoom; pin all four so
+        // changing --page-zoom without updating a breakpoint
+        // fails here instead of silently drifting.
+        for bp in [1240, 1080, 1024, 760] {
+            assert!(
+                PAGE_HTML
+                    .contains(&format!("@media (max-width:calc({bp}px*.9))")),
+                "breakpoint {bp} missing zoom compensation"
+            );
+        }
+        // Skeleton counts fill the measured content width
+        // instead of a fixed 9/3/18/10 that stops short on
+        // wide windows.
+        assert!(PAGE_HTML.contains("rowSkeletonCount(177, 24)"));
+        assert!(PAGE_HTML.contains("rowSkeletonCount(267, 24)"));
+        assert!(PAGE_HTML.contains("gridSkeletonCount()"));
+        assert!(!PAGE_HTML.contains("skeletonCards(9)"));
+    }
+
+    #[test]
     fn page_home_latest_decoupled_from_resume() {
         // The resume paint and the second phase must not wait
         // on latest: no joint Promise.all over the two, the

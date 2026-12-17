@@ -6,11 +6,24 @@
 <title>PPlayer</title>
 <link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAADaElEQVR4nDXTzW8UdRzA4c9vZjr7MrNsuy1skbZA2rigxfRSQ0iMIZgYpYkHCRpfYpSaSMLZK571QKgeGw8avZioBBuSelGC0NiCkCKlpYW6bNvdzna7u7Mz+zazXy/6/A+PEhGllBLx/SFisfHaxnK/V96Jpo+MQtAiREOPmCwu5rjx+83G+Qsf5YF5pVRWRBQAQbM+KWG7JOKJSFVEKiISikgg/3uQ9eTs+Wn57OKUPH28XBKpTgIo8XODoYqu6tGkubu1Hsb3JIlYPbilPILCTvZSLDp8+/1tlu5t4OwUuXL1ol7aeNhau39rxMC0j+t6zAQJvY11XclBIvFetLDNzsp9VGYM20rw1qv9rPft4OhjBM1GaCCm5nrHNdDTYEqrXiXS8fGdTVCCaSXo2deLarmEfhnT7mZk9CCnRi2c5T+JtH3JjI2nNehEAFXZ2iC5fwAldfJ/z6HMOHrPfuykjdHxKWcfEcR68JodivPXaTubKigVIlqtUgGg5Zb5auprzpy/xMKtBWrZFZr1OvWSwy8//czM7CyaW8A+PIqR6qP0ZAV3ewPDLRexU4NUCjmOPX+EVV7Ci6XpfiZF4LVAj3H6tVPEjZDco3XK2RW6hw6jBTXqtQZGzEoAUNt1OZFJ0j88RCJmgdLQDYPQrRKzE9D2cRsdMi+/CAiFuzfwmhW0mGUBAdJ/mL8ebHJsOOTQ0Rjtsku7VKDj7qKiJtubDl5sL0oZNGtVAjQi3Sm0ZqOJtKsorYvW4Bj3F7doObt0WRpmMkHY3cPa3DwLD/PsGziAUl24ziaBAFYSI5/LNekMSDJexfNDCspm6bcl7i0s8XS7TiFf5MnqKq+cfIHX332fUv4xP3z3I2+cOS2NVqdpuPWwMKg3VObQIzKjEb68tMYXU3ewoxZKOnQk4MBQmnMXPmTxzm0mz33CyRPj9KXTqriWKxhedXfu2rW1lqk3TemshztVG9//h7C9h6HBYXzf5ehzw1y+/A1Xrs7g1St8/MF7+szsXGtvqm9OAQwNjE0mE6nPH66s9+hdAe+8/SYjI8PYdpztbYe4ZfHr7HVu/jFH5tlDdEW6dh1n59Ns7u608V/n6YmJidlWOzW+vLrZv7z8OBqNmuS3tjEjETpBG5GA7mS8kerdk2/7jfls7m5WRNS/2lTFTY1wdh0AAAAASUVORK5CYII=">
 <style>
-  :root { color-scheme: light; --bg:#f8f4f4; --sidebar:#f4eeee;
+  :root { color-scheme: light; --page-zoom:.9;
+          --bg:#f8f4f4; --sidebar:#f4eeee;
           --line:#e4dbdb; --line-soft:#ece4e4;
           --text:#262222; --muted:#837a7a; --accent:#2f7de1;
           --hover:#ece4e4; --active:#e9e1e1; }
   * { box-sizing: border-box; }
+  /* The UI is designed a touch large, so render it at 90% --
+     the same size as setting the browser zoom to 90% for this
+     page, without needing that per-site setting. Viewport
+     units do not scale with zoom (100vh would paint at 90% of
+     the viewport height), so the vh/vw sizes below divide by
+     var(--page-zoom); the context menu handler reads the same
+     value back from the computed style. Media queries cannot
+     use var(), so their breakpoints multiply by the literal
+     .9 (they compare against the unzoomed window width, while
+     the layout is 1/.9 wider) -- keep those in sync with
+     --page-zoom. */
+  html { zoom:var(--page-zoom); }
   html, body { height:100%; }
   body { margin:0; background:var(--bg); color:var(--text);
          font-family:"Segoe UI","Microsoft YaHei UI","Microsoft YaHei",
@@ -24,7 +37,7 @@
   .muted { color:var(--muted); }
 
   .app { display:grid; grid-template-columns:276px minmax(0,1fr);
-         min-height:100vh; min-height:100dvh; }
+         min-height:calc(100vh/var(--page-zoom)); min-height:calc(100dvh/var(--page-zoom)); }
   /* Logged out: no sidebar content to show, login card centres. */
   .app.logged-out { grid-template-columns:1fr; }
   .app.logged-out .sidebar { position:static; height:auto;
@@ -33,7 +46,8 @@
   .app.logged-out header { display:none; }
 
   /* ---------- sidebar (layout follows the reference app) ---------- */
-  .sidebar { position:sticky; top:0; height:100vh; height:100dvh;
+  .sidebar { position:sticky; top:0;
+    height:calc(100vh/var(--page-zoom)); height:calc(100dvh/var(--page-zoom));
     overflow:hidden;
     background:var(--sidebar);
     border-right:1px solid var(--line-soft);
@@ -131,7 +145,8 @@
   #ctxMenu button:hover { background:#f3eded; }
 
   /* ---------- stage / top bar ---------- */
-  .stage { min-width:0; min-height:100vh; min-height:100dvh;
+  .stage { min-width:0;
+    min-height:calc(100vh/var(--page-zoom)); min-height:calc(100dvh/var(--page-zoom));
     background:linear-gradient(180deg,#fbf8f8 0,#f7f2f2 340px); }
   header { position:sticky; top:0; z-index:20; display:flex;
     align-items:center; min-height:50px; padding:10px 28px 2px;
@@ -149,7 +164,7 @@
     cursor:pointer; text-overflow:ellipsis; }
   .header-search { position:absolute; left:50%;
     transform:translateX(-50%); }
-  #searchInput { width:362px; max-width:44vw; height:36px;
+  #searchInput { width:362px; max-width:calc(44vw/var(--page-zoom)); height:36px;
     background:#fdfbfb; border:1px solid var(--line);
     border-radius:6px; padding:0 12px; outline:none;
     box-shadow:0 1px 3px rgba(80,60,60,.06); }
@@ -344,23 +359,24 @@
   #toast { position:fixed; left:50%; bottom:30px;
     transform:translateX(-50%); background:rgba(44,38,38,.92);
     color:#fff; padding:11px 20px; border-radius:9px; display:none;
-    z-index:50; max-width:90vw; box-shadow:0 10px 28px rgba(0,0,0,.25); }
+    z-index:50; max-width:calc(90vw/var(--page-zoom));
+    box-shadow:0 10px 28px rgba(0,0,0,.25); }
 
-  @media (max-width:1240px) {
+  @media (max-width:calc(1240px*.9)) {
     #searchInput { width:320px; }
   }
-  @media (max-width:1080px) {
+  @media (max-width:calc(1080px*.9)) {
     .app { grid-template-columns:232px minmax(0,1fr); }
     #searchInput { width:300px; }
     #serverSelect { max-width:150px; }
   }
-  @media (max-width:1024px) {
+  @media (max-width:calc(1024px*.9)) {
     header { flex-wrap:wrap; gap:8px 12px; }
     .header-search { position:static; transform:none; order:3;
       width:100%; }
     #searchInput { width:100%; max-width:none; }
   }
-  @media (max-width:760px) {
+  @media (max-width:calc(760px*.9)) {
     .app { grid-template-columns:1fr; }
     .sidebar { position:static; height:auto; overflow:visible;
       border-right:none; border-bottom:1px solid var(--line-soft);
@@ -534,6 +550,14 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
+// The CSS --page-zoom the page renders at, read back so the
+// context menu's coordinate conversion cannot drift from it.
+// The page requires CSS zoom support (Chromium/WebView2);
+// where it is missing this reads back 1 and the menu math
+// stays consistent, but the CSS vh/vw compensations still
+// divide by --page-zoom, so heights overshoot there.
+const PAGE_ZOOM =
+  parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
 const esc = s => String(s ?? "").replace(/[&<>"']/g,
   c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 let state = null;
@@ -687,6 +711,25 @@ function clearViewActive() {
 function skeletonCards(n, wide = false) {
   return `<div class="skeleton${wide ? " wide" : ""}"
     aria-hidden="true"></div>`.repeat(n);
+}
+// How many skeleton cards fill the visible content width, so a
+// loading row/grid reaches the right edge instead of stopping
+// short on wide windows. step is card width + the 12px gap
+// (165+12 poster, 255+12 wide); cap is how many real cards the
+// row can show. Measured in layout px, matching the CSS sizes
+// under the page zoom.
+function rowSkeletonCount(step, cap) {
+  const w = $("content").clientWidth;
+  if (!w) return Math.min(9, cap);
+  return Math.min(cap, Math.ceil((w + 12) / step));
+}
+// Grid pages: two rows of 164px columns (+12px gap), capped at
+// one 36-item page.
+function gridSkeletonCount() {
+  const w = $("content").clientWidth;
+  if (!w) return 18;
+  const cols = Math.max(1, Math.floor((w + 12) / 176));
+  return Math.min(36, cols * 2);
 }
 
 function cardHtml(item, variant, resume = false) {
@@ -974,10 +1017,14 @@ document.addEventListener("contextmenu", e => {
   }
   const menu = $("ctxMenu");
   menu.classList.remove("hidden");
+  // The page renders at --page-zoom (see CSS): clientX/clientY
+  // and innerWidth/Height are unzoomed viewport px, while the
+  // fixed-position offsets are layout px painted scaled by the
+  // zoom, so convert or the menu lands up-left of the cursor.
   menu.style.left = Math.min(e.clientX,
-    innerWidth - menu.offsetWidth - 8) + "px";
+    innerWidth - menu.offsetWidth * PAGE_ZOOM - 8) / PAGE_ZOOM + "px";
   menu.style.top = Math.min(e.clientY,
-    innerHeight - menu.offsetHeight - 8) + "px";
+    innerHeight - menu.offsetHeight * PAGE_ZOOM - 8) / PAGE_ZOOM + "px";
 });
 // Broken poster images reveal the placeholder behind them.
 document.addEventListener("error", e => {
@@ -1109,7 +1156,7 @@ async function renderFavorites() {
   const seq = ++renderSeq;
   $("content").innerHTML =
     `<div class="row-title">我的收藏</div>
-     <div class="grid">${skeletonCards(10)}</div>`;
+     <div class="grid">${skeletonCards(gridSkeletonCount())}</div>`;
   const data = await api("favorites");
   if (seq !== renderSeq) return;
   $("content").innerHTML =
@@ -1129,7 +1176,7 @@ async function renderAggregateFavorites() {
   const seq = ++renderSeq;
   $("content").innerHTML =
     `<div class="row-title">聚合收藏</div>
-     <div class="grid">${skeletonCards(10)}</div>`;
+     <div class="grid">${skeletonCards(gridSkeletonCount())}</div>`;
   const data = await api("aggregate_favorites");
   if (seq !== renderSeq) return;
   let html = `<div class="row-title">聚合收藏</div>`;
@@ -1515,7 +1562,7 @@ async function renderHome(seq, keepExisting = false,
     ? `<div data-lib-row="${esc(v.Id)}"></div>`
     : `<div data-lib-row="${esc(v.Id)}">` +
       rowHeadHtml(v.Name || "", v.Id) +
-      `<div class="row-scroll">${skeletonCards(9)}</div></div>`;
+      `<div class="row-scroll">${skeletonCards(rowSkeletonCount(177, 24))}</div></div>`;
   // Background redraws (resume version poll) keep the current
   // rows on screen until fresh data lands: no skeleton flash,
   // and each row's horizontal scroll position carries over.
@@ -1538,10 +1585,10 @@ async function renderHome(seq, keepExisting = false,
     // it wherever it currently sits.
     $("content").innerHTML =
       rowHeadHtml("继续播放", null, "resume") +
-      `<div class="row-scroll">${skeletonCards(3, true)}</div>` +
+      `<div class="row-scroll">${skeletonCards(rowSkeletonCount(267, 24), true)}</div>` +
       `<div data-latest-row>` +
       rowHeadHtml("最新添加", null, "latest") +
-      `<div class="row-scroll">${skeletonCards(9)}</div></div>` +
+      `<div class="row-scroll">${skeletonCards(rowSkeletonCount(177, 24))}</div></div>` +
       rowLibs.map(libSkeleton).join("");
     bindRows($("content"));  // skeleton row titles are already links
   }
@@ -1777,7 +1824,7 @@ async function renderList(append = false) {
         <option value="rating">评分</option>
         <option value="played">最近观看</option>
       </select></div></div>
-    <div class="grid" id="listGrid">${skeletonCards(18)}</div>
+    <div class="grid" id="listGrid">${skeletonCards(gridSkeletonCount())}</div>
     <div class="actions"><button id="moreBtn" class="hidden">加载更多</button></div>`;
     $("sortSelect").value = listSort;
     $("sortSelect").addEventListener("change", e => {
@@ -2247,7 +2294,7 @@ async function renderAggregate(term) {
   const seq = ++renderSeq;
   $("content").innerHTML =
     `<div class="row-title">聚合搜索：${esc(term)}</div>
-     <div class="grid">${skeletonCards(10)}</div>`;
+     <div class="grid">${skeletonCards(gridSkeletonCount())}</div>`;
   const data = await api(
     "aggregate_search?term=" + encodeURIComponent(term));
   if (seq !== renderSeq) return;

@@ -1408,19 +1408,85 @@ const SEEK_REPORT_COALESCE_SECS: u64 = 30;
 const SEEK_SPEED_CAP: f64 = 8.0;
 
 /// Whether this poll owes an immediate transition report: the pause
-/// state flipped since the last poll, or `Start` went out with a
-/// placeholder 0 (`time-pos` unavailable) and this is the first real
-/// sample. The pending correction must not depend on the pause state
-/// flipping — pausing while loading, with the first real position
-/// arriving in the same poll, would otherwise clear the pending flag
-/// into the paused branch and leave the server at `Start(pos=0,
-/// IsPaused=false)` until resume.
+/// state flipped since the last poll, or a start-position correction
+/// is due — the first real sample after a placeholder-0 `Start`
+/// (`time-pos` unavailable), or its spaced retry after a failed
+/// attempt (see [`StartPosCorrection`]). The correction must not
+/// depend on the pause state flipping — pausing while loading, with
+/// the first real position arriving in the same poll, would
+/// otherwise swallow the correction into the paused branch and leave
+/// the server at `Start(pos=0, IsPaused=false)` until resume.
 fn transition_report_due(
     paused: bool,
     was_paused: bool,
-    pending_start: bool,
+    correction_due: bool,
 ) -> bool {
-    paused != was_paused || pending_start
+    paused != was_paused || correction_due
+}
+
+/// Correction owed after a placeholder-0 `Start`, with spaced retry.
+///
+/// The correction clears only when a `Playing` report carrying the
+/// real position succeeds — the correction itself, or any later
+/// transition/heartbeat/seek report, which reports the same real
+/// position. A failed attempt keeps the correction pending and
+/// re-arms it one heartbeat interval later: without the retry, a
+/// correction that fails while paused would leave the server at
+/// `Start(pos=0)` until resume, since steady paused polls never
+/// report. The retry rides the transition branch (see
+/// [`transition_report_due`]), so it anchors the seek window and
+/// resets the heartbeat timer like any other report; in playing
+/// state it falls due just before the heartbeat it displaced, so
+/// the two never pair into separate requests. No separate backoff:
+/// a hanging server sees the same one-attempt-per-interval cadence
+/// as a failing heartbeat.
+#[derive(Default)]
+struct StartPosCorrection {
+    pending: bool,
+    /// Sample time of the last failed attempt; `None` until the
+    /// first attempt, which is due immediately.
+    last_attempt: Option<std::time::Instant>,
+}
+
+impl StartPosCorrection {
+    /// `Start` went out with a placeholder 0 for a new episode.
+    fn arm(&mut self) {
+        self.pending = true;
+        self.last_attempt = None;
+    }
+
+    /// Episode changed with a real start position, or playback left
+    /// the playlist: nothing is owed.
+    fn clear(&mut self) {
+        self.pending = false;
+        self.last_attempt = None;
+    }
+
+    /// Whether this poll owes a correction attempt.
+    fn due(&self, now: std::time::Instant) -> bool {
+        self.pending
+            && self.last_attempt.is_none_or(|last| {
+                now.saturating_duration_since(last)
+                    >= Duration::from_secs(PROGRESS_INTERVAL_SECS)
+            })
+    }
+
+    /// Record a `Playing` report attempt made at sample time
+    /// `attempted_at` (the same anchor the seek window uses, so a
+    /// slow failure's wait counts toward the retry interval).
+    /// Success discharges the correction; failure keeps it pending
+    /// for the next interval. Reports made while nothing is owed
+    /// never arm it.
+    fn on_report(&mut self, attempted_at: std::time::Instant, succeeded: bool) {
+        if !self.pending {
+            return;
+        }
+        if succeeded {
+            self.clear();
+        } else {
+            self.last_attempt = Some(attempted_at);
+        }
+    }
 }
 
 /// Sanitize an mpv `speed` reading for seek detection: anything
@@ -1720,8 +1786,9 @@ async fn realtime_playing_feedback_loop_inner(
     let mut seek_gate = SeekReportCoalescer::default();
     // `Start` went out with a placeholder 0 (title matched before
     // `time-pos` was available); the first real sample still owes the
-    // server a correction report.
-    let mut start_pos_pending = false;
+    // server a correction report, retried at heartbeat cadence
+    // until one succeeds (see StartPosCorrection).
+    let mut start_pos_correction = StartPosCorrection::default();
 
     loop {
         let (title, ep) = match query_current_episode(
@@ -1750,7 +1817,7 @@ async fn realtime_playing_feedback_loop_inner(
                     last_key = None;
                     seek_gate.reset();
                     prev_sample = None;
-                    start_pos_pending = false;
+                    start_pos_correction.clear();
                 }
                 tokio::time::sleep(poll_interval).await;
                 continue;
@@ -1820,8 +1887,12 @@ async fn realtime_playing_feedback_loop_inner(
             // matched before `time-pos` was available; the first real
             // sample then owes a correction report (see
             // transition_report_due), whatever the pause state does
-            // while loading.
-            start_pos_pending = pos_sec_opt.is_none();
+            // while loading, retried until one succeeds.
+            if pos_sec_opt.is_none() {
+                start_pos_correction.arm();
+            } else {
+                start_pos_correction.clear();
+            }
             last_heartbeat = std::time::Instant::now();
             tokio::time::sleep(poll_interval).await;
             continue;
@@ -1832,14 +1903,18 @@ async fn realtime_playing_feedback_loop_inner(
             tokio::time::sleep(poll_interval).await;
             continue;
         };
-        let pending_start = start_pos_pending;
-        start_pos_pending = false;
-
-        // Pause/resume transition (or the correction owed after a
-        // placeholder-0 `Start`): report exactly once, then switch
-        // cadence.
-        if transition_report_due(paused, was_paused, pending_start) {
-            let _ = realtime_progress(
+        // Pause/resume transition (or a due correction owed after a
+        // placeholder-0 `Start`, including its spaced retries while
+        // steady-paused): report exactly once, then switch cadence.
+        // A failed correction stays pending for the next interval;
+        // was_paused/prev_sample/req_sec sync either way, so the
+        // retry never depends on pause-state bookkeeping.
+        if transition_report_due(
+            paused,
+            was_paused,
+            start_pos_correction.due(sampled_at),
+        ) {
+            let reported = realtime_progress(
                 &http,
                 ep,
                 pos_sec,
@@ -1847,6 +1922,7 @@ async fn realtime_playing_feedback_loop_inner(
                 paused,
             )
             .await;
+            start_pos_correction.on_report(sampled_at, reported.is_ok());
             req_sec = pos_sec;
             was_paused = paused;
             // This transition just reported the current position: no
@@ -1903,7 +1979,7 @@ async fn realtime_playing_feedback_loop_inner(
             req_sec = pos_sec;
         }
         if report_now {
-            let _ = realtime_progress(
+            let reported = realtime_progress(
                 &http,
                 ep,
                 pos_sec,
@@ -1911,6 +1987,10 @@ async fn realtime_playing_feedback_loop_inner(
                 paused,
             )
             .await;
+            // A heartbeat/seek report carries the real position, so
+            // its success also discharges a pending start correction;
+            // its failure re-arms the correction retry from here.
+            start_pos_correction.on_report(sampled_at, reported.is_ok());
             req_sec = pos_sec;
             last_heartbeat = std::time::Instant::now();
         }
@@ -2363,7 +2443,7 @@ mod tests {
     }
 
     #[test]
-    fn transition_report_due_covers_pending_start() {
+    fn transition_report_due_covers_correction_due() {
         // Normal playing poll, nothing owed.
         assert!(!transition_report_due(false, false, false));
         // Steady paused poll, nothing owed.
@@ -2380,6 +2460,52 @@ mod tests {
         assert!(transition_report_due(true, false, true));
         // Resumed while loading likewise.
         assert!(transition_report_due(false, true, true));
+    }
+
+    #[test]
+    fn start_pos_correction_retries_failed_report_at_cadence() {
+        let t0 = std::time::Instant::now();
+        let at = |secs: u64| t0 + Duration::from_secs(secs);
+        let mut correction = StartPosCorrection::default();
+        // Nothing owed: never due, and a failed ordinary report
+        // does not arm a correction.
+        assert!(!correction.due(at(0)));
+        correction.on_report(at(0), false);
+        assert!(!correction.due(at(3600)));
+
+        // Placeholder-0 Start: first real sample is due at once.
+        correction.arm();
+        assert!(correction.due(at(0)));
+        // Failed correction (e.g. while paused): retained, not
+        // retried inside the interval, due again at expiry. The
+        // old clear-before-request logic lost it here.
+        correction.on_report(at(0), false);
+        assert!(!correction.due(at(1)));
+        assert!(!correction.due(at(29)));
+        assert!(correction.due(at(30)));
+        // Repeated failure keeps the same cadence, never faster.
+        correction.on_report(at(30), false);
+        assert!(!correction.due(at(59)));
+        assert!(correction.due(at(60)));
+        // Success discharges it for good.
+        correction.on_report(at(60), true);
+        assert!(!correction.due(at(90)));
+        assert!(!correction.due(at(3600)));
+
+        // First-try success clears immediately.
+        correction.arm();
+        correction.on_report(at(0), true);
+        assert!(!correction.due(at(30)));
+
+        // Episode switch / unmatched clears a pending retry, and
+        // re-arming for a new placeholder Start is due at once
+        // rather than inheriting the old attempt time.
+        correction.arm();
+        correction.on_report(at(0), false);
+        correction.clear();
+        assert!(!correction.due(at(3600)));
+        correction.arm();
+        assert!(correction.due(at(1)));
     }
 
     #[tokio::test]

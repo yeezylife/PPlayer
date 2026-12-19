@@ -788,8 +788,8 @@ impl SessionStore {
     /// and moved on) and is dropped, returning the current
     /// list. The sequence lock is held across the write so
     /// check and record cannot interleave out of order.
-    /// Saves without client/seq (pre-history page) always
-    /// apply; sequenced saves must carry a valid ts.
+    /// Every save must carry client, seq and a valid ts;
+    /// anything less is dropped, returning the current list.
     fn save_search_history(
         &self,
         client: Option<&str>,
@@ -806,14 +806,12 @@ impl SessionStore {
             }
         };
         let (Some(client), Some(seq)) = (client, seq) else {
-            // Neither field: pre-history page, apply. Exactly
-            // one: no shipped page sends that; dropping it
-            // keeps a partial protocol from bypassing the
-            // ordering gates below.
-            if client.is_some() != seq.is_some() {
-                return Ok(self.search_history());
-            }
-            return apply(self);
+            // No shipped page saves without client+seq: the
+            // endpoint and the sequenced protocol arrived in
+            // the same commit, so an unsequenced save can
+            // only be hand-crafted. Drop it rather than let
+            // it bypass the ordering gates below.
+            return Ok(self.search_history());
         };
         let mut guard = self
             .save_seqs
@@ -5491,8 +5489,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(history, ["newer"]);
-        // Another page load has its own sequence; unsequenced
-        // saves (older page) always apply.
+        // Another page load has its own sequence.
         store
             .save_search_history(
                 Some("tab2"),
@@ -5502,8 +5499,14 @@ mod tests {
                 "other",
             )
             .unwrap();
-        store
+        // An unsequenced save (no shipped page sends one)
+        // is dropped, not applied around the gates.
+        let (history, _) = store
             .save_search_history(None, None, None, true, "")
+            .unwrap();
+        assert_eq!(history, ["other", "newer"]);
+        store
+            .save_search_history(Some("tab2"), Some(2), Some(160), true, "")
             .unwrap();
         assert!(store.search_history().0.is_empty());
         // Cross-tab order: tab B clears at ts 2000, then

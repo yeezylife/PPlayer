@@ -463,7 +463,8 @@ async fn smoke_local_search_history_round_trip() {
         addr,
         Method::POST,
         "/local/api/search_history",
-        Some(serde_json::json!({"term": "JOJO"})),
+        Some(serde_json::json!(
+            {"term": "JOJO", "client": "tab0", "seq": 1, "ts": 10})),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -475,7 +476,8 @@ async fn smoke_local_search_history_round_trip() {
         addr,
         Method::POST,
         "/local/api/search_history",
-        Some(serde_json::json!({"term": "冰之城墙"})),
+        Some(serde_json::json!(
+            {"term": "冰之城墙", "client": "tab0", "seq": 2, "ts": 20})),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -506,7 +508,8 @@ async fn smoke_local_search_history_round_trip() {
         addr,
         Method::POST,
         "/local/api/search_history",
-        Some(serde_json::json!({"clear": true})),
+        Some(serde_json::json!(
+            {"clear": true, "client": "tab0", "seq": 3, "ts": 30})),
     )
     .await;
     assert_eq!(status, StatusCode::OK);

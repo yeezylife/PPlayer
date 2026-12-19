@@ -528,7 +528,7 @@ async fn smoke_local_search_history_round_trip() {
         Method::POST,
         "/local/api/search_history",
         Some(serde_json::json!(
-            {"term": "newer", "client": "tab1", "seq": 2})),
+            {"term": "newer", "client": "tab1", "seq": 2, "ts": 100})),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -539,7 +539,7 @@ async fn smoke_local_search_history_round_trip() {
         Method::POST,
         "/local/api/search_history",
         Some(serde_json::json!(
-            {"term": "older", "client": "tab1", "seq": 1})),
+            {"term": "older", "client": "tab1", "seq": 1, "ts": 50})),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -559,13 +559,26 @@ async fn smoke_local_search_history_round_trip() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["search_history"], serde_json::json!([]));
     let (status, v) = call(
-        app,
+        app.clone(),
         addr,
         Method::POST,
         "/local/api/search_history",
         Some(serde_json::json!(
             {"term": "stale", "client": "tab1", "seq": 3,
              "ts": 1000})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["search_history"], serde_json::json!([]));
+    // A sequenced save without ts (pre-ts page still open
+    // across the upgrade) is dropped, not applied.
+    let (status, v) = call(
+        app,
+        addr,
+        Method::POST,
+        "/local/api/search_history",
+        Some(serde_json::json!(
+            {"term": "no-ts", "client": "tabOld", "seq": 9})),
     )
     .await;
     assert_eq!(status, StatusCode::OK);

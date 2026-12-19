@@ -788,7 +788,8 @@ impl SessionStore {
     /// and moved on) and is dropped, returning the current
     /// list. The sequence lock is held across the write so
     /// check and record cannot interleave out of order.
-    /// Saves without client/seq (older page) always apply.
+    /// Saves without client/seq (pre-history page) always
+    /// apply; sequenced saves must carry a valid ts.
     fn save_search_history(
         &self,
         client: Option<&str>,
@@ -805,6 +806,13 @@ impl SessionStore {
             }
         };
         let (Some(client), Some(seq)) = (client, seq) else {
+            // Neither field: pre-history page, apply. Exactly
+            // one: no shipped page sends that; dropping it
+            // keeps a partial protocol from bypassing the
+            // ordering gates below.
+            if client.is_some() != seq.is_some() {
+                return Ok(self.search_history());
+            }
             return apply(self);
         };
         let mut guard = self
@@ -815,28 +823,32 @@ impl SessionStore {
         if seqs.get(client).is_some_and(|&last| seq <= last) {
             return Ok(self.search_history());
         }
-        // A timestamp far ahead of this machine's clock
-        // (clock skew, hand-crafted request) must not poison
-        // last_ts and silently reject every later save:
-        // ignore it for ordering, the save itself applies.
-        let ts = ts.filter(|&ts| {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            ts <= now_ms.saturating_add(300_000)
-        });
+        // A sequenced save must carry a valid operation
+        // timestamp: a page from before ts existed (still
+        // open across the upgrade) or a far-future ts must
+        // not bypass cross-tab ordering by having no usable
+        // ts. Drop it, returning the current list; the page
+        // converges on refresh. The future tolerance is
+        // small -- same-machine tabs share one clock, and a
+        // tolerated future ts still pushes last_ts ahead of
+        // honest saves until real time catches up.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let Some(ts) = ts.filter(|&ts| ts <= now_ms.saturating_add(60_000))
+        else {
+            return Ok(self.search_history());
+        };
         // Cross-tab order: an operation timestamped before
         // the newest applied one is a late arrival, however
         // fresh its per-tab sequence is. Equal timestamps
         // apply in arrival order.
-        if ts.is_some_and(|ts| ts < *last_ts) {
+        if ts < *last_ts {
             return Ok(self.search_history());
         }
         let out = apply(self)?;
-        if let Some(ts) = ts {
-            *last_ts = (*last_ts).max(ts);
-        }
+        *last_ts = (*last_ts).max(ts);
         // One entry per tab; cap the table by evicting the
         // least recently used, never active tabs en masse.
         if seqs.insert(client.to_owned(), seq).is_none() {
@@ -5459,18 +5471,36 @@ mod tests {
         let (client, dir) = test_client("search-history-seq");
         let store = &client.store;
         store
-            .save_search_history(Some("tab1"), Some(2), None, false, "newer")
+            .save_search_history(
+                Some("tab1"),
+                Some(2),
+                Some(100),
+                false,
+                "newer",
+            )
             .unwrap();
         // A timed-out earlier save landing late is dropped,
         // not applied over its successor.
         let (history, _) = store
-            .save_search_history(Some("tab1"), Some(1), None, false, "older")
+            .save_search_history(
+                Some("tab1"),
+                Some(1),
+                Some(50),
+                false,
+                "older",
+            )
             .unwrap();
         assert_eq!(history, ["newer"]);
         // Another page load has its own sequence; unsequenced
         // saves (older page) always apply.
         store
-            .save_search_history(Some("tab2"), Some(1), None, false, "other")
+            .save_search_history(
+                Some("tab2"),
+                Some(1),
+                Some(150),
+                false,
+                "other",
+            )
             .unwrap();
         store
             .save_search_history(None, None, None, true, "")
@@ -5505,8 +5535,8 @@ mod tests {
             .unwrap();
         assert_eq!(history, ["fresh"]);
         // A far-future timestamp cannot poison the gate:
-        // it applies, but later normal saves still land.
-        store
+        // the save is dropped, later normal saves land.
+        let (history, _) = store
             .save_search_history(
                 Some("tabC"),
                 Some(1),
@@ -5515,6 +5545,22 @@ mod tests {
                 "future",
             )
             .unwrap();
+        assert_eq!(history, ["fresh"]);
+        // A sequenced save without ts (page from before ts
+        // existed, still open across the upgrade) must not
+        // bypass cross-tab ordering either.
+        let (history, _) = store
+            .save_search_history(Some("tabOld"), Some(9), None, false, "no-ts")
+            .unwrap();
+        assert_eq!(history, ["fresh"]);
+        // Half a protocol (client without seq or the
+        // reverse) is dropped, not applied unsequenced.
+        for (client, seq) in [(Some("tabHalf"), None), (None, Some(1))] {
+            let (history, _) = store
+                .save_search_history(client, seq, Some(3500), false, "half")
+                .unwrap();
+            assert_eq!(history, ["fresh"]);
+        }
         let (history, _) = store
             .save_search_history(
                 Some("tabA"),
@@ -5524,7 +5570,7 @@ mod tests {
                 "after",
             )
             .unwrap();
-        assert_eq!(history, ["after", "future", "fresh"]);
+        assert_eq!(history, ["after", "fresh"]);
         // Eviction drops only the least recently used tab:
         // after 129 more tabs the first is forgotten, the
         // recent ones stay gated.
@@ -5533,18 +5579,30 @@ mod tests {
                 .save_search_history(
                     Some(&format!("tab{i}")),
                     Some(5),
-                    None,
+                    Some(5000),
                     false,
                     "x",
                 )
                 .unwrap();
         }
         let (history, _) = store
-            .save_search_history(Some("tab128"), Some(1), None, false, "late")
+            .save_search_history(
+                Some("tab128"),
+                Some(1),
+                Some(6000),
+                false,
+                "late",
+            )
             .unwrap();
         assert!(!history.contains(&"late".to_owned()));
         let (history, _) = store
-            .save_search_history(Some("tab0"), Some(1), None, false, "evicted")
+            .save_search_history(
+                Some("tab0"),
+                Some(1),
+                Some(7000),
+                false,
+                "evicted",
+            )
             .unwrap();
         assert_eq!(history[0], "evicted");
         // A reopened store is a new epoch, so open tabs reset

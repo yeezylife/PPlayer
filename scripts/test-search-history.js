@@ -27,7 +27,7 @@ const globals = slice("const SEARCH_HISTORY_LIMIT",
   "function listParams");
 const funcs = slice("const HISTORY_ICON",
     "async function doAggregateSearch") +
-  slice('window.addEventListener("mouseup"',
+  slice('window.addEventListener("blur"',
     'attachSearchHistory($("aggregateInput")');
 
 class FakeEl {
@@ -231,6 +231,9 @@ async function main() {
     ok(saves[1].body.seq > saves[0].body.seq &&
        saves[1].body.client === saves[0].body.client,
       "saves carry client id and rising sequence");
+    ok(typeof saves[0].body.ts === "number" &&
+       saves[1].body.ts >= saves[0].body.ts,
+      "saves carry operation timestamp");
     saves[1].resolve({search_history: ["serB", "other", "serA"],
       search_history_rev: 8});
     await tick(); await tick();
@@ -354,6 +357,21 @@ async function main() {
     ok(els.searchHistory.classList.contains("hidden") &&
        searched.length === 1,
       "mouseup outside closes without picking");
+    // Released outside the browser: window blur resets the
+    // pointer flag and closes; hover works again after.
+    inputs.searchInput.dispatch("focus");
+    els.searchHistory.dispatch("mousedown",
+      {button: 0, target: els.searchHistoryList.children[0]});
+    window.dispatch("blur");
+    ok(els.searchHistory.classList.contains("hidden"),
+      "window blur closes dropdown");
+    inputs.searchInput.dispatch("focus");
+    els.searchHistory.dispatch("mousemove",
+      {target: els.searchHistoryList.children[1],
+       clientX: 20, clientY: 20, buttons: 0});
+    ok(els.searchHistoryList.children[1]
+         .classList.contains("active"),
+      "hover works after blur reset");
   }
 
   // sessionStorage reuse is reload-only: a refresh keeps

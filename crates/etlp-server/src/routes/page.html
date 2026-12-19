@@ -2575,6 +2575,7 @@ function saveSearchHistory(body, failMsg) {
   // out so a hung request cannot wedge the queue (and with
   // it cross-tab sync, which pauses while saves pend).
   const seq = ++historySaveSeq;
+  const ts = Date.now();
   try {
     historyTabStore?.setItem("pplayer-history-seq", String(seq));
   } catch { /* see client id above */ }
@@ -2585,7 +2586,7 @@ function saveSearchHistory(body, failMsg) {
       const timer = setTimeout(() => ctrl.abort(),
         SEARCH_HISTORY_SAVE_TIMEOUT_MS);
       return api("search_history", {method: "POST",
-        body: {...body, client: historyClientId, seq},
+        body: {...body, client: historyClientId, seq, ts},
         signal: ctrl.signal})
         .finally(() => clearTimeout(timer));
     })
@@ -2675,6 +2676,10 @@ function attachSearchHistory(input, search) {
   // the row that lands there, which would steal the
   // highlight back from the keys every scroll step.
   box.addEventListener("mousemove", e => {
+    // Released outside the window: no mouseup ever came.
+    // A buttonless move means the press is over.
+    if (historyPointerDown && e.buttons === 0)
+      historyPointerDown = false;
     if (historyPointerAt &&
         historyPointerAt[0] === e.clientX &&
         historyPointerAt[1] === e.clientY)
@@ -2785,6 +2790,13 @@ $("refreshBtn").addEventListener("click", () => clearCache("api", "刷新"));
 $("clearCacheBtn").addEventListener("click", () => {
   if (confirm("清掉所有服务器的全部缓存（包括图片）？"))
     clearCache("all", "清除缓存");
+});
+window.addEventListener("blur", () => {
+  // Press released outside the browser: mouseup may never
+  // reach the page, so do not leave the flag (or the list)
+  // stuck.
+  historyPointerDown = false;
+  hideSearchHistory();
 });
 window.addEventListener("mouseup", e => {
   if (!historyPointerDown) return;

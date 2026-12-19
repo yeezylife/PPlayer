@@ -534,7 +534,7 @@ async fn smoke_local_search_history_round_trip() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["search_history"], serde_json::json!(["newer"]));
     let (status, v) = call(
-        app,
+        app.clone(),
         addr,
         Method::POST,
         "/local/api/search_history",
@@ -544,4 +544,30 @@ async fn smoke_local_search_history_round_trip() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["search_history"], serde_json::json!(["newer"]));
+    // Cross-tab: tab2 clears at a later timestamp, then
+    // tab1's delayed earlier save must not resurrect it.
+    let (status, v) = call(
+        app.clone(),
+        addr,
+        Method::POST,
+        "/local/api/search_history",
+        Some(serde_json::json!(
+            {"clear": true, "client": "tab2", "seq": 1,
+             "ts": 2000})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["search_history"], serde_json::json!([]));
+    let (status, v) = call(
+        app,
+        addr,
+        Method::POST,
+        "/local/api/search_history",
+        Some(serde_json::json!(
+            {"term": "stale", "client": "tab1", "seq": 3,
+             "ts": 1000})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["search_history"], serde_json::json!([]));
 }

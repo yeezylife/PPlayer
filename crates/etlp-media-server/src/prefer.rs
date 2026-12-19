@@ -49,6 +49,11 @@ fn path_basename(item: &Item) -> String {
 
 /// Whether `file_path` identifies this version (its `Path` or first source).
 fn is_played_version(item: &Item, file_path: &str) -> bool {
+    // Empty identity never matches: a null Path normalised to "" on both
+    // sides would otherwise crown the first path-less version as played.
+    if file_path.is_empty() {
+        return false;
+    }
     if item.path.as_deref() == Some(file_path) {
         return true;
     }
@@ -182,6 +187,28 @@ mod tests {
             path: Some(path.to_owned()),
             ..Item::default()
         }
+    }
+
+    #[test]
+    fn empty_file_path_never_identifies_played_version() {
+        // Null Path normalised to "" on both sides must not crown the
+        // first path-less version; the caller then keeps the first
+        // version only via its explicit fallback, not via identity.
+        let mut pathless = item("pathless", "");
+        pathless.media_sources = vec![MediaSource {
+            path: String::new(),
+            ..MediaSource::default()
+        }];
+        assert!(!is_played_version(&pathless, ""));
+        assert!(!is_played_version(&item("none", "/m/x.mkv"), ""));
+        // Real identity still matches, via Path and via first source.
+        assert!(is_played_version(&item("a", "/m/x.mkv"), "/m/x.mkv"));
+        let mut via_source = item("b", "/m/other.mkv");
+        via_source.media_sources = vec![MediaSource {
+            path: "/m/x.mkv".to_owned(),
+            ..MediaSource::default()
+        }];
+        assert!(is_played_version(&via_source, "/m/x.mkv"));
     }
 
     #[test]

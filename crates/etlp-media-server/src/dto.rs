@@ -7,25 +7,15 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-fn deserialize_null_string_default<'de, D>(
-    deserializer: D,
-) -> Result<String, D::Error>
+/// Deserializes a field that may be absent OR explicitly `null` in JSON.
+/// Both cases produce `T::default()`; a present value must still match
+/// `T` exactly (inner `null` elements are not filtered).
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
 {
-    let opt = Option::<String>::deserialize(deserializer)?;
-    Ok(opt.unwrap_or_default())
-}
-
-fn deserialize_null_vec_default<'de, D, T>(
-    deserializer: D,
-) -> Result<Vec<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    let opt = Option::<Vec<T>>::deserialize(deserializer)?;
-    Ok(opt.unwrap_or_default())
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// A chapter / marker entry returned by Emby/Jellyfin.
@@ -42,15 +32,27 @@ pub struct Chapter {
 /// One media stream (video / audio / subtitle) inside a media source.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct MediaStream {
-    #[serde(rename = "Type", default)]
+    #[serde(
+        rename = "Type",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub stream_type: String,
     #[serde(rename = "Index", default)]
     pub index: Option<i64>,
-    #[serde(rename = "IsExternal", default)]
+    #[serde(
+        rename = "IsExternal",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub is_external: bool,
     #[serde(rename = "Title", default)]
     pub title: Option<String>,
-    #[serde(rename = "DisplayTitle", default)]
+    #[serde(
+        rename = "DisplayTitle",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub display_title: String,
     #[serde(rename = "Codec", default)]
     pub codec: Option<String>,
@@ -61,6 +63,26 @@ pub struct MediaStream {
 }
 
 impl MediaStream {
+    /// The server-provided `DeliveryUrl` when it looks loadable
+    /// directly: after trimming, a server-relative path (single
+    /// leading `/`, not protocol-relative `//` or an absolute
+    /// URL, which consumers would glue onto the server origin),
+    /// and not a `sup` bitmap track (those must go through the
+    /// `/Subtitles/{index}/Stream` endpoint instead). Single
+    /// definition shared by subtitle selection and every URL
+    /// builder; consumers still differ in whether they prefer
+    /// this URL or the Index URL when both exist.
+    #[must_use]
+    pub fn usable_delivery_url(&self) -> Option<&str> {
+        let url = self.delivery_url.as_deref()?.trim();
+        let is_sup = self
+            .codec
+            .as_deref()
+            .is_some_and(|c| c.trim().eq_ignore_ascii_case("sup"));
+        (url.starts_with('/') && !url.starts_with("//") && !is_sup)
+            .then_some(url)
+    }
+
     /// Whether this stream is a subtitle track.
     #[must_use]
     pub fn is_subtitle(&self) -> bool {
@@ -79,14 +101,22 @@ impl MediaStream {
 /// One playable version (media source) of an item.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct MediaSource {
-    #[serde(rename = "Id", default)]
+    #[serde(
+        rename = "Id",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub id: String,
-    #[serde(rename = "Name", default)]
+    #[serde(
+        rename = "Name",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub name: String,
     #[serde(
         rename = "Path",
         default,
-        deserialize_with = "deserialize_null_string_default"
+        deserialize_with = "deserialize_null_default"
     )]
     pub path: String,
     #[serde(rename = "Container", default)]
@@ -108,14 +138,22 @@ pub struct MediaSource {
     /// Present when the source belongs to a different item (multi-version).
     #[serde(rename = "ItemId", default)]
     pub item_id: Option<String>,
-    #[serde(rename = "MediaStreams", default)]
+    #[serde(
+        rename = "MediaStreams",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub media_streams: Vec<MediaStream>,
 }
 
 /// A library item (episode / movie / video).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct Item {
-    #[serde(rename = "Id", default)]
+    #[serde(
+        rename = "Id",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub id: String,
     #[serde(rename = "Name", default)]
     pub name: Option<String>,
@@ -143,7 +181,11 @@ pub struct Item {
     pub original_title: Option<String>,
     /// Genre tags reported by the server; used to gate Bangumi title search to
     /// anime only.
-    #[serde(rename = "Genres", default)]
+    #[serde(
+        rename = "Genres",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub genres: Vec<String>,
     #[serde(rename = "ProductionYear", default)]
     pub production_year: Option<i64>,
@@ -153,15 +195,23 @@ pub struct Item {
     pub premiere_date: Option<String>,
     #[serde(rename = "RunTimeTicks", default)]
     pub run_time_ticks: Option<i64>,
-    #[serde(rename = "MediaSources", default)]
+    #[serde(
+        rename = "MediaSources",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub media_sources: Vec<MediaSource>,
     #[serde(
         rename = "Chapters",
         default,
-        deserialize_with = "deserialize_null_vec_default"
+        deserialize_with = "deserialize_null_default"
     )]
     pub chapters: Vec<Chapter>,
-    #[serde(rename = "ProviderIds", default)]
+    #[serde(
+        rename = "ProviderIds",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub provider_ids: BTreeMap<String, String>,
     /// Per-user playback state; only populated when the request carries a
     /// `UserId` and requests the `UserData` field. Used to backfill earlier
@@ -174,7 +224,11 @@ pub struct Item {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct UserData {
     /// Whether the user has marked the item as played/watched.
-    #[serde(rename = "Played", default)]
+    #[serde(
+        rename = "Played",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub played: bool,
 }
 
@@ -183,14 +237,22 @@ pub struct UserData {
 pub struct PlaybackInfo {
     #[serde(rename = "PlaySessionId", default)]
     pub play_session_id: Option<String>,
-    #[serde(rename = "MediaSources", default)]
+    #[serde(
+        rename = "MediaSources",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub media_sources: Vec<MediaSource>,
 }
 
 /// Response of an item list endpoint (e.g. Resume, Episodes).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ItemList {
-    #[serde(rename = "Items", default)]
+    #[serde(
+        rename = "Items",
+        default,
+        deserialize_with = "deserialize_null_default"
+    )]
     pub items: Vec<Item>,
 }
 
@@ -205,6 +267,108 @@ mod tests {
         let ms: MediaSource = serde_json::from_str(json)?;
         assert_eq!(ms.path, "");
         Ok(())
+    }
+
+    #[test]
+    fn null_string_and_collection_fields_do_not_fail_whole_response()
+    -> Result<(), serde_json::Error> {
+        // Emby returns null (not just absent) for untitled streams
+        // and empty collections; that must not fail PlaybackInfo.
+        let json = r#"{
+            "PlaySessionId": null,
+            "MediaSources": [{
+                "Id": null, "Name": null, "Path": null,
+                "MediaStreams": [{
+                    "Type": null, "Index": null, "IsExternal": null,
+                    "DisplayTitle": null
+                }]
+            }]
+        }"#;
+        let info: PlaybackInfo = serde_json::from_str(json)?;
+        let source = info.media_sources.first().expect("source");
+        assert_eq!(source.id, "");
+        assert_eq!(source.name, "");
+        let stream = source.media_streams.first().expect("stream");
+        assert_eq!(stream.display_title, "");
+        assert!(!stream.is_external);
+
+        let json = r#"{"Items": [{"Id": null, "Genres": null,
+            "ProviderIds": null, "MediaSources": null,
+            "UserData": {"Played": null}}]}"#;
+        let list: ItemList = serde_json::from_str(json)?;
+        let item = list.items.first().expect("item");
+        assert_eq!(item.id, "");
+        assert!(item.genres.is_empty());
+        assert!(item.provider_ids.is_empty());
+        assert!(item.media_sources.is_empty());
+        assert!(!item.user_data.as_ref().expect("ud").played);
+
+        let list: ItemList = serde_json::from_str(r#"{"Items": null}"#)?;
+        assert!(list.items.is_empty());
+
+        // Pin the wiring on the two collection fields the PlaybackInfo
+        // path actually consumes (not just same-named Item fields).
+        let info: PlaybackInfo =
+            serde_json::from_str(r#"{"MediaSources": null}"#)?;
+        assert!(info.media_sources.is_empty());
+        let source: MediaSource =
+            serde_json::from_str(r#"{"MediaStreams": null}"#)?;
+        assert!(source.media_streams.is_empty());
+
+        // Inner null elements are NOT filtered: only the outer field
+        // may be null. A null genre / provider value is a type error,
+        // same as a null element in Items/MediaStreams.
+        assert!(
+            serde_json::from_str::<Item>(r#"{"Genres": ["a", null]}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<Item>(r#"{"ProviderIds": {"Imdb": null}}"#)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn usable_delivery_url_requires_server_relative_path() {
+        let stream = |codec: Option<&str>, url: Option<&str>| MediaStream {
+            codec: codec.map(ToOwned::to_owned),
+            delivery_url: url.map(ToOwned::to_owned),
+            ..MediaStream::default()
+        };
+        // Normal server-relative path, token query kept verbatim;
+        // surrounding whitespace is trimmed.
+        assert_eq!(
+            stream(
+                Some("ass"),
+                Some(" /emby/Videos/1/1/Subtitles/2/0/Stream.ass?api_key=t ")
+            )
+            .usable_delivery_url(),
+            Some("/emby/Videos/1/1/Subtitles/2/0/Stream.ass?api_key=t")
+        );
+        // Shapes consumers would glue onto the origin: rejected.
+        for url in [
+            "",
+            "   ",
+            "emby/Videos/1/Stream.ass",
+            "//cdn.example/Stream.ass",
+            "https://cdn.example/Stream.ass",
+        ] {
+            assert_eq!(
+                stream(Some("ass"), Some(url)).usable_delivery_url(),
+                None,
+                "url={url:?}"
+            );
+        }
+        assert_eq!(stream(Some("ass"), None).usable_delivery_url(), None);
+        // sup bitmap tracks are never directly loadable, any casing.
+        for codec in ["sup", "SUP", " sup "] {
+            assert_eq!(
+                stream(Some(codec), Some("/emby/Stream.sup"))
+                    .usable_delivery_url(),
+                None,
+                "codec={codec:?}"
+            );
+        }
     }
 
     #[test]

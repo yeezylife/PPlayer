@@ -248,7 +248,10 @@ pub(crate) fn finalize_playlist(
         })
         .collect();
 
-    if title_fail {
+    if title_fail && !base.file_path.is_empty() {
+        // Non-empty guard: an empty base path (null Path normalised
+        // to "") must not stamp the base title onto every
+        // path-less episode.
         for ep in &mut result {
             if ep.file_path == base.file_path {
                 ep.media_title = base.media_title.clone();
@@ -500,6 +503,59 @@ mod tests {
         assert_eq!(
             shuffle.get(1).map(|e| e.media_title.as_str()),
             Some("s01e02.strm")
+        );
+    }
+
+    #[test]
+    fn title_fail_empty_base_path_stamps_no_title() {
+        // episodes_info empty -> title_fail. With an empty base
+        // file_path (null Path normalised to ""), path-less
+        // episodes must not all inherit the base title; a real
+        // matching path still does.
+        let cfg = config();
+        let mut b = base();
+        b.file_path = String::new();
+        b.media_title = "BASE TITLE".to_owned();
+        let ctx = ListContext {
+            base: &b,
+            episodes_info: &[],
+            season_id: "s1",
+            playlist: false,
+            config: &cfg,
+        };
+        let res = finalize_playlist(
+            &ctx,
+            &[episode("100", 1, ""), episode("101", 2, "")],
+        );
+        assert_eq!(res.len(), 2);
+        assert!(
+            res.iter().all(|e| e.media_title != "BASE TITLE"),
+            "empty identity must not match: {:?}",
+            res.iter().map(|e| &e.media_title).collect::<Vec<_>>()
+        );
+
+        let b = base();
+        let ctx = ListContext {
+            base: &b,
+            episodes_info: &[],
+            season_id: "s1",
+            playlist: false,
+            config: &cfg,
+        };
+        let res = finalize_playlist(
+            &ctx,
+            &[
+                episode("100", 1, "/m/s01e01.mkv"),
+                episode("101", 2, "/m/s01e02.mkv"),
+            ],
+        );
+        assert_eq!(
+            res.first().map(|e| e.media_title.as_str()),
+            Some(b.media_title.as_str())
+        );
+        assert_ne!(
+            res.get(1).map(|e| e.media_title.as_str()),
+            Some(b.media_title.as_str())
         );
     }
 }

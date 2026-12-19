@@ -23,15 +23,31 @@ where
 /// The full payload posted by the userscript.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ReceivedData {
-    #[serde(rename = "extraData", default)]
+    #[serde(
+        rename = "extraData",
+        default,
+        deserialize_with = "null_as_default"
+    )]
     pub extra_data: ExtraData,
-    #[serde(rename = "ApiClient", default)]
+    #[serde(
+        rename = "ApiClient",
+        default,
+        deserialize_with = "null_as_default"
+    )]
     pub api_client: ApiClient,
-    #[serde(rename = "request", default)]
+    #[serde(rename = "request", default, deserialize_with = "null_as_default")]
     pub request: RequestData,
-    #[serde(rename = "playbackUrl", default)]
+    #[serde(
+        rename = "playbackUrl",
+        default,
+        deserialize_with = "null_as_default"
+    )]
     pub playback_url: String,
-    #[serde(rename = "playbackData", default)]
+    #[serde(
+        rename = "playbackData",
+        default,
+        deserialize_with = "null_as_default"
+    )]
     pub playback_data: PlaybackPayload,
     /// `"true"` / `"false"` string, mirroring the JS payload.
     #[serde(
@@ -40,7 +56,11 @@ pub struct ReceivedData {
         deserialize_with = "null_as_default"
     )]
     pub mount_disk_enable: String,
-    #[serde(rename = "showTaskManager", default)]
+    #[serde(
+        rename = "showTaskManager",
+        default,
+        deserialize_with = "null_as_default"
+    )]
     pub show_task_manager: bool,
 }
 
@@ -56,7 +76,11 @@ impl ReceivedData {
 /// optional shuffle playlist.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ExtraData {
-    #[serde(rename = "mainEpInfo", default)]
+    #[serde(
+        rename = "mainEpInfo",
+        default,
+        deserialize_with = "null_as_default"
+    )]
     pub main_ep_info: Item,
     #[serde(
         rename = "episodesInfo",
@@ -72,38 +96,62 @@ pub struct ExtraData {
     pub playlist_info: Vec<serde_json::Value>,
     #[serde(rename = "userAgent", default)]
     pub user_agent: Option<String>,
-    #[serde(rename = "gmInfo", default)]
+    #[serde(rename = "gmInfo", default, deserialize_with = "null_as_default")]
     pub gm_info: GmInfo,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GmInfo {
-    #[serde(rename = "scriptHandler", default)]
+    #[serde(
+        rename = "scriptHandler",
+        default,
+        deserialize_with = "null_as_default"
+    )]
     pub script_handler: String,
 }
 
 /// The `ApiClient` block.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ApiClient {
-    #[serde(rename = "_serverAddress", default)]
+    #[serde(
+        rename = "_serverAddress",
+        default,
+        deserialize_with = "null_as_default"
+    )]
     pub server_address: String,
-    #[serde(rename = "_serverVersion", default)]
+    #[serde(
+        rename = "_serverVersion",
+        default,
+        deserialize_with = "null_as_default"
+    )]
     pub server_version: String,
 }
 
 /// The `request` block (HTTP headers forwarded from the browser).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct RequestData {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub headers: BTreeMap<String, String>,
 }
 
 /// The `playbackData` block: the available versions and the play session id.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct PlaybackPayload {
-    #[serde(rename = "MediaSources", default)]
+    // Server PlaybackInfo forwarded verbatim: MediaSources /
+    // PlaySessionId may be explicit null, which must not fail the
+    // whole payload at the route layer (parse then reports
+    // NoMediaSource gracefully on the empty list).
+    #[serde(
+        rename = "MediaSources",
+        default,
+        deserialize_with = "null_as_default"
+    )]
     pub media_sources: Vec<MediaSource>,
-    #[serde(rename = "PlaySessionId", default)]
+    #[serde(
+        rename = "PlaySessionId",
+        default,
+        deserialize_with = "null_as_default"
+    )]
     pub play_session_id: String,
 }
 
@@ -183,6 +231,37 @@ mod tests {
             serde_json::from_str(json).expect("parse null fields");
         assert!(!data.mount_disk_mode());
         assert!(data.extra_data.playlist_info.is_empty());
+    }
+
+    #[test]
+    fn null_playback_payload_and_blocks_use_defaults() {
+        // playbackData is the server PlaybackInfo forwarded verbatim;
+        // explicit null MediaSources/PlaySessionId must not fail the
+        // whole payload at the route layer. Same for the userscript-
+        // constructed blocks (extraData/mainEpInfo, ApiClient,
+        // request/headers) when a script variant sends null.
+        let json = r#"{
+            "extraData": {"mainEpInfo": null, "gmInfo": null},
+            "ApiClient": null,
+            "request": {"headers": null},
+            "playbackUrl": null,
+            "playbackData": {"MediaSources": null, "PlaySessionId": null},
+            "showTaskManager": null
+        }"#;
+        let data: ReceivedData =
+            serde_json::from_str(json).expect("parse null blocks");
+        assert!(data.playback_data.media_sources.is_empty());
+        assert!(data.playback_data.play_session_id.is_empty());
+        assert!(data.extra_data.main_ep_info.id.is_empty());
+        assert!(data.request.headers.is_empty());
+        assert!(data.api_client.server_address.is_empty());
+
+        let data: ReceivedData = serde_json::from_str(
+            r#"{"extraData": null, "request": null,
+                "playbackData": null}"#,
+        )
+        .expect("parse null top-level blocks");
+        assert!(data.playback_data.media_sources.is_empty());
     }
 
     #[test]

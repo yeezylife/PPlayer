@@ -1074,12 +1074,15 @@ pub(crate) async fn start_emby_play(
                 return;
             }
         };
+        // Inbound payloads without a device id fall back to the
+        // local persisted id inside the parser, so the
+        // stream/subtitle URLs it builds and the later progress
+        // reports agree on the device.
         (
-            EmbyParseConfig::from_config(&cfg),
+            EmbyParseConfig::from_config(&cfg, state.device_id.clone()),
             state.redirect_cache.clone(),
         )
     };
-
     let parse_span = Span::new("emby_parse").with_session(session_id);
     let http_client = state.http_client();
     let mut data = match parse_received_data_emby(
@@ -1099,6 +1102,9 @@ pub(crate) async fn start_emby_play(
     };
     metrics.parse_ms = Some(parse_span.finish());
 
+    // Defensive only: the parser already falls back to the same
+    // persisted id, so this fires only if that fallback is ever
+    // bypassed. Keep progress reports on the known device.
     if data.device_id.is_empty() {
         data.device_id = state.device_id.clone();
     }

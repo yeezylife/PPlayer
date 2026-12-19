@@ -646,6 +646,17 @@ async fn inject_chapters_for_current_episode(
             .await
             {
                 Ok(Ok(Some(serde_json::Value::Array(arr)))) => arr.len(),
+                Ok(Ok(Some(serde_json::Value::Null))) => {
+                    // Same semantics as `MpvHandle::chapter_list`: an
+                    // explicit null means no chapters, so inject.
+                    // Title matching alone does not prove the file
+                    // finished loading; if null did mean not-yet-
+                    // loaded, the `file-loaded` recheck re-runs this
+                    // and self-corrects, whereas skipping here could
+                    // leave an already-loaded file without chapters
+                    // for its whole playback.
+                    0
+                }
                 Ok(Ok(None)) => {
                     // File not fully loaded yet; wait for `file-loaded`.
                     debug!(
@@ -1407,6 +1418,24 @@ const SEEK_REPORT_COALESCE_SECS: u64 = 30;
 /// bounded by the coalescer until reports get fast again.
 const SEEK_SPEED_CAP: f64 = 8.0;
 
+/// Map an mpv `time-pos` reading to a position. `Value::Null`
+/// (property unavailable while loading) and a missing property are
+/// both `None`, never a real position 0 — reporting 0 would leave
+/// the server at `Start(pos=0)` and disarm the start-position
+/// correction. A real 0 stays `Some(0.0)`.
+fn mpv_time_pos(value: Option<&serde_json::Value>) -> Option<f64> {
+    value.and_then(serde_json::Value::as_f64)
+}
+
+/// Map an mpv `pause` reading to the pause state. Null/unavailable
+/// keeps the previous state instead of fabricating a resume
+/// transition.
+fn mpv_pause(value: Option<&serde_json::Value>, was_paused: bool) -> bool {
+    value
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(was_paused)
+}
+
 /// Whether this poll owes an immediate transition report: the pause
 /// state flipped since the last poll, or a start-position correction
 /// is due — the first real sample after a placeholder-0 `Start`
@@ -1833,8 +1862,7 @@ async fn realtime_playing_feedback_loop_inner(
             .command("get_property", &[serde_json::json!("time-pos")])
             .await
         {
-            Ok(Some(v)) => Some(v.as_f64().unwrap_or(0.0) as i64),
-            Ok(None) => None,
+            Ok(v) => mpv_time_pos(v.as_ref()).map(|p| p as i64),
             Err(_) => break,
         };
         // When this position was sampled, before any report below is
@@ -1845,8 +1873,7 @@ async fn realtime_playing_feedback_loop_inner(
             .command("get_property", &[serde_json::json!("pause")])
             .await
         {
-            Ok(Some(v)) => v.as_bool().unwrap_or(false),
-            Ok(None) => false,
+            Ok(v) => mpv_pause(v.as_ref(), was_paused),
             Err(_) => break,
         };
 
@@ -2050,7 +2077,15 @@ pub async fn redirect_next_ep_loop(
             .command("get_property", &[serde_json::json!("time-pos")])
             .await
         {
-            Ok(Some(v)) => v.as_f64().unwrap_or(0.0),
+            // Null while loading: skip this round, same as
+            // property unavailable.
+            Ok(v) => match mpv_time_pos(v.as_ref()) {
+                Some(p) => p,
+                None => {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    continue;
+                }
+            },
             _ => {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 continue;
@@ -2440,6 +2475,24 @@ mod tests {
         assert_eq!(seek_speed(None), 1.0);
         assert_eq!(seek_speed(Some(0.5)), 0.5);
         assert_eq!(seek_speed(Some(32.0)), SEEK_SPEED_CAP);
+    }
+
+    #[test]
+    fn mpv_null_readings_are_not_real_values() {
+        // time-pos: null/missing is unavailable, never position 0;
+        // a real 0 stays Some. Guards against regressing to
+        // `as_f64().unwrap_or(0.0)` at the poll/redirect sites.
+        assert_eq!(mpv_time_pos(Some(&serde_json::Value::Null)), None);
+        assert_eq!(mpv_time_pos(None), None);
+        assert_eq!(mpv_time_pos(Some(&serde_json::json!(0))), Some(0.0));
+        assert_eq!(mpv_time_pos(Some(&serde_json::json!(12.5))), Some(12.5));
+        assert_eq!(mpv_time_pos(Some(&serde_json::json!("12"))), None);
+        // pause: null/missing keeps the previous state both ways.
+        assert!(mpv_pause(Some(&serde_json::Value::Null), true));
+        assert!(!mpv_pause(Some(&serde_json::Value::Null), false));
+        assert!(mpv_pause(None, true));
+        assert!(mpv_pause(Some(&serde_json::json!(true)), false));
+        assert!(!mpv_pause(Some(&serde_json::json!(false)), true));
     }
 
     #[test]
@@ -3860,6 +3913,98 @@ mod tests {
                 {"title": "Opening", "time": 90.0},
                 {"title": "Credits", "time": 1400.0},
             ]))
+        );
+    }
+
+    #[tokio::test]
+    async fn chapter_injection_fallback_null_chapter_list_injects() {
+        // Explicit null chapter-list means "no chapters", matching
+        // `MpvHandle::chapter_list`; Fallback must inject rather than
+        // skip this file as an unexpected shape.
+        use serde_json::json;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let (cr, cw) = tokio::io::split(client_io);
+        let client = MpvClient::from_halves(Box::new(cr), Box::new(cw), None);
+        let events = client.subscribe_events();
+
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.chapters = vec![MediaChapter {
+            title: "Opening".into(),
+            time: 90.0,
+        }];
+        let mut playlist = HashMap::new();
+        playlist.insert(ep1.media_title.clone(), ep1.clone());
+        let resolved_urls = Arc::new(Mutex::new(HashMap::new()));
+
+        let written_chapters: Arc<Mutex<Vec<serde_json::Value>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let written_clone = Arc::clone(&written_chapters);
+
+        let server_task = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(server_io);
+            let mut reader = BufReader::new(sr);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let req: serde_json::Value =
+                    serde_json::from_str(line.trim()).unwrap_or_default();
+                line.clear();
+                let id =
+                    req.get("request_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cmd = req
+                    .get("command")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let prop = cmd.get(1).and_then(|v| v.as_str()).unwrap_or("");
+                let mut done = false;
+                let data = match (verb, prop) {
+                    ("get_property", "playlist-pos") => json!(0),
+                    ("get_property", "playlist/0/title") => {
+                        json!("Show S1:E1")
+                    }
+                    ("get_property", "chapter-list") => serde_json::Value::Null,
+                    ("set_property", "chapter-list") => {
+                        if let Some(val) = cmd.get(2) {
+                            written_clone.lock().unwrap().push(val.clone());
+                        }
+                        done = true;
+                        serde_json::Value::Null
+                    }
+                    _ => serde_json::Value::Null,
+                };
+                let resp = format!(
+                    "{}\n",
+                    json!({ "request_id": id, "error": "success", "data": data })
+                );
+                if sw.write_all(resp.as_bytes()).await.is_err() || done {
+                    break;
+                }
+            }
+        });
+
+        // Timeout so a regression (null treated as unexpected, no
+        // injection) fails the assertion instead of hanging the loop.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            chapter_injection_loop(
+                client,
+                events,
+                ChaptersPriority::Fallback,
+                playlist,
+                ep1,
+                resolved_urls,
+            ),
+        )
+        .await;
+        server_task.abort();
+
+        let writes = written_chapters.lock().unwrap();
+        assert_eq!(
+            writes.first(),
+            Some(&json!([{"title": "Opening", "time": 90.0}]))
         );
     }
 

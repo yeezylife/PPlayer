@@ -205,7 +205,12 @@ pub fn parse_episode_item(
         source.container.as_deref(),
     );
     let base_name = basename(&file_path).to_owned();
-    let is_current = base_name == ctx.main_ep_basename
+    // Empty identity never matches: a null Path/Id normalised to "" on both
+    // sides would otherwise mark every sibling as the current episode,
+    // sharing one PlaySessionId across the season and inheriting the base
+    // resume position into each of them.
+    let is_current = (!base_name.is_empty()
+        && base_name == ctx.main_ep_basename)
         || (!base.item_id.is_empty() && item_id == base.item_id);
     // Keep the server-issued PlaySessionId for the initial episode, but mint a
     // distinct session id for every sibling episode in the playlist: Emby-
@@ -289,7 +294,17 @@ pub fn parse_episode_item(
         ctx.mount_disk_mode,
         ctx.subtitle_priority,
     );
+    // subtitle_checker selects external streams addressable by a
+    // non-negative Index or by a usable DeliveryUrl. Prefer the
+    // Index URL as before; a stream without a usable Index
+    // (missing or negative sentinel) loads via its DeliveryUrl
+    // verbatim (mirroring the main-episode path).
     let sub_file = selection.selected.as_ref().map(|stream| {
+        if !stream.index.is_some_and(|i| i >= 0)
+            && let Some(url) = stream.usable_delivery_url()
+        {
+            return format!("{}://{}{url}", ctx.scheme, ctx.netloc);
+        }
         let ext = extension_with_dot(stream.path.as_deref().unwrap_or(""));
         format!(
             "{}://{}{}/Videos/{item_id}/{media_source_id}/Subtitles/{}/Stream{ext}?api_key={}&DeviceId={}",
@@ -630,6 +645,34 @@ mod tests {
     }
 
     #[test]
+    fn empty_identity_never_marks_episode_current() {
+        // Null Path/Id normalised to "" on both sides must not make a
+        // sibling the current episode: it would keep the shared
+        // PlaySessionId and inherit the base resume position.
+        let maps = TitleIntroMaps::default();
+        let mut context = ctx(&maps);
+        context.main_ep_basename = "";
+        let base = PlaybackData {
+            start_sec: 60,
+            ..PlaybackData::default()
+        };
+        let item = ep_with_source("", 2, "", 12_000_000_000);
+        let data =
+            parse_episode_item(&context, &base, &item, 1).expect("entry");
+        assert_eq!(data.start_sec, 0);
+        assert_ne!(data.play_session_id, "ps");
+
+        // Same for an empty item id alone, with a real but different
+        // basename on each side.
+        let context = ctx(&maps);
+        let item = ep_with_source("", 2, "/m/s01e02.mkv", 12_000_000_000);
+        let data =
+            parse_episode_item(&context, &base, &item, 1).expect("entry");
+        assert_eq!(data.start_sec, 0);
+        assert_ne!(data.play_session_id, "ps");
+    }
+
+    #[test]
     fn external_subtitle_builds_videos_url() {
         let maps = TitleIntroMaps::default();
         let mut context = ctx(&maps);
@@ -654,6 +697,126 @@ mod tests {
             data.sub.external.as_deref(),
             Some(
                 "https://h:8096/emby/Videos/100/src-100/Subtitles/3/Stream.ass?api_key=KEY&DeviceId=DEV"
+            )
+        );
+    }
+
+    #[test]
+    fn external_subtitle_without_index_degrades_to_embedded() {
+        // An external stream with no Index cannot be addressed by
+        // /Subtitles/{index}/Stream; it must not silently fetch
+        // stream 0, and the embedded fallback must still apply.
+        let maps = TitleIntroMaps::default();
+        let mut context = ctx(&maps);
+        let priority = vec!["chs".to_owned()];
+        context.subtitle_priority = &priority;
+        context.need_check_inner_sub = -1;
+        let base = PlaybackData::default();
+        let mut item =
+            ep_with_source("100", 1, "/m/s01e01.mkv", 12_000_000_000);
+        if let Some(source) = item.media_sources.first_mut() {
+            source.media_streams = vec![
+                MediaStream {
+                    stream_type: "Subtitle".to_owned(),
+                    index: None,
+                    is_external: true,
+                    display_title: "chs".to_owned(),
+                    path: Some("/m/s01e01.chs.ass".to_owned()),
+                    ..MediaStream::default()
+                },
+                MediaStream {
+                    stream_type: "Subtitle".to_owned(),
+                    index: Some(2),
+                    is_external: false,
+                    display_title: "chs".to_owned(),
+                    ..MediaStream::default()
+                },
+            ];
+        }
+        let data =
+            parse_episode_item(&context, &base, &item, 0).expect("entry");
+        assert!(data.sub.external.is_none());
+        assert_eq!(data.sub.inner_index, Some(1));
+    }
+
+    #[test]
+    fn external_subtitle_without_index_loads_via_delivery_url() {
+        // Index null but a valid non-sup DeliveryUrl: the sibling
+        // path loads it verbatim instead of degrading to embedded
+        // or fetching /Subtitles/0/Stream.
+        let maps = TitleIntroMaps::default();
+        let mut context = ctx(&maps);
+        let priority = vec!["chs".to_owned()];
+        context.subtitle_priority = &priority;
+        context.need_check_inner_sub = -1;
+        let base = PlaybackData::default();
+        let mut item =
+            ep_with_source("100", 1, "/m/s01e01.mkv", 12_000_000_000);
+        if let Some(source) = item.media_sources.first_mut() {
+            source.media_streams = vec![
+                MediaStream {
+                    stream_type: "Subtitle".to_owned(),
+                    index: None,
+                    is_external: true,
+                    display_title: "chs".to_owned(),
+                    codec: Some("ass".to_owned()),
+                    delivery_url: Some(
+                        "/emby/Videos/100/src-100/Subtitles/2/0/Stream.ass"
+                            .to_owned(),
+                    ),
+                    ..MediaStream::default()
+                },
+                MediaStream {
+                    stream_type: "Subtitle".to_owned(),
+                    index: Some(2),
+                    is_external: false,
+                    display_title: "chs".to_owned(),
+                    ..MediaStream::default()
+                },
+            ];
+        }
+        let data =
+            parse_episode_item(&context, &base, &item, 0).expect("entry");
+        assert_eq!(
+            data.sub.external.as_deref(),
+            Some(
+                "https://h:8096/emby/Videos/100/src-100/Subtitles/2/0/Stream.ass"
+            )
+        );
+    }
+
+    #[test]
+    fn external_subtitle_negative_index_loads_via_delivery_url() {
+        // Index -1 sentinel + DeliveryUrl: sibling path must not
+        // build /Subtitles/-1/Stream.
+        let maps = TitleIntroMaps::default();
+        let mut context = ctx(&maps);
+        let priority = vec!["chs".to_owned()];
+        context.subtitle_priority = &priority;
+        context.need_check_inner_sub = -1;
+        let base = PlaybackData::default();
+        let mut item =
+            ep_with_source("100", 1, "/m/s01e01.mkv", 12_000_000_000);
+        if let Some(source) = item.media_sources.first_mut() {
+            source.media_streams = vec![MediaStream {
+                stream_type: "Subtitle".to_owned(),
+                index: Some(-1),
+                is_external: true,
+                display_title: "chs".to_owned(),
+                codec: Some("ass".to_owned()),
+                delivery_url: Some(
+                    "/emby/Videos/100/src-100/Subtitles/2/0/Stream.ass"
+                        .to_owned(),
+                ),
+                ..MediaStream::default()
+            }];
+        }
+        let data =
+            parse_episode_item(&context, &base, &item, 0).expect("entry");
+        assert_eq!(
+            data.sub.external.as_deref(),
+            Some(
+                "https://h:8096/emby/Videos/100/src-100/Subtitles/2/0/Stream.ass"
             )
         );
     }

@@ -654,7 +654,9 @@ impl MpvHandle {
             .command("get_property", &[json!("chapter-list")])
             .await?;
         match v {
-            None => Ok(Vec::new()),
+            // Property unavailable and explicit null mean the same:
+            // no chapters (yet).
+            None | Some(serde_json::Value::Null) => Ok(Vec::new()),
             Some(val) => Ok(serde_json::from_value(val)?),
         }
     }
@@ -771,7 +773,7 @@ impl MpvHandle {
             .command("get_property", &[json!("playlist")])
             .await?;
         match val {
-            None => Ok(Vec::new()),
+            None | Some(serde_json::Value::Null) => Ok(Vec::new()),
             Some(v) => {
                 let entries: Vec<MpvPlaylistEntry> = serde_json::from_value(v)?;
                 Ok(entries)
@@ -1252,6 +1254,21 @@ mod tests {
         });
         let pos = handle.time_pos().await.expect("ok");
         assert_eq!(pos, None);
+    }
+
+    #[tokio::test]
+    async fn chapter_list_and_playlist_null_mean_empty() {
+        // Success with null data is Some(Value::Null), not None;
+        // both mean "unavailable" and must yield an empty list.
+        let (handle, server) = make_handle();
+        serve_n(server, 1, |_| json!(null)).await;
+        let chapters = handle.chapter_list().await.expect("ok");
+        assert!(chapters.is_empty());
+
+        let (handle, server) = make_handle();
+        serve_n(server, 1, |_| json!(null)).await;
+        let playlist = handle.get_playlist().await.expect("ok");
+        assert!(playlist.is_empty());
     }
 
     #[tokio::test]

@@ -66,9 +66,19 @@ pub fn subtitle_checker(
         .filter(|(_, s)| !s.is_external)
         .copied()
         .collect();
+    // An external stream is addressable with a non-negative Index
+    // (a negative sentinel counts as missing, via the
+    // /Subtitles/{index}/Stream URL) or with a usable DeliveryUrl
+    // (loaded verbatim, no Index needed). One with neither is
+    // excluded here so the embedded-subtitle fallback below still
+    // applies instead of silently fetching subtitle stream 0.
     let external: Vec<(usize, &MediaStream)> = subs
         .iter()
-        .filter(|(_, s)| s.is_external)
+        .filter(|(_, s)| {
+            s.is_external
+                && (s.index.is_some_and(|i| i >= 0)
+                    || s.usable_delivery_url().is_some())
+        })
         .copied()
         .collect();
 
@@ -196,6 +206,73 @@ mod tests {
         let r = subtitle_checker(&streams, 1, true, &priority());
         assert!(r.selected.is_none());
         assert_eq!(r.sub_inner_idx, 0);
+    }
+
+    #[test]
+    fn external_without_index_but_delivery_url_is_selected() {
+        // Index null + valid DeliveryUrl: loadable verbatim, must
+        // not be filtered out (regression from the Index guard).
+        let mut ext = sub(0, true, "", "中英双语");
+        ext.index = None;
+        ext.codec = Some("ass".to_owned());
+        ext.delivery_url =
+            Some("/emby/Videos/1/1/Subtitles/2/0/Stream.ass".to_owned());
+        let streams = vec![video(), ext, sub(2, false, "", "简体中文")];
+        let r = subtitle_checker(&streams, -1, false, &priority());
+        assert!(r.selected.is_some());
+        assert_eq!(
+            r.selected.and_then(|s| s.delivery_url),
+            Some("/emby/Videos/1/1/Subtitles/2/0/Stream.ass".to_owned())
+        );
+    }
+
+    #[test]
+    fn external_without_index_or_usable_delivery_degrades() {
+        // No Index and no usable DeliveryUrl (absent, empty, or a
+        // sup bitmap track whose delivery URL is not loadable):
+        // excluded, embedded fallback still applies.
+        for (codec, delivery) in [
+            (Some("ass"), None),
+            (Some("ass"), Some("")),
+            (
+                Some("sup"),
+                Some("/emby/Videos/1/1/Subtitles/2/0/Stream.sup"),
+            ),
+        ] {
+            let mut ext = sub(0, true, "", "中英双语");
+            ext.index = None;
+            ext.codec = codec.map(ToOwned::to_owned);
+            ext.delivery_url = delivery.map(ToOwned::to_owned);
+            let streams = vec![video(), ext, sub(2, false, "", "简体中文")];
+            let r = subtitle_checker(&streams, -1, false, &priority());
+            assert!(r.selected.is_none(), "codec={codec:?}");
+            assert_eq!(r.sub_inner_idx, 1, "codec={codec:?}");
+        }
+    }
+
+    #[test]
+    fn external_negative_index_is_missing_sentinel() {
+        // Index -1 is a missing-index sentinel, not an address:
+        // with a DeliveryUrl it loads via that; without one it is
+        // excluded and the embedded fallback applies. Index 0
+        // stays a valid address.
+        let mut ext = sub(-1, true, "", "中英双语");
+        ext.codec = Some("ass".to_owned());
+        ext.delivery_url =
+            Some("/emby/Videos/1/1/Subtitles/2/0/Stream.ass".to_owned());
+        let streams = vec![video(), ext, sub(2, false, "", "简体中文")];
+        let r = subtitle_checker(&streams, -1, false, &priority());
+        assert!(r.selected.is_some());
+
+        let ext = sub(-1, true, "", "中英双语");
+        let streams = vec![video(), ext, sub(2, false, "", "简体中文")];
+        let r = subtitle_checker(&streams, -1, false, &priority());
+        assert!(r.selected.is_none());
+        assert_eq!(r.sub_inner_idx, 1);
+
+        let streams = vec![video(), sub(0, true, "", "中英双语")];
+        let r = subtitle_checker(&streams, -1, false, &priority());
+        assert_eq!(r.selected.map(|s| s.index), Some(Some(0)));
     }
 
     #[test]

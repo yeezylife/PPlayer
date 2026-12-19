@@ -133,15 +133,22 @@ fn find_current<'a>(
     file_path: &str,
     media_source_id: &str,
 ) -> Option<&'a Item> {
-    let by_path = episodes.iter().find(|ep| {
-        ep.path
-            .as_deref()
-            .is_some_and(|p| paths_equal(p, file_path))
-            || ep
-                .media_sources
-                .first()
-                .is_some_and(|s| paths_equal(&s.path, file_path))
-    });
+    // Empty identity never matches: a null Path/Id normalised to "" on
+    // both sides would otherwise locate the first path-less episode (or
+    // the first source with an empty id) as the current one.
+    let by_path = if file_path.is_empty() {
+        None
+    } else {
+        episodes.iter().find(|ep| {
+            ep.path
+                .as_deref()
+                .is_some_and(|p| paths_equal(p, file_path))
+                || ep
+                    .media_sources
+                    .first()
+                    .is_some_and(|s| paths_equal(&s.path, file_path))
+        })
+    };
     if let Some(found) = by_path {
         debug!(
             "find_current: matched by path id={:?} path={:?}",
@@ -150,11 +157,15 @@ fn find_current<'a>(
         );
         return Some(found);
     }
-    let by_id = episodes.iter().find(|ep| {
-        ep.media_sources
-            .first()
-            .is_some_and(|s| s.id == media_source_id)
-    });
+    let by_id = if media_source_id.is_empty() {
+        None
+    } else {
+        episodes.iter().find(|ep| {
+            ep.media_sources
+                .first()
+                .is_some_and(|s| s.id == media_source_id)
+        })
+    };
     match &by_id {
         Some(found) => debug!(
             "find_current: matched by media_source_id={:?} id={:?}",
@@ -980,6 +991,37 @@ mod tests {
             index_number: Some(index),
             ..Item::default()
         }
+    }
+
+    #[test]
+    fn find_current_empty_identity_never_matches() {
+        // Null Path/Id normalised to "" on both sides must not locate
+        // the first path-less episode as the current one.
+        let mut pathless = ep("a", 1, 1, "");
+        pathless.media_sources = vec![crate::dto::MediaSource {
+            id: String::new(),
+            path: String::new(),
+            ..crate::dto::MediaSource::default()
+        }];
+        let real = ep("b", 1, 2, "/m/s01e02.mkv");
+        let eps = vec![pathless, real];
+        assert!(find_current(&eps, "", "").is_none());
+        // Real identity still matches, by path and by source id.
+        assert_eq!(
+            find_current(&eps, "/m/s01e02.mkv", "").map(|e| e.id.as_str()),
+            Some("b")
+        );
+        let mut with_source = ep("c", 1, 3, "/m/s01e03.mkv");
+        with_source.media_sources = vec![crate::dto::MediaSource {
+            id: "src-c".to_owned(),
+            path: "/m/s01e03.mkv".to_owned(),
+            ..crate::dto::MediaSource::default()
+        }];
+        let eps = vec![with_source];
+        assert_eq!(
+            find_current(&eps, "", "src-c").map(|e| e.id.as_str()),
+            Some("c")
+        );
     }
 
     #[test]

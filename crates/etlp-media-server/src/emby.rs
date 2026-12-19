@@ -4,7 +4,7 @@
 //! strm runtime) and the "continue watching" Resume list. Authentication is via
 //! the `X-Emby-Token` query parameter, which Emby accepts for these endpoints.
 
-use etlp_net::{HttpClient, NetError, auth_headers};
+use etlp_net::{HttpClient, NetError, auth_headers, wire_device_id};
 
 use crate::dto::{Item, ItemList, PlaybackInfo};
 
@@ -154,7 +154,8 @@ impl EmbyClient {
     /// Build the direct-stream URL for an item.
     ///
     /// `container` defaults to `"mkv"` when absent. If `media_source_id` is
-    /// provided, it is appended as `MediaSourceId=`.
+    /// provided, it is appended as `MediaSourceId=`. The device id uses
+    /// the same wire form as the auth header when one is set.
     #[must_use]
     pub fn stream_url_for_item(
         &self,
@@ -167,6 +168,11 @@ impl EmbyClient {
             "{}/emby/Videos/{item_id}/stream.{ext}?api_key={}&Static=true",
             self.host, self.api_key
         );
+        let base = if self.device_id.is_empty() {
+            base
+        } else {
+            format!("{base}&DeviceId={}", wire_device_id(&self.device_id))
+        };
         match media_source_id {
             Some(id) if !id.is_empty() => format!("{base}&MediaSourceId={id}"),
             _ => base,

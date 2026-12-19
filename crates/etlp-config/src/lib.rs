@@ -176,11 +176,11 @@ pub struct DevSection {
     /// Example: `'，＇，"，＂` maps ASCII quotes to their full-width equivalents.
     /// Empty string disables translation.
     pub media_title_translate: String,
-    /// Custom `User-Agent` for normal HTTP requests.
+    /// Formerly a custom `User-Agent` for normal HTTP requests.
     ///
-    /// Absent or empty falls back to the built-in default (`"etlp"`).
-    /// Download and prefetch clients always use their own fixed User-Agents
-    /// regardless of this setting.
+    /// Retained for config compatibility but inert: server-facing
+    /// requests now present the fixed Tsukimi identity regardless of
+    /// this setting (local 127.0.0.1 player-control clients excepted).
     pub user_agent: Option<String>,
     /// When true, etlp will not report playback progress back to the
     /// Emby / Jellyfin server (no `/Sessions/Playing/Progress` calls).
@@ -793,7 +793,7 @@ const DEFAULT_CONFIG_TOML: &str = "\
 # log_max_files = 7      # number of rotated log files to keep (1–14)
 # kill_process_at_start = true
 # pretty_title = true
-# user_agent = \"etlp\"   # custom User-Agent for normal requests; download/prefetch UAs are fixed
+# user_agent = \"etlp\"   # inert: identity is fixed to Tsukimi, this no longer takes effect
 ";
 
 #[cfg(test)]

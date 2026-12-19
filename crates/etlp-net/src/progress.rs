@@ -4,11 +4,11 @@
 //! `> 10h` sanity guard, the small-offset trim, and the skip for
 //! `.iso` / `.m3u8` media.
 
-use etlp_core::{PlaybackData, Server};
+use etlp_core::{CLIENT_NAME, PlaybackData, Server};
 use serde_json::json;
 
 use crate::client::{HttpClient, Result};
-use crate::{DEVICE_NAME, auth_headers, device_name, wire_device_id};
+use crate::{auth_headers, device_name, wire_device_id};
 
 /// Realtime playback event kind for `Sessions/Playing/Progress` heartbeats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,7 +77,7 @@ async fn emby_realtime(
     let params = [
         ("X-Emby-Token", data.api_key.as_str()),
         ("X-Emby-Device-Id", dev_id.as_str()),
-        ("X-Emby-Client", DEVICE_NAME),
+        ("X-Emby-Client", CLIENT_NAME),
         ("X-Emby-Device-Name", dev_name.as_str()),
     ];
     let event_name = match event {
@@ -249,7 +249,7 @@ async fn emby_mark_played(
     let params = [
         ("X-Emby-Token", data.api_key.as_str()),
         ("X-Emby-Device-Id", dev_id.as_str()),
-        ("X-Emby-Client", DEVICE_NAME),
+        ("X-Emby-Client", CLIENT_NAME),
         ("X-Emby-Device-Name", dev_name.as_str()),
     ];
     client
@@ -308,7 +308,7 @@ async fn emby_stopped(
     let params = [
         ("X-Emby-Token", data.api_key.as_str()),
         ("X-Emby-Device-Id", dev_id.as_str()),
-        ("X-Emby-Client", DEVICE_NAME),
+        ("X-Emby-Client", CLIENT_NAME),
         ("X-Emby-Device-Name", dev_name.as_str()),
     ];
     let base = format!("{}://{}/emby", data.scheme, data.netloc);

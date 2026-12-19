@@ -186,8 +186,6 @@ pub struct LoadOptions {
     pub sub_file_prev: Option<String>,
     /// Embedded subtitle track index.
     pub sub_inner_index: Option<i64>,
-    pub sub_none: bool,
-    pub audio_inner_index: Option<i64>,
     /// Path to a ffmetadata chapters file.
     pub chapters_file: Option<String>,
 }
@@ -213,13 +211,8 @@ impl LoadOptions {
                 parts.push(format!("sub-file={f}"));
             }
         }
-        if self.sub_none {
-            parts.push("sid=no".to_owned());
-        } else if let Some(i) = self.sub_inner_index {
+        if let Some(i) = self.sub_inner_index {
             parts.push(format!("sid={i}"));
-        }
-        if let Some(i) = self.audio_inner_index {
-            parts.push(format!("aid={i}"));
         }
         if let Some(c) = &self.chapters_file {
             parts.push(format!("chapters-file=\"{c}\""));
@@ -253,13 +246,8 @@ impl LoadOptions {
         if let Some(f) = &self.sub_file {
             map.insert("sub-file".into(), Value::String(f.clone()));
         }
-        if self.sub_none {
-            map.insert("sid".into(), Value::String("no".into()));
-        } else if let Some(i) = self.sub_inner_index {
+        if let Some(i) = self.sub_inner_index {
             map.insert("sid".into(), Value::String(i.to_string()));
-        }
-        if let Some(i) = self.audio_inner_index {
-            map.insert("aid".into(), Value::String(i.to_string()));
         }
         if let Some(c) = &self.chapters_file {
             map.insert("chapters-file".into(), Value::String(c.clone()));
@@ -350,6 +338,8 @@ pub fn build_args(args: &LaunchArgs, ipc: &IpcPath) -> Vec<String> {
     if let Some(idx) = args.audio_inner_index {
         cmd.push(format!("--aid={idx}"));
     }
+    // Fixed Tsukimi UA so stream/subtitle fetches present the same
+    // client as the API identity; do not drop or make configurable.
     cmd.push(format!("--user-agent={}", etlp_core::UA_ETLP));
     if let Some(sub) = &args.sub.external
         && !is_iina
@@ -1003,8 +993,6 @@ mod tests {
             sub_inner_index: Some(3),
             chapters_file: Some("/tmp/chap.txt".into()),
             sub_file_prev: None,
-            sub_none: false,
-            audio_inner_index: None,
         };
         let s = opts.build();
         assert!(s.contains("start=0"));

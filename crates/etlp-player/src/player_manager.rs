@@ -1407,6 +1407,22 @@ const SEEK_REPORT_COALESCE_SECS: u64 = 30;
 /// bounded by the coalescer until reports get fast again.
 const SEEK_SPEED_CAP: f64 = 8.0;
 
+/// Whether this poll owes an immediate transition report: the pause
+/// state flipped since the last poll, or `Start` went out with a
+/// placeholder 0 (`time-pos` unavailable) and this is the first real
+/// sample. The pending correction must not depend on the pause state
+/// flipping — pausing while loading, with the first real position
+/// arriving in the same poll, would otherwise clear the pending flag
+/// into the paused branch and leave the server at `Start(pos=0,
+/// IsPaused=false)` until resume.
+fn transition_report_due(
+    paused: bool,
+    was_paused: bool,
+    pending_start: bool,
+) -> bool {
+    paused != was_paused || pending_start
+}
+
 /// Sanitize an mpv `speed` reading for seek detection: anything
 /// missing, non-finite or non-positive falls back to 1x (the previous
 /// behavior), and the value is capped at [`SEEK_SPEED_CAP`].
@@ -1702,6 +1718,10 @@ async fn realtime_playing_feedback_loop_inner(
     // against the time between samples (see is_seek_jump).
     let mut prev_sample: Option<(i64, std::time::Instant)> = None;
     let mut seek_gate = SeekReportCoalescer::default();
+    // `Start` went out with a placeholder 0 (title matched before
+    // `time-pos` was available); the first real sample still owes the
+    // server a correction report.
+    let mut start_pos_pending = false;
 
     loop {
         let (title, ep) = match query_current_episode(
@@ -1730,6 +1750,7 @@ async fn realtime_playing_feedback_loop_inner(
                     last_key = None;
                     seek_gate.reset();
                     prev_sample = None;
+                    start_pos_pending = false;
                 }
                 tokio::time::sleep(poll_interval).await;
                 continue;
@@ -1761,8 +1782,6 @@ async fn realtime_playing_feedback_loop_inner(
             Ok(None) => false,
             Err(_) => break,
         };
-
-        let pause_changed = paused != was_paused;
 
         if last_key.as_deref() != Some(&title) {
             // Episode changed: cancel stale download, send End + Start.
@@ -1797,6 +1816,12 @@ async fn realtime_playing_feedback_loop_inner(
             // seek and send a redundant report right after `Start`.
             prev_sample = pos_sec_opt.map(|pos| (pos, sampled_at));
             seek_gate.reset();
+            // `Start` above reported a placeholder 0 if the title
+            // matched before `time-pos` was available; the first real
+            // sample then owes a correction report (see
+            // transition_report_due), whatever the pause state does
+            // while loading.
+            start_pos_pending = pos_sec_opt.is_none();
             last_heartbeat = std::time::Instant::now();
             tokio::time::sleep(poll_interval).await;
             continue;
@@ -1807,9 +1832,13 @@ async fn realtime_playing_feedback_loop_inner(
             tokio::time::sleep(poll_interval).await;
             continue;
         };
+        let pending_start = start_pos_pending;
+        start_pos_pending = false;
 
-        // Pause/resume transition: report exactly once, then switch cadence.
-        if pause_changed {
+        // Pause/resume transition (or the correction owed after a
+        // placeholder-0 `Start`): report exactly once, then switch
+        // cadence.
+        if transition_report_due(paused, was_paused, pending_start) {
             let _ = realtime_progress(
                 &http,
                 ep,
@@ -2331,6 +2360,26 @@ mod tests {
         assert_eq!(seek_speed(None), 1.0);
         assert_eq!(seek_speed(Some(0.5)), 0.5);
         assert_eq!(seek_speed(Some(32.0)), SEEK_SPEED_CAP);
+    }
+
+    #[test]
+    fn transition_report_due_covers_pending_start() {
+        // Normal playing poll, nothing owed.
+        assert!(!transition_report_due(false, false, false));
+        // Steady paused poll, nothing owed.
+        assert!(!transition_report_due(true, true, false));
+        // Ordinary pause / resume transitions.
+        assert!(transition_report_due(true, false, false));
+        assert!(transition_report_due(false, true, false));
+        // Placeholder-0 Start, first real sample while playing.
+        assert!(transition_report_due(false, false, true));
+        // Placeholder-0 Start that began paused: no flip, still owed.
+        assert!(transition_report_due(true, true, true));
+        // Paused while loading, first real position in the same poll
+        // as the toggle: owed regardless of the flip bookkeeping.
+        assert!(transition_report_due(true, false, true));
+        // Resumed while loading likewise.
+        assert!(transition_report_due(false, true, true));
     }
 
     #[tokio::test]

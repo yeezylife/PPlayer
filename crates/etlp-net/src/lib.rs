@@ -24,9 +24,6 @@ use thiserror::Error;
 // existing `etlp_net::UA_*` references keep working.
 pub use etlp_core::{UA_DOWNLOAD, UA_ETLP, UA_PREFETCH};
 
-/// `X-Emby-Client` / `X-Emby-Device-Name` header value sent with every
-/// Emby / Jellyfin progress report.
-pub const DEVICE_NAME: &str = "Tsukimi";
 pub use etlp_core::{auth_headers, device_name, wire_device_id};
 
 /// Errors from proxy configuration parsing.

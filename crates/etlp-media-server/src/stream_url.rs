@@ -1,5 +1,7 @@
 //! Emby stream URL construction (`stream_url` / `stream_name` / `container`).
 
+use etlp_core::wire_device_id;
+
 use crate::version::match_version_range;
 
 /// Emby switched the static stream path name to `original` in this range.
@@ -148,7 +150,9 @@ pub fn build_stream_url(input: &StreamUrlInput) -> String {
         input.item_id,
         stream_name,
         container,
-        input.device_id,
+        // Same wire form as the auth header / progress reports, so the
+        // server sees one device, not two spellings of the same id.
+        wire_device_id(input.device_id),
         input.media_source_id,
         input.play_session_id,
         input.api_key,
@@ -246,6 +250,23 @@ mod tests {
             "https://h:8096/emby/videos/100/original.mkv?\
              DeviceId=DEV&MediaSourceId=src1&PlaySessionId=ps\
              &api_key=KEY&Static=true"
+        );
+    }
+
+    #[test]
+    fn device_id_uses_wire_form() {
+        // 32-hex ids (the local selector's stored form) are hyphenated
+        // to match the auth header; already-hyphenated ids pass through.
+        let mut input = base();
+        input.device_id = "0123456789abcdef0123456789abcdef";
+        assert!(
+            build_stream_url(&input)
+                .contains("DeviceId=01234567-89ab-cdef-0123-456789abcdef&")
+        );
+        input.device_id = "01234567-89ab-cdef-0123-456789abcdef";
+        assert!(
+            build_stream_url(&input)
+                .contains("DeviceId=01234567-89ab-cdef-0123-456789abcdef&")
         );
     }
 

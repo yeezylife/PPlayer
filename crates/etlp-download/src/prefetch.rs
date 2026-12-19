@@ -3,7 +3,7 @@
 //! Downloads the first 5 % and last 2 % of each resume item into the OS temp
 //! directory so that subsequent playback can start with minimal buffering.
 //! All errors are logged and silently skipped — prefetch is best-effort.
-//! Uses the `etlp-prefetch` User-Agent to distinguish prefetch traffic.
+//! Currently unwired (no production caller); kept for possible reuse.
 
 use std::path::PathBuf;
 

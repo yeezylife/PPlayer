@@ -4,13 +4,17 @@
 //! every layer — the HTTP client, the downloader, and the third-party sync
 //! crate — can reference the same strings without depending on `etlp-net`.
 //!
-//! Policy: normal requests use [`UA_ETLP`]; only background prefetch and active
-//! media downloads use their own dedicated agents so a server can rate-limit or
-//! distinguish that traffic.
+//! Policy: every server-facing request presents the same fixed Tsukimi
+//! identity. [`UA_PREFETCH`] and [`UA_DOWNLOAD`] are retained as separate
+//! constants only to preserve the call-site interface; they hold the same
+//! value as [`UA_ETLP`] and deliberately offer a server no way to
+//! distinguish prefetch or download traffic.
 
-/// Default `User-Agent` for all normal requests, including third-party sync
-/// (Trakt / Bangumi). Follows the standard `Product/Version` form, e.g.
-/// `etlp/0.0.1`. Used unless the user overrides it in `dev.user_agent`.
+/// Default `User-Agent` for all server-facing requests, including
+/// third-party sync (Trakt / Bangumi). Fixed Tsukimi identity:
+/// `dev.user_agent` no longer overrides it (the config field is retained
+/// but inert). Local player-control clients (VLC / MPC / DanDan) still use
+/// their HTTP library's default agent, but they only talk to 127.0.0.1.
 pub const UA_ETLP: &str = "Tsukimi/26.11.1 - linux";
 
 /// `User-Agent` for prefetch background downloads (not user-configurable).
@@ -25,10 +29,75 @@ mod tests {
 
     #[test]
     fn agents_follow_product_version_form() {
-        // `Product/Version`, e.g. "etlp/0.0.1".
         assert_eq!(UA_ETLP, "Tsukimi/26.11.1 - linux");
         assert_eq!(UA_PREFETCH, UA_ETLP);
         assert_eq!(UA_DOWNLOAD, UA_ETLP);
+    }
+
+    // Identity shape guards: if an upstream merge reverts the client
+    // identity to etlp, these fail instead of silently re-exposing it.
+    #[test]
+    fn client_identity_is_tsukimi() {
+        assert_eq!(CLIENT_NAME, "Tsukimi");
+        assert_eq!(CLIENT_VERSION, "26.11.1");
+    }
+
+    #[test]
+    fn wire_device_id_hyphenates_32_hex() {
+        assert_eq!(
+            wire_device_id("0123456789ABCDEF0123456789abcdef"),
+            "01234567-89ab-cdef-0123-456789abcdef"
+        );
+    }
+
+    #[test]
+    fn wire_device_id_is_identity_for_hyphenated_and_other() {
+        let hyphenated = "01234567-89ab-cdef-0123-456789abcdef";
+        assert_eq!(wire_device_id(hyphenated), hyphenated);
+        assert_eq!(wire_device_id("DEV"), "DEV");
+        assert_eq!(wire_device_id(""), "");
+    }
+
+    #[test]
+    fn device_name_is_nonempty_printable_without_commas() {
+        let name = device_name();
+        assert!(!name.is_empty());
+        assert!(
+            name.chars()
+                .all(|c| (32..127).contains(&(c as u32)) && c != ',')
+        );
+    }
+
+    #[test]
+    fn auth_headers_carry_tsukimi_identity() {
+        let headers = auth_headers(
+            "0123456789abcdef0123456789abcdef",
+            Some("user1"),
+            Some("tok1"),
+        );
+        let [(auth_name, auth), token] = headers.as_slice() else {
+            panic!("expected two headers: {headers:?}");
+        };
+        assert_eq!(auth_name, "X-Emby-authorization");
+        assert!(auth.starts_with("Emby Client=Tsukimi,Device="), "{auth}");
+        assert!(
+            auth.contains(
+                ",DeviceId=01234567-89ab-cdef-0123-456789abcdef,\
+                 Version=26.11.1,UserId=user1"
+            ),
+            "{auth}"
+        );
+        assert_eq!(token, &("X-Emby-Token".to_owned(), "tok1".to_owned()));
+    }
+
+    #[test]
+    fn auth_headers_omit_empty_user_and_token() {
+        let headers = auth_headers("DEV", None, Some(""));
+        let [(_, auth)] = headers.as_slice() else {
+            panic!("expected one header: {headers:?}");
+        };
+        assert!(auth.contains("DeviceId=DEV,Version="));
+        assert!(!auth.contains("UserId="));
     }
 }
 

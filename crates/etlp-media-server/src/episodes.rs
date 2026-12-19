@@ -226,7 +226,8 @@ pub fn parse_episode_item(
         ctx.netloc,
         ctx.extra,
         ctx.stream_name,
-        ctx.device_id,
+        // Same wire form as the auth header / progress / subtitle URL.
+        etlp_net::wire_device_id(ctx.device_id),
         ctx.api_key,
     );
     if ctx.is_http_direct_strm {

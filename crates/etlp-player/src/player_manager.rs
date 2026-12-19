@@ -1387,6 +1387,29 @@ const PROGRESS_INTERVAL_SECS: u64 = 240;
 /// are not gated by this.
 const SEEK_REPORT_COALESCE_SECS: u64 = 10;
 
+/// Playback speed above which seek detection stops scaling the
+/// threshold. Scaling further would only raise the threshold enough
+/// to swallow real seeks after a long gap (32x over a 10.5 s gap
+/// would need a 339 s jump). The cap is not where steady-state
+/// polls start tripping detection: at the 500 ms poll interval the
+/// capped threshold is 3 + 0.5 * 8 = 7 s, so steady playback only
+/// trips it above 14x (jump over 7 s per poll), and the coalescer
+/// bounds those reports to one per window. Above the cap a slow
+/// report can still be misread as a seek — 10x over a 4.5 s gap
+/// advances 45 s against a capped threshold of 39 s — likewise
+/// bounded by the coalescer until reports get fast again.
+const SEEK_SPEED_CAP: f64 = 8.0;
+
+/// Sanitize an mpv `speed` reading for seek detection: anything
+/// missing, non-finite or non-positive falls back to 1x (the previous
+/// behavior), and the value is capped at [`SEEK_SPEED_CAP`].
+fn seek_speed(speed: Option<f64>) -> f64 {
+    match speed {
+        Some(s) if s.is_finite() && s > 0.0 => s.min(SEEK_SPEED_CAP),
+        _ => 1.0,
+    }
+}
+
 /// Whether the position jump between two polls is a user seek rather
 /// than normal playback advance.
 ///
@@ -1395,19 +1418,76 @@ const SEEK_REPORT_COALESCE_SECS: u64 = 10;
 /// are awaited serially inside the poll loop, so a slow server stretches
 /// it by the report duration (heartbeat, pause/resume, episode-switch
 /// `End`+`Start` and trailing reports all count). Playback keeps
-/// advancing during that wait, so elapsed time explains forward motion
-/// and must raise the forward threshold: without it, a report slower
-/// than ~2.5 s makes the next poll read normal advance as a seek, and
-/// that report is slow again — a self-sustaining one-report-per-window
-/// loop during plain playback. Elapsed time never explains backward
+/// advancing during that wait — at `speed` times real time — so
+/// `elapsed * speed` explains forward motion and must raise the
+/// forward threshold: without the elapsed term, a report slower than
+/// ~2.5 s makes the next poll read normal advance as a seek, and that
+/// report is slow again — a self-sustaining one-report-per-window
+/// loop during plain playback; without the speed term the same loop
+/// returns whenever playback speed and report latency combine past
+/// `3 / (speed - 1)` seconds (1.5x with a ~5.5 s report, 2x with
+/// ~2.5 s, 4x with ~0.5 s). Elapsed time never explains backward
 /// motion, so the backward threshold stays fixed; a frozen position
 /// over a long gap (buffering, system sleep) is therefore not a seek
-/// either. At the normal poll interval the thresholds match the old
-/// fixed rule exactly (forward jump of 4 s or more, backward of 4 s or
-/// more, positions being whole seconds).
-fn is_seek_jump(prev_pos_sec: i64, pos_sec: i64, elapsed: Duration) -> bool {
+/// either. At the normal poll interval and 1x the thresholds match
+/// the old fixed rule exactly (forward jump of 4 s or more, backward
+/// of 4 s or more, positions being whole seconds).
+///
+/// Boundary: `elapsed` is a wall-clock upper bound on advance, not
+/// the advance itself. If playback stalls (buffering) and a forward
+/// seek land in the same sample gap — a slow report's wait, or the
+/// `Loading` branch which does not rebase the sample — the raised
+/// threshold can swallow that seek; the position then reaches the
+/// server via the 240 s heartbeat, pause/resume or exit instead of
+/// immediately. A stall spanning several polls does not swallow
+/// anything: each poll rebases the sample, so the threshold never
+/// inflates. The speed reading is likewise the speed at query time,
+/// not integrated over the gap, so changing speed mid-gap shifts
+/// the threshold by up to `elapsed * |speed change|`.
+fn is_seek_jump(
+    prev_pos_sec: i64,
+    pos_sec: i64,
+    elapsed: Duration,
+    speed: f64,
+) -> bool {
     let jump = (pos_sec - prev_pos_sec) as f64;
-    jump > 3.0 + elapsed.as_secs_f64() || jump < -3.0
+    jump > 3.0 + elapsed.as_secs_f64() * seek_speed(Some(speed)) || jump < -3.0
+}
+
+/// Seek detection for one playing-state poll, querying the playback
+/// speed only when the forward jump clears the fixed 3 s floor — a
+/// seek candidate. Normal 1x polls jump ~0.5 s and never pay the
+/// extra IPC; candidates are real seeks, slow-report gaps and >6x
+/// playback, all infrequent outside continuous scrubbing (which
+/// queries once per poll for its duration, still local-pipe cheap).
+/// The wider gate (3 s floor, not the 1x threshold) is what lets
+/// slow motion shrink the threshold below the 1x value. Backward
+/// jumps never query: speed only explains forward motion. A failed
+/// or unusable reading (`None`) falls back to 1x; it must never
+/// break the poll loop the way a time-pos/pause error does. The
+/// query wait itself lands in the next poll's elapsed, since the
+/// caller keeps this poll's `sampled_at` as the baseline — that
+/// ordering is structural, not covered by the unit tests below.
+async fn detect_seek<F, Fut>(
+    prev_sample: Option<(i64, std::time::Instant)>,
+    pos_sec: i64,
+    sampled_at: std::time::Instant,
+    query_speed: F,
+) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Option<f64>>,
+{
+    let Some((prev, prev_at)) = prev_sample else {
+        return false;
+    };
+    let elapsed = sampled_at.saturating_duration_since(prev_at);
+    let speed = if pos_sec - prev > 3 {
+        query_speed().await.unwrap_or(1.0)
+    } else {
+        1.0
+    };
+    is_seek_jump(prev, pos_sec, elapsed, speed)
 }
 
 /// Coalesces seek-triggered progress reports to at most one per
@@ -1748,13 +1828,18 @@ async fn realtime_playing_feedback_loop_inner(
         // trailing report, so continuous scrubbing cannot stream
         // requests; a suppressed seek does not reset the heartbeat
         // timer, only an actual report does.
-        let seeked = prev_sample.is_some_and(|(prev, prev_at)| {
-            is_seek_jump(
-                prev,
-                pos_sec,
-                sampled_at.saturating_duration_since(prev_at),
-            )
-        });
+        // Speed is queried only for seek candidates (see
+        // detect_seek); a failed reading falls back to 1x and must
+        // never break the loop the way a time-pos/pause error does.
+        let seeked = detect_seek(prev_sample, pos_sec, sampled_at, || async {
+            client
+                .command("get_property", &[serde_json::json!("speed")])
+                .await
+                .ok()
+                .flatten()
+                .and_then(|v| v.as_f64())
+        })
+        .await;
         prev_sample = Some((pos_sec, sampled_at));
         let heartbeat_due = last_heartbeat.elapsed() >= interval;
         let report_now = seek_gate.on_playing_poll(
@@ -2146,48 +2231,182 @@ mod tests {
         // fixed threshold read every one of these as a seek and the
         // slow trailing report re-triggered it indefinitely.
         // 4 s report + 0.5 s poll sleep: position advanced ~4.5 s.
-        assert!(!is_seek_jump(100, 105, Duration::from_millis(4500)));
+        assert!(!is_seek_jump(100, 105, Duration::from_millis(4500), 1.0));
         // Hung server: 5 s timeout x2 attempts + sleep.
-        assert!(!is_seek_jump(100, 111, Duration::from_millis(10500)));
+        assert!(!is_seek_jump(100, 111, Duration::from_millis(10500), 1.0));
         // Episode switch End+Start serially slow: ~20 s gap.
-        assert!(!is_seek_jump(30, 51, Duration::from_millis(20500)));
+        assert!(!is_seek_jump(30, 51, Duration::from_millis(20500), 1.0));
     }
 
     #[test]
     fn seek_jump_real_seeks_still_detected() {
         let poll = Duration::from_millis(500);
         // +5 s fast-forward key at normal poll cadence.
-        assert!(is_seek_jump(100, 105, poll));
+        assert!(is_seek_jump(100, 105, poll, 1.0));
         // Smallest detected forward jump, and the accepted +3 s
         // residual below it.
-        assert!(is_seek_jump(100, 104, poll));
-        assert!(!is_seek_jump(100, 103, poll));
+        assert!(is_seek_jump(100, 104, poll, 1.0));
+        assert!(!is_seek_jump(100, 103, poll, 1.0));
         // Fast-back is symmetric and elapsed never explains it, even
         // after a slow report.
-        assert!(is_seek_jump(100, 95, poll));
-        assert!(is_seek_jump(100, 96, Duration::from_millis(4500)));
+        assert!(is_seek_jump(100, 95, poll, 1.0));
+        assert!(is_seek_jump(100, 96, Duration::from_millis(4500), 1.0));
         // A seek during a slow report wait still shows past the
         // raised threshold: 4.5 s of advance + a +5 s seek.
-        assert!(is_seek_jump(100, 110, Duration::from_millis(4500)));
+        assert!(is_seek_jump(100, 110, Duration::from_millis(4500), 1.0));
     }
 
     #[test]
     fn seek_jump_speed_and_stalls_are_not_seeks() {
         let poll = Duration::from_millis(500);
         // Normal advance and up to 6x playback speed (3 s per poll).
-        assert!(!is_seek_jump(100, 101, poll));
-        assert!(!is_seek_jump(100, 102, poll)); // 4x
-        assert!(!is_seek_jump(100, 103, poll)); // 6x
-        // >6x still trips detection; the coalescer bounds it to one
-        // report per window.
-        assert!(is_seek_jump(100, 104, poll)); // 8x
+        assert!(!is_seek_jump(100, 101, poll, 1.0));
+        assert!(!is_seek_jump(100, 102, poll, 1.0)); // 4x
+        assert!(!is_seek_jump(100, 103, poll, 1.0)); // 6x
+        // 8x steady state: the candidate query reads speed 8, so the
+        // threshold covers the 4 s/poll advance. (At the 1x fallback
+        // it would trip, as the second assertion pins.)
+        assert!(!is_seek_jump(100, 104, poll, 8.0));
+        assert!(is_seek_jump(100, 104, poll, 1.0));
         // Frozen position over a long gap: buffering stall, system
         // sleep. Not a seek in either direction.
-        assert!(!is_seek_jump(100, 100, Duration::from_secs(30)));
-        assert!(!is_seek_jump(100, 100, Duration::from_secs(3600)));
+        assert!(!is_seek_jump(100, 100, Duration::from_secs(30), 1.0));
+        assert!(!is_seek_jump(100, 100, Duration::from_secs(3600), 1.0));
         // A large seek during a stall still clears the raised
         // threshold when the position returns.
-        assert!(is_seek_jump(100, 160, Duration::from_secs(10)));
+        assert!(is_seek_jump(100, 160, Duration::from_secs(10), 1.0));
+    }
+
+    #[test]
+    fn seek_jump_playback_speed_scales_threshold() {
+        // Speed playback + slow report: advance is elapsed * speed.
+        // Every "not a seek" case here trips the old 1x threshold
+        // (3 + elapsed) and would sustain the report loop.
+        // 1.5x over a hung-server gap: advance ~15.75 s.
+        assert!(!is_seek_jump(100, 116, Duration::from_millis(10500), 1.5));
+        // 2x over a 4 s report + poll sleep: advance 9 s.
+        assert!(!is_seek_jump(100, 109, Duration::from_millis(4500), 2.0));
+        // 4x over the same gap: advance 18 s.
+        assert!(!is_seek_jump(100, 118, Duration::from_millis(4500), 4.0));
+        // Real seeks at speed still clear the scaled threshold:
+        // 2x advance 9 s plus a +10 s seek in the same gap, and a
+        // +5 s key at 1.5x normal poll cadence.
+        assert!(is_seek_jump(100, 119, Duration::from_millis(4500), 2.0));
+        assert!(is_seek_jump(100, 106, Duration::from_millis(500), 1.5));
+        // Speed is capped: at 32x over a hung-server gap the
+        // threshold stops at 3 + 10.5 * 8 = 87, so a 100 s jump is
+        // still a seek instead of being swallowed by a 339 s
+        // threshold.
+        assert!(is_seek_jump(100, 200, Duration::from_millis(10500), 32.0));
+        // Slow motion shrinks the threshold: 0.5x over a 4.5 s gap
+        // advances ~2.25 s, so advance + a +5 s seek (jump 7) is
+        // detected where the 1x threshold (7.5) swallowed it.
+        assert!(is_seek_jump(100, 107, Duration::from_millis(4500), 0.5));
+        assert!(!is_seek_jump(100, 107, Duration::from_millis(4500), 1.0));
+        // Unusable readings fall back to 1x exactly.
+        for bad in [f64::NAN, f64::INFINITY, 0.0, -2.0] {
+            assert!(!is_seek_jump(100, 105, Duration::from_millis(4500), bad));
+            assert!(is_seek_jump(100, 110, Duration::from_millis(4500), bad));
+        }
+        assert_eq!(seek_speed(None), 1.0);
+        assert_eq!(seek_speed(Some(0.5)), 0.5);
+        assert_eq!(seek_speed(Some(32.0)), SEEK_SPEED_CAP);
+    }
+
+    #[tokio::test]
+    async fn detect_seek_queries_speed_only_for_candidates() {
+        use std::cell::Cell;
+
+        let t0 = std::time::Instant::now();
+        let poll = t0 + Duration::from_millis(500);
+
+        // Normal advance and the +3 s residual boundary: no query,
+        // no seek. An unconditional query would break the zero-IPC
+        // steady state this gate exists for.
+        for pos in [101, 103] {
+            let calls = Cell::new(0);
+            let seeked = detect_seek(Some((100, t0)), pos, poll, || {
+                calls.set(calls.get() + 1);
+                async { Some(1.0) }
+            })
+            .await;
+            assert!(!seeked, "pos {pos} must not be a seek");
+            assert_eq!(calls.get(), 0, "pos {pos} must not query speed");
+        }
+
+        // Backward seek: detected without querying — speed only
+        // explains forward motion.
+        let calls = Cell::new(0);
+        let seeked = detect_seek(Some((100, t0)), 95, poll, || {
+            calls.set(calls.get() + 1);
+            async { Some(4.0) }
+        })
+        .await;
+        assert!(seeked);
+        assert_eq!(calls.get(), 0, "backward jump must not query speed");
+
+        // No baseline (first poll / after episode switch): no
+        // query, no seek, however far the position sits.
+        let calls = Cell::new(0);
+        let seeked = detect_seek(None, 500, poll, || {
+            calls.set(calls.get() + 1);
+            async { Some(1.0) }
+        })
+        .await;
+        assert!(!seeked);
+        assert_eq!(calls.get(), 0);
+
+        // Candidate: 1.5x over a hung-server gap queries exactly
+        // once and the scaled threshold clears it. Never querying
+        // (or ignoring the reading) would misread this as a seek.
+        let calls = Cell::new(0);
+        let seeked = detect_seek(
+            Some((100, t0)),
+            116,
+            t0 + Duration::from_millis(10500),
+            || {
+                calls.set(calls.get() + 1);
+                async { Some(1.5) }
+            },
+        )
+        .await;
+        assert!(!seeked);
+        assert_eq!(calls.get(), 1);
+
+        // Slow motion candidate: the 3 s floor lets the query run
+        // so the shrunken threshold detects the +5 s seek.
+        let calls = Cell::new(0);
+        let seeked = detect_seek(
+            Some((100, t0)),
+            107,
+            t0 + Duration::from_millis(4500),
+            || {
+                calls.set(calls.get() + 1);
+                async { Some(0.5) }
+            },
+        )
+        .await;
+        assert!(seeked);
+        assert_eq!(calls.get(), 1);
+
+        // Failed query (None) falls back to exactly the 1x rule and
+        // still answers: slow-report advance is not a seek, advance
+        // plus a real seek is. It must not error out or exit.
+        for (pos, expected) in [(105, false), (110, true)] {
+            let calls = Cell::new(0);
+            let seeked = detect_seek(
+                Some((100, t0)),
+                pos,
+                t0 + Duration::from_millis(4500),
+                || {
+                    calls.set(calls.get() + 1);
+                    async { None::<f64> }
+                },
+            )
+            .await;
+            assert_eq!(seeked, expected, "pos {pos} at 1x fallback");
+            assert_eq!(calls.get(), 1);
+        }
     }
 
     // ── SeekReportCoalescer ──────────────────────────────────────────────

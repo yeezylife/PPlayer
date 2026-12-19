@@ -2,7 +2,7 @@
 //! Port of utils/local_browser.py; PAGE_HTML reused verbatim (page.html).
 //! Browser only talks to loopback; all Emby requests carry Tsukimi identity.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,6 +21,16 @@ use crate::state::SharedState;
 
 const PAGE_HTML: &str = include_str!("page.html");
 const SESSION_FILENAME: &str = "local_browser_session.json";
+/// Recent searches shared by the aggregate and single-server
+/// search boxes, newest first. Stored with the other local
+/// preferences in the session file (like aggregate_servers)
+/// so the history follows the program, not one browser
+/// profile, port or localhost/127.0.0.1 spelling. A term
+/// longer than the cap is searched but not recorded rather
+/// than truncated: a truncated entry would re-search the
+/// wrong text when clicked.
+const SEARCH_HISTORY_LIMIT: usize = 10;
+const SEARCH_HISTORY_TERM_MAX_CHARS: usize = 200;
 const LIST_CACHE_DAYS: i64 = 30;
 const RESUME_CACHE_DAYS: i64 = 7;
 /// Short-window coalescing for resume fetches: a foreground
@@ -452,6 +462,20 @@ pub fn normalize_server_url(text: &str) -> Result<String, String> {
 pub struct SessionStore {
     path: PathBuf,
     data: Mutex<Value>,
+    /// Per-process nonce sent with the history revision: if
+    /// the session file is deleted or restored from an old
+    /// backup across a restart, the revision restarts low
+    /// and open tabs would discard every reply as stale.
+    /// A changed epoch tells the page to reset its gate.
+    /// Prefixed with the start time in milliseconds so the
+    /// page can tell a newer restart from a delayed reply
+    /// of an older one it never saw.
+    epoch: String,
+    /// Last accepted history-save sequence per page load,
+    /// so a save the client already timed out on cannot
+    /// land after its successor and reorder the list.
+    /// `order` is least-recently-used first for eviction.
+    save_seqs: Mutex<(HashMap<String, u64>, VecDeque<String>)>,
 }
 
 impl SessionStore {
@@ -503,6 +527,15 @@ impl SessionStore {
         Self {
             path,
             data: Mutex::new(data),
+            epoch: format!(
+                "{}-{}",
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0),
+                uuid::Uuid::new_v4().simple()
+            ),
+            save_seqs: Mutex::new((HashMap::new(), VecDeque::new())),
         }
     }
 
@@ -559,8 +592,21 @@ impl SessionStore {
             .data
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let out = f(&mut guard)?;
+        // Roll back on any failure: memory must never claim
+        // a change the disk does not have (state/version
+        // would serve it until restart, then it vanishes).
+        // The session file is small and saves are user-paced,
+        // so cloning it per save is cheap.
+        let backup = guard.clone();
+        let out = match f(&mut guard) {
+            Ok(out) => out,
+            Err(e) => {
+                *guard = backup;
+                return Err(e);
+            }
+        };
         if !self.save_locked(&guard) {
+            *guard = backup;
             return Err(LocalError::new("保存登录信息失败", 500));
         }
         Ok(out)
@@ -627,6 +673,159 @@ impl SessionStore {
             }
         }
     }
+    /// The stored history, normalised on every read so a
+    /// hand-edited or older session file cannot surface
+    /// blanks, duplicates (case-insensitive: re-searching
+    /// "jojo" after "JOJO" is the same entry, newest casing
+    /// wins), overlong terms or more than the limit. The
+    /// page mirrors this rule for its optimistic update;
+    /// keep the two in sync.
+    fn search_history_locked(data: &Value) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let Some(items) =
+            data.get("search_history").and_then(Value::as_array)
+        {
+            // Bounded scan: a hand-edited file with a huge
+            // array must not make every version poll walk it.
+            for item in items.iter().take(SEARCH_HISTORY_LIMIT * 10) {
+                let Some(term) = item.as_str().map(str::trim) else {
+                    continue;
+                };
+                if term.is_empty()
+                    || term.chars().count() > SEARCH_HISTORY_TERM_MAX_CHARS
+                    || out
+                        .iter()
+                        .any(|t| t.to_lowercase() == term.to_lowercase())
+                {
+                    continue;
+                }
+                out.push(term.to_owned());
+                if out.len() >= SEARCH_HISTORY_LIMIT {
+                    break;
+                }
+            }
+        }
+        out
+    }
+    /// Monotonic revision of the history, bumped on every
+    /// record/clear and persisted beside it (clearing the
+    /// list must not reset it). The page drops poll/state
+    /// replies carrying an older revision than one it has
+    /// already adopted, so a slow reply generated before a
+    /// save cannot revert the list after it.
+    fn search_history_rev_locked(data: &Value) -> u64 {
+        data.get("search_history_rev")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    }
+    fn bump_search_history_rev(
+        obj: &mut Map<String, Value>,
+        current: u64,
+    ) -> u64 {
+        let rev = current.saturating_add(1);
+        obj.insert("search_history_rev".into(), json!(rev));
+        rev
+    }
+    fn search_history(&self) -> (Vec<String>, u64) {
+        self.with(|d| {
+            (
+                Self::search_history_locked(d),
+                Self::search_history_rev_locked(d),
+            )
+        })
+    }
+    /// Record one dispatched search and return the list the
+    /// page should show. An empty or overlong term is a
+    /// no-op returning the current list (the search itself
+    /// still ran; only the recording is skipped), so the
+    /// page never has to surface an error for a search that
+    /// worked.
+    fn record_search(&self, term: &str) -> LResult<(Vec<String>, u64)> {
+        let term = term.trim();
+        if term.is_empty()
+            || term.chars().count() > SEARCH_HISTORY_TERM_MAX_CHARS
+        {
+            return Ok(self.search_history());
+        }
+        let term = term.to_owned();
+        self.with_save(|d| {
+            let mut history = Self::search_history_locked(d);
+            history.retain(|t| t.to_lowercase() != term.to_lowercase());
+            history.insert(0, term);
+            history.truncate(SEARCH_HISTORY_LIMIT);
+            let mut rev = Self::search_history_rev_locked(d);
+            if let Some(obj) = d.as_object_mut() {
+                obj.insert(
+                    "search_history".into(),
+                    Value::Array(
+                        history.iter().cloned().map(Value::String).collect(),
+                    ),
+                );
+                rev = Self::bump_search_history_rev(obj, rev);
+            }
+            Ok((history, rev))
+        })
+        .map_err(|_| LocalError::new("保存搜索记录失败", 500))
+    }
+    fn clear_search_history(&self) -> LResult<(Vec<String>, u64)> {
+        self.with_save(|d| {
+            let mut rev = Self::search_history_rev_locked(d);
+            if let Some(obj) = d.as_object_mut() {
+                obj.remove("search_history");
+                rev = Self::bump_search_history_rev(obj, rev);
+            }
+            Ok((Vec::new(), rev))
+        })
+        .map_err(|_| LocalError::new("保存搜索记录失败", 500))
+    }
+    /// Record/clear gated on the page's save sequence: a
+    /// save at or below the last accepted sequence for that
+    /// page load is a late arrival (the client timed it out
+    /// and moved on) and is dropped, returning the current
+    /// list. The sequence lock is held across the write so
+    /// check and record cannot interleave out of order.
+    /// Saves without client/seq (older page) always apply.
+    fn save_search_history(
+        &self,
+        client: Option<&str>,
+        seq: Option<u64>,
+        clear: bool,
+        term: &str,
+    ) -> LResult<(Vec<String>, u64)> {
+        let apply = |store: &Self| {
+            if clear {
+                store.clear_search_history()
+            } else {
+                store.record_search(term)
+            }
+        };
+        let (Some(client), Some(seq)) = (client, seq) else {
+            return apply(self);
+        };
+        let mut guard = self
+            .save_seqs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (seqs, order) = &mut *guard;
+        if seqs.get(client).is_some_and(|&last| seq <= last) {
+            return Ok(self.search_history());
+        }
+        let out = apply(self)?;
+        // One entry per tab; cap the table by evicting the
+        // least recently used, never active tabs en masse.
+        if seqs.insert(client.to_owned(), seq).is_none() {
+            order.push_back(client.to_owned());
+            while order.len() > 128 {
+                if let Some(old) = order.pop_front() {
+                    seqs.remove(&old);
+                }
+            }
+        } else if let Some(pos) = order.iter().position(|c| c == client) {
+            order.remove(pos);
+            order.push_back(client.to_owned());
+        }
+        Ok(out)
+    }
     fn public_state(&self) -> Value {
         self.with(|d| {
             let servers = Self::servers_map(d);
@@ -651,6 +850,10 @@ impl SessionStore {
             json!({
                 "logged_in": active.is_some() && can_login,
                 "aggregate_servers": Self::aggregate_locked(d),
+                "search_history": Self::search_history_locked(d),
+                "search_history_rev":
+                    Self::search_history_rev_locked(d),
+                "search_history_epoch": self.epoch,
                 "server": active,
                 "name": active.as_ref().map_or(String::new(), |a| Self::display_name(a, &entry)),
                 "custom_name": str_field(&entry, "custom_name"),
@@ -4422,8 +4625,17 @@ pub async fn local_api(
     let result: LResult<Value> = if method == Method::GET {
         match action.as_str() {
             "state" => Ok(state_with_cache(client, None)),
-            "version" => Ok(json!({"resume_version":
-                client.resume_version.load(Ordering::Acquire)})),
+            // The page already polls this every 3 s while
+            // visible; carrying the search history here syncs
+            // it across tabs with no extra request.
+            "version" => {
+                let (history, rev) = client.store.search_history();
+                Ok(json!({"resume_version":
+                    client.resume_version.load(Ordering::Acquire),
+                    "search_history": history,
+                    "search_history_rev": rev,
+                    "search_history_epoch": client.store.epoch}))
+            }
             "views" => client.views(&http, &cfg).await,
             "resume" => {
                 // force=1 (foreground home render: page open or
@@ -4647,6 +4859,25 @@ pub async fn local_api(
                     .store
                     .set_aggregate(body.get("servers").unwrap_or(&Value::Null))
                     .map(|()| state_with_cache(client, None)),
+                // Local-only write (no Emby request). Returns
+                // just the authoritative list, not full state:
+                // the page updates its history variable without
+                // rebuilding the server list under the user.
+                "search_history" => client
+                    .store
+                    .save_search_history(
+                        body.get("client").and_then(Value::as_str),
+                        body.get("seq").and_then(Value::as_u64),
+                        body.get("clear").and_then(Value::as_bool)
+                            == Some(true),
+                        body.get("term").and_then(Value::as_str).unwrap_or(""),
+                    )
+                    .map(|(h, rev)| {
+                        json!({"search_history": h,
+                               "search_history_rev": rev,
+                               "search_history_epoch":
+                                   client.store.epoch})
+                    }),
                 "mark_played" => match client.mark_played(&http, &body).await {
                     Ok(v) => {
                         let me = client.clone();
@@ -5132,6 +5363,173 @@ mod tests {
         assert!(!resume_serve_cache(Home, Some(0.0), 0.0, Some(100.0), 0.0));
         let a = attempt(ResumeOutcome::Fresh(json!({"Items": []})));
         assert!(resume_attempt_reusable(&a, &file, Home, 0.0, 131.0));
+    }
+
+    #[test]
+    fn search_history_keeps_latest_ten_shared() {
+        let (client, dir) = test_client("search-history");
+        // Newest first, trimmed, one shared list.
+        client.store.record_search("  JOJO ").unwrap();
+        client.store.record_search("冰之城墙").unwrap();
+        assert_eq!(client.store.search_history().0, ["冰之城墙", "JOJO"]);
+        // Re-searching moves the entry to the front instead
+        // of duplicating it; case variants are one entry and
+        // the newest casing wins.
+        client.store.record_search("jojo").unwrap();
+        assert_eq!(client.store.search_history().0, ["jojo", "冰之城墙"]);
+        // Empty and overlong terms search fine but record
+        // nothing (never a truncated entry).
+        client.store.record_search("   ").unwrap();
+        client
+            .store
+            .record_search(&"长".repeat(SEARCH_HISTORY_TERM_MAX_CHARS + 1))
+            .unwrap();
+        assert_eq!(client.store.search_history().0, ["jojo", "冰之城墙"]);
+        // Only the latest ten survive.
+        for i in 0..12 {
+            client.store.record_search(&format!("term{i}")).unwrap();
+        }
+        let (history, rev) = client.store.search_history();
+        assert_eq!(history.len(), SEARCH_HISTORY_LIMIT);
+        assert_eq!(history[0], "term11");
+        assert_eq!(history[9], "term2");
+        // Persisted with the session, not per browser: a
+        // fresh store over the same directory reads it back,
+        // and public_state carries it to the page.
+        let reopened = SessionStore::new(&dir);
+        assert_eq!(reopened.search_history(), (history.clone(), rev));
+        assert_eq!(reopened.public_state()["search_history"], json!(history));
+        assert_eq!(reopened.public_state()["search_history_rev"], json!(rev));
+        // Revision only moves forward: record and clear both
+        // bump it, a no-op record does not.
+        let (_, rev2) = reopened.record_search("新词").unwrap();
+        assert_eq!(rev2, rev + 1);
+        let (_, rev3) = reopened.record_search("  ").unwrap();
+        assert_eq!(rev3, rev2);
+        // A hand-edited file is normalised on read: blanks,
+        // non-strings, duplicates and overflow never surface.
+        reopened.with(|d| {
+            d.as_object_mut().unwrap().insert(
+                "search_history".into(),
+                json!([" A ", "", 3, "a", "B"]),
+            );
+        });
+        assert_eq!(reopened.search_history().0, ["A", "B"]);
+        // Clear empties it for both search boxes at once,
+        // and the revision keeps climbing past the clear.
+        let (cleared, rev4) = reopened.clear_search_history().unwrap();
+        assert!(cleared.is_empty());
+        assert_eq!(rev4, rev3 + 1);
+        assert_eq!(
+            SessionStore::new(&dir).search_history(),
+            (Vec::<String>::new(), rev4)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_history_save_seq_rejects_late_arrival() {
+        let (client, dir) = test_client("search-history-seq");
+        let store = &client.store;
+        store
+            .save_search_history(Some("tab1"), Some(2), false, "newer")
+            .unwrap();
+        // A timed-out earlier save landing late is dropped,
+        // not applied over its successor.
+        let (history, _) = store
+            .save_search_history(Some("tab1"), Some(1), false, "older")
+            .unwrap();
+        assert_eq!(history, ["newer"]);
+        // Another page load has its own sequence; unsequenced
+        // saves (older page) always apply.
+        store
+            .save_search_history(Some("tab2"), Some(1), false, "other")
+            .unwrap();
+        store.save_search_history(None, None, true, "").unwrap();
+        assert!(store.search_history().0.is_empty());
+        // Eviction drops only the least recently used tab:
+        // after 129 more tabs the first is forgotten, the
+        // recent ones stay gated.
+        for i in 0..129 {
+            store
+                .save_search_history(
+                    Some(&format!("tab{i}")),
+                    Some(5),
+                    false,
+                    "x",
+                )
+                .unwrap();
+        }
+        let (history, _) = store
+            .save_search_history(Some("tab128"), Some(1), false, "late")
+            .unwrap();
+        assert!(!history.contains(&"late".to_owned()));
+        let (history, _) = store
+            .save_search_history(Some("tab0"), Some(1), false, "evicted")
+            .unwrap();
+        assert_eq!(history[0], "evicted");
+        // A reopened store is a new epoch, so open tabs reset
+        // their revision gate instead of discarding replies.
+        assert_ne!(SessionStore::new(&dir).epoch, store.epoch);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_save_failure_rolls_back_memory() {
+        // Disk write failure must not leave memory claiming
+        // a change state/version would serve until restart.
+        let (client, dir) = test_client("save-rollback");
+        client.store.record_search("JOJO").unwrap();
+        let before = client.store.search_history();
+        // Make the rename target a directory: save_locked's
+        // tmp+rename now fails.
+        let session = dir.join(SESSION_FILENAME);
+        std::fs::remove_file(&session).unwrap();
+        std::fs::create_dir(&session).unwrap();
+        assert!(client.store.record_search("冰之城墙").is_err());
+        assert_eq!(client.store.search_history(), before);
+        assert!(client.store.clear_search_history().is_err());
+        assert_eq!(client.store.search_history(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn page_search_history_wired_to_both_boxes() {
+        // One shared list for both boxes: same limit/cap as
+        // the backend, both boxes attached, and recording
+        // only from the two dispatch paths (definition plus
+        // exactly two call sites -- Back/Forward replay and
+        // the no-server-picked aggregate path must not
+        // record).
+        assert!(PAGE_HTML.contains(&format!(
+            "const SEARCH_HISTORY_LIMIT = {SEARCH_HISTORY_LIMIT};"
+        )));
+        assert!(PAGE_HTML.contains(&format!(
+            "const SEARCH_HISTORY_TERM_MAX_CHARS = \
+             {SEARCH_HISTORY_TERM_MAX_CHARS};"
+        )));
+        assert!(PAGE_HTML.contains(
+            "attachSearchHistory($(\"aggregateInput\"), \
+             doAggregateSearch);"
+        ));
+        assert!(
+            PAGE_HTML
+                .contains("attachSearchHistory($(\"searchInput\"), doSearch);")
+        );
+        assert_eq!(PAGE_HTML.matches("recordSearch(term)").count(), 3);
+        // Markup wiring: aria-controls must name the static
+        // listbox ids, or the dropdown silently never opens.
+        for needle in [
+            "aria-controls=\"aggregateHistoryList\"",
+            "aria-controls=\"searchHistoryList\"",
+            "id=\"aggregateHistoryList\" role=\"listbox\"",
+            "id=\"searchHistoryList\" role=\"listbox\"",
+        ] {
+            assert!(PAGE_HTML.contains(needle), "{needle}");
+        }
+        assert!(PAGE_HTML.contains("最近搜索"));
+        assert!(PAGE_HTML.contains("全部清除"));
+        assert!(PAGE_HTML.contains("autocomplete=\"off\""));
     }
 
     #[test]

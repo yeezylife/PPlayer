@@ -421,3 +421,127 @@ async fn smoke_progress_writeback_end() {
         .await
         .expect("progress");
 }
+
+#[tokio::test]
+async fn smoke_local_search_history_round_trip() {
+    // The page harness mocks this API, so pin the real
+    // dispatch + response shape here: record, version/state
+    // carry the shared list, clear empties it.
+    let (state, _dir) = make_test_state();
+    let app = build_router(state);
+    let addr: std::net::SocketAddr = "127.0.0.1:1234".parse().unwrap();
+
+    async fn call(
+        app: axum::Router,
+        addr: std::net::SocketAddr,
+        method: Method,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "127.0.0.1:58000")
+            .header("x-etlp-local", "1")
+            .header("content-type", "application/json")
+            .extension(axum::extract::ConnectInfo(addr))
+            .body(Body::from(
+                body.map(|b| serde_json::to_vec(&b).expect("serialize"))
+                    .unwrap_or_default(),
+            ))
+            .expect("request");
+        let res = app.oneshot(req).await.expect("oneshot");
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (status, serde_json::from_slice(&bytes).expect("json"))
+    }
+
+    let (status, v) = call(
+        app.clone(),
+        addr,
+        Method::POST,
+        "/local/api/search_history",
+        Some(serde_json::json!({"term": "JOJO"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["search_history"], serde_json::json!(["JOJO"]));
+    assert_eq!(v["search_history_rev"], serde_json::json!(1));
+
+    let (status, v) = call(
+        app.clone(),
+        addr,
+        Method::POST,
+        "/local/api/search_history",
+        Some(serde_json::json!({"term": "冰之城墙"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["search_history"], serde_json::json!(["冰之城墙", "JOJO"]));
+    assert_eq!(v["search_history_rev"], serde_json::json!(2));
+
+    // The 3 s version poll and the initial state both carry
+    // the list, so other tabs sync with no extra request.
+    for uri in ["/local/api/version", "/local/api/state"] {
+        let (status, v) = call(app.clone(), addr, Method::GET, uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(
+            v["search_history"],
+            serde_json::json!(["冰之城墙", "JOJO"]),
+            "{uri}"
+        );
+        assert_eq!(v["search_history_rev"], serde_json::json!(2), "{uri}");
+        assert!(
+            v["search_history_epoch"]
+                .as_str()
+                .is_some_and(|e| !e.is_empty()),
+            "{uri}"
+        );
+    }
+
+    let (status, v) = call(
+        app.clone(),
+        addr,
+        Method::POST,
+        "/local/api/search_history",
+        Some(serde_json::json!({"clear": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["search_history"], serde_json::json!([]));
+    // Clear bumps the revision too: it never resets.
+    assert_eq!(v["search_history_rev"], serde_json::json!(3));
+    assert!(
+        v["search_history_epoch"]
+            .as_str()
+            .is_some_and(|e| !e.is_empty())
+    );
+
+    // A late save at/below the last accepted sequence for
+    // that page load is dropped, not applied over its
+    // successor (client timeout, then the request lands).
+    let (status, v) = call(
+        app.clone(),
+        addr,
+        Method::POST,
+        "/local/api/search_history",
+        Some(serde_json::json!(
+            {"term": "newer", "client": "tab1", "seq": 2})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["search_history"], serde_json::json!(["newer"]));
+    let (status, v) = call(
+        app,
+        addr,
+        Method::POST,
+        "/local/api/search_history",
+        Some(serde_json::json!(
+            {"term": "older", "client": "tab1", "seq": 1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["search_history"], serde_json::json!(["newer"]));
+}

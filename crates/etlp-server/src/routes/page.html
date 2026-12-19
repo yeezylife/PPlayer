@@ -82,6 +82,38 @@
   #aggregateInput::placeholder { color:#8d8383; }
   #aggregateInput:focus, #searchInput:focus, .panel input:focus {
     border-color:#b9cdf0; box-shadow:0 0 0 3px rgba(47,125,225,.14); }
+  /* Recent-search dropdown shared by both search boxes:
+     same width as its input, over the content below. The
+     wrapper is the dropdown's anchor, so .header-search
+     stays positioned (relative) at narrow widths too. */
+  .search-box { position:relative; flex:none; }
+  .search-history { position:absolute; left:0; right:0;
+    top:calc(100% + 6px); z-index:35;
+    background:rgba(253,251,251,.98);
+    border:1px solid var(--line); border-radius:10px;
+    box-shadow:0 14px 36px rgba(70,50,50,.18); padding:6px;
+    max-height:max(120px,
+      min(460px, calc(100dvh/var(--page-zoom) - 180px)));
+    overflow-y:auto; scrollbar-width:thin;
+    scrollbar-color:#d8cdcd transparent; }
+  .search-history-head { display:flex; align-items:center;
+    justify-content:space-between; padding:8px 12px 6px; }
+  .search-history-head span { color:var(--muted); font-size:13px; }
+  .search-history-clear { color:var(--accent); font-size:13px;
+    padding:2px 0 2px 12px; }
+  .search-history-clear:hover { text-decoration:underline; }
+  .search-history-item { display:flex; align-items:center;
+    gap:10px; width:100%; text-align:left; padding:10px 12px;
+    border-radius:6px; font-size:14.5px; }
+  /* No :hover rule: JS .active is the one highlight, or a
+     resting cursor and the keyboard would shade two rows. */
+  .search-history-item.active { background:#f3eded; }
+  .search-history-item svg { width:15px; height:15px; flex:none;
+    fill:none; stroke:#9a8f8f; stroke-width:1.8;
+    stroke-linecap:round; stroke-linejoin:round; }
+  .search-history-item span { flex:1; min-width:0;
+    overflow:hidden; text-overflow:ellipsis;
+    white-space:nowrap; }
   .side-nav { margin:14px -8px 0 -14px; padding:0 8px 6px 14px;
     flex:1; min-height:0; overflow-y:auto; overflow-x:hidden;
     scrollbar-width:thin; scrollbar-color:#d8cdcd transparent; }
@@ -372,7 +404,8 @@
   }
   @media (max-width:calc(1024px*.9)) {
     header { flex-wrap:wrap; gap:8px 12px; }
-    .header-search { position:static; transform:none; order:3;
+    .header-search { position:relative; left:auto;
+      transform:none; order:3;
       width:100%; }
     #searchInput { width:100%; max-width:none; }
   }
@@ -394,7 +427,8 @@
     .sidebar-foot { margin-top:10px; padding-top:6px; }
     #settingsMenu { bottom:auto; top:calc(100% + 4px); }
     header { flex-wrap:wrap; gap:10px; padding:12px 16px 4px; }
-    .header-search { position:static; transform:none; order:3;
+    .header-search { position:relative; left:auto;
+      transform:none; order:3;
       width:100%; }
     #searchInput { width:100%; max-width:none; }
     main { padding:6px 16px 36px; }
@@ -424,9 +458,24 @@
     <span class="online-text"><b>在线媒体</b>
       <span>媒体服务器与在线视频平台</span></span>
   </button>
-  <input id="aggregateInput" class="hidden" size="16"
-    placeholder="聚合搜索" aria-label="聚合搜索"
-    title="在勾选的服务器里一起搜索（设置里选服务器）">
+  <div class="search-box">
+    <input id="aggregateInput" class="hidden" size="16"
+      placeholder="聚合搜索" aria-label="聚合搜索"
+      autocomplete="off" spellcheck="false" role="combobox"
+      aria-expanded="false" aria-controls="aggregateHistoryList"
+      aria-autocomplete="list"
+      title="在勾选的服务器里一起搜索（设置里选服务器）">
+    <!-- tabindex -1: a scrollable box is a Tab stop in
+         Chromium, which would steal focus then hide. -->
+    <div id="aggregateHistory" class="search-history hidden"
+      tabindex="-1">
+      <div class="search-history-head"><span>最近搜索</span>
+        <button type="button" tabindex="-1"
+          class="search-history-clear">全部清除</button></div>
+      <div id="aggregateHistoryList" role="listbox"
+        aria-label="最近搜索"></div>
+    </div>
+  </div>
   <nav id="sideNav" class="side-nav hidden">
     <button id="aggFavBtn" class="side-item" title="聚合收藏">
       <span class="side-icon"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.5 12.6 12 20l-7.5-7.4A5 5 0 1 1 12 6.2a5 5 0 1 1 7.5 6.4Z"/><path d="M4 12h4l1.6-2.6 2.4 4.4L13.8 12H20"/></svg></span>
@@ -473,9 +522,20 @@
 <header>
   <div class="server-pill hidden" id="serverPill"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 1.8 22.2 12 12 22.2 1.8 12Z" fill="#52b54b"/><path d="M9.8 8.2v7.6L16.4 12Z" fill="#fff"/></svg>
     <select id="serverSelect" aria-label="切换服务器"></select></div>
-  <div class="header-search">
+  <div class="header-search search-box">
     <input id="searchInput" class="hidden" placeholder="搜索片名"
-      aria-label="搜索片名" size="30">
+      aria-label="搜索片名" size="30"
+      autocomplete="off" spellcheck="false" role="combobox"
+      aria-expanded="false" aria-controls="searchHistoryList"
+      aria-autocomplete="list">
+    <div id="searchHistory" class="search-history hidden"
+      tabindex="-1">
+      <div class="search-history-head"><span>最近搜索</span>
+        <button type="button" tabindex="-1"
+          class="search-history-clear">全部清除</button></div>
+      <div id="searchHistoryList" role="listbox"
+        aria-label="最近搜索"></div>
+    </div>
   </div>
   <div class="header-right">
     <button id="topRefreshBtn" class="icon-btn hidden"
@@ -572,6 +632,61 @@ let listSort = "added";
 // Must stay >= 24: home rows render 24 of this first page, so a
 // smaller limit would silently shorten them.
 const LIST_PAGE_LIMIT = 36;
+// Recent searches: one list shared by the aggregate and
+// single-server boxes, newest first, persisted by the local
+// program (see SEARCH_HISTORY_LIMIT in local.rs -- the cap,
+// term-length and case-insensitive dedup rules mirror it).
+const SEARCH_HISTORY_LIMIT = 10;
+const SEARCH_HISTORY_TERM_MAX_CHARS = 200;
+const SEARCH_HISTORY_SAVE_TIMEOUT_MS = 5000;
+let searchHistory = [];
+let historyOpenFor = null;   // search input showing the list
+let historyHighlight = -1;   // keyboard-highlighted row
+let searchHistoryRev = -1;   // newest backend revision seen
+let searchHistoryEpoch = null;  // backend process nonce
+let searchHistoryEpochTs = 0;   // its start-time prefix
+const searchHistoryEpochsSeen = new Set();
+// Client id + save sequence survive a tab refresh via
+// sessionStorage (per tab, unlike localStorage), so a
+// late save from before the refresh stays gated by the
+// backend sequence check. Reuse only on reload: a
+// duplicated tab inherits sessionStorage, and two live
+// tabs sharing one id/sequence would reject each other.
+const historyTabStore = (() => {
+  try {
+    return typeof sessionStorage !== "undefined"
+      ? sessionStorage : null;
+  } catch { return null; }
+})();
+const historyTabGet = key => {
+  try { return historyTabStore?.getItem(key); }
+  catch { return null; }
+};
+const historyIsReload = (() => {
+  try {
+    return performance.getEntriesByType("navigation")[0]
+      ?.type === "reload";
+  } catch { return false; }
+})();
+const historyClientId = (() => {
+  const saved = historyIsReload &&
+    historyTabGet("pplayer-history-client");
+  if (saved) return saved;
+  const id = typeof crypto !== "undefined" && crypto.randomUUID
+    ? crypto.randomUUID()
+    : Math.random().toString(36).slice(2) +
+      Math.random().toString(36).slice(2);
+  try { historyTabStore?.setItem("pplayer-history-client", id); }
+  catch { /* private mode: per-load id still works */ }
+  return id;
+})();
+let historySaveChain = Promise.resolve();  // serialised saves
+let historySavesPending = 0;
+let historySaveSeq = historyIsReload
+  ? Number(historyTabGet("pplayer-history-seq")) || 0
+  : 0;
+let historyPointerDown = false;  // press inside the dropdown
+let historyPointerAt = null;     // last real mouse position
 function listParams(parent, start, sort) {
   const params = new URLSearchParams(
     {start, limit: LIST_PAGE_LIMIT, sort});
@@ -611,6 +726,7 @@ async function api(path, options = {}) {
     method: options.method || "GET",
     headers: {"X-Etlp-Local": "1", "Content-Type": "application/json"},
     body: options.body ? JSON.stringify(options.body) : undefined,
+    signal: options.signal,
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
@@ -1929,7 +2045,13 @@ function renderState() {
   for (const id of ["serverSelect", "settingsBtn", "aggregateInput",
                     "searchInput", "favBtn", "aggFavBtn"])
     $(id).classList.toggle("hidden", !loggedIn);
-  if (!loggedIn) $("settingsMenu").classList.add("hidden");
+  if (!loggedIn) {
+    $("settingsMenu").classList.add("hidden");
+    hideSearchHistory();
+  }
+  adoptSearchHistory(state.search_history,
+    {rev: state.search_history_rev,
+     epoch: state.search_history_epoch});
   for (const id of ["homeBtn", "sideNav", "serverPill", "topRefreshBtn"])
     $(id).classList.toggle("hidden", !loggedIn);
   $("partitionLabel").textContent =
@@ -2316,21 +2438,315 @@ async function renderAggregate(term) {
   bindCards($("content"));
   window.scrollTo(0, 0);
 }
+// ---- recent searches (shared by both search boxes) ----
+// Clicking/focusing a box drops the list down; picking a row
+// re-runs that search in the box it was picked from and
+// moves the term back to the front. Recording happens only
+// when a search is actually dispatched (not on Back/Forward
+// replay, not when aggregate search is blocked for having no
+// server picked), and the save is a local-only request that
+// never delays or blocks the search itself.
+const HISTORY_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true">` +
+  `<circle cx="12" cy="12" r="8.5"/>` +
+  `<path d="M12 7.5V12l3 2"/></svg>`;
+function normalizeSearchHistory(list) {
+  const out = [];
+  // Bounded scan, mirroring local.rs: a corrupt stored
+  // list must not make every poll walk it whole.
+  for (const raw of list.slice(0, SEARCH_HISTORY_LIMIT * 10)) {
+    if (typeof raw !== "string") continue;
+    const term = raw.trim();
+    if (!term || [...term].length > SEARCH_HISTORY_TERM_MAX_CHARS)
+      continue;
+    if (out.some(t => t.toLowerCase() === term.toLowerCase()))
+      continue;
+    out.push(term);
+    if (out.length >= SEARCH_HISTORY_LIMIT) break;
+  }
+  return out;
+}
+function adoptSearchHistory(list, opts = {}) {
+  if (!Array.isArray(list)) return;
+  const {rev, epoch, authoritative} = opts;
+  // Backend restarted over a deleted/restored session
+  // file: its revision restarted low, so reset the gate
+  // instead of discarding every reply as stale. A reply
+  // from an epoch already superseded (delayed past the
+  // restart) is stale, not another restart: ignore it.
+  if (epoch && epoch !== searchHistoryEpoch) {
+    if (searchHistoryEpochsSeen.has(epoch)) return;
+    // An epoch older than the current one (delayed reply
+    // from a restart the page never saw) is stale too.
+    const ts = parseInt(epoch, 10) || 0;
+    if (ts && ts < searchHistoryEpochTs) return;
+    searchHistoryEpochsSeen.add(epoch);
+    searchHistoryEpoch = epoch;
+    searchHistoryEpochTs = Math.max(searchHistoryEpochTs, ts);
+    searchHistoryRev = -1;
+  }
+  // A reply generated before a save we have already adopted
+  // (slow poll overtaken by the save reply) is stale.
+  if (typeof rev === "number" && rev < searchHistoryRev)
+    return;
+  // Record the revision even when the list itself is not
+  // adopted below: it may carry another tab's newer save,
+  // and our own older save reply must not overwrite it.
+  if (typeof rev === "number")
+    searchHistoryRev = Math.max(searchHistoryRev, rev);
+  // A poll/state reply generated before our own save landed
+  // must not revert the optimistic list; the save's own
+  // reply (authoritative) or the next poll settles it.
+  if (!authoritative && historySavesPending > 0) return;
+  const next = normalizeSearchHistory(list);
+  if (JSON.stringify(next) === JSON.stringify(searchHistory))
+    return;
+  // The highlight follows its term across a reorder (another
+  // tab re-searching moves it), never silently retargets to
+  // whatever row now sits at the old index.
+  const highlighted = historyHighlight >= 0
+    ? searchHistory[historyHighlight] : null;
+  searchHistory = next;
+  if (highlighted)
+    historyHighlight = next.findIndex(
+      t => t.toLowerCase() === highlighted.toLowerCase());
+  // Another tab searched/cleared: keep an open list current.
+  if (historyOpenFor) renderSearchHistory(historyOpenFor);
+}
+function historyList(input) {
+  return $(input.getAttribute("aria-controls"));
+}
+function historyDropdown(input) {
+  return historyList(input).parentElement;
+}
+function hideSearchHistory() {
+  if (!historyOpenFor) return;
+  historyDropdown(historyOpenFor).classList.add("hidden");
+  historyOpenFor.setAttribute("aria-expanded", "false");
+  historyOpenFor.removeAttribute("aria-activedescendant");
+  historyOpenFor = null;
+  historyHighlight = -1;
+}
+function renderSearchHistory(input) {
+  const box = historyDropdown(input);
+  const list = historyList(input);
+  if (!searchHistory.length) { hideSearchHistory(); return; }
+  if (historyHighlight >= searchHistory.length)
+    historyHighlight = -1;
+  list.innerHTML = searchHistory.map((term, i) =>
+      `<button type="button" tabindex="-1"` +
+      ` id="${box.id}-item-${i}"` +
+      ` class="search-history-item` +
+      `${i === historyHighlight ? " active" : ""}"` +
+      ` role="option" aria-selected="${i === historyHighlight}"` +
+      ` data-index="${i}" title="${esc(term)}">` +
+      `${HISTORY_ICON}<span>${esc(term)}</span></button>`).join("");
+  box.classList.remove("hidden");
+  input.setAttribute("aria-expanded", "true");
+  if (historyHighlight >= 0)
+    input.setAttribute("aria-activedescendant",
+      `${box.id}-item-${historyHighlight}`);
+  else input.removeAttribute("aria-activedescendant");
+}
+// Highlight moves paint in place: rebuilding the list would
+// reset its scroll position under the cursor/keys.
+function paintHistoryHighlight(input) {
+  const box = historyDropdown(input);
+  box.querySelectorAll(".search-history-item").forEach((row, i) => {
+    row.classList.toggle("active", i === historyHighlight);
+    row.setAttribute("aria-selected", i === historyHighlight);
+  });
+  if (historyHighlight >= 0)
+    input.setAttribute("aria-activedescendant",
+      `${box.id}-item-${historyHighlight}`);
+  else input.removeAttribute("aria-activedescendant");
+}
+function openSearchHistory(input) {
+  if (!searchHistory.length) return;
+  if (historyOpenFor === input) return;
+  hideSearchHistory();
+  historyOpenFor = input;
+  renderSearchHistory(input);
+}
+function saveSearchHistory(body, failMsg) {
+  // Serialised: record-then-clear (or two rapid searches)
+  // must reach the backend in the order the user did them,
+  // or the later write could land first and the earlier one
+  // resurrect a cleared/reordered list. Each save times
+  // out so a hung request cannot wedge the queue (and with
+  // it cross-tab sync, which pauses while saves pend).
+  const seq = ++historySaveSeq;
+  try {
+    historyTabStore?.setItem("pplayer-history-seq", String(seq));
+  } catch { /* see client id above */ }
+  historySavesPending++;
+  historySaveChain = historySaveChain
+    .then(() => {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(),
+        SEARCH_HISTORY_SAVE_TIMEOUT_MS);
+      return api("search_history", {method: "POST",
+        body: {...body, client: historyClientId, seq},
+        signal: ctrl.signal})
+        .finally(() => clearTimeout(timer));
+    })
+    .then(data => {
+      // Only the newest queued save adopts its reply: an
+      // earlier reply would briefly revert a later search's
+      // optimistic entry. Its revision still counts.
+      if (seq === historySaveSeq)
+        adoptSearchHistory(data.search_history,
+          {rev: data.search_history_rev,
+           epoch: data.search_history_epoch,
+           authoritative: true});
+      else
+        adoptSearchHistory(data.search_history,
+          {rev: data.search_history_rev,
+           epoch: data.search_history_epoch});
+    })
+    .catch(() => toast(failMsg))
+    .finally(() => { historySavesPending--; });
+}
+function recordSearch(term) {
+  term = term.trim();
+  if (!term || [...term].length > SEARCH_HISTORY_TERM_MAX_CHARS)
+    return;
+  adoptSearchHistory([term, ...searchHistory],
+    {authoritative: true});
+  saveSearchHistory({term}, "搜索记录保存失败");
+}
+function clearSearchHistory() {
+  adoptSearchHistory([], {authoritative: true});
+  saveSearchHistory({clear: true}, "搜索记录清除失败");
+}
+function attachSearchHistory(input, search) {
+  const box = historyDropdown(input);
+  const pick = term => {
+    input.value = term;
+    hideSearchHistory();
+    search();
+  };
+  input.addEventListener("focus", () => openSearchHistory(input));
+  // Click reopens after Esc/submit while focus never left.
+  // Clicking back into the text while already open disarms
+  // the row highlight, like typing does: Enter then
+  // searches the text, not a hovered row.
+  input.addEventListener("click", () => {
+    if (historyOpenFor === input) {
+      historyHighlight = -1;
+      paintHistoryHighlight(input);
+    } else openSearchHistory(input);
+  });
+  input.addEventListener("blur", () => {
+    // A press inside the dropdown (scrollbar drag) blurs
+    // the input without meaning "leave": stay open, the
+    // mouseup handler restores focus.
+    if (!historyPointerDown) hideSearchHistory();
+  });
+  // Act on click, not mousedown: right/middle presses must
+  // not search or clear, and pressing a row then dragging
+  // out cancels like any button. mousedown only holds
+  // focus (preventDefault on rows/全部清除, or blur would
+  // hide the list before the click lands). Presses
+  // elsewhere in the box (scrollbar, padding) are not
+  // prevented -- preventDefault would kill scrollbar
+  // dragging -- the pointer-down flag keeps the list open
+  // through the blur and mouseup puts focus back.
+  box.addEventListener("mousedown", e => {
+    if (e.button !== 0) { e.preventDefault(); return; }
+    historyPointerDown = true;
+    if (e.target.closest(".search-history-clear") ||
+        e.target.closest(".search-history-item"))
+      e.preventDefault();
+  });
+  box.addEventListener("click", e => {
+    if (e.button !== 0) return;
+    if (e.target.closest(".search-history-clear")) {
+      clearSearchHistory();
+      return;
+    }
+    const item = e.target.closest(".search-history-item");
+    const term = item && searchHistory[Number(item.dataset.index)];
+    if (term) pick(term);
+  });
+  // Keep the keyboard highlight and the mouse hover from
+  // showing as two different rows -- but only on a real
+  // mouse move: arrow-key scrolling slides rows under a
+  // resting cursor and the browser fires hover events for
+  // the row that lands there, which would steal the
+  // highlight back from the keys every scroll step.
+  box.addEventListener("mousemove", e => {
+    if (historyPointerAt &&
+        historyPointerAt[0] === e.clientX &&
+        historyPointerAt[1] === e.clientY)
+      return;
+    historyPointerAt = [e.clientX, e.clientY];
+    // Scrollbar dragging slides rows under the cursor too.
+    if (historyPointerDown) return;
+    const item = e.target.closest(".search-history-item");
+    if (!item) return;
+    const i = Number(item.dataset.index);
+    if (i === historyHighlight) return;
+    historyHighlight = i;
+    paintHistoryHighlight(input);
+  });
+  // Typing disarms a hover/keyboard highlight: Enter after
+  // typing must search the typed text, not a row the mouse
+  // happens to rest on.
+  input.addEventListener("input", () => {
+    if (historyHighlight < 0) return;
+    historyHighlight = -1;
+    paintHistoryHighlight(input);
+  });
+  input.addEventListener("keydown", e => {
+    // Enter/arrows confirming an IME candidate are not ours.
+    if (e.isComposing) return;
+    if (e.key === "Enter") {
+      if (historyOpenFor === input && historyHighlight >= 0 &&
+          searchHistory[historyHighlight])
+        pick(searchHistory[historyHighlight]);
+      else search();
+    } else if (e.key === "Escape") {
+      if (historyOpenFor === input) {
+        e.preventDefault();
+        hideSearchHistory();
+      }
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      if (!searchHistory.length) return;
+      e.preventDefault();
+      const down = e.key === "ArrowDown";
+      if (historyOpenFor !== input) {
+        openSearchHistory(input);
+        historyHighlight = down ? 0 : searchHistory.length - 1;
+      } else {
+        const n = searchHistory.length;
+        historyHighlight = historyHighlight < 0
+          ? (down ? 0 : n - 1)
+          : (historyHighlight + (down ? 1 : -1) + n) % n;
+      }
+      paintHistoryHighlight(input);
+      const row = $(`${box.id}-item-${historyHighlight}`);
+      if (row) row.scrollIntoView({block: "nearest"});
+    }
+  });
+}
+
 async function doAggregateSearch() {
   const term = $("aggregateInput").value.trim();
+  hideSearchHistory();
   if (!term) return;
   if (!(state.aggregate_servers || []).length) {
+    // Not dispatched, so not recorded; the term stays in
+    // the box for after picking servers.
     toast("还没有勾选参与聚合搜索的服务器，在设置里选");
     pushPanelHistory("aggregate-select");
     showAggregatePanel();
     return;
   }
+  recordSearch(term);
   $("aggregateInput").value = "";
   pushHistory({kind: "aggregate", term});
   try { await renderAggregate(term); } catch (e) { toast(e.message); }
 }
-$("aggregateInput").addEventListener("keydown",
-  e => { if (e.key === "Enter") doAggregateSearch(); });
 $("addServerBtn").addEventListener("click", () => {
   pushPanelHistory("add");
   showAddPanel();
@@ -2345,8 +2761,10 @@ $("removeServerBtn").addEventListener("click", async () => {
 });
 async function doSearch() {
   const term = $("searchInput").value.trim();
+  hideSearchHistory();
   $("searchInput").value = "";
   if (!term) { showView(currentView); return; }
+  recordSearch(term);
   pushHistory({kind: "search", term});
   listParent = null; listSearch = term;
   renderSeq++;
@@ -2368,12 +2786,31 @@ $("clearCacheBtn").addEventListener("click", () => {
   if (confirm("清掉所有服务器的全部缓存（包括图片）？"))
     clearCache("all", "清除缓存");
 });
-$("searchInput").addEventListener("keydown",
-  e => { if (e.key === "Enter") doSearch(); });
+window.addEventListener("mouseup", e => {
+  if (!historyPointerDown) return;
+  historyPointerDown = false;
+  if (!historyOpenFor) return;
+  const box = historyDropdown(historyOpenFor);
+  if (box.contains(e.target)) {
+    if (document.activeElement !== historyOpenFor)
+      historyOpenFor.focus();
+  } else if (e.target !== historyOpenFor) {
+    // Released outside (or the flag outlived a release
+    // outside the window): this press was a leave.
+    hideSearchHistory();
+  }
+});
+attachSearchHistory($("aggregateInput"), doAggregateSearch);
+attachSearchHistory($("searchInput"), doSearch);
 setInterval(async () => {
   if (!state || !state.logged_in || document.hidden) return;
   try {
     const fresh = await api("version");
+    // Shared history: a search/clear in another tab lands
+    // here within one poll, no extra request.
+    adoptSearchHistory(fresh.search_history,
+      {rev: fresh.search_history_rev,
+       epoch: fresh.search_history_epoch});
     if (resumeVersion === null) {
       resumeVersion = fresh.resume_version;
       return;

@@ -35,7 +35,7 @@ SUITES (run all when none are given)
     ci             Native Rust: fmt, clippy (-D warnings) and tests for the
                    workspace and the etlp-gui crate.
     web            Frontend: tsc type-check, eslint, prettier and
-                   the series-play page test.
+                   the page logic tests.
     windows-gnu    Cross-compile the etlp-gui crate to x86_64-pc-windows-gnu
                    and run clippy (-D warnings). Aliases: windows, win, gnu.
 
@@ -144,6 +144,8 @@ suite_web() {
     # build step): node is already required for this suite.
     _step "series play (page)" \
         node "${SCRIPT_DIR}/test-series-play.js" || rc=1
+    _step "search history (page)" \
+        node "${SCRIPT_DIR}/test-search-history.js" || rc=1
     return "${rc}"
 }
 

@@ -1375,17 +1375,24 @@ fn dl_task_id(ep: &PlaybackData) -> &str {
 }
 
 /// Interval between realtime progress heartbeats during normal playback.
-const PROGRESS_INTERVAL_SECS: u64 = 240;
+const PROGRESS_INTERVAL_SECS: u64 = 30;
 
 /// Minimum interval between seek-triggered realtime progress reports.
 ///
-/// The first large seek reports immediately; further large seeks inside
-/// this window are coalesced into one trailing report when the window
-/// expires, so continuous scrubbing (or very high playback speed, which
-/// also trips the seek threshold every poll) cannot turn into a stream
-/// of server requests. Pause/resume, episode switch and close reports
-/// are not gated by this.
-const SEEK_REPORT_COALESCE_SECS: u64 = 10;
+/// A large seek reports immediately only when no progress report was
+/// sent inside this window; every report the loop sends (heartbeat,
+/// pause/resume transition, seek, trailing) anchors the window, so a
+/// seek right after a heartbeat coalesces into one trailing report at
+/// window expiry instead of pairing with it seconds later. Continuous
+/// scrubbing (or very high playback speed, which also trips the seek
+/// threshold every poll) therefore cannot turn into a stream of server
+/// requests. Pause/resume, episode switch and close reports themselves
+/// are not gated by this. This equals the heartbeat interval: a due
+/// heartbeat satisfies any pending trailing report in the same request,
+/// and every report the loop sends restarts its heartbeat timer, so
+/// continuous scrubbing settles at one report per window rather than
+/// a trailing report plus a separate heartbeat.
+const SEEK_REPORT_COALESCE_SECS: u64 = 30;
 
 /// Playback speed above which seek detection stops scaling the
 /// threshold. Scaling further would only raise the threshold enough
@@ -1438,7 +1445,7 @@ fn seek_speed(speed: Option<f64>) -> f64 {
 /// seek land in the same sample gap — a slow report's wait, or the
 /// `Loading` branch which does not rebase the sample — the raised
 /// threshold can swallow that seek; the position then reaches the
-/// server via the 240 s heartbeat, pause/resume or exit instead of
+/// server via the 30 s heartbeat, pause/resume or exit instead of
 /// immediately. A stall spanning several polls does not swallow
 /// anything: each poll rebases the sample, so the threshold never
 /// inflates. The speed reading is likewise the speed at query time,
@@ -1491,12 +1498,16 @@ where
 }
 
 /// Coalesces seek-triggered progress reports to at most one per
-/// [`SEEK_REPORT_COALESCE_SECS`], with a trailing report so the settled
-/// position is never left unreported until the next heartbeat.
+/// [`SEEK_REPORT_COALESCE_SECS`] since the last report of any kind,
+/// with a trailing report so the settled position is never left
+/// unreported until the next heartbeat.
 #[derive(Default)]
 struct SeekReportCoalescer {
-    /// When the last seek-triggered (or trailing) report was sent.
-    last_seek_report: Option<std::time::Instant>,
+    /// When the last progress report (heartbeat, pause/resume
+    /// transition, seek or trailing) was decided. Anchoring on every
+    /// report keeps a seek seconds after a heartbeat from pairing
+    /// with it; the trailing report still lands at window expiry.
+    last_report: Option<std::time::Instant>,
     /// A seek was suppressed inside the window and owes a trailing
     /// report at window expiry.
     pending_trailing: bool,
@@ -1506,8 +1517,9 @@ impl SeekReportCoalescer {
     /// Decide whether this playing-state poll sends a progress report.
     ///
     /// `seeked` is the large-jump detection for this poll;
-    /// `heartbeat_due` is the periodic 240 s report, which always sends
-    /// and satisfies any pending trailing report in the same request.
+    /// `heartbeat_due` is the periodic 30 s report, which always sends,
+    /// satisfies any pending trailing report in the same request, and
+    /// anchors the window like any other report.
     fn on_playing_poll(
         &mut self,
         now: std::time::Instant,
@@ -1516,19 +1528,19 @@ impl SeekReportCoalescer {
     ) -> bool {
         let window = Duration::from_secs(SEEK_REPORT_COALESCE_SECS);
         let window_expired = self
-            .last_seek_report
+            .last_report
             .is_none_or(|last| now.saturating_duration_since(last) >= window);
         if heartbeat_due {
             self.pending_trailing = false;
-            if seeked {
-                // This report also anchors the seek window.
-                self.last_seek_report = Some(now);
-            }
+            // Anchor unconditionally: a seek seconds after this
+            // heartbeat coalesces into the trailing report instead of
+            // sending a second report right behind it.
+            self.last_report = Some(now);
             return true;
         }
         if seeked {
             if window_expired {
-                self.last_seek_report = Some(now);
+                self.last_report = Some(now);
                 self.pending_trailing = false;
                 return true;
             }
@@ -1538,25 +1550,33 @@ impl SeekReportCoalescer {
         if self.pending_trailing && window_expired {
             // Trailing report at the current position; it re-anchors
             // the window so the one-per-window cap holds across bursts.
-            self.last_seek_report = Some(now);
+            self.last_report = Some(now);
             self.pending_trailing = false;
             return true;
         }
         false
     }
 
-    /// A pause/resume transition just reported the current position, so
-    /// no trailing report is owed. The window anchor is kept: a seek
-    /// right after resuming is still coalesced against the last seek
-    /// report.
-    fn clear_pending(&mut self) {
+    /// A pause/resume transition just reported the current position:
+    /// no trailing report is owed, and the transition anchors the
+    /// window like any other report, so a seek right after resuming
+    /// coalesces instead of pairing with the resume report. The
+    /// transition itself is never gated; only the following seek is.
+    /// `now` is the position's sample time, taken before the pause
+    /// property query, so the anchor can precede the report decision
+    /// by that one local IPC round trip; seek/heartbeat anchors are
+    /// taken at decision time, after any speed query. Either way a
+    /// slow report's wait counts toward the window, as it does for
+    /// elapsed seek detection.
+    fn on_transition_report(&mut self, now: std::time::Instant) {
         self.pending_trailing = false;
+        self.last_report = Some(now);
     }
 
     /// Episode changed (or playback left the playlist): the next
     /// episode's first large seek reports immediately again.
     fn reset(&mut self) {
-        self.last_seek_report = None;
+        self.last_report = None;
         self.pending_trailing = false;
     }
 }
@@ -1567,10 +1587,10 @@ impl SeekReportCoalescer {
 /// heartbeats, and `End` when switching away from an episode.
 ///
 /// Heartbeat cadence:
-/// - Playing: every `PROGRESS_INTERVAL_SECS` (240 s); the first large
-///   seek reports immediately, further large seeks within
-///   `SEEK_REPORT_COALESCE_SECS` (10 s) coalesce into one trailing
-///   report at window expiry.
+/// - Playing: every `PROGRESS_INTERVAL_SECS` (30 s); a large seek
+///   reports immediately only if no report was sent within
+///   `SEEK_REPORT_COALESCE_SECS` (30 s), otherwise it coalesces into
+///   one trailing report at window expiry.
 /// - Paused: transition reports once; the same paused position is never
 ///   re-reported.
 ///
@@ -1805,7 +1825,7 @@ async fn realtime_playing_feedback_loop_inner(
             // seek baseline (a seek+pause inside one poll interval must
             // not re-trigger as a seek after resuming).
             prev_sample = Some((pos_sec, sampled_at));
-            seek_gate.clear_pending();
+            seek_gate.on_transition_report(sampled_at);
             last_heartbeat = std::time::Instant::now();
             tokio::time::sleep(poll_interval).await;
             continue;
@@ -2422,19 +2442,19 @@ mod tests {
         // First large seek reports immediately.
         assert!(gate.on_playing_poll(t0, true, false));
         // Continuous scrubbing inside the window: all suppressed.
-        for secs in 1..10 {
+        for secs in 1..30 {
             assert!(
                 !gate.on_playing_poll(at(t0, secs), true, false),
                 "seek at +{secs}s must be coalesced"
             );
         }
         // Settled, no more seeks: exactly one trailing report at expiry.
-        assert!(gate.on_playing_poll(at(t0, 10), false, false));
-        assert!(!gate.on_playing_poll(at(t0, 11), false, false));
+        assert!(gate.on_playing_poll(at(t0, 30), false, false));
+        assert!(!gate.on_playing_poll(at(t0, 31), false, false));
         // The trailing report re-anchors the window: a seek 1 s later is
         // coalesced again, not immediate.
-        assert!(!gate.on_playing_poll(at(t0, 11), true, false));
-        assert!(gate.on_playing_poll(at(t0, 20), false, false));
+        assert!(!gate.on_playing_poll(at(t0, 31), true, false));
+        assert!(gate.on_playing_poll(at(t0, 60), false, false));
     }
 
     #[test]
@@ -2444,8 +2464,22 @@ mod tests {
         assert!(gate.on_playing_poll(t0, true, false));
         // Normal playback afterwards: no trailing, and a seek after the
         // window is immediate again.
-        assert!(!gate.on_playing_poll(at(t0, 10), false, false));
-        assert!(gate.on_playing_poll(at(t0, 11), true, false));
+        assert!(!gate.on_playing_poll(at(t0, 30), false, false));
+        assert!(gate.on_playing_poll(at(t0, 31), true, false));
+        // A seek landing exactly at expiry while a trailing is owed
+        // reports immediately and clears the pending flag: no second
+        // trailing at the next expiry. Same for the trailing report
+        // itself.
+        let mut gate = SeekReportCoalescer::default();
+        assert!(gate.on_playing_poll(t0, true, false));
+        assert!(!gate.on_playing_poll(at(t0, 4), true, false));
+        assert!(gate.on_playing_poll(at(t0, 30), true, false));
+        assert!(!gate.on_playing_poll(at(t0, 60), false, false));
+        let mut gate = SeekReportCoalescer::default();
+        assert!(gate.on_playing_poll(t0, true, false));
+        assert!(!gate.on_playing_poll(at(t0, 4), true, false));
+        assert!(gate.on_playing_poll(at(t0, 30), false, false));
+        assert!(!gate.on_playing_poll(at(t0, 60), false, false));
     }
 
     #[test]
@@ -2453,32 +2487,40 @@ mod tests {
         let t0 = std::time::Instant::now();
         let mut gate = SeekReportCoalescer::default();
         let mut reports = 0;
-        // Scrubbing continuously for 35 s, a seek on every poll.
-        for secs in 0..=35 {
+        // Scrubbing continuously for 95 s, a seek on every poll.
+        for secs in 0..=95 {
             if gate.on_playing_poll(at(t0, secs), true, false) {
                 reports += 1;
             }
         }
-        // t=0, 10, 20, 30: one per window, never a stream.
+        // t=0, 30, 60, 90: one per window, never a stream.
         assert_eq!(reports, 4);
     }
 
     #[test]
-    fn seek_coalescer_pause_clears_pending_but_keeps_window() {
+    fn seek_coalescer_transition_report_anchors_window() {
         let t0 = std::time::Instant::now();
         let mut gate = SeekReportCoalescer::default();
         assert!(gate.on_playing_poll(t0, true, false));
         assert!(!gate.on_playing_poll(at(t0, 3), true, false));
-        // Pause transition reported the position itself: no trailing owed.
-        gate.clear_pending();
-        assert!(!gate.on_playing_poll(at(t0, 10), false, false));
-        // Window anchor survives the pause: seek at +5 s still coalesces
-        // and then owes its own trailing report.
+        // Pause transition at +4 s reported the position itself: no
+        // trailing owed, and it re-anchors the window.
+        gate.on_transition_report(at(t0, 4));
+        assert!(!gate.on_playing_poll(at(t0, 30), false, false));
+        // At the transition-anchored expiry (+4+30 s) still no
+        // trailing: the transition cleared the pending flag, not
+        // just re-anchored the window.
+        assert!(!gate.on_playing_poll(at(t0, 34), false, false));
+        // A seek right after resuming coalesces against the resume
+        // report instead of pairing with it; trailing at +30 s.
         let mut gate = SeekReportCoalescer::default();
-        assert!(gate.on_playing_poll(t0, true, false));
-        gate.clear_pending();
-        assert!(!gate.on_playing_poll(at(t0, 5), true, false));
-        assert!(gate.on_playing_poll(at(t0, 10), false, false));
+        gate.on_transition_report(t0);
+        assert!(!gate.on_playing_poll(at(t0, 1), true, false));
+        assert!(gate.on_playing_poll(at(t0, 30), false, false));
+        // A seek after the window is immediate again.
+        let mut gate = SeekReportCoalescer::default();
+        gate.on_transition_report(t0);
+        assert!(gate.on_playing_poll(at(t0, 31), true, false));
     }
 
     #[test]
@@ -2500,19 +2542,43 @@ mod tests {
         assert!(gate.on_playing_poll(t0, true, false));
         assert!(!gate.on_playing_poll(at(t0, 4), true, false));
         // Heartbeat due inside the window: one report covers both, and
-        // no trailing follows at expiry.
+        // no trailing follows at expiry. (Gate-level timing: in the
+        // real loop the heartbeat timer restarts after the report
+        // returns while the window anchors before it is sent, so a
+        // pending trailing can fire first instead — still one report,
+        // and it restarts the heartbeat timer.)
         assert!(gate.on_playing_poll(at(t0, 6), false, true));
-        assert!(!gate.on_playing_poll(at(t0, 10), false, false));
-        // A plain heartbeat (no seek) does not anchor the seek window:
-        // the next seek is still immediate.
+        assert!(!gate.on_playing_poll(at(t0, 30), false, false));
+        // At the heartbeat-anchored expiry (+6+30 s) still no
+        // trailing: the heartbeat cleared the pending flag, not
+        // just re-anchored the window.
+        assert!(!gate.on_playing_poll(at(t0, 36), false, false));
+        // A plain heartbeat anchors the window too: a seek 1 s later
+        // coalesces into the trailing report at expiry instead of
+        // pairing with the heartbeat.
         let mut gate = SeekReportCoalescer::default();
         assert!(gate.on_playing_poll(t0, false, true));
-        assert!(gate.on_playing_poll(at(t0, 1), true, false));
+        assert!(!gate.on_playing_poll(at(t0, 1), true, false));
+        assert!(gate.on_playing_poll(at(t0, 30), false, false));
+        // A seek after the window is immediate again.
+        let mut gate = SeekReportCoalescer::default();
+        assert!(gate.on_playing_poll(t0, false, true));
+        assert!(gate.on_playing_poll(at(t0, 31), true, false));
         // Heartbeat coinciding with a seek anchors the window.
         let mut gate = SeekReportCoalescer::default();
         assert!(gate.on_playing_poll(t0, true, true));
         assert!(!gate.on_playing_poll(at(t0, 5), true, false));
-        assert!(gate.on_playing_poll(at(t0, 10), false, false));
+        assert!(gate.on_playing_poll(at(t0, 30), false, false));
+    }
+
+    #[test]
+    fn progress_report_intervals_are_30s() {
+        // Pin the cadence: 30 s heartbeat and 30 s seek coalescing
+        // (2 reports/minute worst case, a third of Tsukimi's ~10 s
+        // rhythm). Changing either is a deliberate product decision,
+        // not a drive-by edit.
+        assert_eq!(PROGRESS_INTERVAL_SECS, 30);
+        assert_eq!(SEEK_REPORT_COALESCE_SECS, 30);
     }
 
     #[test]

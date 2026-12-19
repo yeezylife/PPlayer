@@ -1387,6 +1387,29 @@ const PROGRESS_INTERVAL_SECS: u64 = 240;
 /// are not gated by this.
 const SEEK_REPORT_COALESCE_SECS: u64 = 10;
 
+/// Whether the position jump between two polls is a user seek rather
+/// than normal playback advance.
+///
+/// `elapsed` is the monotonic time between the two position samples.
+/// It is usually just the 500 ms poll interval, but progress reports
+/// are awaited serially inside the poll loop, so a slow server stretches
+/// it by the report duration (heartbeat, pause/resume, episode-switch
+/// `End`+`Start` and trailing reports all count). Playback keeps
+/// advancing during that wait, so elapsed time explains forward motion
+/// and must raise the forward threshold: without it, a report slower
+/// than ~2.5 s makes the next poll read normal advance as a seek, and
+/// that report is slow again — a self-sustaining one-report-per-window
+/// loop during plain playback. Elapsed time never explains backward
+/// motion, so the backward threshold stays fixed; a frozen position
+/// over a long gap (buffering, system sleep) is therefore not a seek
+/// either. At the normal poll interval the thresholds match the old
+/// fixed rule exactly (forward jump of 4 s or more, backward of 4 s or
+/// more, positions being whole seconds).
+fn is_seek_jump(prev_pos_sec: i64, pos_sec: i64, elapsed: Duration) -> bool {
+    let jump = (pos_sec - prev_pos_sec) as f64;
+    jump > 3.0 + elapsed.as_secs_f64() || jump < -3.0
+}
+
 /// Coalesces seek-triggered progress reports to at most one per
 /// [`SEEK_REPORT_COALESCE_SECS`], with a trailing report so the settled
 /// position is never left unreported until the next heartbeat.
@@ -1574,8 +1597,10 @@ async fn realtime_playing_feedback_loop_inner(
     let mut req_sec: i64 = 0;
     let mut was_paused: bool = false;
     let mut last_heartbeat = std::time::Instant::now();
-    // Tracks when the current pause started; None while playing.
-    let mut prev_pos_sec: Option<i64> = None;
+    // Previous position sample and when it was taken; the pair must
+    // always be written together, seek detection compares the jump
+    // against the time between samples (see is_seek_jump).
+    let mut prev_sample: Option<(i64, std::time::Instant)> = None;
     let mut seek_gate = SeekReportCoalescer::default();
 
     loop {
@@ -1604,7 +1629,7 @@ async fn realtime_playing_feedback_loop_inner(
                     .await;
                     last_key = None;
                     seek_gate.reset();
-                    prev_pos_sec = None;
+                    prev_sample = None;
                 }
                 tokio::time::sleep(poll_interval).await;
                 continue;
@@ -1624,6 +1649,10 @@ async fn realtime_playing_feedback_loop_inner(
             Ok(None) => None,
             Err(_) => break,
         };
+        // When this position was sampled, before any report below is
+        // awaited: the next poll's seek detection charges the report
+        // wait to elapsed time instead of reading it as a seek.
+        let sampled_at = std::time::Instant::now();
         let paused: bool = match client
             .command("get_property", &[serde_json::json!("pause")])
             .await
@@ -1666,7 +1695,7 @@ async fn realtime_playing_feedback_loop_inner(
             // The seek baseline belongs to the previous episode; keeping
             // it would read the new episode's start position as a large
             // seek and send a redundant report right after `Start`.
-            prev_pos_sec = pos_sec_opt;
+            prev_sample = pos_sec_opt.map(|pos| (pos, sampled_at));
             seek_gate.reset();
             last_heartbeat = std::time::Instant::now();
             tokio::time::sleep(poll_interval).await;
@@ -1695,7 +1724,7 @@ async fn realtime_playing_feedback_loop_inner(
             // trailing seek report is owed, and this position is the
             // seek baseline (a seek+pause inside one poll interval must
             // not re-trigger as a seek after resuming).
-            prev_pos_sec = Some(pos_sec);
+            prev_sample = Some((pos_sec, sampled_at));
             seek_gate.clear_pending();
             last_heartbeat = std::time::Instant::now();
             tokio::time::sleep(poll_interval).await;
@@ -1706,20 +1735,27 @@ async fn realtime_playing_feedback_loop_inner(
         if paused {
             // Pause transition already reported once; never
             // re-report the same paused position.
-            prev_pos_sec = Some(pos_sec);
+            prev_sample = Some((pos_sec, sampled_at));
             tokio::time::sleep(poll_interval).await;
             continue;
         }
 
-        // Playing: seek = jump vs previous poll (normal advance
-        // is ~0.5s/poll), not vs last reported position. Seek reports
+        // Playing: seek = jump vs previous poll beyond what the time
+        // between samples explains (normal advance is ~0.5s/poll, but
+        // a slow report awaited in between stretches the gap; see
+        // is_seek_jump), not vs last reported position. Seek reports
         // are coalesced to one per SEEK_REPORT_COALESCE_SECS with a
         // trailing report, so continuous scrubbing cannot stream
         // requests; a suppressed seek does not reset the heartbeat
         // timer, only an actual report does.
-        let seeked =
-            prev_pos_sec.is_some_and(|prev| (pos_sec - prev).abs() > 3);
-        prev_pos_sec = Some(pos_sec);
+        let seeked = prev_sample.is_some_and(|(prev, prev_at)| {
+            is_seek_jump(
+                prev,
+                pos_sec,
+                sampled_at.saturating_duration_since(prev_at),
+            )
+        });
+        prev_sample = Some((pos_sec, sampled_at));
         let heartbeat_due = last_heartbeat.elapsed() >= interval;
         let report_now = seek_gate.on_playing_poll(
             std::time::Instant::now(),
@@ -2099,6 +2135,59 @@ mod tests {
         let mgr = make_mgr(data);
         // The test stub tracks no OS process, so window activation is skipped.
         assert_eq!(mgr.handle.pid(), None);
+    }
+
+    // ── is_seek_jump ─────────────────────────────────────────────────────
+
+    #[test]
+    fn seek_jump_slow_report_is_not_a_seek() {
+        // A report awaited serially in the poll loop stretches the gap
+        // between samples; playback advances through the wait. The old
+        // fixed threshold read every one of these as a seek and the
+        // slow trailing report re-triggered it indefinitely.
+        // 4 s report + 0.5 s poll sleep: position advanced ~4.5 s.
+        assert!(!is_seek_jump(100, 105, Duration::from_millis(4500)));
+        // Hung server: 5 s timeout x2 attempts + sleep.
+        assert!(!is_seek_jump(100, 111, Duration::from_millis(10500)));
+        // Episode switch End+Start serially slow: ~20 s gap.
+        assert!(!is_seek_jump(30, 51, Duration::from_millis(20500)));
+    }
+
+    #[test]
+    fn seek_jump_real_seeks_still_detected() {
+        let poll = Duration::from_millis(500);
+        // +5 s fast-forward key at normal poll cadence.
+        assert!(is_seek_jump(100, 105, poll));
+        // Smallest detected forward jump, and the accepted +3 s
+        // residual below it.
+        assert!(is_seek_jump(100, 104, poll));
+        assert!(!is_seek_jump(100, 103, poll));
+        // Fast-back is symmetric and elapsed never explains it, even
+        // after a slow report.
+        assert!(is_seek_jump(100, 95, poll));
+        assert!(is_seek_jump(100, 96, Duration::from_millis(4500)));
+        // A seek during a slow report wait still shows past the
+        // raised threshold: 4.5 s of advance + a +5 s seek.
+        assert!(is_seek_jump(100, 110, Duration::from_millis(4500)));
+    }
+
+    #[test]
+    fn seek_jump_speed_and_stalls_are_not_seeks() {
+        let poll = Duration::from_millis(500);
+        // Normal advance and up to 6x playback speed (3 s per poll).
+        assert!(!is_seek_jump(100, 101, poll));
+        assert!(!is_seek_jump(100, 102, poll)); // 4x
+        assert!(!is_seek_jump(100, 103, poll)); // 6x
+        // >6x still trips detection; the coalescer bounds it to one
+        // report per window.
+        assert!(is_seek_jump(100, 104, poll)); // 8x
+        // Frozen position over a long gap: buffering stall, system
+        // sleep. Not a seek in either direction.
+        assert!(!is_seek_jump(100, 100, Duration::from_secs(30)));
+        assert!(!is_seek_jump(100, 100, Duration::from_secs(3600)));
+        // A large seek during a stall still clears the raised
+        // threshold when the position returns.
+        assert!(is_seek_jump(100, 160, Duration::from_secs(10)));
     }
 
     // ── SeekReportCoalescer ──────────────────────────────────────────────

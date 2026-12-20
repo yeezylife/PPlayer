@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use etlp_core::{ChaptersPriority, MediaChapter, PlaybackData};
+use etlp_core::{ChaptersPriority, MediaChapter, PlaybackData, Subtitle};
 use etlp_net::{
     HttpClient, PlaybackEvent, mark_as_played, realtime_progress,
     update_progress,
@@ -524,6 +524,21 @@ impl PlayerManager {
                 resolved_urls.clone(),
             ));
         }
+        // Swap the subtitle track on episode switches. Plain mpv loads
+        // the primary external subtitle via the global
+        // `--sub-files-toggle` startup option, which mpv re-injects into
+        // every later playlist entry until cleared; IINA/mpvnet never
+        // receive that option, so their primary external subtitle is
+        // applied by the loop via IPC instead.
+        let startup_external_applied = !handle.is_iina && !handle.is_mpvnet;
+        tokio::spawn(subtitle_swap_loop(
+            client.clone(),
+            client.subscribe_events(),
+            playlist.clone(),
+            data.clone(),
+            resolved_urls.clone(),
+            startup_external_applied,
+        ));
         if !disable_progress_report {
             tokio::spawn(realtime_playing_feedback_loop_inner(
                 data,
@@ -805,6 +820,1889 @@ pub async fn chapter_injection_loop(
                 }
             }
             Err(broadcast::error::RecvError::Closed) => break,
+        }
+    }
+}
+
+/// Timeout for ordinary subtitle-swap IPC commands (property reads,
+/// `sub-remove`, `sid` writes, `change-list`). These are local and fast; a
+/// stalled player must never block the swap loop for long.
+const SUBTITLE_IPC_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Timeout for resolving the currently loaded episode (2-4 serial local IPC
+/// reads). Wider than a single command so a busy mpv (still opening the
+/// stream / external subtitle) does not spuriously skip a swap.
+const EPISODE_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Timeout for one `sub-add` attempt. `sub-add` is a spawn-thread command:
+/// mpv opens the subtitle URL over the network before replying, so on a slow
+/// server this legitimately takes far longer than a local property write.
+const SUB_ADD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Bounded `sub-add` attempts per episode switch. Before every attempt the
+/// current `track-list` is checked for the exact URL, so a timed-out attempt
+/// that mpv actually applied is confirmed instead of duplicated.
+const SUB_ADD_ATTEMPTS: usize = 3;
+
+/// How long to poll `track-list` after a `sub-add` timeout, waiting for
+/// mpv's loading thread to finish and reveal the track.
+const SUB_ADD_CONFIRM_POLL: Duration = Duration::from_secs(5);
+
+/// Pause between failed apply attempts.
+const SUBTITLE_RETRY_DELAY: Duration = Duration::from_millis(500);
+
+/// Delay before re-checking an uncommitted swap (failed apply, incomplete
+/// removal) when no further `file-loaded` will fire for the same episode.
+const SUBTITLE_RECHECK_DELAY: Duration = Duration::from_secs(5);
+
+/// Cap on consecutive delayed re-checks without an intervening
+/// `file-loaded` or successful check. Without it a persistently
+/// failing swap would retry for the whole episode — repeated local
+/// IPC, repeated subtitle downloads, and `sid=no` re-forced over a
+/// manual track choice on every pass.
+const SUBTITLE_MAX_DELAYED_RECHECKS: usize = 3;
+
+/// Timing knobs for the subtitle swap loop, bundled so tests can shrink the
+/// network-scale timeouts instead of waiting them out.
+#[derive(Debug, Clone, Copy)]
+struct SubtitleSwapTiming {
+    ipc: Duration,
+    episode_query: Duration,
+    sub_add: Duration,
+    confirm_poll: Duration,
+    retry_delay: Duration,
+    recheck_delay: Duration,
+}
+
+impl Default for SubtitleSwapTiming {
+    fn default() -> Self {
+        Self {
+            ipc: SUBTITLE_IPC_TIMEOUT,
+            episode_query: EPISODE_QUERY_TIMEOUT,
+            sub_add: SUB_ADD_TIMEOUT,
+            confirm_poll: SUB_ADD_CONFIRM_POLL,
+            retry_delay: SUBTITLE_RETRY_DELAY,
+            recheck_delay: SUBTITLE_RECHECK_DELAY,
+        }
+    }
+}
+
+/// What prompted one subtitle check. The distinction matters for the
+/// primary episode's startup external subtitle: before its `file-loaded`
+/// mpv's own external-file loader may still be loading it, so its absence
+/// proves nothing; `file-loaded` fires only after that loader finished,
+/// so absence then means the startup load really failed and a `sub-add`
+/// rescue cannot race the loader. Elapsed time alone never proves the
+/// loader finished — a slow startup subtitle can outlast any fixed
+/// delay — so only a real `file-loaded` (or, when that event was missed
+/// before subscribing, an advancing playback position, which cannot
+/// happen until loading completed) settles the primary load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubtitleCheckTrigger {
+    /// Immediate check when the loop starts.
+    Initial,
+    /// mpv reported a file finished loading (external files included).
+    FileLoaded,
+    /// Event stream lagged; re-checking whatever is current.
+    Lagged,
+    /// Delayed re-check scheduled by an earlier uncommitted check.
+    Delayed,
+}
+
+/// Outcome of one subtitle check, telling the loop whether to keep
+/// waiting for events, stop, or re-check after a delay. The delayed
+/// re-check exists because an uncommitted failure on the current
+/// episode otherwise waits for a `file-loaded` that will not fire
+/// again for the same episode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwapOutcome {
+    Continue,
+    Disconnected,
+    RetryIn {
+        delay: Duration,
+        /// Whether this re-check counts against the delayed-recheck
+        /// cap. Waiting for the primary startup load to settle does
+        /// not: it is not a failure retry, and capping it would
+        /// abandon a slow-but-healthy load (or a missed
+        /// `file-loaded`) with the global option still pending.
+        budgeted: bool,
+    },
+}
+
+/// The subtitle form precomputed for one episode, unified across the four
+/// shapes [`Subtitle`] can carry. Selection itself happened when the
+/// episode data was built; the swap loop only applies this form verbatim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SubtitleForm {
+    /// External subtitle URL/path to load with `sub-add ... select`.
+    External(String),
+    /// Embedded subtitle track index (mpv `sid`, 1-based).
+    Inner(i64),
+    /// Explicit no-subtitle choice (`sid=no`).
+    None,
+    /// Nothing precomputed; restore mpv's own track selection (`sid=auto`).
+    Auto,
+}
+
+impl SubtitleForm {
+    fn of(sub: &Subtitle) -> Self {
+        if sub.none {
+            Self::None
+        } else if let Some(url) =
+            sub.external.as_ref().filter(|s| !s.is_empty())
+        {
+            Self::External(url.clone())
+        } else if let Some(idx) = sub.inner_index {
+            Self::Inner(idx)
+        } else {
+            Self::Auto
+        }
+    }
+
+    fn external_url(&self) -> Option<&str> {
+        match self {
+            Self::External(url) => Some(url),
+            _ => None,
+        }
+    }
+
+    /// Log-safe description: external URLs carry the server token in their
+    /// query string, so only the pre-query part is ever logged.
+    fn describe(&self) -> String {
+        match self {
+            Self::External(url) => {
+                format!("external({})", redact_url_for_log(url))
+            }
+            Self::Inner(idx) => format!("inner(sid={idx})"),
+            Self::None => "none".to_owned(),
+            Self::Auto => "auto".to_owned(),
+        }
+    }
+}
+
+/// Strip the query string (which carries `api_key`/token) for logging.
+fn redact_url_for_log(url: &str) -> &str {
+    url.split('?').next().unwrap_or(url)
+}
+
+/// What one episode switch must do to mpv's subtitle selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SubtitleSwapPlan {
+    from_title: Option<String>,
+    /// External subtitle URLs whose tracks must not survive into this
+    /// episode: the startup `--sub-files-toggle` URL (mpv re-injects it
+    /// into every file until the global option is cleared) and the
+    /// previously applied external URL. Removal matches these URLs exactly
+    /// against `external-filename`; track ids are never carried across
+    /// files (mpv reassigns them per file) and unrelated external tracks
+    /// (sidecars, manually added) are never guessed at.
+    remove_urls: Vec<String>,
+    form: SubtitleForm,
+}
+
+/// Tracks which episode's subtitle form is currently applied in mpv, plus
+/// the startup external subtitle that mpv's global `sub-files` option would
+/// otherwise re-inject into every later playlist entry.
+///
+/// Seeding depends on whether the startup arguments actually applied the
+/// primary form: plain mpv gets `--sub-files-toggle` / `--sid`, but
+/// IINA/mpvnet never receive the external startup option, so their primary
+/// external subtitle starts unapplied and the loop applies it via IPC like
+/// any other episode.
+#[derive(Debug)]
+struct SubtitleSwapState {
+    primary_title: String,
+    applied_title: Option<String>,
+    applied_form: Option<SubtitleForm>,
+    /// Primary external URL passed via `--sub-files-toggle`, when it was.
+    /// Kept for the whole session: until the global option is cleared mpv
+    /// re-adds this track to each new file, and exact-URL removal on every
+    /// switch is the belt to the `change-list` braces.
+    startup_external: Option<String>,
+    startup_global_cleared: bool,
+    /// The primary load is known settled for the current primary
+    /// visit: a real `file-loaded` for the primary episode was
+    /// observed, or (first visit only) a numeric `time-pos` was read
+    /// — mpv reports it unavailable until playback is initialized,
+    /// which happens after external files load, so it covers a
+    /// `file-loaded` missed before subscribing even when paused at
+    /// the start. Never set by elapsed time alone, and reset when
+    /// leaving the primary episode: a later visit loads the file
+    /// (and the still-pending global startup subtitle) afresh, so
+    /// evidence from an earlier visit must not settle it.
+    primary_load_settled: bool,
+    /// Whether the primary episode has been left since the loop
+    /// started. Numeric `time-pos` only settles the first visit:
+    /// on a re-entry check it could still be the previous file's
+    /// position while the primary reload has not initialized yet.
+    primary_left: bool,
+}
+
+impl SubtitleSwapState {
+    fn new(primary: &PlaybackData, startup_external_applied: bool) -> Self {
+        let form = SubtitleForm::of(&primary.sub);
+        let startup_external = match (&form, startup_external_applied) {
+            (SubtitleForm::External(url), true) => Some(url.clone()),
+            _ => None,
+        };
+        // Inner/none/auto forms reach mpv through `--sid` (or its absence)
+        // on every mpv-family player; only an external form on
+        // IINA/mpvnet was never applied at startup.
+        let primary_applied =
+            startup_external.is_some() || form.external_url().is_none();
+        Self {
+            primary_title: primary.media_title.clone(),
+            applied_title: primary_applied.then(|| primary.media_title.clone()),
+            applied_form: primary_applied.then_some(form),
+            startup_external,
+            startup_global_cleared: false,
+            primary_load_settled: false,
+            primary_left: false,
+        }
+    }
+
+    /// Plan the swap for `title`, or `None` when its form is already
+    /// applied (same episode re-reported, or a retry after commit).
+    fn plan(
+        &self,
+        title: &str,
+        form: SubtitleForm,
+    ) -> Option<SubtitleSwapPlan> {
+        if self.applied_title.as_deref() == Some(title) {
+            return None;
+        }
+        let desired = form.external_url();
+        let mut remove_urls: Vec<String> = Vec::new();
+        let candidates = [
+            self.startup_external.as_deref(),
+            self.applied_form.as_ref().and_then(|f| f.external_url()),
+        ];
+        for url in candidates
+            .into_iter()
+            .flatten()
+            .filter(|url| Some(*url) != desired)
+        {
+            if !remove_urls.iter().any(|u| u == url) {
+                remove_urls.push(url.to_owned());
+            }
+        }
+        Some(SubtitleSwapPlan {
+            from_title: self.applied_title.clone(),
+            remove_urls,
+            form,
+        })
+    }
+
+    /// Record a successfully applied swap.
+    fn commit(&mut self, title: String, form: SubtitleForm) {
+        self.applied_title = Some(title);
+        self.applied_form = Some(form);
+    }
+
+    /// The global `sub-files` entry still needs clearing, if any.
+    fn pending_startup_global(&self) -> Option<&str> {
+        if self.startup_global_cleared {
+            None
+        } else {
+            self.startup_external.as_deref()
+        }
+    }
+
+    fn mark_startup_global_cleared(&mut self) {
+        self.startup_global_cleared = true;
+    }
+
+    /// Record which episode a check observed, resetting the settled
+    /// evidence whenever the primary episode is left. Re-entering it
+    /// starts a fresh load (global startup subtitle included), so
+    /// the pending guard must apply again until this visit settles.
+    fn observe_title(&mut self, title: &str) {
+        if title != self.primary_title {
+            self.primary_left = true;
+            self.primary_load_settled = false;
+        }
+    }
+}
+
+/// One external subtitle track as reported by mpv's `track-list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExternalSubTrack {
+    id: i64,
+    filename: Option<String>,
+    selected: bool,
+}
+
+/// Extract the external subtitle tracks from a `track-list` property value.
+/// Non-array / malformed values yield an empty list.
+fn external_subtitle_tracks(
+    track_list: &serde_json::Value,
+) -> Vec<ExternalSubTrack> {
+    let Some(tracks) = track_list.as_array() else {
+        return Vec::new();
+    };
+    tracks
+        .iter()
+        .filter(|t| {
+            t.get("type").and_then(|v| v.as_str()) == Some("sub")
+                && t.get("external").and_then(|v| v.as_bool()) == Some(true)
+        })
+        .filter_map(|t| {
+            Some(ExternalSubTrack {
+                id: t.get("id")?.as_i64()?,
+                filename: t
+                    .get("external-filename")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                selected: t
+                    .get("selected")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+/// The external track loaded from exactly `url`, if present in this file.
+/// Identity is the URL alone: ids are per-file, and a lone unmatched
+/// external track (sidecar, manually added) is never assumed to be ours.
+fn exact_external_track<'a>(
+    tracks: &'a [ExternalSubTrack],
+    url: &str,
+) -> Option<&'a ExternalSubTrack> {
+    tracks.iter().find(|t| t.filename.as_deref() == Some(url))
+}
+
+/// Track ids to `sub-remove` for `url`: every exact `external-filename`
+/// match (duplicates included), nothing else.
+fn exact_removal_ids(tracks: &[ExternalSubTrack], url: &str) -> Vec<i64> {
+    tracks
+        .iter()
+        .filter(|t| t.filename.as_deref() == Some(url))
+        .map(|t| t.id)
+        .collect()
+}
+
+/// One subtitle-swap IPC failure, split so the loop can stop on disconnect,
+/// confirm-after-timeout on `sub-add`, and merely log everything else.
+#[derive(Debug)]
+enum SubtitleIpcError {
+    Disconnected,
+    TimedOut(Duration),
+    Failed(String),
+    /// The episode this check planned for is no longer current, so its
+    /// remaining writes must not land on the episode now showing. The
+    /// queued `file-loaded` for that episode plans its own swap.
+    StaleEpisode,
+    /// The current episode could not be resolved (loading, unmatched,
+    /// or the episode query timed out). Unlike `StaleEpisode` this
+    /// does not prove a switch happened, so it is a retryable
+    /// failure: abandoning as stale would stall the swap until an
+    /// event that may never fire for the same episode.
+    UnresolvedEpisode,
+}
+
+impl std::fmt::Display for SubtitleIpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Disconnected => write!(f, "mpv IPC disconnected"),
+            Self::TimedOut(d) => write!(f, "timed out after {d:?}"),
+            Self::Failed(e) => write!(f, "{e}"),
+            Self::StaleEpisode => {
+                write!(f, "episode changed before subtitle write")
+            }
+            Self::UnresolvedEpisode => {
+                write!(f, "current episode unresolved before subtitle write")
+            }
+        }
+    }
+}
+
+async fn subtitle_ipc(
+    client: &MpvClient,
+    cmd: &str,
+    args: &[serde_json::Value],
+    timeout: Duration,
+) -> Result<Option<serde_json::Value>, SubtitleIpcError> {
+    match tokio::time::timeout(timeout, client.command(cmd, args)).await {
+        Ok(Ok(data)) => Ok(data),
+        Ok(Err(ClientError::Disconnected)) => {
+            Err(SubtitleIpcError::Disconnected)
+        }
+        Ok(Err(e)) => Err(SubtitleIpcError::Failed(e.to_string())),
+        Err(_) => Err(SubtitleIpcError::TimedOut(timeout)),
+    }
+}
+
+/// Query mpv's raw `track-list`. `Ok(None)` when the property is
+/// unavailable. Note mpv returns an empty array (not unavailable) while
+/// a file is still opening, before any track exists.
+async fn query_track_list(
+    client: &MpvClient,
+    timing: SubtitleSwapTiming,
+) -> Result<Option<serde_json::Value>, SubtitleIpcError> {
+    use serde_json::json;
+    subtitle_ipc(client, "get_property", &[json!("track-list")], timing.ipc)
+        .await
+}
+
+/// Whether a raw `track-list` proves the file's tracks exist. An empty
+/// array means the file is still opening: an external subtitle absent
+/// from it is not missing, it simply has not been loaded yet, and
+/// `sub-add`-ing it then would race mpv's own external-file loader into
+/// a duplicate track and a second download.
+fn track_list_loaded(track_list: &serde_json::Value) -> bool {
+    track_list
+        .as_array()
+        .is_some_and(|tracks| !tracks.is_empty())
+}
+
+/// Query mpv's external subtitle tracks. `Ok(None)` when `track-list` is
+/// unavailable (file still loading).
+async fn query_external_sub_tracks(
+    client: &MpvClient,
+    timing: SubtitleSwapTiming,
+) -> Result<Option<Vec<ExternalSubTrack>>, SubtitleIpcError> {
+    Ok(query_track_list(client, timing)
+        .await?
+        .map(|v| external_subtitle_tracks(&v)))
+}
+
+/// Outcome of waiting for the current file's tracks to exist, split
+/// the same way as [`EpisodePresence`]: only `Changed` proves the
+/// episode switched while waiting (the queued `file-loaded` plans
+/// the new swap, so the caller continues without consuming the
+/// delayed-recheck budget); `Deferred` — tracks never appeared, the
+/// episode is temporarily unresolvable, or the track query failed —
+/// proves nothing and stays a budgeted re-check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitForTracks {
+    Ready,
+    Changed,
+    Deferred,
+}
+
+/// Wait briefly for the current file's tracks to exist before applying
+/// an external subtitle. The loop's immediate startup check can run
+/// while mpv is still opening the primary file (`playlist-pos`/title
+/// already resolve, `track-list` still empty); applying then races the
+/// file load.
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_tracks(
+    client: &MpvClient,
+    playlist: &HashMap<String, PlaybackData>,
+    primary: &PlaybackData,
+    resolved_urls: &Mutex<HashMap<String, String>>,
+    title: &str,
+    timing: SubtitleSwapTiming,
+) -> Result<WaitForTracks, SubtitleIpcError> {
+    let deadline = tokio::time::Instant::now() + timing.confirm_poll;
+    let mut last_episode_check = tokio::time::Instant::now();
+    loop {
+        match query_track_list(client, timing).await {
+            Ok(Some(track_list)) if track_list_loaded(&track_list) => {
+                return Ok(WaitForTracks::Ready);
+            }
+            Ok(_) => {}
+            Err(SubtitleIpcError::Disconnected) => {
+                return Err(SubtitleIpcError::Disconnected);
+            }
+            Err(e) => {
+                debug!(
+                    episode = %title,
+                    "subtitle-swap: track-list query failed while waiting for tracks: {e}"
+                );
+                return Ok(WaitForTracks::Deferred);
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            debug!(
+                episode = %title,
+                "subtitle-swap: tracks not loaded yet, deferring external subtitle apply"
+            );
+            return Ok(WaitForTracks::Deferred);
+        }
+        // Abandon promptly on an episode switch instead of waiting
+        // out the window; the queued file-loaded plans the new swap.
+        // An unresolved episode also defers: the caller re-checks
+        // after a delay instead of applying blind. The two stay
+        // distinct so a confirmed switch does not consume the
+        // delayed-recheck budget.
+        if last_episode_check.elapsed() >= Duration::from_secs(1) {
+            last_episode_check = tokio::time::Instant::now();
+            match still_on_episode(
+                client,
+                playlist,
+                primary,
+                resolved_urls,
+                title,
+                timing,
+            )
+            .await?
+            {
+                EpisodePresence::Current => {}
+                EpisodePresence::Changed => {
+                    debug!(
+                        episode = %title,
+                        "subtitle-swap: episode changed while waiting \
+                         for tracks, abandoning stale apply"
+                    );
+                    return Ok(WaitForTracks::Changed);
+                }
+                EpisodePresence::Unknown => {
+                    return Ok(WaitForTracks::Deferred);
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Clear the startup external subtitle from mpv's global `sub-files`
+/// option so later playlist entries stop re-inheriting it.
+///
+/// Timing matters: clearing before mpv's external-file loader has read the
+/// option for the primary file could drop the primary subtitle itself, so
+/// while the primary episode is on screen this only clears once its exact
+/// track is visible in `track-list` (proof the loader already ran). On any
+/// later episode it clears unconditionally. `force` is set once the
+/// primary load is known settled on evidence (`file-loaded` received,
+/// or playback position advancing): the loader has finished either way, so
+/// clearing even when the exact track never appeared is safe and lets
+/// the missing-track rescue below `sub-add` it without the global
+/// option re-injecting it into later episodes. A failed clear stays
+/// pending and is retried on the next check; exact-URL track removal on
+/// every switch covers the interim. Returns `false` only on disconnect.
+async fn ensure_startup_global_cleared(
+    client: &MpvClient,
+    state: &mut SubtitleSwapState,
+    title: &str,
+    force: bool,
+    timing: SubtitleSwapTiming,
+) -> bool {
+    use serde_json::json;
+    let Some(url) = state.pending_startup_global().map(str::to_owned) else {
+        return true;
+    };
+    if title == state.primary_title && !force {
+        match query_external_sub_tracks(client, timing).await {
+            Ok(Some(tracks))
+                if exact_external_track(&tracks, &url).is_some() => {}
+            Ok(_) => {
+                debug!(
+                    episode = %title,
+                    "subtitle-swap: startup external track not loaded yet, \
+                     deferring global sub-files clear"
+                );
+                return true;
+            }
+            Err(SubtitleIpcError::Disconnected) => return false,
+            Err(e) => {
+                debug!(
+                    episode = %title,
+                    "subtitle-swap: track-list query failed, \
+                     deferring global sub-files clear: {e}"
+                );
+                return true;
+            }
+        }
+    }
+    match subtitle_ipc(
+        client,
+        "change-list",
+        &[json!("sub-files"), json!("remove"), json!(url)],
+        timing.ipc,
+    )
+    .await
+    {
+        Ok(_) => {
+            state.mark_startup_global_cleared();
+            info!(
+                episode = %title,
+                startup_subtitle = %redact_url_for_log(&url),
+                "subtitle-swap: cleared startup subtitle from global \
+                 sub-files option"
+            );
+            true
+        }
+        Err(SubtitleIpcError::Disconnected) => false,
+        Err(e) => {
+            warn!(
+                episode = %title,
+                startup_subtitle = %redact_url_for_log(&url),
+                "subtitle-swap: clearing global sub-files failed, \
+                 will retry: {e}"
+            );
+            true
+        }
+    }
+}
+
+/// Remove this file's external tracks loaded from exactly `urls`.
+/// Returns `Ok(true)` when every such track is gone (or was absent),
+/// `Ok(false)` when removal could not be completed,
+/// `Err(Disconnected)` when the IPC connection closed,
+/// `Err(StaleEpisode)` when the episode changed after the track query
+/// but before a `sub-remove` write — the ids came from the previous
+/// file's track-list and could name a different track in the new one —
+/// and `Err(UnresolvedEpisode)` when the current episode could not
+/// be resolved before a write, which proves no switch and stays a
+/// retryable deferral instead of an abandonment.
+#[allow(clippy::too_many_arguments)]
+async fn remove_exact_external_tracks(
+    client: &MpvClient,
+    playlist: &HashMap<String, PlaybackData>,
+    primary: &PlaybackData,
+    resolved_urls: &Mutex<HashMap<String, String>>,
+    urls: &[String],
+    title: &str,
+    timing: SubtitleSwapTiming,
+) -> Result<bool, SubtitleIpcError> {
+    use serde_json::json;
+    if urls.is_empty() {
+        return Ok(true);
+    }
+    let tracks = match query_external_sub_tracks(client, timing).await {
+        Ok(Some(tracks)) => tracks,
+        Ok(None) => {
+            warn!(
+                episode = %title,
+                "subtitle-swap: track-list unavailable, cannot remove \
+                 previous external track"
+            );
+            return Ok(false);
+        }
+        Err(SubtitleIpcError::Disconnected) => {
+            return Err(SubtitleIpcError::Disconnected);
+        }
+        Err(e) => {
+            warn!(
+                episode = %title,
+                "subtitle-swap: track-list query failed: {e}"
+            );
+            return Ok(false);
+        }
+    };
+    let mut complete = true;
+    for url in urls {
+        for id in exact_removal_ids(&tracks, url) {
+            ensure_still_on_episode(
+                client,
+                playlist,
+                primary,
+                resolved_urls,
+                title,
+                timing,
+            )
+            .await?;
+            match subtitle_ipc(client, "sub-remove", &[json!(id)], timing.ipc)
+                .await
+            {
+                Ok(_) => debug!(
+                    episode = %title,
+                    track_id = id,
+                    removed_subtitle = %redact_url_for_log(url),
+                    "subtitle-swap: removed previous external track"
+                ),
+                Err(SubtitleIpcError::Disconnected) => {
+                    return Err(SubtitleIpcError::Disconnected);
+                }
+                Err(e) => {
+                    complete = false;
+                    warn!(
+                        episode = %title,
+                        track_id = id,
+                        removed_subtitle = %redact_url_for_log(url),
+                        "subtitle-swap: sub-remove failed: {e}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(complete)
+}
+
+/// Select the exact external track for `url` if this file already has it
+/// (startup re-injection, a timed-out `sub-add` mpv actually applied, or a
+/// manually added copy). `Ok(true)` when it is now selected, `Ok(false)`
+/// only when a loaded `track-list` proves it absent. Anything that
+/// leaves absence unproven — unavailable or empty `track-list` (file
+/// still opening or reloading), a failed query, or the exact track
+/// present but `sid` selection failing — is an error, not absence:
+/// reporting absence would let the caller `sub-add` a duplicate of a
+/// track it merely failed to see or select.
+#[allow(clippy::too_many_arguments)]
+async fn select_exact_external_track(
+    client: &MpvClient,
+    playlist: &HashMap<String, PlaybackData>,
+    primary: &PlaybackData,
+    resolved_urls: &Mutex<HashMap<String, String>>,
+    url: &str,
+    title: &str,
+    timing: SubtitleSwapTiming,
+) -> Result<bool, SubtitleIpcError> {
+    use serde_json::json;
+    let tracks = match query_track_list(client, timing).await {
+        Ok(Some(track_list)) if track_list_loaded(&track_list) => {
+            external_subtitle_tracks(&track_list)
+        }
+        Ok(_) => {
+            return Err(SubtitleIpcError::Failed(
+                "track-list unavailable or empty; external track \
+                 absence unproven"
+                    .to_owned(),
+            ));
+        }
+        Err(e) => return Err(e),
+    };
+    let Some(track) = exact_external_track(&tracks, url) else {
+        return Ok(false);
+    };
+    if track.selected {
+        return Ok(true);
+    }
+    ensure_still_on_episode(
+        client,
+        playlist,
+        primary,
+        resolved_urls,
+        title,
+        timing,
+    )
+    .await?;
+    // The id comes from this file's fresh track-list, so it cannot name a
+    // different file's track.
+    match subtitle_ipc(
+        client,
+        "set_property",
+        &[json!("sid"), json!(track.id)],
+        timing.ipc,
+    )
+    .await
+    {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            warn!(
+                episode = %title,
+                track_id = track.id,
+                "subtitle-swap: selecting existing external track failed: {e}"
+            );
+            Err(e)
+        }
+    }
+}
+
+/// Where the episode a check planned for stands now. Only `Changed`
+/// (a different matched title) proves a switch; `Unknown` (loading,
+/// unmatched, query timeout) proves nothing and must stay retryable
+/// rather than abandoning the check as stale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EpisodePresence {
+    Current,
+    Changed,
+    Unknown,
+}
+
+/// Whether the episode mpv currently shows is still `title`. Used before
+/// retrying an apply so a slow `sub-add` never lands the previous
+/// episode's subtitle on the episode the user already switched to; the
+/// queued `file-loaded` for that episode then plans its own swap.
+async fn still_on_episode(
+    client: &MpvClient,
+    playlist: &HashMap<String, PlaybackData>,
+    primary: &PlaybackData,
+    resolved_urls: &Mutex<HashMap<String, String>>,
+    title: &str,
+    timing: SubtitleSwapTiming,
+) -> Result<EpisodePresence, SubtitleIpcError> {
+    match tokio::time::timeout(
+        timing.episode_query,
+        query_current_episode(client, playlist, Some(primary), resolved_urls),
+    )
+    .await
+    {
+        Ok(PollEpisode::Matched { title: current, .. }) => {
+            Ok(if current == title {
+                EpisodePresence::Current
+            } else {
+                EpisodePresence::Changed
+            })
+        }
+        Ok(PollEpisode::Disconnected) => Err(SubtitleIpcError::Disconnected),
+        Ok(PollEpisode::Loading | PollEpisode::Unmatched) => {
+            Ok(EpisodePresence::Unknown)
+        }
+        Err(_) => Ok(EpisodePresence::Unknown),
+    }
+}
+
+/// Write guard for every subtitle mutation (`sub-remove`, `set sid`,
+/// `sub-add`): re-check the current episode immediately before the
+/// write, for every form. A check planned for one episode must never
+/// land its writes on the episode the user switched to meanwhile —
+/// track ids and `sid` indices are per-file, so a stale write can
+/// remove or select the wrong track there. `Err(StaleEpisode)`
+/// abandons the check uncommitted; the queued `file-loaded` for the
+/// new episode plans its own swap. `Err(UnresolvedEpisode)` (the
+/// episode is loading, unmatched, or the query timed out) proves
+/// no switch, so the caller defers to a budgeted re-check instead
+/// of abandoning. Only local IPC is queried, never the media
+/// server.
+#[allow(clippy::too_many_arguments)]
+async fn ensure_still_on_episode(
+    client: &MpvClient,
+    playlist: &HashMap<String, PlaybackData>,
+    primary: &PlaybackData,
+    resolved_urls: &Mutex<HashMap<String, String>>,
+    title: &str,
+    timing: SubtitleSwapTiming,
+) -> Result<(), SubtitleIpcError> {
+    match still_on_episode(
+        client,
+        playlist,
+        primary,
+        resolved_urls,
+        title,
+        timing,
+    )
+    .await?
+    {
+        EpisodePresence::Current => Ok(()),
+        EpisodePresence::Changed => {
+            debug!(
+                episode = %title,
+                "subtitle-swap: episode changed before subtitle write, \
+                 abandoning stale check"
+            );
+            Err(SubtitleIpcError::StaleEpisode)
+        }
+        EpisodePresence::Unknown => {
+            debug!(
+                episode = %title,
+                "subtitle-swap: current episode unresolved before \
+                 subtitle write, deferring to re-check"
+            );
+            Err(SubtitleIpcError::UnresolvedEpisode)
+        }
+    }
+}
+
+/// Poll `track-list` for the external track a `sub-add` should have
+/// produced, selecting the exact URL when present. Only the exact URL
+/// counts: mpv does not normalize URLs in `external-filename`, and any
+/// other selected external track is a previous episode's residue or a
+/// sidecar/manual track — treating it as success would commit a
+/// subtitle that is not showing and swallow the real load failure.
+/// Returns `Ok(false)` when the exact track does not appear within
+/// the confirm window. `Err(StaleEpisode)` means the episode changed
+/// while polling, so the caller abandons this check;
+/// `Err(UnresolvedEpisode)` means the current episode could not be
+/// resolved, so the caller defers to a budgeted re-check instead of
+/// treating the subtitle as unconfirmed.
+#[allow(clippy::too_many_arguments)]
+async fn confirm_external_applied(
+    client: &MpvClient,
+    playlist: &HashMap<String, PlaybackData>,
+    primary: &PlaybackData,
+    resolved_urls: &Mutex<HashMap<String, String>>,
+    url: &str,
+    title: &str,
+    timing: SubtitleSwapTiming,
+) -> Result<bool, SubtitleIpcError> {
+    use serde_json::json;
+    let deadline = tokio::time::Instant::now() + timing.confirm_poll;
+    let mut last_episode_check = tokio::time::Instant::now();
+    loop {
+        match query_external_sub_tracks(client, timing).await {
+            Ok(Some(tracks)) => {
+                if let Some(track) = exact_external_track(&tracks, url) {
+                    if track.selected {
+                        return Ok(true);
+                    }
+                    ensure_still_on_episode(
+                        client,
+                        playlist,
+                        primary,
+                        resolved_urls,
+                        title,
+                        timing,
+                    )
+                    .await?;
+                    // Fresh id from this file's track-list.
+                    match subtitle_ipc(
+                        client,
+                        "set_property",
+                        &[json!("sid"), json!(track.id)],
+                        timing.ipc,
+                    )
+                    .await
+                    {
+                        Ok(_) => return Ok(true),
+                        Err(SubtitleIpcError::Disconnected) => {
+                            return Err(SubtitleIpcError::Disconnected);
+                        }
+                        Err(e) => {
+                            warn!(
+                                episode = %title,
+                                track_id = track.id,
+                                "subtitle-swap: selecting confirmed \
+                                 external track failed: {e}"
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(SubtitleIpcError::Disconnected) => {
+                return Err(SubtitleIpcError::Disconnected);
+            }
+            Err(e) => {
+                debug!(
+                    episode = %title,
+                    "subtitle-swap: track-list query failed while \
+                     confirming sub-add: {e}"
+                );
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        if last_episode_check.elapsed() >= Duration::from_secs(1) {
+            last_episode_check = tokio::time::Instant::now();
+            match still_on_episode(
+                client,
+                playlist,
+                primary,
+                resolved_urls,
+                title,
+                timing,
+            )
+            .await?
+            {
+                EpisodePresence::Current => {}
+                EpisodePresence::Changed => {
+                    return Err(SubtitleIpcError::StaleEpisode);
+                }
+                EpisodePresence::Unknown => {
+                    return Err(SubtitleIpcError::UnresolvedEpisode);
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Apply an external subtitle with bounded retries.
+///
+/// `sub-add` loads over the network inside mpv before replying, so it gets
+/// a wide timeout; a timeout is not assumed to be a failure — `track-list`
+/// is polled for the exact URL and the track selected if mpv's loading
+/// thread finished anyway. Every attempt first re-checks for the exact
+/// track, so retries never duplicate it, and re-checks the current episode
+/// so retries never apply onto a newer episode.
+#[allow(clippy::too_many_arguments)]
+async fn apply_external_subtitle(
+    client: &MpvClient,
+    playlist: &HashMap<String, PlaybackData>,
+    primary: &PlaybackData,
+    resolved_urls: &Mutex<HashMap<String, String>>,
+    url: &str,
+    title: &str,
+    timing: SubtitleSwapTiming,
+) -> Result<bool, SubtitleIpcError> {
+    use serde_json::json;
+    for attempt in 1..=SUB_ADD_ATTEMPTS {
+        match select_exact_external_track(
+            client,
+            playlist,
+            primary,
+            resolved_urls,
+            url,
+            title,
+            timing,
+        )
+        .await
+        {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(SubtitleIpcError::Disconnected) => {
+                return Err(SubtitleIpcError::Disconnected);
+            }
+            Err(
+                e @ (SubtitleIpcError::StaleEpisode
+                | SubtitleIpcError::UnresolvedEpisode),
+            ) => return Err(e),
+            Err(e) => {
+                // Could not see the track-list, so absence is unproven;
+                // sub-adding now could duplicate an existing track.
+                // Count it as a failed attempt and re-check instead.
+                warn!(
+                    episode = %title,
+                    attempt,
+                    form = %SubtitleForm::External(url.to_owned()).describe(),
+                    "subtitle-swap: exact-track check failed, \
+                     not sub-adding blind: {e}"
+                );
+                if attempt == SUB_ADD_ATTEMPTS {
+                    break;
+                }
+                tokio::time::sleep(timing.retry_delay).await;
+                match still_on_episode(
+                    client,
+                    playlist,
+                    primary,
+                    resolved_urls,
+                    title,
+                    timing,
+                )
+                .await?
+                {
+                    EpisodePresence::Current => {}
+                    EpisodePresence::Changed => {
+                        return Err(SubtitleIpcError::StaleEpisode);
+                    }
+                    EpisodePresence::Unknown => {
+                        return Err(SubtitleIpcError::UnresolvedEpisode);
+                    }
+                }
+                continue;
+            }
+        }
+        ensure_still_on_episode(
+            client,
+            playlist,
+            primary,
+            resolved_urls,
+            title,
+            timing,
+        )
+        .await?;
+        match subtitle_ipc(
+            client,
+            "sub-add",
+            &[json!(url), json!("select")],
+            timing.sub_add,
+        )
+        .await
+        {
+            Ok(_) => {
+                // A success reply should mean the track exists; confirm
+                // the exact URL is present before the caller
+                // commits. If confirmation misses, fall through to the
+                // bounded retry below instead of abandoning the episode:
+                // the next attempt re-checks for the exact track first,
+                // so a late-appearing track is selected, not duplicated.
+                if confirm_external_applied(
+                    client,
+                    playlist,
+                    primary,
+                    resolved_urls,
+                    url,
+                    title,
+                    timing,
+                )
+                .await?
+                {
+                    return Ok(true);
+                }
+                warn!(
+                    episode = %title,
+                    attempt,
+                    form = %SubtitleForm::External(url.to_owned()).describe(),
+                    "subtitle-swap: sub-add reported success but no \
+                     selected external track confirmed; retrying"
+                );
+            }
+            Err(SubtitleIpcError::Disconnected) => {
+                return Err(SubtitleIpcError::Disconnected);
+            }
+            Err(e @ SubtitleIpcError::TimedOut(_)) => {
+                warn!(
+                    episode = %title,
+                    attempt,
+                    form = %SubtitleForm::External(url.to_owned()).describe(),
+                    "subtitle-swap: sub-add {e}, confirming via track-list"
+                );
+                // mpv's loading thread may still finish; poll for the
+                // track instead of blindly re-adding.
+                if confirm_external_applied(
+                    client,
+                    playlist,
+                    primary,
+                    resolved_urls,
+                    url,
+                    title,
+                    timing,
+                )
+                .await?
+                {
+                    return Ok(true);
+                }
+            }
+            Err(e) => {
+                warn!(
+                    episode = %title,
+                    attempt,
+                    form = %SubtitleForm::External(url.to_owned()).describe(),
+                    "subtitle-swap: sub-add failed: {e}"
+                );
+            }
+        }
+        if attempt == SUB_ADD_ATTEMPTS {
+            break;
+        }
+        tokio::time::sleep(timing.retry_delay).await;
+        match still_on_episode(
+            client,
+            playlist,
+            primary,
+            resolved_urls,
+            title,
+            timing,
+        )
+        .await?
+        {
+            EpisodePresence::Current => {}
+            EpisodePresence::Changed => {
+                debug!(
+                    episode = %title,
+                    "subtitle-swap: episode changed during sub-add \
+                     retry, abandoning stale apply"
+                );
+                return Err(SubtitleIpcError::StaleEpisode);
+            }
+            EpisodePresence::Unknown => {
+                return Err(SubtitleIpcError::UnresolvedEpisode);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Apply one episode's precomputed subtitle form. `removal_complete` is
+/// false when a previous external track could not be removed; for the
+/// `Auto` form that degrades to `sid=no` rather than letting mpv's
+/// external-track fallback reselect the previous episode's subtitle.
+#[allow(clippy::too_many_arguments)]
+async fn apply_subtitle_form(
+    client: &MpvClient,
+    playlist: &HashMap<String, PlaybackData>,
+    primary: &PlaybackData,
+    resolved_urls: &Mutex<HashMap<String, String>>,
+    form: &SubtitleForm,
+    removal_complete: bool,
+    title: &str,
+    timing: SubtitleSwapTiming,
+) -> Result<bool, SubtitleIpcError> {
+    use serde_json::json;
+    if let SubtitleForm::External(url) = form {
+        return apply_external_subtitle(
+            client,
+            playlist,
+            primary,
+            resolved_urls,
+            url,
+            title,
+            timing,
+        )
+        .await;
+    }
+    let sid = match form {
+        SubtitleForm::Inner(idx) => json!(idx),
+        SubtitleForm::Auto if removal_complete => json!("auto"),
+        // None, Auto with a surviving previous external track, and the
+        // External form handled above all land here; sid=no is the safe
+        // degradation for Auto so mpv cannot reselect the old track.
+        _ => {
+            if matches!(form, SubtitleForm::Auto) {
+                warn!(
+                    episode = %title,
+                    "subtitle-swap: previous external track could not be \
+                     removed; using sid=no instead of sid=auto so mpv does \
+                     not reselect it"
+                );
+            }
+            json!("no")
+        }
+    };
+    for attempt in 1..=SUB_ADD_ATTEMPTS {
+        // Inner/None/Auto reach this write without the external
+        // form's wait; guard it the same way so a switch since the
+        // initial episode query cannot receive this episode's sid.
+        ensure_still_on_episode(
+            client,
+            playlist,
+            primary,
+            resolved_urls,
+            title,
+            timing,
+        )
+        .await?;
+        match subtitle_ipc(
+            client,
+            "set_property",
+            &[json!("sid"), sid.clone()],
+            timing.ipc,
+        )
+        .await
+        {
+            Ok(_) => return Ok(true),
+            Err(SubtitleIpcError::Disconnected) => {
+                return Err(SubtitleIpcError::Disconnected);
+            }
+            Err(e) => {
+                warn!(
+                    episode = %title,
+                    attempt,
+                    form = %form.describe(),
+                    "subtitle-swap: setting sid failed: {e}"
+                );
+            }
+        }
+        if attempt == SUB_ADD_ATTEMPTS {
+            break;
+        }
+        tokio::time::sleep(timing.retry_delay).await;
+        match still_on_episode(
+            client,
+            playlist,
+            primary,
+            resolved_urls,
+            title,
+            timing,
+        )
+        .await?
+        {
+            EpisodePresence::Current => {}
+            EpisodePresence::Changed => {
+                return Err(SubtitleIpcError::StaleEpisode);
+            }
+            EpisodePresence::Unknown => {
+                return Err(SubtitleIpcError::UnresolvedEpisode);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the primary episode's load is known settled for this
+/// visit, updating the state. Settled only on evidence: a real
+/// `file-loaded` for the primary episode, or — first visit only —
+/// a numeric `time-pos`. mpv reports `time-pos` unavailable until
+/// playback is initialized, which is after external files load, so
+/// a numeric reading covers a `file-loaded` missed before
+/// subscribing even when paused at the start. On a re-entry the
+/// numeric reading could still belong to the previous file, so
+/// only `file-loaded` settles later visits. `Err(())` on
+/// disconnect.
+async fn primary_load_settled_now(
+    client: &MpvClient,
+    state: &mut SubtitleSwapState,
+    title: &str,
+    trigger: SubtitleCheckTrigger,
+    timing: SubtitleSwapTiming,
+) -> Result<bool, ()> {
+    use serde_json::json;
+    if title != state.primary_title {
+        return Ok(false);
+    }
+    if trigger == SubtitleCheckTrigger::FileLoaded {
+        state.primary_load_settled = true;
+    }
+    if state.primary_load_settled {
+        return Ok(true);
+    }
+    if state.pending_startup_global().is_none() {
+        return Ok(false);
+    }
+    if state.primary_left {
+        return Ok(false);
+    }
+    match subtitle_ipc(client, "get_property", &[json!("time-pos")], timing.ipc)
+        .await
+    {
+        Ok(value) => {
+            if mpv_time_pos(value.as_ref()).is_some() {
+                state.primary_load_settled = true;
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        Err(SubtitleIpcError::Disconnected) => Err(()),
+        Err(e) => {
+            debug!(
+                episode = %title,
+                "subtitle-swap: time-pos query failed while waiting \
+                 for primary load to settle: {e}"
+            );
+            Ok(false)
+        }
+    }
+}
+
+/// Inspect the currently loaded mpv episode and swap its subtitle track to
+/// the precomputed form when the episode changed.
+///
+/// Failures are logged and leave the state uncommitted; the returned
+/// [`SwapOutcome`] tells the loop to re-check after a delay (no further
+/// `file-loaded` fires for the same episode) or stop on disconnect.
+/// Playback and progress reporting are never affected, and no server
+/// request is ever made — sibling subtitles were precomputed when
+/// playback started.
+#[allow(clippy::too_many_arguments)]
+async fn swap_subtitle_for_current_episode(
+    client: &MpvClient,
+    playlist: &HashMap<String, PlaybackData>,
+    primary: &PlaybackData,
+    resolved_urls: &Mutex<HashMap<String, String>>,
+    state: &mut SubtitleSwapState,
+    trigger: SubtitleCheckTrigger,
+    timing: SubtitleSwapTiming,
+) -> SwapOutcome {
+    // Short failure re-check, counted against the delayed-recheck cap.
+    let retry = SwapOutcome::RetryIn {
+        delay: timing.recheck_delay,
+        budgeted: true,
+    };
+    let episode = match tokio::time::timeout(
+        timing.episode_query,
+        query_current_episode(client, playlist, Some(primary), resolved_urls),
+    )
+    .await
+    {
+        Ok(ep) => ep,
+        Err(_) => {
+            warn!("subtitle-swap: timed out resolving current episode");
+            return retry;
+        }
+    };
+
+    let (title, ep) = match episode {
+        PollEpisode::Matched { title, ep } => (title, ep),
+        PollEpisode::Disconnected => return SwapOutcome::Disconnected,
+        PollEpisode::Loading | PollEpisode::Unmatched => {
+            debug!("subtitle-swap: no matched episode loaded, skipping");
+            return SwapOutcome::Continue;
+        }
+    };
+
+    // Leaving the primary episode resets its settled evidence: a
+    // later visit reloads the file and the pending global startup
+    // subtitle with it.
+    state.observe_title(&title);
+
+    // Settle the primary load only on evidence, never on elapsed time:
+    // a real `file-loaded`, or a numeric `time-pos` on the first
+    // visit when that event was missed before subscribing.
+    let primary_settled =
+        match primary_load_settled_now(client, state, &title, trigger, timing)
+            .await
+        {
+            Ok(settled) => settled,
+            Err(()) => return SwapOutcome::Disconnected,
+        };
+
+    if !ensure_startup_global_cleared(
+        client,
+        state,
+        &title,
+        primary_settled,
+        timing,
+    )
+    .await
+    {
+        return SwapOutcome::Disconnected;
+    }
+
+    let form = SubtitleForm::of(&ep.sub);
+    let plan = match state.plan(&title, form.clone()) {
+        Some(plan) => plan,
+        None => {
+            // Already applied. One exception: an external form whose exact
+            // track vanished (manual reload after the global option was
+            // cleared, startup load failure) is re-applied; a merely
+            // deselected track still exists and manual choices stand.
+            let Some(url) = form.external_url() else {
+                return SwapOutcome::Continue;
+            };
+            // While the startup global option is still pending on the
+            // primary episode and its load is not known settled, mpv's
+            // own external-file loader owns this track: its absence may
+            // only mean the load has not finished, and replaying via
+            // `sub-add` would race that loader into a duplicate track
+            // and a second download. Wait for evidence of settling
+            // (`file-loaded`, or advancing playback position) however
+            // long the load takes; this wait is not a failure retry
+            // and does not consume the delayed-recheck budget. Once
+            // settled, the force-clear above has run; if it failed,
+            // the short budgeted re-check retries it instead of
+            // waiting out a network-scale delay. Once the global
+            // option is cleared, a later disappearance is a real
+            // missing track and falls through to the rescue below.
+            if title == state.primary_title
+                && state.pending_startup_global().is_some()
+            {
+                return if primary_settled {
+                    retry
+                } else {
+                    SwapOutcome::RetryIn {
+                        delay: timing.recheck_delay,
+                        budgeted: false,
+                    }
+                };
+            }
+            match query_track_list(client, timing).await {
+                // Empty track-list: the file is still opening and no
+                // track exists yet. Absence here is not "missing";
+                // defer to `file-loaded` instead of racing the load.
+                Ok(Some(track_list))
+                    if track_list_loaded(&track_list)
+                        && exact_external_track(
+                            &external_subtitle_tracks(&track_list),
+                            url,
+                        )
+                        .is_none() =>
+                {
+                    debug!(
+                        episode = %title,
+                        form = %form.describe(),
+                        "subtitle-swap: applied external track missing, \
+                         re-applying"
+                    );
+                    // Force a fresh plan for the same title.
+                    state.applied_title = None;
+                    match state.plan(&title, form.clone()) {
+                        Some(plan) => plan,
+                        None => return SwapOutcome::Continue,
+                    }
+                }
+                Ok(Some(track_list)) if track_list_loaded(&track_list) => {
+                    return SwapOutcome::Continue;
+                }
+                // Empty or unavailable track-list: still opening, or a
+                // transient query shape. Re-check after a delay rather
+                // than waiting for an event that may already have fired.
+                Ok(_) => return retry,
+                Err(SubtitleIpcError::Disconnected) => {
+                    return SwapOutcome::Disconnected;
+                }
+                Err(e) => {
+                    debug!(
+                        episode = %title,
+                        "subtitle-swap: track-list query failed: {e}"
+                    );
+                    return retry;
+                }
+            }
+        }
+    };
+
+    // Re-entering the primary episode while the startup global
+    // option is still pending: this visit's external-file loader is
+    // loading the startup subtitle again, and applying now (the
+    // plan is `Some` because another episode was applied meanwhile)
+    // would race it into a duplicate track — or be overridden when
+    // it lands. Wait for this visit to settle, unless the exact
+    // startup track is already visible (loader finished; only the
+    // `change-list` clear keeps failing, and exact select/removal
+    // handles the track itself).
+    if title == state.primary_title
+        && !primary_settled
+        && let Some(startup_url) =
+            state.pending_startup_global().map(str::to_owned)
+    {
+        match query_external_sub_tracks(client, timing).await {
+            Ok(Some(tracks))
+                if exact_external_track(&tracks, &startup_url).is_some() => {}
+            Ok(_) => {
+                return SwapOutcome::RetryIn {
+                    delay: timing.recheck_delay,
+                    budgeted: false,
+                };
+            }
+            Err(SubtitleIpcError::Disconnected) => {
+                return SwapOutcome::Disconnected;
+            }
+            Err(e) => {
+                debug!(
+                    episode = %title,
+                    "subtitle-swap: track-list query failed while \
+                     waiting for primary re-entry load to settle: {e}"
+                );
+                return retry;
+            }
+        }
+    }
+
+    info!(
+        from = plan.from_title.as_deref().unwrap_or("<none>"),
+        to = %title,
+        form = %plan.form.describe(),
+        remove = ?plan
+            .remove_urls
+            .iter()
+            .map(|u| redact_url_for_log(u))
+            .collect::<Vec<_>>(),
+        "subtitle-swap: episode changed, swapping subtitle"
+    );
+
+    // An external apply must not race the file load: on the immediate
+    // startup check (IINA/mpvnet primary) or a fast switch the tracks
+    // may not exist yet. Wait briefly for them; if they never appear,
+    // defer uncommitted to the next `file-loaded`.
+    if plan.form.external_url().is_some() {
+        match wait_for_tracks(
+            client,
+            playlist,
+            primary,
+            resolved_urls,
+            &title,
+            timing,
+        )
+        .await
+        {
+            Ok(WaitForTracks::Ready) => {}
+            // Confirmed switch while waiting: the queued
+            // `file-loaded` plans the new episode, so continue
+            // without consuming the delayed-recheck budget.
+            Ok(WaitForTracks::Changed) => return SwapOutcome::Continue,
+            Ok(WaitForTracks::Deferred) => return retry,
+            Err(SubtitleIpcError::Disconnected) => {
+                return SwapOutcome::Disconnected;
+            }
+            Err(e) => {
+                warn!(
+                    episode = %title,
+                    "subtitle-swap: waiting for tracks failed: {e}"
+                );
+                return retry;
+            }
+        }
+        // The wait may have spanned a switch; never apply the previous
+        // episode's subtitle onto the current one.
+        match still_on_episode(
+            client,
+            playlist,
+            primary,
+            resolved_urls,
+            &title,
+            timing,
+        )
+        .await
+        {
+            Ok(EpisodePresence::Current) => {}
+            Ok(EpisodePresence::Changed) => {
+                debug!(
+                    episode = %title,
+                    "subtitle-swap: episode changed while waiting for tracks, abandoning stale apply"
+                );
+                return SwapOutcome::Continue;
+            }
+            Ok(EpisodePresence::Unknown) => return retry,
+            Err(SubtitleIpcError::Disconnected) => {
+                return SwapOutcome::Disconnected;
+            }
+            Err(e) => {
+                warn!(
+                    episode = %title,
+                    "subtitle-swap: episode re-check failed: {e}"
+                );
+                return retry;
+            }
+        }
+    }
+
+    // Remove exact previous/startup external tracks from this file first;
+    // mpv may have re-injected the startup one on load, and it would
+    // otherwise stay selected (or be reselected by `sid=auto`). Removal
+    // gets the same bounded retries as applying: a transient IPC failure
+    // must not permanently degrade Auto to `sid=no` for the whole
+    // episode (no further `file-loaded` fires for the same episode).
+    for attempt in 1..=SUB_ADD_ATTEMPTS {
+        let removal_complete = match remove_exact_external_tracks(
+            client,
+            playlist,
+            primary,
+            resolved_urls,
+            &plan.remove_urls,
+            &title,
+            timing,
+        )
+        .await
+        {
+            Ok(complete) => complete,
+            Err(SubtitleIpcError::Disconnected) => {
+                return SwapOutcome::Disconnected;
+            }
+            Err(SubtitleIpcError::StaleEpisode) => {
+                return SwapOutcome::Continue;
+            }
+            Err(SubtitleIpcError::UnresolvedEpisode) => {
+                // Not proof of a switch; re-check after a delay
+                // instead of applying (or stalling until an event
+                // that may never fire for this episode).
+                return retry;
+            }
+            Err(e) => {
+                warn!(episode = %title, "subtitle-swap: removal failed: {e}");
+                false
+            }
+        };
+
+        match apply_subtitle_form(
+            client,
+            playlist,
+            primary,
+            resolved_urls,
+            &plan.form,
+            removal_complete,
+            &title,
+            timing,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                warn!(
+                    episode = %title,
+                    form = %plan.form.describe(),
+                    "subtitle-swap: applying subtitle failed, will \
+                     re-check after a delay"
+                );
+                return retry;
+            }
+            Err(SubtitleIpcError::Disconnected) => {
+                return SwapOutcome::Disconnected;
+            }
+            Err(SubtitleIpcError::StaleEpisode) => {
+                return SwapOutcome::Continue;
+            }
+            Err(SubtitleIpcError::UnresolvedEpisode) => {
+                return retry;
+            }
+            Err(e) => {
+                warn!(
+                    episode = %title,
+                    form = %plan.form.describe(),
+                    "subtitle-swap: applying subtitle failed: {e}"
+                );
+                return retry;
+            }
+        }
+
+        if removal_complete {
+            break;
+        }
+        if !matches!(plan.form, SubtitleForm::Auto) {
+            // The desired form is applied and selected; a surviving
+            // previous track is unselected menu residue only. Break to
+            // the pre-commit check rather than re-applying on every
+            // later check, but say so.
+            warn!(
+                episode = %title,
+                form = %plan.form.describe(),
+                "subtitle-swap: previous external track removal \
+                 incomplete; will commit applied form if still on this episode, old track may \
+                 remain unselected in the subtitle menu"
+            );
+            break;
+        }
+        if attempt == SUB_ADD_ATTEMPTS {
+            // Auto degraded to sid=no above; do not commit that as the
+            // episode's form. The delayed re-check retries removal and
+            // only then restores sid=auto, so the episode self-heals
+            // without waiting for another file-loaded.
+            warn!(
+                episode = %title,
+                "subtitle-swap: removal still incomplete after \
+                 {SUB_ADD_ATTEMPTS} attempts; Auto left uncommitted \
+                 at sid=no, will re-check after a delay"
+            );
+            return retry;
+        }
+        tokio::time::sleep(timing.retry_delay).await;
+        match still_on_episode(
+            client,
+            playlist,
+            primary,
+            resolved_urls,
+            &title,
+            timing,
+        )
+        .await
+        {
+            Ok(EpisodePresence::Current) => {}
+            Ok(EpisodePresence::Changed) => return SwapOutcome::Continue,
+            Ok(EpisodePresence::Unknown) => return retry,
+            Err(SubtitleIpcError::Disconnected) => {
+                return SwapOutcome::Disconnected;
+            }
+            Err(e) => {
+                warn!(
+                    episode = %title,
+                    "subtitle-swap: episode re-check failed: {e}"
+                );
+                return retry;
+            }
+        }
+    }
+
+    // Final presence check before committing: writes landing just
+    // before a switch must not record the old title as applied, or
+    // switching back to it would plan `None` and keep the new
+    // load's default subtitle. Unknown defers uncommitted; the
+    // delayed re-check re-applies idempotently.
+    match still_on_episode(
+        client,
+        playlist,
+        primary,
+        resolved_urls,
+        &title,
+        timing,
+    )
+    .await
+    {
+        Ok(EpisodePresence::Current) => {}
+        Ok(EpisodePresence::Changed) => return SwapOutcome::Continue,
+        Ok(EpisodePresence::Unknown) => return retry,
+        Err(SubtitleIpcError::Disconnected) => {
+            return SwapOutcome::Disconnected;
+        }
+        Err(e) => {
+            warn!(
+                episode = %title,
+                "subtitle-swap: episode re-check failed: {e}"
+            );
+            return retry;
+        }
+    }
+    state.commit(title.clone(), plan.form.clone());
+    info!(
+        episode = %title,
+        form = %plan.form.describe(),
+        "subtitle-swap: subtitle applied"
+    );
+    SwapOutcome::Continue
+}
+
+/// Listen for mpv `file-loaded` events and swap the subtitle track whenever
+/// the loaded episode changes, mirroring [`chapter_injection_loop`].
+///
+/// Runs one immediate check on startup in case the first episode finished
+/// loading before `start_loops` subscribed to IPC events.
+/// `startup_external_applied` records whether the launch arguments really
+/// carried the primary external subtitle (`--sub-files-toggle` is plain
+/// mpv only; IINA/mpvnet primaries are applied here via IPC instead).
+pub async fn subtitle_swap_loop(
+    client: MpvClient,
+    events: broadcast::Receiver<Event>,
+    playlist: HashMap<String, PlaybackData>,
+    primary: PlaybackData,
+    resolved_urls: Arc<Mutex<HashMap<String, String>>>,
+    startup_external_applied: bool,
+) {
+    subtitle_swap_loop_with_timing(
+        client,
+        events,
+        playlist,
+        primary,
+        resolved_urls,
+        startup_external_applied,
+        SubtitleSwapTiming::default(),
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn subtitle_swap_loop_with_timing(
+    client: MpvClient,
+    mut events: broadcast::Receiver<Event>,
+    playlist: HashMap<String, PlaybackData>,
+    primary: PlaybackData,
+    resolved_urls: Arc<Mutex<HashMap<String, String>>>,
+    startup_external_applied: bool,
+    timing: SubtitleSwapTiming,
+) {
+    let mut state = SubtitleSwapState::new(&primary, startup_external_applied);
+    let mut delayed_rechecks = 0usize;
+
+    // One check plus bookkeeping for its outcome: `None` keeps waiting
+    // for events, `Some(deadline, trigger)` schedules a delayed
+    // re-check, and disconnect ends the loop. A macro because the
+    // check borrows the loop's state mutably.
+    macro_rules! check {
+        ($trigger:expr) => {
+            match swap_subtitle_for_current_episode(
+                &client,
+                &playlist,
+                &primary,
+                &resolved_urls,
+                &mut state,
+                $trigger,
+                timing,
+            )
+            .await
+            {
+                SwapOutcome::Continue => {
+                    delayed_rechecks = 0;
+                    None
+                }
+                SwapOutcome::Disconnected => return,
+                SwapOutcome::RetryIn { delay, budgeted }
+                    if !budgeted
+                        || delayed_rechecks < SUBTITLE_MAX_DELAYED_RECHECKS =>
+                {
+                    if budgeted {
+                        delayed_rechecks += 1;
+                    }
+                    Some((
+                        tokio::time::Instant::now() + delay,
+                        SubtitleCheckTrigger::Delayed,
+                    ))
+                }
+                SwapOutcome::RetryIn { .. } => {
+                    warn!(
+                        "subtitle-swap: delayed re-check budget \
+                         exhausted; waiting for next file-loaded"
+                    );
+                    None
+                }
+            }
+        };
+    }
+
+    let mut pending = check!(SubtitleCheckTrigger::Initial);
+    loop {
+        // Wait for the next event, or for the delayed re-check deadline
+        // when one is scheduled. Events arriving during the wait are
+        // handled first; a `file-loaded` supersedes the pending
+        // re-check, other events leave its deadline untouched.
+        let recv = match pending {
+            Some((deadline, _)) => {
+                tokio::time::timeout_at(deadline, events.recv()).await
+            }
+            None => Ok(events.recv().await),
+        };
+        match recv {
+            Err(_elapsed) => {
+                if let Some((_, trigger)) = pending.take() {
+                    pending = check!(trigger);
+                }
+            }
+            Ok(Ok(ev)) => {
+                if ev.event == "file-loaded" {
+                    delayed_rechecks = 0;
+                    pending = check!(SubtitleCheckTrigger::FileLoaded);
+                }
+            }
+            Ok(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                debug!(
+                    skipped,
+                    "subtitle-swap: event stream lagged; re-checking \
+                     current episode"
+                );
+                pending = check!(SubtitleCheckTrigger::Lagged);
+            }
+            Ok(Err(broadcast::error::RecvError::Closed)) => break,
         }
     }
 }
@@ -4098,5 +5996,2451 @@ mod tests {
             writes.first(),
             Some(&json!([{"title": "Credits", "time": 2466.856}]))
         );
+    }
+
+    fn sub_external(url: &str) -> Subtitle {
+        Subtitle {
+            external: Some(url.to_owned()),
+            inner_index: None,
+            none: false,
+        }
+    }
+
+    fn sub_inner(idx: i64) -> Subtitle {
+        Subtitle {
+            external: None,
+            inner_index: Some(idx),
+            none: false,
+        }
+    }
+
+    #[test]
+    fn subtitle_form_classification() {
+        assert_eq!(
+            SubtitleForm::of(&sub_external("http://h/s.ass")),
+            SubtitleForm::External("http://h/s.ass".to_owned())
+        );
+        assert_eq!(SubtitleForm::of(&sub_inner(2)), SubtitleForm::Inner(2));
+        // Explicit no-subtitle wins over any leftover selection.
+        assert_eq!(
+            SubtitleForm::of(&Subtitle {
+                external: Some("http://h/s.ass".to_owned()),
+                inner_index: Some(1),
+                none: true,
+            }),
+            SubtitleForm::None
+        );
+        assert_eq!(SubtitleForm::of(&Subtitle::default()), SubtitleForm::Auto);
+        // Empty external URL is not a track; fall through to inner/auto.
+        assert_eq!(
+            SubtitleForm::of(&Subtitle {
+                external: Some(String::new()),
+                inner_index: Some(1),
+                none: false,
+            }),
+            SubtitleForm::Inner(1)
+        );
+        // Log description never carries the token query string.
+        assert_eq!(
+            SubtitleForm::External(
+                "http://h/Subtitles/2/Stream.ass?api_key=secret".to_owned()
+            )
+            .describe(),
+            "external(http://h/Subtitles/2/Stream.ass)"
+        );
+    }
+
+    #[test]
+    fn subtitle_swap_state_plans_and_commits() {
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_external("http://h/ep1.ass");
+        // Plain mpv: startup args applied the primary external subtitle.
+        let mut state = SubtitleSwapState::new(&ep1, true);
+        assert_eq!(state.pending_startup_global(), Some("http://h/ep1.ass"));
+        assert!(
+            state
+                .plan(
+                    "Show S1:E1",
+                    SubtitleForm::External("http://h/ep1.ass".to_owned())
+                )
+                .is_none()
+        );
+
+        // External -> external: remove the startup URL by exact match.
+        let plan = state
+            .plan(
+                "Show S1:E2",
+                SubtitleForm::External("http://h/ep2.ass".to_owned()),
+            )
+            .expect("switch plans a swap");
+        assert_eq!(plan.from_title.as_deref(), Some("Show S1:E1"));
+        assert_eq!(plan.remove_urls, vec!["http://h/ep1.ass".to_owned()]);
+        // Uncommitted (failed swap): planning again yields the same swap.
+        assert_eq!(
+            state.plan(
+                "Show S1:E2",
+                SubtitleForm::External("http://h/ep2.ass".to_owned())
+            ),
+            Some(plan.clone())
+        );
+        state.mark_startup_global_cleared();
+        assert_eq!(state.pending_startup_global(), None);
+        state.commit("Show S1:E2".to_owned(), plan.form.clone());
+        assert!(
+            state
+                .plan(
+                    "Show S1:E2",
+                    SubtitleForm::External("http://h/ep2.ass".to_owned())
+                )
+                .is_none()
+        );
+
+        // Jump straight to E4 inner: startup URL is still an exact-removal
+        // candidate (belt to the cleared global option), deduped with the
+        // previously applied external URL.
+        let plan = state
+            .plan("Show S1:E4", SubtitleForm::Inner(2))
+            .expect("jump plans a swap");
+        assert_eq!(
+            plan.remove_urls,
+            vec!["http://h/ep1.ass".to_owned(), "http://h/ep2.ass".to_owned()]
+        );
+        state.commit("Show S1:E4".to_owned(), plan.form.clone());
+
+        // Inner -> auto: the startup URL must still be removed exactly,
+        // or `sid=auto` could reselect the re-injected first-episode
+        // subtitle. This is the ep2-non-external -> ep3-auto regression.
+        let plan = state
+            .plan("Show S1:E5", SubtitleForm::Auto)
+            .expect("switch plans a swap");
+        assert_eq!(plan.remove_urls, vec!["http://h/ep1.ass".to_owned()]);
+        state.commit("Show S1:E5".to_owned(), plan.form.clone());
+
+        // Back to E1 (A->B->A): swaps again, and the desired startup URL
+        // itself is never a removal candidate.
+        let plan = state
+            .plan(
+                "Show S1:E1",
+                SubtitleForm::External("http://h/ep1.ass".to_owned()),
+            )
+            .expect("return plans a swap");
+        assert!(plan.remove_urls.is_empty());
+    }
+
+    #[test]
+    fn subtitle_swap_state_iina_primary_external_unapplied() {
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_external("http://h/ep1.ass");
+        // IINA/mpvnet: no --sub-files-toggle at startup, so the primary
+        // external subtitle is unapplied and no global option to clear.
+        let state = SubtitleSwapState::new(&ep1, false);
+        assert_eq!(state.pending_startup_global(), None);
+        let plan = state
+            .plan(
+                "Show S1:E1",
+                SubtitleForm::External("http://h/ep1.ass".to_owned()),
+            )
+            .expect("primary external must be applied via IPC");
+        assert!(plan.remove_urls.is_empty());
+
+        // Inner/none primaries reach every mpv-family player via --sid.
+        let mut ep_inner = dummy_data("Show S1:E1", 0);
+        ep_inner.sub = sub_inner(2);
+        let state = SubtitleSwapState::new(&ep_inner, false);
+        assert!(state.plan("Show S1:E1", SubtitleForm::Inner(2)).is_none());
+    }
+
+    #[test]
+    fn external_track_exact_matching_only() {
+        use serde_json::json;
+        let tracks = external_subtitle_tracks(&json!([
+            {"id": 1, "type": "video", "external": false, "selected": true},
+            {"id": 2, "type": "sub", "external": false, "selected": false},
+            {"id": 5, "type": "sub", "external": true,
+             "external-filename": "http://h/ep1.ass", "selected": true},
+            {"id": 6, "type": "sub", "external": true,
+             "external-filename": "http://h/sidecar.srt", "selected": false},
+            {"id": 7, "type": "sub", "external": true,
+             "external-filename": "http://h/ep1.ass", "selected": false},
+        ]));
+        assert_eq!(tracks.len(), 3);
+        // Exact URL matches only, duplicates included; the sidecar track
+        // sharing the file is never touched.
+        assert_eq!(exact_removal_ids(&tracks, "http://h/ep1.ass"), vec![5, 7]);
+        assert_eq!(
+            exact_external_track(&tracks, "http://h/ep1.ass").map(|t| t.id),
+            Some(5)
+        );
+        // No exact match: remove nothing, even though external tracks
+        // exist. A lone sidecar is not assumed to be ours.
+        assert!(exact_removal_ids(&tracks, "http://h/gone.ass").is_empty());
+        let single = external_subtitle_tracks(&json!([
+            {"id": 7, "type": "sub", "external": true,
+             "external-filename": "http://h/sidecar.srt", "selected": true},
+        ]));
+        assert!(exact_removal_ids(&single, "http://h/ep1.ass").is_empty());
+        assert!(exact_external_track(&single, "http://h/ep1.ass").is_none());
+
+        // Malformed track-list shapes degrade to empty.
+        assert!(external_subtitle_tracks(&json!(null)).is_empty());
+        assert!(external_subtitle_tracks(&json!({ "id": 1 })).is_empty());
+        assert!(
+            external_subtitle_tracks(&json!([{ "type": "sub" }])).is_empty()
+        );
+    }
+
+    /// Scripted mock mpv for subtitle-swap loop tests. The script is a
+    /// closure over (command array, current episode index) returning
+    /// `(data, advance_to, send_file_loaded, done)`; mutating commands are
+    /// recorded. Track lists in scripts follow real mpv lifecycle: a new
+    /// file's tracks are fresh, `sub-add` tracks die with their file, and
+    /// only the global `sub-files` startup subtitle reappears per file
+    /// until cleared.
+    #[allow(clippy::type_complexity)]
+    async fn run_subtitle_loop_mock<F>(
+        episodes: Vec<PlaybackData>,
+        startup_external_applied: bool,
+        timing: SubtitleSwapTiming,
+        script: F,
+    ) -> Vec<serde_json::Value>
+    where
+        F: FnMut(
+                &[serde_json::Value],
+                usize,
+            ) -> (serde_json::Value, Option<usize>, bool, bool)
+            + Send
+            + 'static,
+    {
+        run_subtitle_loop_mock_timeout(
+            episodes,
+            startup_external_applied,
+            timing,
+            Duration::from_secs(5),
+            script,
+        )
+        .await
+    }
+
+    async fn run_subtitle_loop_mock_timeout<F>(
+        episodes: Vec<PlaybackData>,
+        startup_external_applied: bool,
+        timing: SubtitleSwapTiming,
+        harness_timeout: Duration,
+        script: F,
+    ) -> Vec<serde_json::Value>
+    where
+        F: FnMut(
+                &[serde_json::Value],
+                usize,
+            ) -> (serde_json::Value, Option<usize>, bool, bool)
+            + Send
+            + 'static,
+    {
+        use serde_json::json;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let (cr, cw) = tokio::io::split(client_io);
+        let client = MpvClient::from_halves(Box::new(cr), Box::new(cw), None);
+        let events = client.subscribe_events();
+        let primary = episodes.first().expect("episodes").clone();
+        let mut playlist = HashMap::new();
+        for ep in &episodes {
+            playlist.insert(ep.media_title.clone(), ep.clone());
+        }
+        let resolved_urls = Arc::new(Mutex::new(HashMap::new()));
+        let actions: Arc<Mutex<Vec<serde_json::Value>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let actions_clone = Arc::clone(&actions);
+        let stage = Arc::new(AtomicUsize::new(0));
+        let stage_clone = Arc::clone(&stage);
+        let mut script = script;
+
+        let server_task = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(server_io);
+            let mut reader = BufReader::new(sr);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let req: serde_json::Value =
+                    serde_json::from_str(line.trim()).unwrap_or_default();
+                line.clear();
+                let id =
+                    req.get("request_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cmd = req
+                    .get("command")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                if matches!(
+                    verb,
+                    "change-list" | "sub-remove" | "sub-add" | "set_property"
+                ) {
+                    actions_clone.lock().unwrap().push(json!(cmd));
+                }
+                let cur = stage_clone.load(Ordering::Relaxed);
+                let (data, advance, send_event, done) = script(&cmd, cur);
+                if let Some(next) = advance {
+                    stage_clone.store(next, Ordering::Relaxed);
+                }
+                let resp = if data == json!("__mpv_error__") {
+                    format!(
+                        "{}\n",
+                        json!({ "request_id": id, "error": "loading failed" })
+                    )
+                } else {
+                    format!(
+                        "{}\n",
+                        json!({ "request_id": id, "error": "success", "data": data })
+                    )
+                };
+                if sw.write_all(resp.as_bytes()).await.is_err() {
+                    break;
+                }
+                if send_event
+                    && sw
+                        .write_all(b"{\"event\":\"file-loaded\"}\n")
+                        .await
+                        .is_err()
+                {
+                    break;
+                }
+                if done {
+                    break;
+                }
+            }
+        });
+
+        let _ = tokio::time::timeout(
+            harness_timeout,
+            subtitle_swap_loop_with_timing(
+                client,
+                events,
+                playlist,
+                primary,
+                resolved_urls,
+                startup_external_applied,
+                timing,
+            ),
+        )
+        .await;
+        server_task.abort();
+        actions.lock().unwrap().clone()
+    }
+
+    fn fast_timing() -> SubtitleSwapTiming {
+        SubtitleSwapTiming {
+            ipc: Duration::from_secs(2),
+            episode_query: Duration::from_secs(2),
+            sub_add: Duration::from_millis(200),
+            confirm_poll: Duration::from_millis(300),
+            retry_delay: Duration::from_millis(10),
+            recheck_delay: Duration::from_millis(50),
+        }
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_clears_global_and_survives_auto_episode() {
+        use serde_json::json;
+        // E1 external (startup --sub-files-toggle), E2 inner, E3 auto.
+        // Real mpv lifecycle: E2's fresh track-list contains the startup
+        // subtitle re-injected by the global option (new id 3) plus an
+        // unrelated sidecar (id 4); after the global option is cleared E3
+        // only has the sidecar, and `sid=auto` must not reselect E1's.
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_external("http://h/ep1.ass");
+        let mut ep2 = dummy_data("Show S1:E2", 0);
+        ep2.sub = sub_inner(2);
+        let ep3 = dummy_data("Show S1:E3", 0);
+        let titles = ["Show S1:E1", "Show S1:E2", "Show S1:E3"];
+
+        let actions = run_subtitle_loop_mock(
+            vec![ep1, ep2, ep3],
+            true,
+            fast_timing(),
+            move |cmd, cur| {
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let arg1 = cmd.get(1).cloned().unwrap_or_default();
+                match (verb, cur) {
+                    ("get_property", _) if arg1 == json!("playlist-pos") => {
+                        (json!(cur), None, false, false)
+                    }
+                    ("get_property", _)
+                        if arg1 == json!(format!("playlist/{cur}/title")) =>
+                    {
+                        (
+                            json!(titles.get(cur).copied().unwrap_or("")),
+                            None,
+                            false,
+                            false,
+                        )
+                    }
+                    ("get_property", 0) if arg1 == json!("track-list") => (
+                        json!([
+                            {"id": 5, "type": "sub", "external": true,
+                             "external-filename": "http://h/ep1.ass",
+                             "selected": true},
+                            {"id": 6, "type": "sub", "external": true,
+                             "external-filename": "http://h/sidecar.srt",
+                             "selected": false},
+                        ]),
+                        None,
+                        false,
+                        false,
+                    ),
+                    // Global option cleared while E1 on screen; user then
+                    // switches to E2.
+                    ("change-list", 0) => (json!(null), Some(1), true, false),
+                    ("get_property", 1) if arg1 == json!("track-list") => (
+                        json!([
+                            {"id": 3, "type": "sub", "external": true,
+                             "external-filename": "http://h/ep1.ass",
+                             "selected": true},
+                            {"id": 4, "type": "sub", "external": true,
+                             "external-filename": "http://h/sidecar.srt",
+                             "selected": false},
+                        ]),
+                        None,
+                        false,
+                        false,
+                    ),
+                    ("set_property", 1) if arg1 == json!("sid") => {
+                        (json!(null), Some(2), true, false)
+                    }
+                    ("get_property", 2) if arg1 == json!("track-list") => (
+                        json!([
+                            {"id": 4, "type": "sub", "external": true,
+                             "external-filename": "http://h/sidecar.srt",
+                             "selected": false},
+                        ]),
+                        None,
+                        false,
+                        false,
+                    ),
+                    ("set_property", 2) if arg1 == json!("sid") => {
+                        (json!(null), None, false, true)
+                    }
+                    _ => (json!(null), None, false, false),
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(
+            actions,
+            vec![
+                json!([
+                    "change-list",
+                    "sub-files",
+                    "remove",
+                    "http://h/ep1.ass"
+                ]),
+                json!(["sub-remove", 3]),
+                json!(["set_property", "sid", 2]),
+                json!(["set_property", "sid", "auto"]),
+            ],
+            "global cleared once, only the exact startup track removed, \
+             sidecar untouched, auto episode clean"
+        );
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_external_to_external_then_auto() {
+        use serde_json::json;
+        // E1 external startup, E2 external via sub-add, E3 auto. E2's
+        // track-list has E1 re-injected; E3's has neither (global cleared,
+        // sub-add track died with E2's file).
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_external("http://h/ep1.ass");
+        let mut ep2 = dummy_data("Show S1:E2", 0);
+        ep2.sub = sub_external("http://h/ep2.ass");
+        let ep3 = dummy_data("Show S1:E3", 0);
+        let titles = ["Show S1:E1", "Show S1:E2", "Show S1:E3"];
+        let mut sub_added = false;
+
+        let actions = run_subtitle_loop_mock(
+            vec![ep1, ep2, ep3],
+            true,
+            fast_timing(),
+            move |cmd, cur| {
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let arg1 = cmd.get(1).cloned().unwrap_or_default();
+                match (verb, cur) {
+                    ("get_property", _) if arg1 == json!("playlist-pos") => {
+                        (json!(cur), None, false, false)
+                    }
+                    ("get_property", _)
+                        if arg1 == json!(format!("playlist/{cur}/title")) =>
+                    {
+                        (
+                            json!(titles.get(cur).copied().unwrap_or("")),
+                            None,
+                            false,
+                            false,
+                        )
+                    }
+                    ("get_property", 0) if arg1 == json!("track-list") => (
+                        json!([{"id": 5, "type": "sub", "external": true,
+                                "external-filename": "http://h/ep1.ass",
+                                "selected": true}]),
+                        None,
+                        false,
+                        false,
+                    ),
+                    ("change-list", 0) => (json!(null), Some(1), true, false),
+                    ("get_property", 1) if arg1 == json!("track-list") => {
+                        if sub_added {
+                            // sub-add landed; confirming query sees the
+                            // exact track, then the user switches to E3.
+                            (
+                                json!([{"id": 4, "type": "sub",
+                                        "external": true,
+                                        "external-filename":
+                                            "http://h/ep2.ass",
+                                        "selected": true}]),
+                                Some(2),
+                                true,
+                                false,
+                            )
+                        } else {
+                            (
+                                json!([{"id": 3, "type": "sub",
+                                        "external": true,
+                                        "external-filename":
+                                            "http://h/ep1.ass",
+                                        "selected": true}]),
+                                None,
+                                false,
+                                false,
+                            )
+                        }
+                    }
+                    ("sub-add", 1) => {
+                        sub_added = true;
+                        (json!(null), None, false, false)
+                    }
+                    ("get_property", 2) if arg1 == json!("track-list") => {
+                        assert!(sub_added);
+                        (json!([]), None, false, false)
+                    }
+                    ("set_property", 2) if arg1 == json!("sid") => {
+                        (json!(null), None, false, true)
+                    }
+                    _ => (json!(null), None, false, false),
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(
+            actions,
+            vec![
+                json!([
+                    "change-list",
+                    "sub-files",
+                    "remove",
+                    "http://h/ep1.ass"
+                ]),
+                json!(["sub-remove", 3]),
+                json!(["sub-add", "http://h/ep2.ass", "select"]),
+                json!(["set_property", "sid", "auto"]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_iina_primary_external_applied_via_ipc() {
+        use serde_json::json;
+        // IINA/mpvnet: startup never carried the external subtitle, so the
+        // loop applies the primary itself and never touches change-list.
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_external("http://h/ep1.ass");
+
+        let mut sub_added = false;
+        let actions = run_subtitle_loop_mock(
+            vec![ep1],
+            false,
+            fast_timing(),
+            move |cmd, _cur| {
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let arg1 = cmd.get(1).cloned().unwrap_or_default();
+                match verb {
+                    "get_property" if arg1 == json!("playlist-pos") => {
+                        (json!(0), None, false, false)
+                    }
+                    "get_property" if arg1 == json!("playlist/0/title") => {
+                        (json!("Show S1:E1"), None, false, false)
+                    }
+                    "get_property" if arg1 == json!("track-list") => {
+                        if sub_added {
+                            (
+                                json!([{"id": 4, "type": "sub",
+                                        "external": true,
+                                        "external-filename":
+                                            "http://h/ep1.ass",
+                                        "selected": true}]),
+                                None,
+                                false,
+                                true,
+                            )
+                        } else {
+                            (
+                                json!([{"id": 1, "type": "video",
+                                        "external": false,
+                                        "selected": true}]),
+                                None,
+                                false,
+                                false,
+                            )
+                        }
+                    }
+                    "sub-add" => {
+                        sub_added = true;
+                        (json!(null), None, false, false)
+                    }
+                    _ => (json!(null), None, false, false),
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(
+            actions,
+            vec![json!(["sub-add", "http://h/ep1.ass", "select"])]
+        );
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_sub_add_failure_retries() {
+        use serde_json::json;
+        // E1 inner (startup --sid), E2 external. First sub-add fails at
+        // the mpv level; the loop retries within the same episode instead
+        // of waiting for the next file-loaded.
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_inner(2);
+        let mut ep2 = dummy_data("Show S1:E2", 0);
+        ep2.sub = sub_external("http://h/ep2.ass");
+        let titles = ["Show S1:E1", "Show S1:E2"];
+        let mut sub_adds = 0usize;
+
+        let actions = run_subtitle_loop_mock(
+            vec![ep1, ep2],
+            true,
+            fast_timing(),
+            move |cmd, cur| {
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let arg1 = cmd.get(1).cloned().unwrap_or_default();
+                match (verb, cur) {
+                    ("get_property", _) if arg1 == json!("playlist-pos") => {
+                        (json!(cur), None, false, false)
+                    }
+                    ("get_property", _)
+                        if arg1 == json!(format!("playlist/{cur}/title")) =>
+                    {
+                        let advance = (cur == 0).then_some(1);
+                        (
+                            json!(titles.get(cur).copied().unwrap_or("")),
+                            advance,
+                            cur == 0,
+                            false,
+                        )
+                    }
+                    ("get_property", _) if arg1 == json!("track-list") => {
+                        if sub_adds >= 2 {
+                            (
+                                json!([{"id": 4, "type": "sub",
+                                        "external": true,
+                                        "external-filename":
+                                            "http://h/ep2.ass",
+                                        "selected": true}]),
+                                None,
+                                false,
+                                true,
+                            )
+                        } else {
+                            (
+                                json!([{"id": 1, "type": "video",
+                                        "external": false,
+                                        "selected": true}]),
+                                None,
+                                false,
+                                false,
+                            )
+                        }
+                    }
+                    ("sub-add", 1) => {
+                        sub_adds += 1;
+                        if sub_adds == 1 {
+                            (json!("__mpv_error__"), None, false, false)
+                        } else {
+                            (json!(null), None, false, false)
+                        }
+                    }
+                    _ => (json!(null), None, false, false),
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(
+            actions,
+            vec![
+                json!(["sub-add", "http://h/ep2.ass", "select"]),
+                json!(["sub-add", "http://h/ep2.ass", "select"]),
+            ],
+            "failed sub-add retried in the same episode"
+        );
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_initial_empty_track_list_no_duplicate_sub_add() {
+        use serde_json::json;
+        // Regression: the immediate startup check runs while mpv is
+        // still opening E1 — playlist title already resolves but
+        // track-list is an empty array and the startup external track
+        // has not been loaded by mpv's own loader yet. The loop must
+        // not judge it missing and race that loader with a duplicate
+        // sub-add. Deterministic phasing by query count, no wall
+        // clock: the first track-list query (global-clear gate) sees
+        // the empty list; the delayed re-check then sees the startup
+        // track and only clears the global option.
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_external("http://h/ep1.ass");
+        let mut track_queries = 0usize;
+
+        let actions = run_subtitle_loop_mock(
+            vec![ep1],
+            true,
+            fast_timing(),
+            move |cmd, _cur| {
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let arg1 = cmd.get(1).cloned().unwrap_or_default();
+                match verb {
+                    "get_property" if arg1 == json!("playlist-pos") => {
+                        (json!(0), None, false, false)
+                    }
+                    "get_property" if arg1 == json!("playlist/0/title") => {
+                        (json!("Show S1:E1"), None, false, false)
+                    }
+                    "get_property" if arg1 == json!("track-list") => {
+                        track_queries += 1;
+                        if track_queries == 1 {
+                            (json!([]), None, false, false)
+                        } else {
+                            (
+                                json!([{"id": 5, "type": "sub",
+                                        "external": true,
+                                        "external-filename":
+                                            "http://h/ep1.ass",
+                                        "selected": true}]),
+                                None,
+                                false,
+                                false,
+                            )
+                        }
+                    }
+                    "change-list" => (json!(null), None, false, true),
+                    _ => (json!(null), None, false, false),
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(
+            actions,
+            vec![json!([
+                "change-list",
+                "sub-files",
+                "remove",
+                "http://h/ep1.ass"
+            ])],
+            "no duplicate sub-add during primary load"
+        );
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_primary_startup_load_failure_rescued() {
+        use serde_json::json;
+        // Regression: mpv adds demuxer tracks before loading external
+        // files, so during the startup external load track-list is
+        // non-empty (video only) while the startup subtitle is still
+        // absent — and if that load fails it stays absent. Before
+        // file-loaded the loop must not race the loader; once
+        // file-loaded fires (mpv sends it only after the external
+        // loader finished) absence is a real failure: clear the
+        // global option unconditionally and rescue once via sub-add.
+        // The rescue delay is stretched past the mock harness timeout
+        // so only the file-loaded path can produce these actions.
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_external("http://h/ep1.ass");
+        let timing = SubtitleSwapTiming {
+            sub_add: Duration::from_secs(30),
+            ..fast_timing()
+        };
+        let mut sub_added = false;
+
+        let actions =
+            run_subtitle_loop_mock(vec![ep1], true, timing, move |cmd, cur| {
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let arg1 = cmd.get(1).cloned().unwrap_or_default();
+                match (verb, cur) {
+                    ("get_property", _) if arg1 == json!("playlist-pos") => {
+                        (json!(0), None, false, false)
+                    }
+                    ("get_property", _)
+                        if arg1 == json!("playlist/0/title") =>
+                    {
+                        (json!("Show S1:E1"), None, false, false)
+                    }
+                    // Stage 0: initial check, video track exists but
+                    // the startup subtitle is still loading (or has
+                    // failed). Answering also queues file-loaded,
+                    // which the loop processes next.
+                    ("get_property", 0) if arg1 == json!("track-list") => (
+                        json!([{"id": 1, "type": "video",
+                                "external": false, "selected": true}]),
+                        None,
+                        true,
+                        false,
+                    ),
+                    // File-loaded check: force-clear the global option
+                    // even though the exact track never appeared.
+                    ("change-list", 0) => (json!(null), Some(1), false, false),
+                    ("get_property", 1) if arg1 == json!("track-list") => {
+                        if sub_added {
+                            (
+                                json!([{"id": 5, "type": "sub",
+                                        "external": true,
+                                        "external-filename":
+                                            "http://h/ep1.ass",
+                                        "selected": true}]),
+                                None,
+                                false,
+                                true,
+                            )
+                        } else {
+                            (
+                                json!([{"id": 1, "type": "video",
+                                        "external": false,
+                                        "selected": true}]),
+                                None,
+                                false,
+                                false,
+                            )
+                        }
+                    }
+                    ("sub-add", 1) => {
+                        sub_added = true;
+                        (json!(null), None, false, false)
+                    }
+                    _ => (json!(null), None, false, false),
+                }
+            })
+            .await;
+
+        assert_eq!(
+            actions,
+            vec![
+                json!([
+                    "change-list",
+                    "sub-files",
+                    "remove",
+                    "http://h/ep1.ass"
+                ]),
+                json!(["sub-add", "http://h/ep1.ass", "select"]),
+            ],
+            "no sub-add before file-loaded; rescued once after it"
+        );
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_auto_removal_failure_retries_not_degraded() {
+        use serde_json::json;
+        // Regression: E1 external startup, E2 auto. The first
+        // sub-remove of the re-injected startup track fails; Auto must
+        // retry removal within the episode and end at sid=auto, not
+        // commit a permanent sid=no degradation.
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_external("http://h/ep1.ass");
+        let ep2 = dummy_data("Show S1:E2", 0);
+        let titles = ["Show S1:E1", "Show S1:E2"];
+        let mut removes = 0usize;
+
+        let actions = run_subtitle_loop_mock(
+            vec![ep1, ep2],
+            true,
+            fast_timing(),
+            move |cmd, cur| {
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let arg1 = cmd.get(1).cloned().unwrap_or_default();
+                match (verb, cur) {
+                    ("get_property", _) if arg1 == json!("playlist-pos") => {
+                        (json!(cur), None, false, false)
+                    }
+                    ("get_property", _)
+                        if arg1 == json!(format!("playlist/{cur}/title")) =>
+                    {
+                        (
+                            json!(titles.get(cur).copied().unwrap_or("")),
+                            None,
+                            false,
+                            false,
+                        )
+                    }
+                    ("get_property", 0) if arg1 == json!("track-list") => (
+                        json!([{"id": 5, "type": "sub", "external": true,
+                                "external-filename": "http://h/ep1.ass",
+                                "selected": true}]),
+                        None,
+                        false,
+                        false,
+                    ),
+                    ("change-list", 0) => (json!(null), Some(1), true, false),
+                    ("get_property", 1) if arg1 == json!("track-list") => (
+                        json!([{"id": 3, "type": "sub", "external": true,
+                                "external-filename": "http://h/ep1.ass",
+                                "selected": true}]),
+                        None,
+                        false,
+                        false,
+                    ),
+                    ("sub-remove", 1) => {
+                        removes += 1;
+                        if removes == 1 {
+                            (json!("__mpv_error__"), None, false, false)
+                        } else {
+                            (json!(null), None, false, false)
+                        }
+                    }
+                    ("set_property", 1)
+                        if arg1 == json!("sid")
+                            && cmd.get(2) == Some(&json!("auto")) =>
+                    {
+                        (json!(null), None, false, true)
+                    }
+                    _ => (json!(null), None, false, false),
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(
+            actions,
+            vec![
+                json!([
+                    "change-list",
+                    "sub-files",
+                    "remove",
+                    "http://h/ep1.ass"
+                ]),
+                json!(["sub-remove", 3]),
+                json!(["set_property", "sid", "no"]),
+                json!(["sub-remove", 3]),
+                json!(["set_property", "sid", "auto"]),
+            ],
+            "removal retried in-episode; Auto ends at sid=auto"
+        );
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_auto_removal_all_fail_delayed_recheck() {
+        use serde_json::json;
+        // Regression: every in-episode removal attempt fails, so Auto
+        // stays uncommitted at sid=no; the delayed re-check (no new
+        // file-loaded fires for the same episode) retries removal and
+        // restores sid=auto once it succeeds.
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_external("http://h/ep1.ass");
+        let ep2 = dummy_data("Show S1:E2", 0);
+        let titles = ["Show S1:E1", "Show S1:E2"];
+        let mut removes = 0usize;
+
+        let actions = run_subtitle_loop_mock(
+            vec![ep1, ep2],
+            true,
+            fast_timing(),
+            move |cmd, cur| {
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let arg1 = cmd.get(1).cloned().unwrap_or_default();
+                match (verb, cur) {
+                    ("get_property", _) if arg1 == json!("playlist-pos") => {
+                        (json!(cur), None, false, false)
+                    }
+                    ("get_property", _)
+                        if arg1 == json!(format!("playlist/{cur}/title")) =>
+                    {
+                        (
+                            json!(titles.get(cur).copied().unwrap_or("")),
+                            None,
+                            false,
+                            false,
+                        )
+                    }
+                    ("get_property", 0) if arg1 == json!("track-list") => (
+                        json!([{"id": 5, "type": "sub", "external": true,
+                                "external-filename": "http://h/ep1.ass",
+                                "selected": true}]),
+                        None,
+                        false,
+                        false,
+                    ),
+                    ("change-list", 0) => (json!(null), Some(1), true, false),
+                    ("get_property", 1) if arg1 == json!("track-list") => (
+                        json!([{"id": 3, "type": "sub", "external": true,
+                                "external-filename": "http://h/ep1.ass",
+                                "selected": true}]),
+                        None,
+                        false,
+                        false,
+                    ),
+                    ("sub-remove", 1) => {
+                        removes += 1;
+                        if removes <= SUB_ADD_ATTEMPTS {
+                            (json!("__mpv_error__"), None, false, false)
+                        } else {
+                            (json!(null), None, false, false)
+                        }
+                    }
+                    ("set_property", 1)
+                        if arg1 == json!("sid")
+                            && cmd.get(2) == Some(&json!("auto")) =>
+                    {
+                        (json!(null), None, false, true)
+                    }
+                    _ => (json!(null), None, false, false),
+                }
+            },
+        )
+        .await;
+
+        let mut expected = vec![json!([
+            "change-list",
+            "sub-files",
+            "remove",
+            "http://h/ep1.ass"
+        ])];
+        for _ in 0..SUB_ADD_ATTEMPTS {
+            expected.push(json!(["sub-remove", 3]));
+            expected.push(json!(["set_property", "sid", "no"]));
+        }
+        expected.push(json!(["sub-remove", 3]));
+        expected.push(json!(["set_property", "sid", "auto"]));
+        assert_eq!(
+            actions, expected,
+            "uncommitted Auto recovered by the delayed re-check"
+        );
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_persistent_failure_rechecks_bounded() {
+        use serde_json::json;
+        // Removal never succeeds: the initial check plus the capped
+        // delayed re-checks run, then the loop stops retrying for
+        // this episode instead of re-forcing sid=no (and re-issuing
+        // IPC) until the next file-loaded. The mock never disconnects,
+        // so this also pins that no further actions appear before the
+        // harness timeout.
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_external("http://h/ep1.ass");
+        let ep2 = dummy_data("Show S1:E2", 0);
+        let titles = ["Show S1:E1", "Show S1:E2"];
+
+        let actions = run_subtitle_loop_mock_timeout(
+            vec![ep1, ep2],
+            true,
+            fast_timing(),
+            // Long enough for the capped re-checks plus a quiet
+            // window pinning that no further actions follow, without
+            // waiting out the default harness timeout.
+            Duration::from_secs(1),
+            move |cmd, cur| {
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let arg1 = cmd.get(1).cloned().unwrap_or_default();
+                match (verb, cur) {
+                    ("get_property", _) if arg1 == json!("playlist-pos") => {
+                        (json!(cur), None, false, false)
+                    }
+                    ("get_property", _)
+                        if arg1 == json!(format!("playlist/{cur}/title")) =>
+                    {
+                        (
+                            json!(titles.get(cur).copied().unwrap_or("")),
+                            None,
+                            false,
+                            false,
+                        )
+                    }
+                    ("get_property", 0) if arg1 == json!("track-list") => (
+                        json!([{"id": 5, "type": "sub", "external": true,
+                                "external-filename": "http://h/ep1.ass",
+                                "selected": true}]),
+                        None,
+                        false,
+                        false,
+                    ),
+                    ("change-list", 0) => (json!(null), Some(1), true, false),
+                    ("get_property", 1) if arg1 == json!("track-list") => (
+                        json!([{"id": 3, "type": "sub", "external": true,
+                                "external-filename": "http://h/ep1.ass",
+                                "selected": true}]),
+                        None,
+                        false,
+                        false,
+                    ),
+                    ("sub-remove", 1) => {
+                        (json!("__mpv_error__"), None, false, false)
+                    }
+                    _ => (json!(null), None, false, false),
+                }
+            },
+        )
+        .await;
+
+        let mut expected = vec![json!([
+            "change-list",
+            "sub-files",
+            "remove",
+            "http://h/ep1.ass"
+        ])];
+        for _ in 0..(1 + SUBTITLE_MAX_DELAYED_RECHECKS) {
+            for _ in 0..SUB_ADD_ATTEMPTS {
+                expected.push(json!(["sub-remove", 3]));
+                expected.push(json!(["set_property", "sid", "no"]));
+            }
+        }
+        assert_eq!(actions, expected, "delayed re-checks are capped");
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_sub_add_success_unconfirmed_retries() {
+        use serde_json::json;
+        // Regression: sub-add replies success but no selected external
+        // track appears within the confirm window. The apply must
+        // continue to the next bounded attempt (which re-checks for
+        // the exact track first) instead of abandoning the episode.
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_inner(2);
+        let mut ep2 = dummy_data("Show S1:E2", 0);
+        ep2.sub = sub_external("http://h/ep2.ass");
+        let titles = ["Show S1:E1", "Show S1:E2"];
+        let mut sub_adds = 0usize;
+
+        let actions = run_subtitle_loop_mock(
+            vec![ep1, ep2],
+            true,
+            SubtitleSwapTiming {
+                // Stretch the delayed re-check past the harness so only
+                // the in-episode attempt retry can produce a second
+                // sub-add.
+                recheck_delay: Duration::from_secs(30),
+                ..fast_timing()
+            },
+            move |cmd, cur| {
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let arg1 = cmd.get(1).cloned().unwrap_or_default();
+                match (verb, cur) {
+                    ("get_property", _) if arg1 == json!("playlist-pos") => {
+                        (json!(cur), None, false, false)
+                    }
+                    ("get_property", _)
+                        if arg1 == json!(format!("playlist/{cur}/title")) =>
+                    {
+                        let advance = (cur == 0).then_some(1);
+                        (
+                            json!(titles.get(cur).copied().unwrap_or("")),
+                            advance,
+                            cur == 0,
+                            false,
+                        )
+                    }
+                    ("get_property", _) if arg1 == json!("track-list") => {
+                        if sub_adds >= 2 {
+                            (
+                                json!([{"id": 4, "type": "sub",
+                                        "external": true,
+                                        "external-filename":
+                                            "http://h/ep2.ass",
+                                        "selected": true}]),
+                                None,
+                                false,
+                                true,
+                            )
+                        } else {
+                            (
+                                json!([{"id": 1, "type": "video",
+                                        "external": false,
+                                        "selected": true}]),
+                                None,
+                                false,
+                                false,
+                            )
+                        }
+                    }
+                    ("sub-add", 1) => {
+                        sub_adds += 1;
+                        (json!(null), None, false, false)
+                    }
+                    _ => (json!(null), None, false, false),
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(
+            actions,
+            vec![
+                json!(["sub-add", "http://h/ep2.ass", "select"]),
+                json!(["sub-add", "http://h/ep2.ass", "select"]),
+            ],
+            "unconfirmed sub-add retried within the episode"
+        );
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_selected_other_external_not_success() {
+        use serde_json::json;
+        // Regression: E2's target external B never appears (sub-add
+        // replies success / times out) while a selected
+        // sidecar/previous external track is present. Only
+        // the exact B URL may confirm success; the other selected
+        // track must not swallow the failure into a commit.
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_inner(2);
+        let mut ep2 = dummy_data("Show S1:E2", 0);
+        ep2.sub = sub_external("http://h/ep2.ass");
+        let titles = ["Show S1:E1", "Show S1:E2"];
+        let mut sub_adds = 0usize;
+
+        let actions = run_subtitle_loop_mock(
+            vec![ep1, ep2],
+            true,
+            SubtitleSwapTiming {
+                recheck_delay: Duration::from_secs(30),
+                ..fast_timing()
+            },
+            move |cmd, cur| {
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let arg1 = cmd.get(1).cloned().unwrap_or_default();
+                match (verb, cur) {
+                    ("get_property", _) if arg1 == json!("playlist-pos") => {
+                        (json!(cur), None, false, false)
+                    }
+                    ("get_property", _)
+                        if arg1 == json!(format!("playlist/{cur}/title")) =>
+                    {
+                        let advance = (cur == 0).then_some(1);
+                        (
+                            json!(titles.get(cur).copied().unwrap_or("")),
+                            advance,
+                            cur == 0,
+                            false,
+                        )
+                    }
+                    ("get_property", _) if arg1 == json!("track-list") => (
+                        json!([
+                            {"id": 1, "type": "video", "external": false,
+                             "selected": true},
+                            {"id": 6, "type": "sub", "external": true,
+                             "external-filename": "http://h/sidecar.srt",
+                             "selected": true}
+                        ]),
+                        None,
+                        false,
+                        false,
+                    ),
+                    ("sub-add", 1) => {
+                        sub_adds += 1;
+                        (json!(null), None, false, sub_adds >= SUB_ADD_ATTEMPTS)
+                    }
+                    _ => (json!(null), None, false, false),
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(
+            actions,
+            vec![
+                json!(["sub-add", "http://h/ep2.ass", "select"]),
+                json!(["sub-add", "http://h/ep2.ass", "select"]),
+                json!(["sub-add", "http://h/ep2.ass", "select"]),
+            ],
+            "selected other external track is not success; all attempts run"
+        );
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_slow_primary_no_sub_add_before_file_loaded() {
+        use serde_json::json;
+        // Regression: a slow startup external load outlasts any fixed
+        // rescue delay. Repeated delayed checks with a non-advancing
+        // position must not settle the primary load or race the
+        // loader; only the real file-loaded rescues a failed load.
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_external("http://h/ep1.ass");
+        let early_sub_add = Arc::new(Mutex::new(false));
+        let early_clone = Arc::clone(&early_sub_add);
+        let mut track_queries = 0usize;
+        let mut event_sent = false;
+        let mut sub_added = false;
+
+        let actions = run_subtitle_loop_mock(
+            vec![ep1],
+            true,
+            fast_timing(),
+            move |cmd, _cur| {
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let arg1 = cmd.get(1).cloned().unwrap_or_default();
+                match verb {
+                    "get_property" if arg1 == json!("playlist-pos") => {
+                        (json!(0), None, false, false)
+                    }
+                    "get_property" if arg1 == json!("playlist/0/title") => {
+                        (json!("Show S1:E1"), None, false, false)
+                    }
+                    "get_property" if arg1 == json!("time-pos") => {
+                        // Real mpv: unavailable until playback is
+                        // initialized (after external files load).
+                        if event_sent {
+                            (json!(10.0), None, false, false)
+                        } else {
+                            (json!(null), None, false, false)
+                        }
+                    }
+                    "get_property" if arg1 == json!("track-list") => {
+                        track_queries += 1;
+                        if sub_added {
+                            (
+                                json!([{"id": 5, "type": "sub",
+                                        "external": true,
+                                        "external-filename":
+                                            "http://h/ep1.ass",
+                                        "selected": true}]),
+                                None,
+                                false,
+                                true,
+                            )
+                        } else {
+                            // Several delayed checks pass before the
+                            // loader finishes and file-loaded fires.
+                            let send = track_queries >= 8 && !event_sent;
+                            if send {
+                                event_sent = true;
+                            }
+                            (
+                                json!([{"id": 1, "type": "video",
+                                        "external": false,
+                                        "selected": true}]),
+                                None,
+                                send,
+                                false,
+                            )
+                        }
+                    }
+                    "change-list" => (json!(null), None, false, false),
+                    "sub-add" => {
+                        if !event_sent {
+                            *early_clone.lock().unwrap() = true;
+                        }
+                        sub_added = true;
+                        (json!(null), None, false, false)
+                    }
+                    _ => (json!(null), None, false, false),
+                }
+            },
+        )
+        .await;
+
+        assert!(
+            !*early_sub_add.lock().unwrap(),
+            "no sub-add before file-loaded however long the load takes"
+        );
+        assert_eq!(
+            actions,
+            vec![
+                json!([
+                    "change-list",
+                    "sub-files",
+                    "remove",
+                    "http://h/ep1.ass"
+                ]),
+                json!(["sub-add", "http://h/ep1.ass", "select"]),
+            ],
+            "failed startup load rescued once after file-loaded"
+        );
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_missed_file_loaded_rescued_on_numeric_pos() {
+        use serde_json::json;
+        // file-loaded was missed before subscribing, the startup
+        // load failed, and playback is paused at the start: a
+        // numeric time-pos alone proves playback initialized
+        // (after external files load), so the rescue proceeds
+        // without the event or any position advance.
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_external("http://h/ep1.ass");
+        let mut sub_added = false;
+
+        let actions = run_subtitle_loop_mock(
+            vec![ep1],
+            true,
+            fast_timing(),
+            move |cmd, _cur| {
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let arg1 = cmd.get(1).cloned().unwrap_or_default();
+                match verb {
+                    "get_property" if arg1 == json!("playlist-pos") => {
+                        (json!(0), None, false, false)
+                    }
+                    "get_property" if arg1 == json!("playlist/0/title") => {
+                        (json!("Show S1:E1"), None, false, false)
+                    }
+                    "get_property" if arg1 == json!("time-pos") => {
+                        (json!(0.0), None, false, false)
+                    }
+                    "get_property" if arg1 == json!("track-list") => {
+                        if sub_added {
+                            (
+                                json!([{"id": 5, "type": "sub",
+                                        "external": true,
+                                        "external-filename":
+                                            "http://h/ep1.ass",
+                                        "selected": true}]),
+                                None,
+                                false,
+                                true,
+                            )
+                        } else {
+                            (
+                                json!([{"id": 1, "type": "video",
+                                        "external": false,
+                                        "selected": true}]),
+                                None,
+                                false,
+                                false,
+                            )
+                        }
+                    }
+                    "change-list" => (json!(null), None, false, false),
+                    "sub-add" => {
+                        sub_added = true;
+                        (json!(null), None, false, false)
+                    }
+                    _ => (json!(null), None, false, false),
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(
+            actions,
+            vec![
+                json!([
+                    "change-list",
+                    "sub-files",
+                    "remove",
+                    "http://h/ep1.ass"
+                ]),
+                json!(["sub-add", "http://h/ep1.ass", "select"]),
+            ],
+            "numeric time-pos settles a missed file-loaded while paused"
+        );
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_select_query_failure_no_blind_sub_add() {
+        use serde_json::json;
+        // Regression: the exact-track check's track-list query fails
+        // transiently while the exact track actually exists. Absence
+        // is unproven, so the loop must re-check, not sub-add a
+        // duplicate.
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_inner(2);
+        let mut ep2 = dummy_data("Show S1:E2", 0);
+        ep2.sub = sub_external("http://h/ep2.ass");
+        let titles = ["Show S1:E1", "Show S1:E2"];
+        let mut track_queries = 0usize;
+
+        let actions = run_subtitle_loop_mock(
+            vec![ep1, ep2],
+            true,
+            fast_timing(),
+            move |cmd, cur| {
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let arg1 = cmd.get(1).cloned().unwrap_or_default();
+                match (verb, cur) {
+                    ("get_property", _) if arg1 == json!("playlist-pos") => {
+                        (json!(cur), None, false, false)
+                    }
+                    ("get_property", _)
+                        if arg1 == json!(format!("playlist/{cur}/title")) =>
+                    {
+                        let advance = (cur == 0).then_some(1);
+                        (
+                            json!(titles.get(cur).copied().unwrap_or("")),
+                            advance,
+                            cur == 0,
+                            false,
+                        )
+                    }
+                    ("get_property", 1) if arg1 == json!("track-list") => {
+                        track_queries += 1;
+                        match track_queries {
+                            // wait_for_tracks: file tracks exist.
+                            1 => (
+                                json!([{"id": 1, "type": "video",
+                                        "external": false,
+                                        "selected": true}]),
+                                None,
+                                false,
+                                false,
+                            ),
+                            // select_exact check: transient failure.
+                            2 => (json!("__mpv_error__"), None, false, false),
+                            // Retry: exact track was there all along.
+                            _ => (
+                                json!([{"id": 4, "type": "sub",
+                                        "external": true,
+                                        "external-filename":
+                                            "http://h/ep2.ass",
+                                        "selected": true}]),
+                                None,
+                                false,
+                                true,
+                            ),
+                        }
+                    }
+                    _ => (json!(null), None, false, false),
+                }
+            },
+        )
+        .await;
+
+        assert!(
+            actions.is_empty(),
+            "no blind sub-add after a failed exact-track check: {actions:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_change_list_failure_short_recheck() {
+        use serde_json::json;
+        // A failed global clear retries on the short re-check delay,
+        // not a network-scale one. sub_add timing is stretched past
+        // the harness so only the short delay can produce the second
+        // change-list.
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_external("http://h/ep1.ass");
+        let timing = SubtitleSwapTiming {
+            sub_add: Duration::from_secs(30),
+            ..fast_timing()
+        };
+        let mut clears = 0usize;
+
+        let actions = run_subtitle_loop_mock(
+            vec![ep1],
+            true,
+            timing,
+            move |cmd, _cur| {
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let arg1 = cmd.get(1).cloned().unwrap_or_default();
+                match verb {
+                    "get_property" if arg1 == json!("playlist-pos") => {
+                        (json!(0), None, false, false)
+                    }
+                    "get_property" if arg1 == json!("playlist/0/title") => {
+                        (json!("Show S1:E1"), None, false, false)
+                    }
+                    "get_property" if arg1 == json!("track-list") => (
+                        json!([{"id": 5, "type": "sub", "external": true,
+                                "external-filename": "http://h/ep1.ass",
+                                "selected": true}]),
+                        None,
+                        false,
+                        false,
+                    ),
+                    "change-list" => {
+                        clears += 1;
+                        if clears == 1 {
+                            (json!("__mpv_error__"), None, false, false)
+                        } else {
+                            (json!(null), None, false, true)
+                        }
+                    }
+                    _ => (json!(null), None, false, false),
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(
+            actions,
+            vec![
+                json!([
+                    "change-list",
+                    "sub-files",
+                    "remove",
+                    "http://h/ep1.ass"
+                ]),
+                json!([
+                    "change-list",
+                    "sub-files",
+                    "remove",
+                    "http://h/ep1.ass"
+                ]),
+            ],
+            "failed clear retried on the short re-check delay"
+        );
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_exact_track_sid_failure_no_duplicate_sub_add() {
+        use serde_json::json;
+        // Regression: the exact external track exists but is not
+        // selected, and selecting it via sid keeps failing. Absence
+        // is disproven, so the loop must retry selection, never
+        // sub-add a duplicate. An empty track-list on the first
+        // exact check (same-episode reload) likewise proves nothing.
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_inner(2);
+        let mut ep2 = dummy_data("Show S1:E2", 0);
+        ep2.sub = sub_external("http://h/ep2.ass");
+        let titles = ["Show S1:E1", "Show S1:E2"];
+        let mut track_queries = 0usize;
+        let mut sid_attempts = 0usize;
+
+        let actions = run_subtitle_loop_mock(
+            vec![ep1, ep2],
+            true,
+            fast_timing(),
+            move |cmd, cur| {
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let arg1 = cmd.get(1).cloned().unwrap_or_default();
+                match (verb, cur) {
+                    ("get_property", _) if arg1 == json!("playlist-pos") => {
+                        (json!(cur), None, false, false)
+                    }
+                    ("get_property", _)
+                        if arg1 == json!(format!("playlist/{cur}/title")) =>
+                    {
+                        let advance = (cur == 0).then_some(1);
+                        (
+                            json!(titles.get(cur).copied().unwrap_or("")),
+                            advance,
+                            cur == 0,
+                            false,
+                        )
+                    }
+                    ("get_property", 1) if arg1 == json!("track-list") => {
+                        track_queries += 1;
+                        match track_queries {
+                            // wait_for_tracks: file tracks exist.
+                            1 => (
+                                json!([{"id": 1, "type": "video",
+                                        "external": false,
+                                        "selected": true}]),
+                                None,
+                                false,
+                                false,
+                            ),
+                            // First exact check: reload emptied the
+                            // list; absence unproven.
+                            2 => (json!([]), None, false, false),
+                            // Exact track present, unselected.
+                            _ => (
+                                json!([{"id": 4, "type": "sub",
+                                        "external": true,
+                                        "external-filename":
+                                            "http://h/ep2.ass",
+                                        "selected": false}]),
+                                None,
+                                false,
+                                false,
+                            ),
+                        }
+                    }
+                    ("set_property", 1) if arg1 == json!("sid") => {
+                        sid_attempts += 1;
+                        (json!("__mpv_error__"), None, false, sid_attempts >= 3)
+                    }
+                    _ => (json!(null), None, false, false),
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(
+            actions,
+            vec![
+                json!(["set_property", "sid", 4]),
+                json!(["set_property", "sid", 4]),
+                json!(["set_property", "sid", 4]),
+            ],
+            "existing exact track retried via sid, never duplicated"
+        );
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_primary_reentry_pending_guard() {
+        use serde_json::json;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        // Regression: the global clear keeps failing, so the startup
+        // subtitle stays pending. E1 settles, is left for E2 (which
+        // commits), then re-entered before its new file-loaded:
+        // settled evidence from the first visit must not carry over,
+        // and the plan-Some apply must not race this visit's
+        // external loader. Only the re-entry file-loaded rescues
+        // the failed startup load, exactly once.
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let (cr, cw) = tokio::io::split(client_io);
+        let client = MpvClient::from_halves(Box::new(cr), Box::new(cw), None);
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_external("http://h/ep1.ass");
+        let mut ep2 = dummy_data("Show S1:E2", 0);
+        ep2.sub = sub_inner(2);
+        let mut playlist = HashMap::new();
+        playlist.insert(ep1.media_title.clone(), ep1.clone());
+        playlist.insert(ep2.media_title.clone(), ep2.clone());
+        let resolved_urls = Mutex::new(HashMap::new());
+        let sub_added = Arc::new(AtomicBool::new(false));
+        let sub_added_clone = Arc::clone(&sub_added);
+        let sub_adds = Arc::new(Mutex::new(0usize));
+        let sub_adds_clone = Arc::clone(&sub_adds);
+
+        let server_task = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(server_io);
+            let mut reader = BufReader::new(sr);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let req: serde_json::Value =
+                    serde_json::from_str(line.trim()).unwrap_or_default();
+                line.clear();
+                let id =
+                    req.get("request_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cmd = req
+                    .get("command")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let arg1 = cmd.get(1).cloned().unwrap_or_default();
+                let (data, error) = match verb {
+                    "get_property" if arg1 == json!("playlist-pos") => {
+                        (json!(0), false)
+                    }
+                    "get_property" if arg1 == json!("playlist/0/title") => {
+                        (json!("Show S1:E1"), false)
+                    }
+                    "get_property" if arg1 == json!("time-pos") => {
+                        (json!(null), false)
+                    }
+                    "get_property" if arg1 == json!("track-list") => {
+                        if sub_added_clone.load(Ordering::Relaxed) {
+                            (
+                                json!([{"id": 5, "type": "sub",
+                                        "external": true,
+                                        "external-filename":
+                                            "http://h/ep1.ass",
+                                        "selected": true}]),
+                                false,
+                            )
+                        } else {
+                            (
+                                json!([{"id": 1, "type": "video",
+                                        "external": false,
+                                        "selected": true}]),
+                                false,
+                            )
+                        }
+                    }
+                    "change-list" => (json!(null), true),
+                    "sub-add" => {
+                        *sub_adds_clone.lock().unwrap() += 1;
+                        sub_added_clone.store(true, Ordering::Relaxed);
+                        (json!(null), false)
+                    }
+                    _ => (json!(null), false),
+                };
+                let resp = if error {
+                    format!(
+                        "{}\n",
+                        json!({ "request_id": id, "error": "loading failed" })
+                    )
+                } else {
+                    format!(
+                        "{}\n",
+                        json!({ "request_id": id, "error": "success",
+                                "data": data })
+                    )
+                };
+                if sw.write_all(resp.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut state = SubtitleSwapState::new(&ep1, true);
+        // First visit settled, then E2 observed and committed.
+        state.primary_load_settled = true;
+        state.observe_title("Show S1:E2");
+        state.commit("Show S1:E2".to_owned(), SubtitleForm::Inner(2));
+        assert!(state.pending_startup_global().is_some());
+
+        let outcome = swap_subtitle_for_current_episode(
+            &client,
+            &playlist,
+            &ep1,
+            &resolved_urls,
+            &mut state,
+            SubtitleCheckTrigger::Delayed,
+            fast_timing(),
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            SwapOutcome::RetryIn {
+                delay: fast_timing().recheck_delay,
+                budgeted: false,
+            },
+            "re-entry waits for this visit to settle"
+        );
+        assert_eq!(
+            *sub_adds.lock().unwrap(),
+            0,
+            "no sub-add on primary re-entry before its file-loaded"
+        );
+
+        let outcome = swap_subtitle_for_current_episode(
+            &client,
+            &playlist,
+            &ep1,
+            &resolved_urls,
+            &mut state,
+            SubtitleCheckTrigger::FileLoaded,
+            fast_timing(),
+        )
+        .await;
+        server_task.abort();
+        assert_eq!(outcome, SwapOutcome::Continue);
+        assert_eq!(
+            *sub_adds.lock().unwrap(),
+            1,
+            "failed startup load rescued exactly once after re-entry \
+             file-loaded"
+        );
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_switch_before_sub_remove_abandons_stale_check() {
+        use serde_json::json;
+        // E1 external startup, E2 inner, E3 auto. The user switches
+        // E2 -> E3 after E2's removal track-list query but before its
+        // sub-remove write: the stale check must abandon without
+        // removing E2's track id (per-file, could name another track
+        // in E3) or writing E2's sid; E3's queued file-loaded then
+        // removes its own exact track and applies auto.
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_external("http://h/ep1.ass");
+        let mut ep2 = dummy_data("Show S1:E2", 0);
+        ep2.sub = sub_inner(2);
+        let ep3 = dummy_data("Show S1:E3", 0);
+        let titles = ["Show S1:E1", "Show S1:E2", "Show S1:E3"];
+        let mut track_queries = 0usize;
+
+        let actions = run_subtitle_loop_mock(
+            vec![ep1, ep2, ep3],
+            true,
+            fast_timing(),
+            move |cmd, cur| {
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let arg1 = cmd.get(1).cloned().unwrap_or_default();
+                match (verb, cur) {
+                    ("get_property", _) if arg1 == json!("playlist-pos") => {
+                        (json!(cur), None, false, false)
+                    }
+                    ("get_property", _)
+                        if arg1 == json!(format!("playlist/{cur}/title")) =>
+                    {
+                        (
+                            json!(titles.get(cur).copied().unwrap_or("")),
+                            None,
+                            false,
+                            false,
+                        )
+                    }
+                    ("get_property", _) if arg1 == json!("track-list") => {
+                        track_queries += 1;
+                        match track_queries {
+                            // E1 global-clear check.
+                            1 => (
+                                json!([{"id": 5, "type": "sub",
+                                        "external": true,
+                                        "external-filename":
+                                            "http://h/ep1.ass",
+                                        "selected": true}]),
+                                None,
+                                false,
+                                false,
+                            ),
+                            // E1 plan-none re-check, already on E2's
+                            // file: exact track present, no writes.
+                            2 => (
+                                json!([{"id": 3, "type": "sub",
+                                        "external": true,
+                                        "external-filename":
+                                            "http://h/ep1.ass",
+                                        "selected": true}]),
+                                None,
+                                false,
+                                false,
+                            ),
+                            // E2 removal query; user switches to E3
+                            // before the sub-remove write.
+                            3 => (
+                                json!([{"id": 3, "type": "sub",
+                                        "external": true,
+                                        "external-filename":
+                                            "http://h/ep1.ass",
+                                        "selected": true}]),
+                                Some(2),
+                                true,
+                                false,
+                            ),
+                            // E3 removal query: its own exact track.
+                            _ => (
+                                json!([{"id": 7, "type": "sub",
+                                        "external": true,
+                                        "external-filename":
+                                            "http://h/ep1.ass",
+                                        "selected": true}]),
+                                None,
+                                false,
+                                false,
+                            ),
+                        }
+                    }
+                    ("change-list", 0) => (json!(null), Some(1), true, false),
+                    ("set_property", 2) if arg1 == json!("sid") => {
+                        (json!(null), None, false, true)
+                    }
+                    _ => (json!(null), None, false, false),
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(
+            actions,
+            vec![
+                json!([
+                    "change-list",
+                    "sub-files",
+                    "remove",
+                    "http://h/ep1.ass"
+                ]),
+                json!(["sub-remove", 7]),
+                json!(["set_property", "sid", "auto"]),
+            ],
+            "stale E2 check wrote nothing; E3 removed its own track"
+        );
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_switch_before_sid_write_abandons_stale_check() {
+        use serde_json::json;
+        // E1 inner, E2 inner, E3 auto, no external tracks to remove:
+        // the only write is set sid. The user switches E2 -> E3 right
+        // after E2's initial episode query, so the pre-write re-check
+        // must abandon instead of landing E2's sid on E3; E3's queued
+        // file-loaded then applies auto. Covers the Inner/None/Auto
+        // sid path that never had the external form's wait.
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_inner(2);
+        let mut ep2 = dummy_data("Show S1:E2", 0);
+        ep2.sub = sub_inner(3);
+        let ep3 = dummy_data("Show S1:E3", 0);
+        let titles = ["Show S1:E1", "Show S1:E2", "Show S1:E3"];
+
+        let actions = run_subtitle_loop_mock(
+            vec![ep1, ep2, ep3],
+            true,
+            fast_timing(),
+            move |cmd, cur| {
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let arg1 = cmd.get(1).cloned().unwrap_or_default();
+                match (verb, cur) {
+                    ("get_property", _) if arg1 == json!("playlist-pos") => {
+                        (json!(cur), None, false, false)
+                    }
+                    ("get_property", _)
+                        if arg1 == json!(format!("playlist/{cur}/title")) =>
+                    {
+                        // Answer with the episode just queried, then
+                        // advance: E1's initial check hands over to E2,
+                        // and E2's check is already stale by write time.
+                        let advance = match cur {
+                            0 => Some(1),
+                            1 => Some(2),
+                            _ => None,
+                        };
+                        (
+                            json!(titles.get(cur).copied().unwrap_or("")),
+                            advance,
+                            advance.is_some(),
+                            false,
+                        )
+                    }
+                    ("set_property", 2) if arg1 == json!("sid") => {
+                        (json!(null), None, false, true)
+                    }
+                    _ => (json!(null), None, false, false),
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(
+            actions,
+            vec![json!(["set_property", "sid", "auto"])],
+            "E2's sid never landed on E3"
+        );
+    }
+
+    /// Direct-swap harness for the write-guard outcomes: E2 inner is
+    /// planned, then an episode re-check either sees E3 (`changed`)
+    /// or cannot resolve the episode at all (playlist-pos -1). With
+    /// `after_write` the pre-write guard still sees E2 and the sid
+    /// write succeeds; only the final pre-commit re-check sees the
+    /// change. Returns the outcome, sid writes, and the state's
+    /// applied title afterwards.
+    async fn swap_write_guard_outcome(
+        changed: bool,
+        after_write: bool,
+    ) -> (SwapOutcome, usize, Option<String>) {
+        use serde_json::json;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let (cr, cw) = tokio::io::split(client_io);
+        let client = MpvClient::from_halves(Box::new(cr), Box::new(cw), None);
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_inner(2);
+        let mut ep2 = dummy_data("Show S1:E2", 0);
+        ep2.sub = sub_inner(3);
+        let ep3 = dummy_data("Show S1:E3", 0);
+        let mut playlist = HashMap::new();
+        for ep in [&ep1, &ep2, &ep3] {
+            playlist.insert(ep.media_title.clone(), ep.clone());
+        }
+        let resolved_urls = Mutex::new(HashMap::new());
+        let sid_writes = Arc::new(Mutex::new(0usize));
+        let sid_writes_clone = Arc::clone(&sid_writes);
+
+        let server_task = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(server_io);
+            let mut reader = BufReader::new(sr);
+            let mut line = String::new();
+            let mut pos_queries = 0usize;
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let req: serde_json::Value =
+                    serde_json::from_str(line.trim()).unwrap_or_default();
+                line.clear();
+                let id =
+                    req.get("request_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cmd = req
+                    .get("command")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let arg1 = cmd.get(1).cloned().unwrap_or_default();
+                let data = match verb {
+                    "get_property" if arg1 == json!("playlist-pos") => {
+                        pos_queries += 1;
+                        // First query plans E2. The write guard sees
+                        // E3/idle immediately, or — `after_write` —
+                        // still sees E2 so the sid write lands and
+                        // only the pre-commit re-check sees E3/idle.
+                        if pos_queries == 1 || (after_write && pos_queries == 2)
+                        {
+                            json!(1)
+                        } else if changed {
+                            json!(2)
+                        } else {
+                            json!(-1)
+                        }
+                    }
+                    "get_property" if arg1 == json!("playlist/1/title") => {
+                        json!("Show S1:E2")
+                    }
+                    "get_property" if arg1 == json!("playlist/2/title") => {
+                        json!("Show S1:E3")
+                    }
+                    "set_property" if arg1 == json!("sid") => {
+                        *sid_writes_clone.lock().unwrap() += 1;
+                        json!(null)
+                    }
+                    _ => json!(null),
+                };
+                let resp = format!(
+                    "{}\n",
+                    json!({ "request_id": id, "error": "success",
+                            "data": data })
+                );
+                if sw.write_all(resp.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut state = SubtitleSwapState::new(&ep1, true);
+        let outcome = swap_subtitle_for_current_episode(
+            &client,
+            &playlist,
+            &ep1,
+            &resolved_urls,
+            &mut state,
+            SubtitleCheckTrigger::FileLoaded,
+            fast_timing(),
+        )
+        .await;
+        server_task.abort();
+        let writes = *sid_writes.lock().unwrap();
+        (outcome, writes, state.applied_title.clone())
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_stale_write_guard_continues_without_budget() {
+        // Confirmed switch before the sid write: StaleEpisode must
+        // reach the swap loop as Continue (queued file-loaded plans
+        // E3), not be swallowed into a budgeted failure re-check.
+        let (outcome, sid_writes, applied) =
+            swap_write_guard_outcome(true, false).await;
+        assert_eq!(outcome, SwapOutcome::Continue);
+        assert_eq!(sid_writes, 0, "E2's sid never landed on E3");
+        assert_eq!(applied.as_deref(), Some("Show S1:E1"));
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_unresolved_write_guard_schedules_recheck() {
+        // Episode temporarily unresolvable (not proof of a switch):
+        // the swap must schedule a delayed re-check instead of
+        // abandoning as stale and stalling until the next event.
+        let (outcome, sid_writes, applied) =
+            swap_write_guard_outcome(false, false).await;
+        assert_eq!(
+            outcome,
+            SwapOutcome::RetryIn {
+                delay: fast_timing().recheck_delay,
+                budgeted: true,
+            }
+        );
+        assert_eq!(sid_writes, 0);
+        assert_eq!(applied.as_deref(), Some("Show S1:E1"));
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_switch_after_write_does_not_commit() {
+        // The sid write lands on E2, then the user switches to E3
+        // before the commit: the final presence re-check must keep
+        // E2 uncommitted (applied title stays E1), or switching
+        // back to E2 would plan `None` and keep the new load's
+        // default subtitle. Continue, no budget consumed — the
+        // queued file-loaded plans E3.
+        let (outcome, sid_writes, applied) =
+            swap_write_guard_outcome(true, true).await;
+        assert_eq!(outcome, SwapOutcome::Continue);
+        assert_eq!(sid_writes, 1, "sid write landed before the switch");
+        assert_eq!(
+            applied.as_deref(),
+            Some("Show S1:E1"),
+            "E2 not committed after switching away mid-check"
+        );
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_unresolved_after_write_defers_commit() {
+        // Same window, but the final re-check cannot resolve the
+        // episode: defer uncommitted to a budgeted re-check (which
+        // re-applies idempotently) instead of committing blind.
+        let (outcome, sid_writes, applied) =
+            swap_write_guard_outcome(false, true).await;
+        assert_eq!(
+            outcome,
+            SwapOutcome::RetryIn {
+                delay: fast_timing().recheck_delay,
+                budgeted: true,
+            }
+        );
+        assert_eq!(sid_writes, 1, "sid write landed before the check");
+        assert_eq!(
+            applied.as_deref(),
+            Some("Show S1:E1"),
+            "E2 not committed while presence is unknown"
+        );
+    }
+
+    /// Direct-swap harness for the wait-for-tracks outcomes: E2's
+    /// external form waits on an empty `track-list` (file still
+    /// opening), and the wait's episode re-check then sees E3
+    /// (`changed`) or cannot resolve the episode (playlist-pos -1).
+    async fn swap_wait_for_tracks_outcome(
+        changed: bool,
+    ) -> (SwapOutcome, usize) {
+        use serde_json::json;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let (cr, cw) = tokio::io::split(client_io);
+        let client = MpvClient::from_halves(Box::new(cr), Box::new(cw), None);
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_inner(2);
+        let mut ep2 = dummy_data("Show S1:E2", 0);
+        ep2.sub = sub_external("http://h/ep2.ass");
+        let ep3 = dummy_data("Show S1:E3", 0);
+        let mut playlist = HashMap::new();
+        for ep in [&ep1, &ep2, &ep3] {
+            playlist.insert(ep.media_title.clone(), ep.clone());
+        }
+        let resolved_urls = Mutex::new(HashMap::new());
+        let writes = Arc::new(Mutex::new(0usize));
+        let writes_clone = Arc::clone(&writes);
+
+        let server_task = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(server_io);
+            let mut reader = BufReader::new(sr);
+            let mut line = String::new();
+            let mut pos_queries = 0usize;
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let req: serde_json::Value =
+                    serde_json::from_str(line.trim()).unwrap_or_default();
+                line.clear();
+                let id =
+                    req.get("request_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cmd = req
+                    .get("command")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let arg1 = cmd.get(1).cloned().unwrap_or_default();
+                let data = match verb {
+                    "get_property" if arg1 == json!("playlist-pos") => {
+                        pos_queries += 1;
+                        // First query plans E2; the wait's re-check
+                        // sees E3 (changed) or idle (unresolved).
+                        if pos_queries == 1 {
+                            json!(1)
+                        } else if changed {
+                            json!(2)
+                        } else {
+                            json!(-1)
+                        }
+                    }
+                    "get_property" if arg1 == json!("playlist/1/title") => {
+                        json!("Show S1:E2")
+                    }
+                    "get_property" if arg1 == json!("playlist/2/title") => {
+                        json!("Show S1:E3")
+                    }
+                    // File still opening: no tracks yet.
+                    "get_property" if arg1 == json!("track-list") => {
+                        json!([])
+                    }
+                    "set_property" | "sub-add" | "sub-remove" => {
+                        *writes_clone.lock().unwrap() += 1;
+                        json!(null)
+                    }
+                    _ => json!(null),
+                };
+                let resp = format!(
+                    "{}\n",
+                    json!({ "request_id": id, "error": "success",
+                            "data": data })
+                );
+                if sw.write_all(resp.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut state = SubtitleSwapState::new(&ep1, true);
+        // The wait re-checks the episode after one second; give it
+        // a confirm window that reaches that check.
+        let timing = SubtitleSwapTiming {
+            confirm_poll: Duration::from_secs(2),
+            ..fast_timing()
+        };
+        let outcome = swap_subtitle_for_current_episode(
+            &client,
+            &playlist,
+            &ep1,
+            &resolved_urls,
+            &mut state,
+            SubtitleCheckTrigger::FileLoaded,
+            timing,
+        )
+        .await;
+        server_task.abort();
+        let writes = *writes.lock().unwrap();
+        (outcome, writes)
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_switch_while_waiting_for_tracks_continues() {
+        // Confirmed switch during the track wait: Continue without
+        // consuming the delayed-recheck budget, like every other
+        // confirmed-switch path.
+        let (outcome, writes) = swap_wait_for_tracks_outcome(true).await;
+        assert_eq!(outcome, SwapOutcome::Continue);
+        assert_eq!(writes, 0);
+    }
+
+    #[tokio::test]
+    async fn subtitle_swap_unresolved_while_waiting_for_tracks_retries() {
+        // Unresolvable during the track wait proves no switch:
+        // budgeted re-check, not abandonment.
+        let (outcome, writes) = swap_wait_for_tracks_outcome(false).await;
+        assert_eq!(
+            outcome,
+            SwapOutcome::RetryIn {
+                delay: fast_timing().recheck_delay,
+                budgeted: true,
+            }
+        );
+        assert_eq!(writes, 0);
+    }
+
+    #[tokio::test]
+    async fn apply_external_timeout_confirms_via_track_list() {
+        use serde_json::json;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        // sub-add is spawn-thread in mpv: the reply waits for the network
+        // load. Simulate a reply slower than the client timeout while the
+        // track actually appears; the loop must confirm via track-list
+        // and not issue a duplicate sub-add.
+        let (client_io, server_io) = tokio::io::duplex(8192);
+        let (cr, cw) = tokio::io::split(client_io);
+        let client = MpvClient::from_halves(Box::new(cr), Box::new(cw), None);
+        let mut ep1 = dummy_data("Show S1:E1", 0);
+        ep1.sub = sub_inner(2);
+        let mut playlist = HashMap::new();
+        playlist.insert(ep1.media_title.clone(), ep1.clone());
+        let resolved_urls = Mutex::new(HashMap::new());
+        let sub_adds = Arc::new(Mutex::new(0usize));
+        let sub_adds_clone = Arc::clone(&sub_adds);
+
+        let server_task = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(server_io);
+            let mut reader = BufReader::new(sr);
+            let mut line = String::new();
+            let mut held_sub_add: Option<u64> = None;
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                let req: serde_json::Value =
+                    serde_json::from_str(line.trim()).unwrap_or_default();
+                line.clear();
+                let id =
+                    req.get("request_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cmd = req
+                    .get("command")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let verb = cmd.first().and_then(|v| v.as_str()).unwrap_or("");
+                let arg1 = cmd.get(1).cloned().unwrap_or_default();
+                match verb {
+                    "get_property" if arg1 == json!("playlist-pos") => {
+                        let resp = format!(
+                            "{}\n",
+                            json!({ "request_id": id, "error": "success",
+                                    "data": json!(0) })
+                        );
+                        if sw.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    "get_property" if arg1 == json!("playlist/0/title") => {
+                        let resp = format!(
+                            "{}\n",
+                            json!({ "request_id": id, "error": "success",
+                                    "data": json!("Show S1:E1") })
+                        );
+                        if sw.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    "sub-add" => {
+                        *sub_adds_clone.lock().unwrap() += 1;
+                        // Hold the reply: mpv is still loading.
+                        held_sub_add = Some(id);
+                    }
+                    "get_property" if arg1 == json!("track-list") => {
+                        let data = if held_sub_add.is_some() {
+                            json!([{"id": 4, "type": "sub", "external": true,
+                                    "external-filename": "http://h/ep2.ass",
+                                    "selected": true}])
+                        } else {
+                            // File loaded, exact track absent: absence
+                            // is proven, sub-add may proceed.
+                            json!([{"id": 1, "type": "video",
+                                    "external": false,
+                                    "selected": true}])
+                        };
+                        let resp = format!(
+                            "{}\n",
+                            json!({ "request_id": id, "error": "success",
+                                    "data": data })
+                        );
+                        if sw.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if let Some(held) = held_sub_add.take() {
+                            let resp = format!(
+                                "{}\n",
+                                json!({ "request_id": held,
+                                        "error": "success",
+                                        "data": json!(null) })
+                            );
+                            let _ = sw.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                    _ => {
+                        let resp = format!(
+                            "{}\n",
+                            json!({ "request_id": id, "error": "success",
+                                    "data": json!(null) })
+                        );
+                        if sw.write_all(resp.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let timing = SubtitleSwapTiming {
+            sub_add: Duration::from_millis(50),
+            confirm_poll: Duration::from_secs(2),
+            ..fast_timing()
+        };
+        let applied = apply_external_subtitle(
+            &client,
+            &playlist,
+            &ep1,
+            &resolved_urls,
+            "http://h/ep2.ass",
+            "Show S1:E1",
+            timing,
+        )
+        .await
+        .expect("no disconnect");
+        server_task.abort();
+        assert!(applied, "timed-out sub-add confirmed via track-list");
+        assert_eq!(*sub_adds.lock().unwrap(), 1, "no duplicate sub-add");
     }
 }

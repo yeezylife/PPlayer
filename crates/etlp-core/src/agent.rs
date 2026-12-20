@@ -23,6 +23,78 @@ pub const UA_PREFETCH: &str = "Tsukimi/26.11.1 - linux";
 /// `User-Agent` for active media downloads (not user-configurable).
 pub const UA_DOWNLOAD: &str = "Tsukimi/26.11.1 - linux";
 
+/// Emby-facing client identity (Tsukimi-compatible).
+pub const CLIENT_NAME: &str = "Tsukimi";
+pub const CLIENT_VERSION: &str = "26.11.1";
+
+/// 32-hex device ids are hyphenated 8-4-4-4-12 lowercase; else passthrough.
+#[must_use]
+pub fn wire_device_id(value: &str) -> String {
+    if value.len() == 32 && value.chars().all(|c| c.is_ascii_hexdigit()) {
+        let v = value.to_lowercase();
+        format!(
+            "{}-{}-{}-{}-{}",
+            &v[0..8],
+            &v[8..12],
+            &v[12..16],
+            &v[16..20],
+            &v[20..32]
+        )
+    } else {
+        value.to_owned()
+    }
+}
+
+/// Full hostname, stripped of non-printable-ASCII and commas.
+#[must_use]
+pub fn device_name() -> String {
+    let raw = std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .unwrap_or_default();
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| (32..127).contains(&(*c as u32)) && *c != ',')
+        .collect();
+    let cleaned = cleaned.trim().to_owned();
+    if cleaned.is_empty() {
+        "Unknown".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn auth_field(v: &str) -> String {
+    v.chars()
+        .filter(|c| (33..127).contains(&(*c as u32)) && *c != ',')
+        .collect()
+}
+
+/// Emby auth headers: X-Emby-authorization + optional X-Emby-Token.
+#[must_use]
+pub fn auth_headers(
+    device_id: &str,
+    user_id: Option<&str>,
+    token: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut auth = format!(
+        "Client={CLIENT_NAME},Device={},DeviceId={},Version={CLIENT_VERSION}",
+        device_name(),
+        wire_device_id(device_id)
+    );
+    if let Some(uid) = user_id.filter(|s| !s.is_empty()) {
+        auth.push_str(&format!(",UserId={}", auth_field(uid)));
+    }
+    let mut headers =
+        vec![("X-Emby-authorization".to_owned(), format!("Emby {auth}"))];
+    if let Some(tok) = token.filter(|s| !s.is_empty()) {
+        headers.push(("X-Emby-Token".to_owned(), auth_field(tok)));
+    }
+    headers
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,76 +171,4 @@ mod tests {
         assert!(auth.contains("DeviceId=DEV,Version="));
         assert!(!auth.contains("UserId="));
     }
-}
-
-/// Emby-facing client identity (Tsukimi-compatible).
-pub const CLIENT_NAME: &str = "Tsukimi";
-pub const CLIENT_VERSION: &str = "26.11.1";
-
-/// 32-hex device ids are hyphenated 8-4-4-4-12 lowercase; else passthrough.
-#[must_use]
-pub fn wire_device_id(value: &str) -> String {
-    if value.len() == 32 && value.chars().all(|c| c.is_ascii_hexdigit()) {
-        let v = value.to_lowercase();
-        format!(
-            "{}-{}-{}-{}-{}",
-            &v[0..8],
-            &v[8..12],
-            &v[12..16],
-            &v[16..20],
-            &v[20..32]
-        )
-    } else {
-        value.to_owned()
-    }
-}
-
-/// Full hostname, stripped of non-printable-ASCII and commas.
-#[must_use]
-pub fn device_name() -> String {
-    let raw = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
-        .unwrap_or_default();
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| (32..127).contains(&(*c as u32)) && *c != ',')
-        .collect();
-    let cleaned = cleaned.trim().to_owned();
-    if cleaned.is_empty() {
-        "Unknown".to_owned()
-    } else {
-        cleaned
-    }
-}
-
-fn auth_field(v: &str) -> String {
-    v.chars()
-        .filter(|c| (33..127).contains(&(*c as u32)) && *c != ',')
-        .collect()
-}
-
-/// Emby auth headers: X-Emby-authorization + optional X-Emby-Token.
-#[must_use]
-pub fn auth_headers(
-    device_id: &str,
-    user_id: Option<&str>,
-    token: Option<&str>,
-) -> Vec<(String, String)> {
-    let mut auth = format!(
-        "Client={CLIENT_NAME},Device={},DeviceId={},Version={CLIENT_VERSION}",
-        device_name(),
-        wire_device_id(device_id)
-    );
-    if let Some(uid) = user_id.filter(|s| !s.is_empty()) {
-        auth.push_str(&format!(",UserId={}", auth_field(uid)));
-    }
-    let mut headers =
-        vec![("X-Emby-authorization".to_owned(), format!("Emby {auth}"))];
-    if let Some(tok) = token.filter(|s| !s.is_empty()) {
-        headers.push(("X-Emby-Token".to_owned(), auth_field(tok)));
-    }
-    headers
 }

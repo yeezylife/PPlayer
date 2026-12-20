@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use etlp_net::{HttpClient, auth_headers, wire_device_id};
+use etlp_net::{HttpClient, RawRequest, auth_headers, wire_device_id};
 
 use crate::state::SharedState;
 
@@ -1055,31 +1055,31 @@ impl SessionStore {
             let target = server.map(str::to_owned).or_else(|| {
                 d.get("active").and_then(Value::as_str).map(str::to_owned)
             });
-            if let Some(target) = target {
-                if let Some(obj) = d.as_object_mut() {
-                    if let Some(servers) =
-                        obj.get_mut("servers").and_then(Value::as_object_mut)
-                    {
-                        servers.remove(&target);
-                    }
-                    if let Some(agg) = obj
-                        .get_mut("aggregate_servers")
-                        .and_then(Value::as_array_mut)
-                    {
-                        agg.retain(|v| v.as_str() != Some(target.as_str()));
-                    }
-                    if obj.get("active").and_then(Value::as_str)
-                        == Some(target.as_str())
-                    {
-                        let first = obj
-                            .get("servers")
-                            .and_then(Value::as_object)
-                            .and_then(|m| m.keys().next().cloned());
-                        obj.insert(
-                            "active".into(),
-                            first.map_or(Value::Null, Value::String),
-                        );
-                    }
+            if let Some(target) = target
+                && let Some(obj) = d.as_object_mut()
+            {
+                if let Some(servers) =
+                    obj.get_mut("servers").and_then(Value::as_object_mut)
+                {
+                    servers.remove(&target);
+                }
+                if let Some(agg) = obj
+                    .get_mut("aggregate_servers")
+                    .and_then(Value::as_array_mut)
+                {
+                    agg.retain(|v| v.as_str() != Some(target.as_str()));
+                }
+                if obj.get("active").and_then(Value::as_str)
+                    == Some(target.as_str())
+                {
+                    let first = obj
+                        .get("servers")
+                        .and_then(Value::as_object)
+                        .and_then(|m| m.keys().next().cloned());
+                    obj.insert(
+                        "active".into(),
+                        first.map_or(Value::Null, Value::String),
+                    );
                 }
             }
             Ok(())
@@ -1203,7 +1203,7 @@ enum PayloadSource {
 impl PayloadSource {
     /// This very call fetched fresh data from the server;
     /// the resume_version bump gate.
-    fn from_network(self) -> bool {
+    fn is_from_network(self) -> bool {
         self == PayloadSource::Network
     }
     /// The payload is a fresh server response (fetched by
@@ -1331,6 +1331,17 @@ type HiddenResume = HashMap<String, Vec<(String, f64, bool)>>;
 
 type Params = Vec<(String, String)>;
 
+/// Parameters for [`LocalClient::episodes_for`].
+struct EpisodesRequest<'a> {
+    http: &'a HttpClient,
+    cfg: &'a LocalCfg,
+    server: &'a str,
+    entry: &'a Value,
+    series: Option<&'a str>,
+    season: Option<&'a str>,
+    force: bool,
+}
+
 impl LocalClient {
     pub fn new(dir: &Path) -> Self {
         let cache_root = dir.join("cache");
@@ -1427,15 +1438,15 @@ impl LocalClient {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         let (status, _, bytes) = http
-            .request_raw(
+            .request_raw(RawRequest {
                 method,
-                &url,
-                &pref,
-                &self.headers(token, user_id),
+                url: &url,
+                params: &pref,
+                headers: &self.headers(token, user_id),
                 body,
-                Duration::from_secs(timeout),
+                timeout: Duration::from_secs(timeout),
                 retry,
-            )
+            })
             .await
             .map_err(|e| {
                 LocalError::new(format!("连不上服务器：{}", err_kind(&e)), 502)
@@ -1471,15 +1482,15 @@ impl LocalClient {
         let url = format!("{server}/emby/Users/AuthenticateByName");
         let body = json!({"Username": username, "Pw": password});
         let (status, _, bytes) = http
-            .request_raw(
-                "POST",
-                &url,
-                &[],
-                &self.headers(None, None),
-                Some(&body),
-                Duration::from_secs(15),
-                1,
-            )
+            .request_raw(RawRequest {
+                method: "POST",
+                url: &url,
+                params: &[],
+                headers: &self.headers(None, None),
+                body: Some(&body),
+                timeout: Duration::from_secs(15),
+                retry: 1,
+            })
             .await
             .map_err(|e| {
                 LocalError::new(format!("连不上服务器：{}", err_kind(&e)), 502)
@@ -1537,13 +1548,13 @@ impl LocalClient {
                 .last_relogin
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(t) = last.get(server) {
-                if now_epoch() - t < RELOGIN_COOLDOWN_SEC {
-                    return Err(LocalError::new(
-                        "登录已失效或账号无权访问，请重新登录",
-                        401,
-                    ));
-                }
+            if let Some(t) = last.get(server)
+                && now_epoch() - t < RELOGIN_COOLDOWN_SEC
+            {
+                return Err(LocalError::new(
+                    "登录已失效或账号无权访问，请重新登录",
+                    401,
+                ));
             }
         }
         match self.authenticate(http, server, &username, &password).await {
@@ -1950,12 +1961,10 @@ impl LocalClient {
             self.prune_once(cfg);
             // Fast path: a fresh cache file answers without
             // any lock, coalesced kinds included.
-            if !force {
-                if let Some((fetched, data)) = self.read_cache(&file) {
-                    let age = now_epoch() - fetched;
-                    if (0.0..ttl).contains(&age) {
-                        return Ok((data, PayloadSource::Cache));
-                    }
+            if !force && let Some((fetched, data)) = self.read_cache(&file) {
+                let age = now_epoch() - fetched;
+                if (0.0..ttl).contains(&age) {
+                    return Ok((data, PayloadSource::Cache));
                 }
             }
         }
@@ -1966,12 +1975,12 @@ impl LocalClient {
             // this read into a cache hit or an attempt reuse
             // instead of a second identical request.
             let _guard = self.fetch_stripe(&file).lock().await;
-            if ttl > 0.0 {
-                if let Some((fetched, data)) = self.read_cache(&file) {
-                    let age = now_epoch() - fetched;
-                    if (0.0..ttl).contains(&age) {
-                        return Ok((data, PayloadSource::Cache));
-                    }
+            if ttl > 0.0
+                && let Some((fetched, data)) = self.read_cache(&file)
+            {
+                let age = now_epoch() - fetched;
+                if (0.0..ttl).contains(&age) {
+                    return Ok((data, PayloadSource::Cache));
                 }
             }
             if let Some(reused) = self.reuse_shared_attempt(&file) {
@@ -2050,10 +2059,10 @@ impl LocalClient {
                 Err(LocalError::new("服务器返回的不是 JSON", 502))
             }
             Err(e) => {
-                if e.status == 502 {
-                    if let Some((_, data)) = cached {
-                        return Ok((data, PayloadSource::StaleFallback));
-                    }
+                if e.status == 502
+                    && let Some((_, data)) = cached
+                {
+                    return Ok((data, PayloadSource::StaleFallback));
                 }
                 Err(e)
             }
@@ -2190,8 +2199,7 @@ impl LocalClient {
             });
             if attempts.shared.len() >= SHARED_ATTEMPT_CAP
                 && !attempts.shared.contains_key(file)
-            {
-                if let Some(oldest) = attempts
+                && let Some(oldest) = attempts
                     .shared
                     .iter()
                     .min_by(|a, b| {
@@ -2200,9 +2208,8 @@ impl LocalClient {
                             .unwrap_or(std::cmp::Ordering::Equal)
                     })
                     .map(|(k, _)| k.clone())
-                {
-                    attempts.shared.remove(&oldest);
-                }
+            {
+                attempts.shared.remove(&oldest);
             }
             attempts.shared.insert(file.to_path_buf(), attempt);
         } else {
@@ -2344,7 +2351,7 @@ fn prune_cache(root: &Path, image_days: i64, api_days: i64, max_bytes: u64) {
                 let Ok(meta) = e.metadata() else { continue };
                 let Ok(mtime) = meta.modified() else { continue };
                 if days > 0
-                    && mtime.elapsed().map_or(false, |age| {
+                    && mtime.elapsed().is_ok_and(|age| {
                         age.as_secs_f64() > days as f64 * 86400.0
                     })
                 {
@@ -2759,19 +2766,30 @@ impl LocalClient {
         force: bool,
     ) -> LResult<Value> {
         let (server, entry) = self.session()?;
-        self.episodes_for(http, cfg, &server, &entry, series, season, force)
-            .await
+        self.episodes_for(EpisodesRequest {
+            http,
+            cfg,
+            server: &server,
+            entry: &entry,
+            series,
+            season,
+            force,
+        })
+        .await
     }
     async fn episodes_for(
         &self,
-        http: &HttpClient,
-        cfg: &LocalCfg,
-        server: &str,
-        entry: &Value,
-        series: Option<&str>,
-        season: Option<&str>,
-        force: bool,
+        request: EpisodesRequest<'_>,
     ) -> LResult<Value> {
+        let EpisodesRequest {
+            http,
+            cfg,
+            server,
+            entry,
+            series,
+            season,
+            force,
+        } = request;
         let uid = str_field(entry, "user_id").to_owned();
         let series =
             valid_id(series.map(|s| Value::String(s.into())).as_ref())?;
@@ -2998,10 +3016,10 @@ impl LocalClient {
         // an in-flight pre-login fetch can neither record nor
         // write its outcome back over the cleared state.
         self.clear_fetch_attempts();
-        if let Some(old) = &old {
-            if str_field(old, "user_id") != str_field(&entry, "user_id") {
-                self.clear_for_entry(&server, old, "all");
-            }
+        if let Some(old) = &old
+            && str_field(old, "user_id") != str_field(&entry, "user_id")
+        {
+            self.clear_for_entry(&server, old, "all");
         }
         self.store.put(&server, entry, true);
         Ok(self.store.public_state())
@@ -4005,19 +4023,17 @@ impl LocalClient {
             for (ctype, ext) in IMAGE_EXTS {
                 let file = base.with_extension(ext.trim_start_matches('.'));
                 if let Ok(meta) = std::fs::metadata(&file) {
-                    let fresh = meta.modified().map_or(false, |t| {
-                        t.elapsed().map_or(false, |age| {
+                    let fresh = meta.modified().is_ok_and(|t| {
+                        t.elapsed().is_ok_and(|age| {
                             age.as_secs_f64() <= cfg.image_days as f64 * 86400.0
                         })
                     });
-                    if fresh {
-                        if let Ok(bytes) = std::fs::read(&file) {
-                            if !bytes.is_empty()
-                                && bytes.len() <= MAX_IMAGE_BYTES
-                            {
-                                return Ok((bytes, ctype.to_owned()));
-                            }
-                        }
+                    if fresh
+                        && let Ok(bytes) = std::fs::read(&file)
+                        && !bytes.is_empty()
+                        && bytes.len() <= MAX_IMAGE_BYTES
+                    {
+                        return Ok((bytes, ctype.to_owned()));
                     }
                 }
             }
@@ -4042,15 +4058,15 @@ impl LocalClient {
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
             let (status, ctype, bytes) = http
-                .request_raw(
-                    "GET",
-                    &url,
-                    &pref,
-                    &self.headers(Some(&token), Some(&uid)),
-                    None,
-                    Duration::from_secs(15),
-                    2,
-                )
+                .request_raw(RawRequest {
+                    method: "GET",
+                    url: &url,
+                    params: &pref,
+                    headers: &self.headers(Some(&token), Some(&uid)),
+                    body: None,
+                    timeout: Duration::from_secs(15),
+                    retry: 2,
+                })
                 .await
                 .map_err(|e| {
                     LocalError::new(
@@ -4296,78 +4312,75 @@ impl LocalClient {
                     age >= 0.0 && age < Self::tier_ttl(cfg, "meta")
                 });
             if let Ok(v) = self
-                .episodes_for(
+                .episodes_for(EpisodesRequest {
                     http,
                     cfg,
-                    &server,
-                    &entry,
-                    Some(&series_id),
-                    Some(&season_id),
-                    false,
-                )
+                    server: &server,
+                    entry: &entry,
+                    series: Some(&series_id),
+                    season: Some(&season_id),
+                    force: false,
+                })
                 .await
             {
                 episodes_info =
                     v.get("items").cloned().unwrap_or_else(|| json!([]));
-                if was_cached {
-                    if let Some(chosen) = resolve_playing_source(
+                if was_cached
+                    && let Some(chosen) = resolve_playing_source(
                         cfg,
                         &main,
                         media_source_id.as_deref(),
-                    ) {
-                        let chosen_key =
-                            chosen.get("Id").map(id_key).unwrap_or_default();
-                        let mut found = false;
-                        if let Some(eps) = episodes_info.as_array() {
-                            for ep in eps {
-                                let ep_match = ep.get("Id").is_some_and(|id| {
-                                    id_key(id)
-                                        == id_key(&Value::String(
-                                            item_id.clone(),
-                                        ))
-                                });
-                                if let Some(sources) = ep
-                                    .get("MediaSources")
-                                    .and_then(Value::as_array)
-                                {
-                                    for s in sources {
-                                        let item_match =
-                                            s.get("ItemId").is_some_and(|id| {
-                                                id_key(id)
-                                                    == id_key(&Value::String(
-                                                        item_id.clone(),
-                                                    ))
-                                            });
-                                        if (ep_match || item_match)
-                                            && s.get("Id").is_some_and(|id| {
-                                                id_key(id) == chosen_key
-                                            })
-                                        {
-                                            found = true;
-                                        }
+                    )
+                {
+                    let chosen_key =
+                        chosen.get("Id").map(id_key).unwrap_or_default();
+                    let mut found = false;
+                    if let Some(eps) = episodes_info.as_array() {
+                        for ep in eps {
+                            let ep_match = ep.get("Id").is_some_and(|id| {
+                                id_key(id)
+                                    == id_key(&Value::String(item_id.clone()))
+                            });
+                            if let Some(sources) =
+                                ep.get("MediaSources").and_then(Value::as_array)
+                            {
+                                for s in sources {
+                                    let item_match =
+                                        s.get("ItemId").is_some_and(|id| {
+                                            id_key(id)
+                                                == id_key(&Value::String(
+                                                    item_id.clone(),
+                                                ))
+                                        });
+                                    if (ep_match || item_match)
+                                        && s.get("Id").is_some_and(|id| {
+                                            id_key(id) == chosen_key
+                                        })
+                                    {
+                                        found = true;
                                     }
                                 }
                             }
                         }
-                        if !found && !chosen_key.is_empty() {
-                            if let Ok(v) = self
-                                .episodes_for(
-                                    http,
-                                    cfg,
-                                    &server,
-                                    &entry,
-                                    Some(&series_id),
-                                    Some(&season_id),
-                                    true,
-                                )
-                                .await
-                            {
-                                episodes_info = v
-                                    .get("items")
-                                    .cloned()
-                                    .unwrap_or_else(|| json!([]));
-                            }
-                        }
+                    }
+                    if !found
+                        && !chosen_key.is_empty()
+                        && let Ok(v) = self
+                            .episodes_for(EpisodesRequest {
+                                http,
+                                cfg,
+                                server: &server,
+                                entry: &entry,
+                                series: Some(&series_id),
+                                season: Some(&season_id),
+                                force: true,
+                            })
+                            .await
+                    {
+                        episodes_info = v
+                            .get("items")
+                            .cloned()
+                            .unwrap_or_else(|| json!([]));
                     }
                 }
             }
@@ -4389,8 +4402,8 @@ impl LocalClient {
                     })
                 })
                 .and_then(|src| src.get("ItemId").cloned());
-            if let Some(eps) = episodes_info.as_array_mut() {
-                if let Some(pos) = eps.iter().position(|e| {
+            if let Some(eps) = episodes_info.as_array_mut()
+                && let Some(pos) = eps.iter().position(|e| {
                     e.get("MediaSources")
                         .and_then(|v| v.as_array())
                         .is_some_and(|a| {
@@ -4401,12 +4414,19 @@ impl LocalClient {
                                 })
                             })
                         })
-                }) {
-                    if let Some(sid) = source_item_id {
-                        eps[pos]["Id"] = sid;
-                    }
-                    eps.drain(..pos);
+                })
+            {
+                // The position predicate matched
+                // `ep.get("MediaSources")`, which only
+                // succeeds for objects, so `ep` is
+                // necessarily an object here.
+                if let Some(sid) = source_item_id
+                    && let Some(ep) = eps.get_mut(pos)
+                    && let Some(obj) = ep.as_object_mut()
+                {
+                    obj.insert("Id".into(), sid);
                 }
+                eps.drain(..pos);
             }
         }
         let entry = self.store.entry(&server).unwrap_or(entry);
@@ -4496,10 +4516,10 @@ fn guard(
         }
     }
     for name in ["origin", "referer"] {
-        if let Some(v) = get(name) {
-            if !is_loopback_host(&hostname_of(&v)) {
-                return Err(LocalError::new("本地选片页只允许本机访问", 403));
-            }
+        if let Some(v) = get(name)
+            && !is_loopback_host(&hostname_of(&v))
+        {
+            return Err(LocalError::new("本地选片页只允许本机访问", 403));
         }
     }
     if let Some(site) = get("sec-fetch-site") {
@@ -4514,13 +4534,13 @@ fn query_map(uri: &Uri) -> HashMap<String, String> {
     let mut map = HashMap::new();
     if let Some(q) = uri.query() {
         for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=') {
-                if !v.is_empty() {
-                    map.insert(
-                        percent_decode(k),
-                        percent_decode(&v.replace('+', " ")),
-                    );
-                }
+            if let Some((k, v)) = pair.split_once('=')
+                && !v.is_empty()
+            {
+                map.insert(
+                    percent_decode(k),
+                    percent_decode(&v.replace('+', " ")),
+                );
             }
         }
     }
@@ -4532,21 +4552,21 @@ fn query_map(uri: &Uri) -> HashMap<String, String> {
 /// so a stray parameter cannot turn every background redraw
 /// into a server request.
 fn force_param(q: &HashMap<String, String>) -> bool {
-    q.get("force").map_or(false, |v| v == "1")
+    q.get("force").is_some_and(|v| v == "1")
 }
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes.get(i) == Some(&b'%') && i + 2 < bytes.len() {
-            if let Ok(n) =
+        if bytes.get(i) == Some(&b'%')
+            && i + 2 < bytes.len()
+            && let Ok(n) =
                 u8::from_str_radix(s.get(i + 1..i + 3).unwrap_or(""), 16)
-            {
-                out.push(n);
-                i += 3;
-                continue;
-            }
+        {
+            out.push(n);
+            i += 3;
+            continue;
         }
         out.push(bytes.get(i).copied().unwrap_or_default());
         i += 1;
@@ -4718,13 +4738,13 @@ pub async fn local_api(
                         if let Some(obj) = v.as_object_mut() {
                             obj.insert(
                                 "from_network".into(),
-                                json!(source.from_network()),
+                                json!(source.is_from_network()),
                             );
                             obj.insert(
                                 "attempted_network".into(),
                                 json!(source.attempted_network()),
                             );
-                            if source.from_network() {
+                            if source.is_from_network() {
                                 // Sync other home tabs to the
                                 // refreshed cache; the returned
                                 // version lets the requesting tab
@@ -4977,6 +4997,41 @@ pub fn notify_playback_finished(state: &SharedState) {
 mod tests {
     use super::*;
 
+    /// `value[key]` without indexing, but stricter:
+    /// panics with the key named when absent, where
+    /// serde_json indexing would yield `Null`.
+    fn field<'a>(value: &'a Value, key: &str) -> &'a Value {
+        value
+            .get(key)
+            .unwrap_or_else(|| panic!("missing field {key} in {value}"))
+    }
+
+    /// `value[index]` for a JSON array, without
+    /// indexing, but stricter: panics when absent,
+    /// where serde_json indexing would yield `Null`.
+    fn elem(value: &Value, index: usize) -> &Value {
+        value
+            .as_array()
+            .and_then(|items| items.get(index))
+            .unwrap_or_else(|| panic!("missing element {index} in {value}"))
+    }
+
+    /// `items[index]` for a slice, without indexing.
+    fn at<T>(items: &[T], index: usize) -> &T {
+        items
+            .get(index)
+            .unwrap_or_else(|| panic!("missing element {index}"))
+    }
+
+    /// `value[key] = assigned` for a JSON object.
+    /// Callers pass constructed objects; panics on a
+    /// non-object instead of silently replacing it.
+    fn set_field(value: &mut Value, key: &str, assigned: Value) {
+        assert!(value.is_object(), "set_field {key} on non-object {value}");
+        let obj = value.as_object_mut().expect("checked object above");
+        obj.insert(key.into(), assigned);
+    }
+
     #[test]
     fn normalize_urls() {
         assert_eq!(
@@ -5045,8 +5100,8 @@ mod tests {
             {"Type": "Subtitle", "Index": 3, "IsExternal": true, "Title": "简体中文"},
         ]});
         let d = source_defaults(&cfg, &source);
-        assert_eq!(d["audio"], 1);
-        assert_eq!(d["subtitle"], 3);
+        assert_eq!(field(&d, "audio").as_i64(), Some(1));
+        assert_eq!(field(&d, "subtitle").as_i64(), Some(3));
     }
 
     #[test]
@@ -5226,8 +5281,8 @@ mod tests {
         let mut data = json!({"Items": [
             {"Id": "a"}, {"Id": "b"}, {"Id": "c"}], "TotalRecordCount": 3});
         assert!(scrub_resume_data(&mut data, "b"));
-        assert_eq!(data["Items"], json!([{"Id": "a"}, {"Id": "c"}]));
-        assert_eq!(data["TotalRecordCount"], 2);
+        assert_eq!(field(&data, "Items"), &json!([{"Id": "a"}, {"Id": "c"}]));
+        assert_eq!(field(&data, "TotalRecordCount").as_i64(), Some(2));
         // Already gone: no change, caller leaves the file alone.
         assert!(!scrub_resume_data(&mut data, "b"));
         let mut bare = json!([{"Id": "x"}, {"Id": "y"}]);
@@ -5325,22 +5380,22 @@ mod tests {
 
     #[test]
     fn payload_source_states() {
-        assert!(!PayloadSource::Cache.from_network());
+        assert!(!PayloadSource::Cache.is_from_network());
         assert!(!PayloadSource::Cache.authoritative());
         assert!(!PayloadSource::Cache.attempted_network());
-        assert!(PayloadSource::Network.from_network());
+        assert!(PayloadSource::Network.is_from_network());
         assert!(PayloadSource::Network.authoritative());
         assert!(PayloadSource::Network.attempted_network());
         // Coalesced: authoritative fresh data shared from a
         // concurrent attempt, but this caller did not fetch
         // it, so no resume_version bump; the page still skips
         // its second phase.
-        assert!(!PayloadSource::Coalesced.from_network());
+        assert!(!PayloadSource::Coalesced.is_from_network());
         assert!(PayloadSource::Coalesced.authoritative());
         assert!(PayloadSource::Coalesced.attempted_network());
         // Stale fallback attempted the network but must not be
         // treated as authoritative fresh data.
-        assert!(!PayloadSource::StaleFallback.from_network());
+        assert!(!PayloadSource::StaleFallback.is_from_network());
         assert!(!PayloadSource::StaleFallback.authoritative());
         assert!(PayloadSource::StaleFallback.attempted_network());
     }
@@ -5428,15 +5483,21 @@ mod tests {
         }
         let (history, rev) = client.store.search_history();
         assert_eq!(history.len(), SEARCH_HISTORY_LIMIT);
-        assert_eq!(history[0], "term11");
-        assert_eq!(history[9], "term2");
+        assert_eq!(at(&history, 0), "term11");
+        assert_eq!(at(&history, 9), "term2");
         // Persisted with the session, not per browser: a
         // fresh store over the same directory reads it back,
         // and public_state carries it to the page.
         let reopened = SessionStore::new(&dir);
         assert_eq!(reopened.search_history(), (history.clone(), rev));
-        assert_eq!(reopened.public_state()["search_history"], json!(history));
-        assert_eq!(reopened.public_state()["search_history_rev"], json!(rev));
+        assert_eq!(
+            field(&reopened.public_state(), "search_history"),
+            &json!(history)
+        );
+        assert_eq!(
+            field(&reopened.public_state(), "search_history_rev"),
+            &json!(rev)
+        );
         // Revision only moves forward: record and clear both
         // bump it, a no-op record does not.
         let (_, rev2) = reopened.record_search("新词").unwrap();
@@ -5607,7 +5668,7 @@ mod tests {
                 "evicted",
             )
             .unwrap();
-        assert_eq!(history[0], "evicted");
+        assert_eq!(at(&history, 0), "evicted");
         // A reopened store is a new epoch, so open tabs reset
         // their revision gate instead of discarding replies.
         assert_ne!(SessionStore::new(&dir).epoch, store.epoch);
@@ -5824,8 +5885,8 @@ mod tests {
             filter_hidden_resume(&mut race, &hidden, 50.0, true);
         assert_eq!(scrubbed, ["b"]);
         assert!(restored.is_empty());
-        assert_eq!(race["Items"], json!([{"Id": "a"}]));
-        assert_eq!(race["TotalRecordCount"], 1);
+        assert_eq!(field(&race, "Items"), &json!([{"Id": "a"}]));
+        assert_eq!(field(&race, "TotalRecordCount").as_i64(), Some(1));
         // Hidden before the fetch and a fresh server response
         // still lists it: resumed elsewhere, forget the hide.
         let mut back = json!({"Items": [{"Id": "b"}]});
@@ -5833,7 +5894,7 @@ mod tests {
             filter_hidden_resume(&mut back, &hidden, 200.0, true);
         assert!(scrubbed.is_empty());
         assert_eq!(restored, ["b"]);
-        assert_eq!(back["Items"], json!([{"Id": "b"}]));
+        assert_eq!(field(&back, "Items"), &json!([{"Id": "b"}]));
         // Same timing but payload from disk cache: the cache
         // may predate the hide, so scrub and keep remembering.
         let mut stale = json!({"Items": [{"Id": "b"}]});
@@ -5841,7 +5902,7 @@ mod tests {
             filter_hidden_resume(&mut stale, &hidden, 200.0, false);
         assert_eq!(scrubbed, ["b"]);
         assert!(restored.is_empty());
-        assert_eq!(stale["Items"], json!([]));
+        assert_eq!(field(&stale, "Items"), &json!([]));
     }
 
     fn test_client(tag: &str) -> (LocalClient, PathBuf) {
@@ -6341,28 +6402,40 @@ mod tests {
             )
             .await
             .unwrap();
-        let url = payload["playbackUrl"].as_str().unwrap();
+        let url = field(&payload, "playbackUrl").as_str().unwrap();
         assert!(url.contains("MediaSourceId=mediasource_285908"), "{url}");
         assert!(url.contains("AudioStreamIndex=1"), "{url}");
         assert!(url.contains("SubtitleStreamIndex=2"), "{url}");
         assert_eq!(lines.lock().unwrap().len(), 2);
         // The item fetch explicitly asks for user data: the
         // resume position is read from it below.
-        let item_line = lines.lock().unwrap()[0].clone();
+        let item_line = at(&lines.lock().unwrap(), 0).clone();
         assert!(item_line.contains("EnableUserData=true"), "{item_line}");
         let sent = playback_lines(&lines);
         assert_eq!(sent.len(), 1);
         assert!(
-            sent[0].contains("MediaSourceId=mediasource_285908"),
+            at(&sent, 0).contains("MediaSourceId=mediasource_285908"),
             "{}",
-            sent[0]
+            at(&sent, 0)
         );
-        assert!(sent[0].contains("AudioStreamIndex=1"), "{}", sent[0]);
-        assert!(sent[0].contains("SubtitleStreamIndex=2"), "{}", sent[0]);
+        assert!(
+            at(&sent, 0).contains("AudioStreamIndex=1"),
+            "{}",
+            at(&sent, 0)
+        );
+        assert!(
+            at(&sent, 0).contains("SubtitleStreamIndex=2"),
+            "{}",
+            at(&sent, 0)
+        );
         // Resume chain: UserData.PlaybackPositionTicks from
         // the item fetch reaches PlaybackInfo as
         // StartTimeTicks (no start_ticks in the request).
-        assert!(sent[0].contains("StartTimeTicks=12300000"), "{}", sent[0]);
+        assert!(
+            at(&sent, 0).contains("StartTimeTicks=12300000"),
+            "{}",
+            at(&sent, 0)
+        );
         // Stale pin (source replaced since the detail page
         // cached it): dropped from both the PlaybackInfo
         // request and the URL, track indexes back to auto,
@@ -6378,16 +6451,24 @@ mod tests {
             )
             .await
             .unwrap();
-        let url = payload["playbackUrl"].as_str().unwrap();
+        let url = field(&payload, "playbackUrl").as_str().unwrap();
         assert!(!url.contains("MediaSourceId="), "{url}");
         assert!(!url.contains("AudioStreamIndex="), "{url}");
         assert!(url.contains("SubtitleStreamIndex=-1"), "{url}");
         assert_eq!(lines.lock().unwrap().len(), 4);
         let sent = playback_lines(&lines);
         assert_eq!(sent.len(), 2);
-        assert!(!sent[1].contains("MediaSourceId="), "{}", sent[1]);
-        assert!(!sent[1].contains("AudioStreamIndex="), "{}", sent[1]);
-        assert!(sent[1].contains("SubtitleStreamIndex=-1"), "{}", sent[1]);
+        assert!(!at(&sent, 1).contains("MediaSourceId="), "{}", at(&sent, 1));
+        assert!(
+            !at(&sent, 1).contains("AudioStreamIndex="),
+            "{}",
+            at(&sent, 1)
+        );
+        assert!(
+            at(&sent, 1).contains("SubtitleStreamIndex=-1"),
+            "{}",
+            at(&sent, 1)
+        );
         // Explicit "no subtitles" survives a dropped pin in
         // the playback URL; the PlaybackInfo request keeps
         // its pre-existing clamp to -1.
@@ -6401,11 +6482,15 @@ mod tests {
             )
             .await
             .unwrap();
-        let url = payload["playbackUrl"].as_str().unwrap();
+        let url = field(&payload, "playbackUrl").as_str().unwrap();
         assert!(url.contains("SubtitleStreamIndex=-2"), "{url}");
         assert_eq!(lines.lock().unwrap().len(), 6);
         let sent = playback_lines(&lines);
-        assert!(sent[2].contains("SubtitleStreamIndex=-1"), "{}", sent[2]);
+        assert!(
+            at(&sent, 2).contains("SubtitleStreamIndex=-1"),
+            "{}",
+            at(&sent, 2)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6440,7 +6525,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let url = payload["playbackUrl"].as_str().unwrap();
+        let url = field(&payload, "playbackUrl").as_str().unwrap();
         assert!(url.contains("MediaSourceId=mediasource_285908"), "{url}");
         assert!(url.contains("AudioStreamIndex=1"), "{url}");
         let sent: Vec<String> = lines
@@ -6452,12 +6537,20 @@ mod tests {
             .collect();
         assert_eq!(sent.len(), 1);
         assert!(
-            sent[0].contains("MediaSourceId=mediasource_285908"),
+            at(&sent, 0).contains("MediaSourceId=mediasource_285908"),
             "{}",
-            sent[0]
+            at(&sent, 0)
         );
-        assert!(sent[0].contains("AudioStreamIndex=1"), "{}", sent[0]);
-        assert!(sent[0].contains("SubtitleStreamIndex=2"), "{}", sent[0]);
+        assert!(
+            at(&sent, 0).contains("AudioStreamIndex=1"),
+            "{}",
+            at(&sent, 0)
+        );
+        assert!(
+            at(&sent, 0).contains("SubtitleStreamIndex=2"),
+            "{}",
+            at(&sent, 0)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6513,7 +6606,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let url = payload["playbackUrl"].as_str().unwrap();
+        let url = field(&payload, "playbackUrl").as_str().unwrap();
         assert!(url.contains("MediaSourceId=mediasource_2"), "{url}");
         assert!(!url.contains("AudioStreamIndex="), "{url}");
         assert!(url.contains("SubtitleStreamIndex=-1"), "{url}");
@@ -6521,17 +6614,26 @@ mod tests {
         let sent = playback_lines(&lines);
         assert_eq!(sent.len(), 1);
         assert!(
-            sent[0].contains("MediaSourceId=mediasource_2"),
+            at(&sent, 0).contains("MediaSourceId=mediasource_2"),
             "{}",
-            sent[0]
+            at(&sent, 0)
         );
         // The item fetch wrote the detail cache back: the
         // next detail open is served locally, already
         // lists both versions and preselects the encode.
         let detail = client.item(&http, &cfg, Some("285908")).await.unwrap();
         assert_eq!(lines.lock().unwrap().len(), 2);
-        assert_eq!(detail["item"]["MediaSources"].as_array().unwrap().len(), 2);
-        assert_eq!(detail["preferred_source_id"], "mediasource_2");
+        assert_eq!(
+            field(field(&detail, "item"), "MediaSources")
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            field(&detail, "preferred_source_id").as_str(),
+            Some("mediasource_2")
+        );
         // Same pin picked by hand (no default mark): the
         // web-dl plays with its track indexes intact.
         let payload = client
@@ -6545,7 +6647,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let url = payload["playbackUrl"].as_str().unwrap();
+        let url = field(&payload, "playbackUrl").as_str().unwrap();
         assert!(url.contains("MediaSourceId=mediasource_1"), "{url}");
         assert!(url.contains("AudioStreamIndex=1"), "{url}");
         assert!(url.contains("SubtitleStreamIndex=2"), "{url}");
@@ -6564,7 +6666,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let url = payload["playbackUrl"].as_str().unwrap();
+        let url = field(&payload, "playbackUrl").as_str().unwrap();
         assert!(url.contains("MediaSourceId=mediasource_2"), "{url}");
         assert!(url.contains("AudioStreamIndex=1"), "{url}");
         assert!(url.contains("SubtitleStreamIndex=2"), "{url}");
@@ -6606,7 +6708,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let url = payload["playbackUrl"].as_str().unwrap();
+        let url = field(&payload, "playbackUrl").as_str().unwrap();
         assert!(url.contains("MediaSourceId=mediasource_2"), "{url}");
         assert_eq!(lines.lock().unwrap().len(), 2);
         let _ = client.item(&http, &cfg, Some("285908")).await.unwrap();
@@ -6661,7 +6763,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let url = payload["playbackUrl"].as_str().unwrap();
+        let url = field(&payload, "playbackUrl").as_str().unwrap();
         assert!(url.contains("MediaSourceId=mediasource_1"), "{url}");
         assert_eq!(lines.lock().unwrap().len(), 2);
         // Detail still serves the seeded version list
@@ -6669,7 +6771,13 @@ mod tests {
         // overwrite it.
         let detail = client.item(&http, &cfg, Some("285908")).await.unwrap();
         assert_eq!(lines.lock().unwrap().len(), 2);
-        assert_eq!(detail["item"]["MediaSources"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            field(field(&detail, "item"), "MediaSources")
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6858,26 +6966,29 @@ mod tests {
             .build_play_payload(&http, &cfg, &play_body)
             .await
             .unwrap();
-        let url = payload["playbackUrl"].as_str().unwrap();
+        let url = field(&payload, "playbackUrl").as_str().unwrap();
         assert!(url.contains("MediaSourceId=mediasource_2"), "{url}");
         assert_eq!(lines.lock().unwrap().len(), 3);
-        let eps = &payload["extraData"]["episodesInfo"];
+        let eps = field(field(&payload, "extraData"), "episodesInfo");
         assert_eq!(
-            eps[0]["MediaSources"].as_array().unwrap().len(),
+            field(elem(eps, 0), "MediaSources")
+                .as_array()
+                .unwrap()
+                .len(),
             2,
             "{eps}"
         );
         // The playlist entry itself carries the upgraded
         // source, aligned to that version's item id.
         assert!(
-            eps[0]["MediaSources"]
+            field(elem(eps, 0), "MediaSources")
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|s| s["Id"] == "mediasource_2"),
+                .any(|s| field(s, "Id").as_str() == Some("mediasource_2")),
             "{eps}"
         );
-        assert_eq!(eps[0]["Id"], "2", "{eps}");
+        assert_eq!(field(elem(eps, 0), "Id").as_str(), Some("2"), "{eps}");
         // Second play: season cache already carries the
         // encode, back to item + PlaybackInfo.
         let _ = client
@@ -7335,7 +7446,7 @@ mod tests {
         // Played and explicitly missing (Virtual) episodes
         // are skipped.
         let mut missing = ep("s1e2", 1, 2, false);
-        missing["LocationType"] = json!("Virtual");
+        set_field(&mut missing, "LocationType", json!("Virtual"));
         assert_eq!(
             pick(vec![
                 ep("s1e1", 1, 1, true),
@@ -7347,7 +7458,7 @@ mod tests {
         // The other explicit missing markers skip too.
         for key in ["IsMissing", "IsVirtualItem"] {
             let mut flagged = ep("s1e1", 1, 1, false);
-            flagged[key] = json!(true);
+            set_field(&mut flagged, key, json!(true));
             assert_eq!(
                 pick(vec![flagged, ep("s1e2", 1, 2, false)]),
                 Some("s1e2".to_string()),
@@ -7366,7 +7477,7 @@ mod tests {
         // PlaybackInfo can resolve stays a candidate.
         let mut remote = ep("s1e1", 1, 1, false);
         remote.as_object_mut().unwrap().remove("Path");
-        remote["LocationType"] = json!("Remote");
+        set_field(&mut remote, "LocationType", json!("Remote"));
         assert_eq!(
             pick(vec![remote, ep("s1e2", 1, 2, false)]),
             Some("s1e1".to_string())
@@ -7382,7 +7493,7 @@ mod tests {
         // A season entry in a malformed list is not playable;
         // episodes without a Type are still accepted.
         let mut season = ep("season1", 1, 0, false);
-        season["Type"] = json!("Season");
+        set_field(&mut season, "Type", json!("Season"));
         assert_eq!(
             pick(vec![season, ep("s1e1", 1, 1, false)]),
             Some("s1e1".to_string())
@@ -7416,12 +7527,23 @@ mod tests {
         let http = HttpClient::new().expect("http client");
         let cfg = LocalCfg::default();
         let data = client.next_up(&http, &cfg, Some("s1"), true).await.unwrap();
-        assert_eq!(data["items"][0]["Id"], "e1");
+        assert_eq!(
+            field(elem(field(&data, "items"), 0), "Id").as_str(),
+            Some("e1")
+        );
         let sent = lines.lock().unwrap().clone();
         assert_eq!(sent.len(), 2, "{sent:?}");
-        assert!(sent[0].contains("/Shows/NextUp?"), "{}", sent[0]);
-        assert!(sent[1].contains("/Shows/s1/Episodes?"), "{}", sent[1]);
-        assert!(sent[1].contains("EnableUserData=true"), "{}", sent[1]);
+        assert!(at(&sent, 0).contains("/Shows/NextUp?"), "{}", at(&sent, 0));
+        assert!(
+            at(&sent, 1).contains("/Shows/s1/Episodes?"),
+            "{}",
+            at(&sent, 1)
+        );
+        assert!(
+            at(&sent, 1).contains("EnableUserData=true"),
+            "{}",
+            at(&sent, 1)
+        );
         let _ = std::fs::remove_dir_all(&dir);
 
         // All played: still empty, detail view opens.
@@ -7439,7 +7561,7 @@ mod tests {
             true,
         );
         let data = client.next_up(&http, &cfg, Some("s1"), true).await.unwrap();
-        assert_eq!(data["items"].as_array().unwrap().len(), 0);
+        assert_eq!(field(&data, "items").as_array().unwrap().len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
 
         // A next-up entry without a usable Id plays nothing
@@ -7454,7 +7576,10 @@ mod tests {
             true,
         );
         let data = client.next_up(&http, &cfg, Some("s1"), true).await.unwrap();
-        assert_eq!(data["items"][0]["Id"], "e1");
+        assert_eq!(
+            field(elem(field(&data, "items"), 0), "Id").as_str(),
+            Some("e1")
+        );
         assert_eq!(lines.lock().unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }

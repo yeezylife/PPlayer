@@ -278,7 +278,7 @@ pub enum UpdateChannel {
 }
 
 /// `[gui]` section — download and cache options.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct GuiSection {
     /// Download speed cap in MiB/s (0 = unlimited).
@@ -305,20 +305,6 @@ pub struct GuiSection {
     /// source of truth; this field is read only once, to carry an old AppleScript
     /// preference forward, after which the migration strips it from the config.
     pub autostart: bool,
-}
-
-impl Default for GuiSection {
-    fn default() -> Self {
-        Self {
-            speed_limit_mb: 0,
-            server_cache_path: None,
-            download_dir: None,
-            silent_start: false,
-            check_update: false,
-            update_channel: None,
-            autostart: false,
-        }
-    }
 }
 
 fn default_redirect_uri() -> String {

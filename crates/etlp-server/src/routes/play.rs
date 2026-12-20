@@ -3474,6 +3474,21 @@ fn host_enabled(netloc: &str, enable_host: &str) -> bool {
     keywords.iter().any(|&k| netloc.contains(k))
 }
 
+/// Local selection page play entry: synthesized ReceivedData payload.
+pub(crate) fn play_local_payload(
+    state: &SharedState,
+    payload: serde_json::Value,
+) -> Result<(), (u16, String)> {
+    if state.active_players.load(Ordering::Acquire) > 0 {
+        return Err((409, "播放器正在运行，先关闭当前播放再点播".to_owned()));
+    }
+    let received: ReceivedData = serde_json::from_value(payload)
+        .map_err(|e| (500, format!("播放启动失败，看本地日志: {e}")))?;
+    reload_config(state);
+    tokio::spawn(start_emby_play(state.clone(), received));
+    Ok(())
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -4017,19 +4032,4 @@ mod tests {
             false
         ));
     }
-}
-
-/// Local selection page play entry: synthesized ReceivedData payload.
-pub(crate) fn play_local_payload(
-    state: &SharedState,
-    payload: serde_json::Value,
-) -> Result<(), (u16, String)> {
-    if state.active_players.load(Ordering::Acquire) > 0 {
-        return Err((409, "播放器正在运行，先关闭当前播放再点播".to_owned()));
-    }
-    let received: ReceivedData = serde_json::from_value(payload)
-        .map_err(|e| (500, format!("播放启动失败，看本地日志: {e}")))?;
-    reload_config(state);
-    tokio::spawn(start_emby_play(state.clone(), received));
-    Ok(())
 }

@@ -9,7 +9,6 @@ rust-version = "1.89"
 license = "GPL-3.0-or-later"
 authors = ["PiliPili Team"]
 repository = "https://github.com/yeezylife/PPlayer"
-description = "Genshin-powered media-player bridge for Emby, Jellyfin and Plex"
 
 # Shared dependency versions so member crates stay in lockstep.
 [workspace.dependencies]
@@ -38,7 +37,6 @@ tower-http = { version = "0.7", features = ["normalize-path", "trace"] }
 http = "1"
 uuid = { version = "1", features = ["v4"] }
 dirs = "6"
-toml_edit = "0.25"
 
 # Deny crash-prone and sloppy patterns workspace-wide. Member crates opt in via
 # `[lints] workspace = true`. Test code re-allows these locally where needed.

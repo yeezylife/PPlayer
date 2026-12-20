@@ -37,6 +37,17 @@ use tempfile::TempDir;
 use etlp_server::router::{ROUTE_EMBY, ROUTE_ETLP, ROUTE_PLEX};
 use etlp_server::{AppState, SharedState, build_router};
 
+/// `value[key]` without indexing, but stricter:
+/// panics with the key named when absent, where
+/// serde_json indexing would yield `Null`. Mirrors
+/// the unit-test helper in routes/local.rs; the two
+/// live in different test crates, so they cannot
+/// share one definition without a test-support crate.
+fn field<'a>(value: &'a serde_json::Value, key: &str) -> &'a serde_json::Value {
+    assert!(value.get(key).is_some(), "missing field {key} in {value}");
+    value.get(key).expect("checked field above")
+}
+
 fn make_test_state() -> (SharedState, TempDir) {
     const TOML: &str = "\
 [emby]\nplayer = \"mpv\"\n\
@@ -468,8 +479,8 @@ async fn smoke_local_search_history_round_trip() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(v["search_history"], serde_json::json!(["JOJO"]));
-    assert_eq!(v["search_history_rev"], serde_json::json!(1));
+    assert_eq!(field(&v, "search_history"), &serde_json::json!(["JOJO"]));
+    assert_eq!(field(&v, "search_history_rev"), &serde_json::json!(1));
 
     let (status, v) = call(
         app.clone(),
@@ -481,8 +492,11 @@ async fn smoke_local_search_history_round_trip() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(v["search_history"], serde_json::json!(["冰之城墙", "JOJO"]));
-    assert_eq!(v["search_history_rev"], serde_json::json!(2));
+    assert_eq!(
+        field(&v, "search_history"),
+        &serde_json::json!(["冰之城墙", "JOJO"])
+    );
+    assert_eq!(field(&v, "search_history_rev"), &serde_json::json!(2));
 
     // The 3 s version poll and the initial state both carry
     // the list, so other tabs sync with no extra request.
@@ -490,13 +504,17 @@ async fn smoke_local_search_history_round_trip() {
         let (status, v) = call(app.clone(), addr, Method::GET, uri, None).await;
         assert_eq!(status, StatusCode::OK, "{uri}");
         assert_eq!(
-            v["search_history"],
-            serde_json::json!(["冰之城墙", "JOJO"]),
+            field(&v, "search_history"),
+            &serde_json::json!(["冰之城墙", "JOJO"]),
             "{uri}"
         );
-        assert_eq!(v["search_history_rev"], serde_json::json!(2), "{uri}");
+        assert_eq!(
+            field(&v, "search_history_rev"),
+            &serde_json::json!(2),
+            "{uri}"
+        );
         assert!(
-            v["search_history_epoch"]
+            field(&v, "search_history_epoch")
                 .as_str()
                 .is_some_and(|e| !e.is_empty()),
             "{uri}"
@@ -513,11 +531,11 @@ async fn smoke_local_search_history_round_trip() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(v["search_history"], serde_json::json!([]));
+    assert_eq!(field(&v, "search_history"), &serde_json::json!([]));
     // Clear bumps the revision too: it never resets.
-    assert_eq!(v["search_history_rev"], serde_json::json!(3));
+    assert_eq!(field(&v, "search_history_rev"), &serde_json::json!(3));
     assert!(
-        v["search_history_epoch"]
+        field(&v, "search_history_epoch")
             .as_str()
             .is_some_and(|e| !e.is_empty())
     );
@@ -535,7 +553,7 @@ async fn smoke_local_search_history_round_trip() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(v["search_history"], serde_json::json!(["newer"]));
+    assert_eq!(field(&v, "search_history"), &serde_json::json!(["newer"]));
     let (status, v) = call(
         app.clone(),
         addr,
@@ -546,7 +564,7 @@ async fn smoke_local_search_history_round_trip() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(v["search_history"], serde_json::json!(["newer"]));
+    assert_eq!(field(&v, "search_history"), &serde_json::json!(["newer"]));
     // Cross-tab: tab2 clears at a later timestamp, then
     // tab1's delayed earlier save must not resurrect it.
     let (status, v) = call(
@@ -560,7 +578,7 @@ async fn smoke_local_search_history_round_trip() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(v["search_history"], serde_json::json!([]));
+    assert_eq!(field(&v, "search_history"), &serde_json::json!([]));
     let (status, v) = call(
         app.clone(),
         addr,
@@ -572,7 +590,7 @@ async fn smoke_local_search_history_round_trip() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(v["search_history"], serde_json::json!([]));
+    assert_eq!(field(&v, "search_history"), &serde_json::json!([]));
     // A sequenced save without ts (pre-ts page still open
     // across the upgrade) is dropped, not applied.
     let (status, v) = call(
@@ -585,5 +603,5 @@ async fn smoke_local_search_history_round_trip() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(v["search_history"], serde_json::json!([]));
+    assert_eq!(field(&v, "search_history"), &serde_json::json!([]));
 }

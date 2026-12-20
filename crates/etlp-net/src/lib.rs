@@ -9,7 +9,8 @@ mod redirect;
 pub mod url_tools;
 
 pub use client::{
-    HttpClient, HttpClientBuilder, NetError, build_media_download_client,
+    HttpClient, HttpClientBuilder, NetError, RawRequest,
+    build_media_download_client,
 };
 pub use progress::{
     PlaybackEvent, PlaybackRuntimeInfo, fetch_playback_runtime, mark_as_played,

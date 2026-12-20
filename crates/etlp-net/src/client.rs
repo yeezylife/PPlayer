@@ -346,6 +346,17 @@ pub struct HttpClient {
     user_agent: String,
 }
 
+/// Parameters for [`HttpClient::request_raw`].
+pub struct RawRequest<'a> {
+    pub method: &'a str,
+    pub url: &'a str,
+    pub params: &'a [(&'a str, &'a str)],
+    pub headers: &'a [(String, String)],
+    pub body: Option<&'a serde_json::Value>,
+    pub timeout: Duration,
+    pub retry: u32,
+}
+
 impl HttpClient {
     /// A default client with no proxy, TLS verification enabled, and the
     /// built-in User-Agent.
@@ -522,14 +533,17 @@ impl HttpClient {
     /// Does not error on HTTP error status. `retry` bounds network retries.
     pub async fn request_raw(
         &self,
-        method: &str,
-        url: &str,
-        params: &[(&str, &str)],
-        headers: &[(String, String)],
-        body: Option<&serde_json::Value>,
-        timeout: Duration,
-        retry: u32,
+        request: RawRequest<'_>,
     ) -> Result<(u16, Option<String>, Vec<u8>)> {
+        let RawRequest {
+            method,
+            url,
+            params,
+            headers,
+            body,
+            timeout,
+            retry,
+        } = request;
         let method = Method::from_bytes(method.as_bytes())
             .map_err(|e| NetError::Build(e.to_string()))?;
         let mut last: Option<reqwest::Error> = None;

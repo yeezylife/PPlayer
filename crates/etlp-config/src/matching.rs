@@ -101,6 +101,68 @@ pub fn match_order(input: &str, ini_list: &[String]) -> usize {
     first_match(input, ini_list).map_or(0, |(i, _)| i + 1)
 }
 
+/// Priority rules preprocessed for repeated matching: tokens are
+/// lowercased once at construction (empty tokens keep their slot so
+/// 1-based orders stay aligned with the original list), instead of
+/// re-lowercasing every keyword for every candidate.
+///
+/// This is the single implementation behind subtitle priority
+/// selection (backend, Plex, cross-version borrowing and the local
+/// detail-page defaults); upstream etlp keeps a case-sensitive
+/// `match_orders` plus per-caller lowercasing, which let the copies
+/// drift apart.
+#[derive(Debug, Clone, Default)]
+pub struct PriorityRules {
+    lower_tokens: Vec<String>,
+}
+
+impl PriorityRules {
+    #[must_use]
+    pub fn new(priority: &[String]) -> Self {
+        Self {
+            lower_tokens: priority.iter().map(|t| t.to_lowercase()).collect(),
+        }
+    }
+
+    /// 1-based orders of every non-empty rule contained in `input`,
+    /// in list order (strictly ascending), compared
+    /// case-insensitively. Empty when nothing matches.
+    #[must_use]
+    pub fn orders(&self, input: &str) -> Vec<usize> {
+        let lower_input = input.to_lowercase();
+        self.lower_tokens
+            .iter()
+            .enumerate()
+            .filter_map(|(i, tok)| {
+                (!tok.is_empty() && lower_input.contains(tok.as_str()))
+                    .then_some(i + 1)
+            })
+            .collect()
+    }
+}
+
+/// Compare two ascending priority-match sequences (`Ordering::Less` means better).
+///
+/// Compares element-by-element: a smaller 1-based order wins; if two sequences
+/// share the same prefix, the one that continues matching additional lower-priority
+/// rules wins over the shorter one (missing elements behave as `usize::MAX`).
+#[must_use]
+pub fn cmp_priority_orders(a: &[usize], b: &[usize]) -> std::cmp::Ordering {
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let ord = match (a.get(i), b.get(i)) {
+            (Some(x), Some(y)) => x.cmp(y),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
 /// The token immediately after the matched one, but only when the match sits
 /// at an even index (the `get_next=True` path).
 #[must_use]
@@ -206,6 +268,35 @@ mod tests {
         let l = list(&["xx", "yy", "zz"]);
         assert_eq!(match_order("has zz inside", &l), 3);
         assert_eq!(match_order("nothing", &l), 0);
+    }
+
+    #[test]
+    fn priority_rules_collect_all_non_empty_hits_case_insensitively() {
+        let rules =
+            PriorityRules::new(&list(&["喵萌", "", "简日", "繁日", "简"]));
+        assert_eq!(rules.orders("[繁日]喵萌奶茶屋"), vec![1, 4]);
+        assert_eq!(rules.orders("[简日]喵萌奶茶屋"), vec![1, 3, 5]);
+        assert!(rules.orders("other").is_empty());
+        // Keyword and input case both fold: neither side may lose
+        // the case-insensitive matching subtitle selection relies on.
+        let rules = PriorityRules::new(&list(&["SweetSub", "ZH-HANS"]));
+        assert_eq!(rules.orders("sweetsub [zh-hans]"), vec![1, 2]);
+        assert_eq!(rules.orders("SWEETSUB [ZH-HANS]"), vec![1, 2]);
+    }
+
+    #[test]
+    fn cmp_priority_orders_breaks_ties_and_prefers_additional_hits() {
+        use std::cmp::Ordering;
+
+        // Primary match still dominates.
+        assert_eq!(cmp_priority_orders(&[1], &[2, 3]), Ordering::Less);
+        // Tie on first match -> lower second match wins.
+        assert_eq!(cmp_priority_orders(&[1, 2], &[1, 3]), Ordering::Less);
+        // Tie on first match -> having a secondary match beats none.
+        assert_eq!(cmp_priority_orders(&[1, 2], &[1]), Ordering::Less);
+        assert_eq!(cmp_priority_orders(&[1], &[1, 2]), Ordering::Greater);
+        // Identical match sequences tie equally.
+        assert_eq!(cmp_priority_orders(&[1, 2], &[1, 2]), Ordering::Equal);
     }
 
     #[test]

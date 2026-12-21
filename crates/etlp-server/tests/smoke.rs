@@ -301,7 +301,7 @@ async fn smoke_emby_parse_playback_data() {
     let received = emby_received_data(&host);
 
     let config = EmbyParseConfig {
-        // priority_key() lowercases the display title, so "chinese" matches
+        // PriorityRules matching is case-insensitive, so "chinese" matches
         // a subtitle with DisplayTitle = "Chinese".
         subtitle_priority: vec!["chinese".to_owned()],
         pretty_title: true,

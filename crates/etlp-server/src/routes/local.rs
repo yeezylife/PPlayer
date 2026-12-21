@@ -15,6 +15,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use etlp_config::matching::{PriorityRules, cmp_priority_orders};
 use etlp_net::{HttpClient, RawRequest, auth_headers, wire_device_id};
 
 use crate::state::SharedState;
@@ -3843,14 +3844,33 @@ fn is_true(v: Option<&Value>) -> bool {
 fn stream_index(s: &Value) -> i64 {
     s.get("Index").and_then(Value::as_i64).unwrap_or(-1)
 }
-fn subtitle_order(cfg: &LocalCfg, s: &Value) -> usize {
+/// Priority match sequence (1-based ascending, empty = no match)
+/// via the shared `PriorityRules`, so detail-page defaults break
+/// ties the same way as the `-1` / `-3` playback paths.
+fn subtitle_orders(rules: &PriorityRules, s: &Value) -> Vec<usize> {
     let title =
-        format!("{},{}", str_field(s, "Title"), str_field(s, "DisplayTitle"))
-            .to_lowercase();
-    cfg.subtitle_priority
-        .iter()
-        .position(|k| !k.is_empty() && title.contains(&k.to_lowercase()))
-        .map_or(0, |i| i + 1)
+        format!("{},{}", str_field(s, "Title"), str_field(s, "DisplayTitle"));
+    rules.orders(&title)
+}
+/// Whether an external subtitle stream is addressable the same
+/// way the backend pool defines it (`subtitle_checker`): a
+/// non-negative `Index` (via the `/Subtitles/{index}/Stream`
+/// URL) or a usable `DeliveryUrl` — trimmed, server-relative
+/// (single leading `/`, not protocol-relative `//`), and not a
+/// `sup` bitmap track, mirroring `MediaStream::usable_delivery_url`.
+/// One with neither must not count as an external subtitle, or
+/// the detail default would skip the embedded fallback that
+/// direct play applies.
+fn external_addressable(s: &Value) -> bool {
+    if s.get("Index")
+        .and_then(Value::as_i64)
+        .is_some_and(|i| i >= 0)
+    {
+        return true;
+    }
+    let url = str_field(s, "DeliveryUrl").trim();
+    let is_sup = str_field(s, "Codec").trim().eq_ignore_ascii_case("sup");
+    url.starts_with('/') && !url.starts_with("//") && !is_sup
 }
 fn source_defaults(cfg: &LocalCfg, source: &Value) -> Value {
     let streams: Vec<&Value> = source
@@ -3868,18 +3888,27 @@ fn source_defaults(cfg: &LocalCfg, source: &Value) -> Value {
         .iter()
         .filter(|s| str_field(s, "Type") == "Subtitle")
         .collect();
+    let rules = PriorityRules::new(&cfg.subtitle_priority);
     let pick = |pool: &[&&Value]| -> Option<i64> {
         pool.iter()
-            .filter_map(|s| {
-                let order = subtitle_order(cfg, s);
-                (order > 0).then_some((order, stream_index(s)))
+            .enumerate()
+            .filter_map(|(pos, s)| {
+                let orders = subtitle_orders(&rules, s);
+                (!orders.is_empty())
+                    .then_some((orders, pos, stream_index(s)))
             })
-            .min_by_key(|(order, idx)| (*order, *idx))
-            .map(|(_, idx)| idx)
+            // Exact ties keep array position, matching the
+            // backend `min_by` first-wins order; stream Index
+            // order can differ (or be missing) and must not
+            // make the detail default diverge from playback.
+            .min_by(|(a, ap, _), (b, bp, _)| {
+                cmp_priority_orders(a, b).then_with(|| ap.cmp(bp))
+            })
+            .map(|(_, _, idx)| idx)
     };
     let external: Vec<&&Value> = subs
         .iter()
-        .filter(|s| is_true(s.get("IsExternal")))
+        .filter(|s| is_true(s.get("IsExternal")) && external_addressable(s))
         .copied()
         .collect();
     let internal: Vec<&&Value> = subs
@@ -3887,8 +3916,16 @@ fn source_defaults(cfg: &LocalCfg, source: &Value) -> Value {
         .filter(|s| !is_true(s.get("IsExternal")))
         .copied()
         .collect();
+    // Match the backend `-1` semantics: the embedded pool is
+    // only consulted when there is no addressable external
+    // subtitle at all, not merely when no external track
+    // matches the priority rules. Otherwise the detail
+    // default could preselect an embedded track that direct
+    // play would never pick. The
+    // forced/default preselect below remains a selector-only
+    // hint on top of that.
     let subtitle = pick(&external)
-        .or_else(|| pick(&internal))
+        .or_else(|| external.is_empty().then(|| pick(&internal)).flatten())
         .or_else(|| {
             subs.iter()
                 .find(|s| is_true(s.get("IsForced")))
@@ -5102,6 +5139,115 @@ mod tests {
         let d = source_defaults(&cfg, &source);
         assert_eq!(field(&d, "audio").as_i64(), Some(1));
         assert_eq!(field(&d, "subtitle").as_i64(), Some(3));
+    }
+
+    #[test]
+    fn defaults_break_priority_ties_like_backend() {
+        // Same first-rule hit (keyword case differs); only the
+        // simplified track also hits the second rule, so the
+        // detail default matches the backend -1/-3 choice
+        // instead of falling back to stream index order.
+        let cfg = LocalCfg {
+            subtitle_priority: vec!["SweetSub".into(), "简".into()],
+            ..Default::default()
+        };
+        let source = json!({"MediaStreams": [
+            {"Type": "Subtitle", "Index": 2, "IsExternal": true,
+             "Title": "[繁日]SweetSub"},
+            {"Type": "Subtitle", "Index": 3, "IsExternal": true,
+             "Title": "[简日]SweetSub"},
+        ]});
+        let d = source_defaults(&cfg, &source);
+        assert_eq!(field(&d, "subtitle").as_i64(), Some(3));
+    }
+
+    #[test]
+    fn defaults_exact_tie_keeps_array_position_like_backend() {
+        // Identical priority matches but Index order reversed
+        // against array order: the backend min_by keeps the
+        // first stream in array order, so the detail default
+        // must too, not the smaller stream Index.
+        let cfg = LocalCfg {
+            subtitle_priority: vec!["简".into()],
+            ..Default::default()
+        };
+        let source = json!({"MediaStreams": [
+            {"Type": "Subtitle", "Index": 5, "IsExternal": true,
+             "Title": "简体中文"},
+            {"Type": "Subtitle", "Index": 3, "IsExternal": true,
+             "Title": "简体中文"},
+        ]});
+        let d = source_defaults(&cfg, &source);
+        assert_eq!(field(&d, "subtitle").as_i64(), Some(5));
+    }
+
+    #[test]
+    fn defaults_embedded_fallback_only_without_external_like_backend() {
+        // Backend `-1`: embedded tracks are picked by priority
+        // only when no external subtitle exists. An external
+        // track that matches no rule must not let the detail
+        // default fall back to a matching embedded track.
+        let cfg = LocalCfg {
+            subtitle_priority: vec!["简体".into()],
+            ..Default::default()
+        };
+        let source = json!({"MediaStreams": [
+            {"Type": "Subtitle", "Index": 2, "IsExternal": true,
+             "Title": "English"},
+            {"Type": "Subtitle", "Index": 3, "Title": "简体中文"},
+        ]});
+        let d = source_defaults(&cfg, &source);
+        assert_eq!(field(&d, "subtitle").as_i64(), Some(-1));
+        // With no external track at all, the embedded match is
+        // still preselected, exactly like the backend.
+        let source = json!({"MediaStreams": [
+            {"Type": "Subtitle", "Index": 3, "Title": "简体中文"},
+        ]});
+        let d = source_defaults(&cfg, &source);
+        assert_eq!(field(&d, "subtitle").as_i64(), Some(3));
+    }
+
+    #[test]
+    fn defaults_unaddressable_external_counts_as_no_external_like_backend() {
+        // The backend external pool excludes tracks with no
+        // non-negative Index and no usable DeliveryUrl, so an
+        // embedded priority match still applies. The detail
+        // default must use the same pool definition, not just
+        // IsExternal.
+        let cfg = LocalCfg {
+            subtitle_priority: vec!["简体".into()],
+            ..Default::default()
+        };
+        // No Index, no DeliveryUrl: unaddressable even though
+        // its title matches; the embedded match is preselected.
+        let source = json!({"MediaStreams": [
+            {"Type": "Subtitle", "IsExternal": true,
+             "Title": "简体外挂"},
+            {"Type": "Subtitle", "Index": 3, "Title": "简体中文"},
+        ]});
+        let d = source_defaults(&cfg, &source);
+        assert_eq!(field(&d, "subtitle").as_i64(), Some(3));
+        // A sup bitmap track with only a DeliveryUrl is likewise
+        // unaddressable (usable_delivery_url excludes sup).
+        let source = json!({"MediaStreams": [
+            {"Type": "Subtitle", "IsExternal": true,
+             "Codec": "sup", "Title": "简体外挂",
+             "DeliveryUrl": "/Videos/1/abc/Subtitles/2/Stream.sup"},
+            {"Type": "Subtitle", "Index": 3, "Title": "简体中文"},
+        ]});
+        let d = source_defaults(&cfg, &source);
+        assert_eq!(field(&d, "subtitle").as_i64(), Some(3));
+        // A usable DeliveryUrl alone makes the external track
+        // addressable: the pool is non-empty, no rule matches
+        // it, and the embedded pool is not consulted.
+        let source = json!({"MediaStreams": [
+            {"Type": "Subtitle", "IsExternal": true,
+             "Codec": "ass", "Title": "English",
+             "DeliveryUrl": "/Videos/1/abc/Subtitles/2/Stream.ass"},
+            {"Type": "Subtitle", "Index": 3, "Title": "简体中文"},
+        ]});
+        let d = source_defaults(&cfg, &source);
+        assert_eq!(field(&d, "subtitle").as_i64(), Some(-1));
     }
 
     #[test]

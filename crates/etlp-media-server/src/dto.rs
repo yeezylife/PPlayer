@@ -89,12 +89,14 @@ impl MediaStream {
         self.stream_type == "Subtitle"
     }
 
-    /// The lowercased `"{title},{display_title}"` key used for priority
-    /// matching.
+    /// The raw `"{title},{display_title}"` text used for priority
+    /// matching. Case folding is left to `PriorityRules` (`new`
+    /// folds the rules, `orders` folds the input), so callers
+    /// must not pre-lowercase this.
     #[must_use]
-    pub fn priority_key(&self) -> String {
+    pub fn priority_title(&self) -> String {
         let title = self.title.as_deref().unwrap_or("");
-        format!("{title},{}", self.display_title).to_lowercase()
+        format!("{title},{}", self.display_title)
     }
 }
 

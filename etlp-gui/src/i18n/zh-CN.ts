@@ -81,6 +81,10 @@ export const zhCN = {
     pl_completion_percent_desc:
         "观看进度达到或超过该百分比时，标记为已播放并同步 Bangumi / Trakt；低于该百分比时保留当前播放进度用于续播（默认 90%，范围 1–100）",
     pl_completion_percent_invalid: "已播放判定阈值必须在 1 到 100 之间",
+    pl_resume_rewind_sec: "续播回退秒数 (s)",
+    pl_resume_rewind_sec_desc:
+        "未看完退出保存续播位置时向前微调的秒数；设为 0 表示精确按退出位置保存（默认 2，范围 0–60）",
+    pl_resume_rewind_sec_invalid: "续播回退秒数必须在 0 到 60 之间",
     pl_chapters_priority: "云端章节注入策略（mpv）",
     pl_chapters_priority_desc:
         "控制 Emby/Jellyfin 片头/片尾及章节标记如何注入 mpv：仅在原片无内嵌章节时补齐（默认）、强制用云端章节覆盖原片章节，或禁用注入",

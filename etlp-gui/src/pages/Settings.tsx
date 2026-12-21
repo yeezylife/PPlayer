@@ -56,6 +56,7 @@ interface ConfigDto {
     update_channel: string;
     disable_progress_report: boolean;
     completion_percent: number;
+    resume_rewind_sec: number;
     chapters_priority: string;
     trakt_client_id: string;
     trakt_client_secret: string;
@@ -1530,6 +1531,15 @@ function PlayerSection({
                     max={100}
                     onCommit={(v) => update("dev", "completion_percent", v)}
                     onClamp={() => addToast(t("pl_completion_percent_invalid"), true)}
+                />
+                <NumberRow
+                    label={t("pl_resume_rewind_sec")}
+                    desc={t("pl_resume_rewind_sec_desc")}
+                    value={cfg.resume_rewind_sec ?? 2}
+                    min={0}
+                    max={60}
+                    onCommit={(v) => update("dev", "resume_rewind_sec", v)}
+                    onClamp={() => addToast(t("pl_resume_rewind_sec_invalid"), true)}
                 />
                 <SelectRow
                     label={t("pl_chapters_priority")}

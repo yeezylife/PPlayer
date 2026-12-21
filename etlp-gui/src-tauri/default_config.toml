@@ -42,6 +42,9 @@ pretty_title = true
 # Watched past this threshold marks as played and syncs to Bangumi / Trakt;
 # below this threshold saves resume progress.
 completion_percent = 90
+
+# Optional seconds to rewind when saving incomplete resume progress (0–60, default 2 locally; 0 = exact position).
+resume_rewind_sec = 2
 redirect_check_host = []
 
 # Disable the playlist when the current episode is the last available one.

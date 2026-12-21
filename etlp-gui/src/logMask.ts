@@ -335,9 +335,10 @@ export function maskSensitive(line: string): string {
             slug === "-" || isAlreadyMasked(slug) ? full : `${prefix}***`,
     );
 
-    // OS home directory usernames (Windows / macOS / Linux).
+    // OS home directory usernames (Windows / macOS / Linux). Rust `Debug`
+    // output escapes Windows separators (`C:\\Users\\…`), so allow one or two.
     out = out.replace(
-        /([A-Za-z]:\\Users\\)([^\\/\s"'<>]+)/gi,
+        /([A-Za-z]:(?:\\){1,2}Users(?:\\){1,2})([^\\/\s"'<>]+)/gi,
         (full, prefix: string, name: string) => {
             const lower = name.toLowerCase();
             if (

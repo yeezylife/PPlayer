@@ -113,6 +113,7 @@ struct LaunchCfg {
     playlist_limit: usize,
     disable_progress_report: bool,
     completion_percent: f64,
+    resume_rewind_sec: i64,
     chapters_priority: etlp_core::ChaptersPriority,
 }
 
@@ -143,6 +144,7 @@ fn read_launch_cfg(state: &SharedState) -> Option<LaunchCfg> {
     };
     let disable_progress_report = cfg.dev.disable_progress_report;
     let completion_percent = cfg.dev.completion_percent as f64;
+    let resume_rewind_sec = cfg.dev.resume_rewind_sec as i64;
     let chapters_priority = cfg.dev.chapters_priority;
     Some(LaunchCfg {
         player_exe,
@@ -154,6 +156,7 @@ fn read_launch_cfg(state: &SharedState) -> Option<LaunchCfg> {
         playlist_limit,
         disable_progress_report,
         completion_percent,
+        resume_rewind_sec,
         chapters_priority,
     })
 }
@@ -406,6 +409,7 @@ async fn run_player_chain(
     };
 
     data.completion_percent = cfg.completion_percent;
+    data.resume_rewind_sec = cfg.resume_rewind_sec;
 
     // A macOS `.app` is a directory; spawning it fails with "Permission denied"
     // (os error 13). Unwrap such a bundle to the executable inside it (e.g.
@@ -433,6 +437,7 @@ async fn run_player_chain(
             let mut eps = pending_playlist.resolve(&data, &mut metrics).await;
             for ep in &mut eps {
                 ep.completion_percent = cfg.completion_percent;
+                ep.resume_rewind_sec = cfg.resume_rewind_sec;
             }
             (Some(eps), None)
         };
@@ -754,6 +759,7 @@ async fn run_player_chain(
         };
         for ep in &mut eps {
             ep.completion_percent = cfg.completion_percent;
+            ep.resume_rewind_sec = cfg.resume_rewind_sec;
         }
         eps
     } else {

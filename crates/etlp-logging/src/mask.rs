@@ -320,8 +320,10 @@ impl StructuredRules {
                 r"(?i)\b((?:user[_-]?name|username|nickname|e-?mail|display[_-]?name|account[_-]?name|user)[\x22']?\s*[:=]\s*[\x22']?)([^\s\x22'&,})<>]+)",
             ),
             users_path: compile_regex(r"(?i)(/users/)([^/\s\x22'?&#]+)"),
+            // Rust `Debug` output escapes Windows separators (`C:\\Users\\…`),
+            // so accept one or two backslashes after the drive and drive dir.
             win_user_dir: compile_regex(
-                r"(?i)([A-Za-z]:\\Users\\)([^\\/\s\x22'<>]+)",
+                r"(?i)([A-Za-z]:(?:\\){1,2}Users(?:\\){1,2})([^\\/\s\x22'<>]+)",
             ),
             unix_user_dir: compile_regex(
                 r"(?i)(/(?:Users|home)/)([^/\s\x22'<>]+)",
@@ -941,6 +943,15 @@ mod tests {
         assert_eq!(
             m.mask(r"C:\USERS\alice\etlp"),
             r"C:\USERS\_hide_user_\etlp"
+        );
+        // Debug-formatted Windows paths escape each separator as `\\`.
+        assert_eq!(
+            m.mask(r#"file="C:\\Users\\alice\\AppData""#),
+            r#"file="C:\\Users\\_hide_user_\\AppData""#
+        );
+        assert_eq!(
+            m.mask(r#"file="C:\\Users\\Public\\x""#),
+            r#"file="C:\\Users\\Public\\x""#
         );
         assert_eq!(m.mask("/hOmE/alice/etlp"), "/hOmE/_hide_user_/etlp");
         assert_eq!(m.mask("/uSeRs/alice/Items"), "/uSeRs/_hide_user_/Items");

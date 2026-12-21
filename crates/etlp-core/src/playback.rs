@@ -86,6 +86,10 @@ pub struct PlaybackData {
     /// Playback completion threshold percentage (default 90.0).
     #[serde(default = "default_completion_percent")]
     pub completion_percent: f64,
+    /// Optional seconds to pull back when saving incomplete resume progress
+    /// (default 0 = exact stop position).
+    #[serde(default)]
+    pub resume_rewind_sec: i64,
 
     // ---- mode flags ----
     #[serde(default)]

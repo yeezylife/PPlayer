@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use etlp_core::{ChaptersPriority, MediaChapter, PlaybackData, Subtitle};
 use etlp_net::{
-    HttpClient, PlaybackEvent, mark_as_played, realtime_progress,
-    update_progress,
+    HttpClient, PlaybackEvent, apply_resume_rewind, effective_written_stop_sec,
+    mark_as_played, realtime_progress, update_progress,
 };
 use tokio::sync::broadcast;
 use tokio::sync::mpsc::UnboundedSender;
@@ -86,34 +86,189 @@ impl PlayerHandle {
 
 /// Poll mpv's `time-pos` property until IPC disconnects (player closed).
 async fn mpv_stop_sec(handle: &MpvHandle) -> Option<i64> {
+    mpv_stop_sec_and_duration(&handle.client).await.0
+}
+
+/// Poll mpv's `time-pos` (and probe `duration` once while live) until IPC
+/// disconnects (player closed).
+async fn mpv_stop_sec_and_duration(
+    client: &MpvClient,
+) -> (Option<i64>, Option<i64>) {
     let mut last: Option<i64> = None;
+    let mut last_dur: Option<i64> = None;
     loop {
-        match handle.time_pos().await {
+        match client
+            .command("get_property", &[serde_json::json!("time-pos")])
+            .await
+        {
             // `>= 0`: a seek back to the very start must overwrite a stale
             // later position, otherwise the old (possibly >80%) value wins.
-            Ok(Some(pos)) if pos >= 0.0 => {
-                last = Some(pos as i64);
+            Ok(Some(v)) if v.as_f64().is_some_and(|p| p >= 0.0) => {
+                if let Some(pos) = v.as_f64() {
+                    last = Some(pos as i64);
+                }
+                if last_dur.is_none()
+                    && let Ok(Some(dv)) = client
+                        .command(
+                            "get_property",
+                            &[serde_json::json!("duration")],
+                        )
+                        .await
+                    && let Some(dur) = dv.as_f64()
+                    && dur > 0.0
+                {
+                    last_dur = Some(dur as i64);
+                }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             Ok(_) => {
                 // When time-pos is unavailable because mpv reached EOF,
                 // duration represents the true end of the video.
-                if let Ok(Some(true)) = handle.eof_reached().await
-                    && let Ok(Some(dur)) = handle.duration().await
+                if let Ok(Some(ev)) = client
+                    .command(
+                        "get_property",
+                        &[serde_json::json!("eof-reached")],
+                    )
+                    .await
+                    && ev.as_bool() == Some(true)
                 {
-                    last = Some(dur as i64);
+                    if let Ok(Some(dv)) = client
+                        .command(
+                            "get_property",
+                            &[serde_json::json!("duration")],
+                        )
+                        .await
+                        && let Some(dur) = dv.as_f64()
+                        && dur > 0.0
+                    {
+                        let dur_i = dur as i64;
+                        last = Some(dur_i);
+                        last_dur = Some(dur_i);
+                    } else if let Some(dur_i) = last_dur {
+                        last = Some(dur_i);
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
             Err(_) => {
                 info!("mpv IPC disconnected, last position: {last:?}s");
-                return last;
+                return (last, last_dur);
             }
         }
     }
 }
 
 // ── PlayerManager ─────────────────────────────────────────────────────────────
+
+/// Server-side session identity: `(item_id, play_session_id)`.
+fn session_key(ep: &PlaybackData) -> (String, String) {
+    (ep.item_id.clone(), ep.play_session_id.clone())
+}
+
+/// A realtime `Sessions/Playing` session that still needs an `End`.
+#[derive(Debug)]
+struct OpenSession {
+    /// Playlist key (media title) used by `write_progress` bookkeeping.
+    key: String,
+    /// Episode that opened the session.
+    ep: PlaybackData,
+    /// Fallback close position when no settled final position exists. Starts
+    /// at `start_sec` and becomes the attempted `End` position when an
+    /// episode-switch `End` fails.
+    close_sec: i64,
+}
+
+/// Tracks which realtime `Sessions/Playing` sessions are still open and
+/// whether `write_progress` has already finalized the player exit.
+#[derive(Debug, Default)]
+struct RealtimeSessionState {
+    /// Sessions opened by a successful `Start` that have not been confirmed
+    /// closed, keyed by `(item_id, play_session_id)`. Keeping all of them
+    /// (not just the latest) preserves failed `End`s while another episode
+    /// starts, so the exit cleanup can still close them.
+    open_sessions: HashMap<(String, String), OpenSession>,
+    /// Effective stop positions `write_progress` settled on, keyed by
+    /// `(item_id, play_session_id)`. Recorded whether the write succeeded or
+    /// failed: an in-flight `Start`/`End` that finishes after finalization
+    /// closes (or re-closes) the session at this position instead of
+    /// clobbering it with `start_sec` or a stale heartbeat position, and a
+    /// failed final write gets one retry at the intended position.
+    final_positions: HashMap<(String, String), i64>,
+    /// Set once `write_progress` settles the final session state so an
+    /// in-flight `Start`/`End` cannot leave a dangling session behind.
+    finalized: bool,
+}
+
+impl RealtimeSessionState {
+    fn final_position(&self, ep: &PlaybackData) -> Option<i64> {
+        self.final_positions.get(&session_key(ep)).copied()
+    }
+
+    /// Track a session opened by a successful `Start`.
+    fn open_session(&mut self, key: String, ep: &PlaybackData) {
+        self.open_sessions.insert(
+            session_key(ep),
+            OpenSession {
+                key,
+                ep: ep.clone(),
+                close_sec: ep.start_sec.max(0),
+            },
+        );
+    }
+
+    /// Begin sending the realtime `End` for `ep` on an episode switch.
+    ///
+    /// Returns `None` when the `End` must be skipped: `write_progress` has
+    /// already finalized and settled this episode's position, so a late
+    /// `End` at the switch-time position would only overwrite it.
+    /// Otherwise returns the session claimed for this `End` (removed from
+    /// `open_sessions` when it is exactly `ep`, so the dangling-session
+    /// cleanup cannot double-close it while the request is in flight); pass
+    /// it to [`Self::settle_realtime_end`] once the request returns.
+    fn begin_realtime_end(
+        &mut self,
+        ep: &PlaybackData,
+    ) -> Option<Option<OpenSession>> {
+        if self.finalized && self.final_position(ep).is_some() {
+            return None;
+        }
+        Some(self.open_sessions.remove(&session_key(ep)))
+    }
+
+    /// Settle a realtime `End` for `ep` sent at `end_sec`.
+    ///
+    /// When `write_progress` finalized while the request was in flight,
+    /// returns a corrective position to re-send `End` at:
+    /// - the settled position when one exists (correcting a late/stale
+    ///   `End`, or retrying a failed one);
+    /// - `end_sec` when finalization had no entry for this episode and the
+    ///   `End` failed, so the opened server session is retried once at the
+    ///   switch-time position.
+    ///
+    /// On failure before finalization, the claimed session is restored with
+    /// `end_sec` as its fallback close position so the exit cleanup closes
+    /// it there instead of at `start_sec`. Returns `None` otherwise.
+    fn settle_realtime_end(
+        &mut self,
+        ep: &PlaybackData,
+        claimed: Option<OpenSession>,
+        end_sec: i64,
+        success: bool,
+    ) -> Option<i64> {
+        if self.finalized {
+            if success {
+                return self.final_position(ep).filter(|&pos| pos != end_sec);
+            }
+            return Some(self.final_position(ep).unwrap_or(end_sec));
+        }
+        if !success && let Some(mut session) = claimed {
+            session.close_sec = end_sec;
+            let key = session_key(&session.ep);
+            self.open_sessions.insert(key, session);
+        }
+        None
+    }
+}
 
 /// Orchestrates a running player: collects stop times and writes progress back.
 pub struct PlayerManager {
@@ -160,6 +315,10 @@ pub struct PlayerManager {
     /// the initial `Sessions/Playing` (Start) event. `write_progress` reads
     /// this to avoid sending a redundant Start when the loop already ran.
     realtime_started: Arc<AtomicBool>,
+    /// Tracks the currently open realtime `Sessions/Playing` episode so
+    /// `write_progress` can always close it with `Sessions/Playing/Stopped`
+    /// even when the final progress write is skipped or fails.
+    realtime_session: Arc<Mutex<RealtimeSessionState>>,
     /// When `true`, skip realtime progress reports and `update_progress`; only
     /// call `mark_as_played` after the completion threshold is reached.
     pub disable_progress_report: bool,
@@ -189,6 +348,9 @@ impl PlayerManager {
             active_episode: Arc::new(Mutex::new(initial_active)),
             resolved_urls: Arc::new(Mutex::new(initial_resolved)),
             realtime_started: Arc::new(AtomicBool::new(false)),
+            realtime_session: Arc::new(Mutex::new(
+                RealtimeSessionState::default(),
+            )),
             disable_progress_report: false,
             chapters_priority: ChaptersPriority::Fallback,
         }
@@ -219,7 +381,10 @@ impl PlayerManager {
     /// episode's `media_title`.
     pub async fn collect_stop_times(&mut self) {
         // Blocks until the player exits.
-        let final_stop = self.handle.stop_sec().await;
+        let (final_stop, final_dur) = match &self.handle {
+            PlayerHandle::Mpv(h) => mpv_stop_sec_and_duration(&h.client).await,
+            _ => (self.handle.stop_sec().await, None),
+        };
 
         let active_title =
             self.active_episode.lock().ok().and_then(|m| m.clone());
@@ -239,12 +404,11 @@ impl PlayerManager {
             }
         }
         if !have_playlist_data
-            && let PlayerHandle::Mpv(ref h) = self.handle
-            && let Ok(Some(dur)) = h.duration().await
-            && dur > 0.0
+            && active_title.is_some()
+            && let Some(dur) = final_dur
+            && dur > 0
         {
-            self.total_secs
-                .insert(self.data.media_title.clone(), dur as i64);
+            self.total_secs.insert(self.data.media_title.clone(), dur);
         }
 
         // Update active episode position with final_stop if reported so seeks
@@ -307,6 +471,11 @@ impl PlayerManager {
     /// Write stop progress back to the originating media server for all
     /// episodes whose stop time was collected.
     pub async fn write_progress(&self, http: &HttpClient) {
+        let mut stopped_keys: HashSet<String> = HashSet::new();
+        let mut stopped_items: HashSet<(String, String)> = HashSet::new();
+        let mut final_positions: HashMap<(String, String), i64> =
+            HashMap::new();
+
         for (key, &stop_sec) in &self.stop_times {
             let ep = match self.playlist.get(key) {
                 Some(ep) => ep,
@@ -328,18 +497,6 @@ impl PlayerManager {
             let mpv_total_sec = self.total_secs.get(key).copied().unwrap_or(0);
             if emby_strm_miss_runtime && mpv_total_sec > 0 {
                 ep_to_write.total_sec = mpv_total_sec;
-            }
-
-            // Skip update progress if playback failed or quit immediately (< 20s delta from start)
-            let start_sec = ep_to_write.start_sec;
-            if !ep_to_write.is_complete_at(stop_sec)
-                && (stop_sec - start_sec).abs() < 20
-            {
-                info!(
-                    "skip update progress, {:?} start_sec ({start_sec}s) and stop_sec ({stop_sec}s) too close",
-                    ep.basename
-                );
-                continue;
             }
 
             if emby_strm_miss_runtime {
@@ -395,11 +552,26 @@ impl PlayerManager {
                     }
                 } else {
                     // Below the completion threshold: report final position.
+                    let item_key = session_key(ep);
+                    let effective_written =
+                        effective_written_stop_sec(ep, stop_sec);
+                    if let Some(pos) = effective_written {
+                        final_positions.insert(item_key.clone(), pos);
+                    }
                     match update_progress(http, ep, stop_sec, false).await {
-                        Ok(()) => info!(
-                            "progress written (dpr): {:?} @ {stop_sec}s",
-                            ep.basename
-                        ),
+                        Ok(()) => {
+                            // Only a successful write counts as stopped; on
+                            // failure the dangling-session cleanup below
+                            // retries the close at the intended position.
+                            if effective_written.is_some() {
+                                stopped_keys.insert(key.clone());
+                                stopped_items.insert(item_key);
+                            }
+                            info!(
+                                "progress written (dpr): {:?} @ {stop_sec}s",
+                                ep.basename
+                            );
+                        }
                         Err(e) => warn!(
                             "progress write failed for {:?}: {e}",
                             ep.basename
@@ -410,9 +582,22 @@ impl PlayerManager {
             }
 
             let update_success = self.realtime_started.load(Ordering::Acquire);
+            let item_key = session_key(ep);
+            let effective_written = effective_written_stop_sec(ep, stop_sec);
+            if let Some(pos) = effective_written {
+                final_positions.insert(item_key.clone(), pos);
+            }
             match update_progress(http, ep, stop_sec, update_success).await {
                 Ok(()) => {
-                    info!("progress written: {:?} @ {stop_sec}s", ep.basename)
+                    // Only a successful write counts as stopped; on failure
+                    // the dangling-session cleanup below retries the close
+                    // at the intended position instead of leaving the
+                    // session hanging (or closing it at `start_sec`).
+                    if effective_written.is_some() {
+                        stopped_keys.insert(key.clone());
+                        stopped_items.insert(item_key);
+                    }
+                    info!("progress written: {:?} @ {stop_sec}s", ep.basename);
                 }
                 Err(e) => {
                     warn!("progress write failed for {:?}: {e}", ep.basename)
@@ -430,6 +615,60 @@ impl PlayerManager {
                         ep.basename
                     ),
                 }
+            }
+        }
+
+        // If the realtime loop opened `Sessions/Playing` sessions on
+        // Emby/Jellyfin and no successful `Stopped` settled them above
+        // (the write was skipped, e.g. missing `stop_times`, or it failed),
+        // close every remaining session so the server does not leave a
+        // dangling session that auto-times out (~59s) and corrupts the
+        // user's resume point. Settled positions win over the fallback
+        // (which preserves a failed switch-time `End` position rather than
+        // resetting to `start_sec`).
+        let dangling: Vec<(String, PlaybackData, i64)> = {
+            let mut state = match self.realtime_session.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            state.final_positions = final_positions;
+            state.finalized = true;
+            let sessions = std::mem::take(&mut state.open_sessions);
+            let settled_positions = &state.final_positions;
+            sessions
+                .into_values()
+                .map(|session| {
+                    let close_sec = settled_positions
+                        .get(&session_key(&session.ep))
+                        .copied()
+                        .unwrap_or(session.close_sec);
+                    (session.key, session.ep, close_sec)
+                })
+                .collect()
+        };
+        for (open_key, open_ep, close_sec) in dangling {
+            let already_stopped = stopped_keys.contains(&open_key)
+                || stopped_items.contains(&session_key(&open_ep));
+            if already_stopped {
+                continue;
+            }
+            match realtime_progress(
+                http,
+                &open_ep,
+                close_sec,
+                PlaybackEvent::End,
+                false,
+            )
+            .await
+            {
+                Ok(()) => info!(
+                    "closed open realtime session: {:?} @ {close_sec}s",
+                    open_ep.basename
+                ),
+                Err(e) => warn!(
+                    "failed to close open realtime session for {:?}: {e}",
+                    open_ep.basename
+                ),
             }
         }
     }
@@ -548,6 +787,7 @@ impl PlayerManager {
                 ordered_playlist.clone(),
                 cancel_tx,
                 realtime_started,
+                self.realtime_session.clone(),
                 self.playlist_stops.clone(),
                 self.completed_episodes.clone(),
                 resolved_urls.clone(),
@@ -3616,6 +3856,7 @@ async fn finish_realtime_episode(
     cancel_tx: Option<&UnboundedSender<String>>,
     stops: &Mutex<HashMap<String, i64>>,
     completed_eps: &Mutex<HashMap<String, i64>>,
+    realtime_session: &Mutex<RealtimeSessionState>,
 ) {
     if let Some(tx) = cancel_tx {
         let id = dl_task_id(prev_ep).to_owned();
@@ -3639,15 +3880,62 @@ async fn finish_realtime_episode(
         final_req_sec =
             effective_stop_sec(Some(prev_ep), final_req_sec, historical, None);
     }
-    let _ = realtime_progress(
-        http,
-        prev_ep,
-        final_req_sec,
-        PlaybackEvent::End,
-        false,
-    )
-    .await;
-    if prev_ep.is_complete_at(final_req_sec) {
+    // The server takes the `End` position as the resume point, so it gets
+    // the same resume rewind as the final write-back; completion judging
+    // below keeps using the position actually reached. For a middle
+    // episode (not primary/active/completed) this `End` is the only
+    // write-back it ever gets.
+    let end_sec = apply_resume_rewind(prev_ep, final_req_sec);
+    let claimed = {
+        let mut state = match realtime_session.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        state.begin_realtime_end(prev_ep)
+    };
+    let Some(claimed) = claimed else {
+        // `write_progress` already finalized this episode at its settled
+        // position (and marked it played when complete); a late `End`
+        // here would only overwrite that with the switch-time position.
+        return;
+    };
+    let success =
+        realtime_progress(http, prev_ep, end_sec, PlaybackEvent::End, false)
+            .await
+            .is_ok();
+    let corrective_sec = {
+        let mut state = match realtime_session.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        state.settle_realtime_end(prev_ep, claimed, end_sec, success)
+    };
+    if let Some(corrective_sec) = corrective_sec {
+        // Finalization settled a different position while this `End` was
+        // in flight, or the `End` failed: re-close at the settled
+        // position, or at the switch-time position when finalization had
+        // no entry for this episode, so a late/failed request cannot
+        // clobber or leave a dangling session.
+        let _ = realtime_progress(
+            http,
+            prev_ep,
+            corrective_sec,
+            PlaybackEvent::End,
+            false,
+        )
+        .await;
+    }
+    // Skip the mark when finalization already settled this episode:
+    // `write_progress` marked it played itself, and a duplicate request
+    // buys nothing.
+    let settled_by_finalization = {
+        let state = match realtime_session.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        state.finalized && state.final_position(prev_ep).is_some()
+    };
+    if !settled_by_finalization && prev_ep.is_complete_at(final_req_sec) {
         let _ = mark_as_played(http, prev_ep).await;
     }
 }
@@ -3672,6 +3960,7 @@ pub async fn realtime_playing_feedback_loop(
         ordered_playlist,
         cancel_tx,
         realtime_started,
+        Arc::new(Mutex::new(RealtimeSessionState::default())),
         stops,
         completed_eps,
         Arc::new(Mutex::new(HashMap::new())),
@@ -3689,6 +3978,7 @@ async fn realtime_playing_feedback_loop_inner(
     _ordered_playlist: Vec<PlaybackData>,
     cancel_tx: Option<UnboundedSender<String>>,
     realtime_started: Arc<AtomicBool>,
+    realtime_session: Arc<Mutex<RealtimeSessionState>>,
     stops: Arc<Mutex<HashMap<String, i64>>>,
     completed_eps: Arc<Mutex<HashMap<String, i64>>>,
     resolved_urls: Arc<Mutex<HashMap<String, String>>>,
@@ -3739,6 +4029,7 @@ async fn realtime_playing_feedback_loop_inner(
                         cancel_tx.as_ref(),
                         &stops,
                         &completed_eps,
+                        &realtime_session,
                     )
                     .await;
                     last_key = None;
@@ -3786,19 +4077,54 @@ async fn realtime_playing_feedback_loop_inner(
                     cancel_tx.as_ref(),
                     &stops,
                     &completed_eps,
+                    &realtime_session,
                 )
                 .await;
             }
+            let already_finalized = match realtime_session.lock() {
+                Ok(g) => g.finalized,
+                Err(p) => p.into_inner().finalized,
+            };
+            if already_finalized {
+                break;
+            }
             let start_pos = pos_sec_opt.unwrap_or(0);
-            let _ = realtime_progress(
+            if realtime_progress(
                 &http,
                 ep,
                 start_pos,
                 PlaybackEvent::Start,
                 paused,
             )
-            .await;
-            realtime_started.store(true, Ordering::Release);
+            .await
+            .is_ok()
+            {
+                let close_sec_if_finalized = {
+                    let mut state = match realtime_session.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    if state.finalized {
+                        let written = state.final_position(ep);
+                        Some(written.unwrap_or_else(|| ep.start_sec.max(0)))
+                    } else {
+                        state.open_session(title.clone(), ep);
+                        None
+                    }
+                };
+                if let Some(close_sec) = close_sec_if_finalized {
+                    let _ = realtime_progress(
+                        &http,
+                        ep,
+                        close_sec,
+                        PlaybackEvent::End,
+                        false,
+                    )
+                    .await;
+                    break;
+                }
+                realtime_started.store(true, Ordering::Release);
+            }
             last_key = Some(title.clone());
             last_ep = Some(ep.clone());
             req_sec = start_pos;
@@ -4235,6 +4561,7 @@ mod tests {
             position: 0.0,
             size: 0,
             completion_percent: 0.0,
+            resume_rewind_sec: 0,
             mount_disk_mode: false,
             is_multiple_episodes: false,
             is_strm: false,
@@ -5003,13 +5330,294 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_progress_skips_failed_or_short_delta()
+    async fn mpv_stop_sec_and_duration_captures_live_duration() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let (r, w) = tokio::io::split(client_io);
+        let client = MpvClient::from_halves(Box::new(r), Box::new(w), None);
+
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let polls_srv = polls.clone();
+        let dur_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dur_queries_srv = dur_queries.clone();
+
+        let server = spawn_mock_mpv(server_io, move |cmd| {
+            let prop = cmd.get(1).and_then(|v| v.as_str()).unwrap_or("");
+            match prop {
+                "time-pos" => {
+                    let n = polls_srv.fetch_add(1, Ordering::Relaxed);
+                    match n {
+                        0 => Some(serde_json::json!(12.4)),
+                        1 => Some(serde_json::json!(15.8)),
+                        // Returning None stops the mock server and closes IPC.
+                        _ => None,
+                    }
+                }
+                "duration" => {
+                    dur_queries_srv.fetch_add(1, Ordering::Relaxed);
+                    Some(serde_json::json!(1420.5))
+                }
+                _ => Some(serde_json::Value::Null),
+            }
+        });
+
+        let (stop, dur) = mpv_stop_sec_and_duration(&client).await;
+        let _ = server.await;
+
+        assert_eq!(stop, Some(15));
+        assert_eq!(dur, Some(1420));
+        // Duration is probed once and cached while live.
+        assert_eq!(dur_queries.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn write_progress_reports_short_delta_exact_position()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let http = HttpClient::new()?;
+
+        // Case 1: started from 0s and closed after 1s -> sends exact 1s Stopped
+        // without leaving a dangling realtime session or sending a second Start.
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing/Stopped"))
+            .and(body_partial_json(serde_json::json!({
+                "ItemId": "item-EP1",
+                "PositionTicks": 10_000_000_i64,
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let host = mock_server.uri().trim_start_matches("http://").to_owned();
+        let mut data = dummy_data("EP1", 0);
+        data.netloc = host;
+
+        let mut mgr = PlayerManager::new(PlayerHandle::Stub, data.clone());
+        mgr.realtime_started.store(true, Ordering::Release);
+        if let Ok(mut state) = mgr.realtime_session.lock() {
+            state.open_session("EP1".into(), &data);
+        }
+        mgr.stop_times.insert("EP1".into(), 1);
+        mgr.write_progress(&http).await;
+
+        // Case 2: resumed from 258s and closed at 266s (+8s) -> reports exact
+        // 266s (default resume_rewind_sec = 0) and does not discard < 20s delta.
+        let mock_server2 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&mock_server2)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing/Stopped"))
+            .and(body_partial_json(serde_json::json!({
+                "ItemId": "item-EP1",
+                "PositionTicks": 2_660_000_000_i64,
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock_server2)
+            .await;
+
+        let host2 = mock_server2.uri().trim_start_matches("http://").to_owned();
+        let mut data2 = dummy_data("EP1", 258);
+        data2.netloc = host2;
+
+        let mut mgr2 = PlayerManager::new(PlayerHandle::Stub, data2.clone());
+        mgr2.realtime_started.store(true, Ordering::Release);
+        if let Ok(mut state) = mgr2.realtime_session.lock() {
+            state.open_session("EP1".into(), &data2);
+        }
+        mgr2.stop_times.insert("EP1".into(), 266);
+        mgr2.write_progress(&http).await;
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn write_progress_closes_open_realtime_session_when_stop_times_empty()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing/Stopped"))
+            .and(body_partial_json(serde_json::json!({
+                "ItemId": "item-EP1",
+                "PositionTicks": 0,
+                "EventName": "stopped",
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let host = mock_server.uri().trim_start_matches("http://").to_owned();
+        let mut data = dummy_data("EP1", 0);
+        data.netloc = host;
+
+        let mgr = PlayerManager::new(PlayerHandle::Stub, data.clone());
+        mgr.realtime_started.store(true, Ordering::Release);
+        if let Ok(mut state) = mgr.realtime_session.lock() {
+            state.open_session("EP1".into(), &data);
+        }
+
+        let http = HttpClient::new()?;
+        mgr.write_progress(&http).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn write_progress_records_effective_stop_for_inflight_start_race()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing/Stopped"))
+            .and(body_partial_json(serde_json::json!({
+                "ItemId": "item-EP1",
+                "PositionTicks": 2_610_000_000_i64,
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let host = mock_server.uri().trim_start_matches("http://").to_owned();
+        let mut data = dummy_data("EP1", 0);
+        data.netloc = host;
+        data.resume_rewind_sec = 5;
+
+        let mut mgr = PlayerManager::new(PlayerHandle::Stub, data.clone());
+        mgr.stop_times.insert("EP1".into(), 266);
+
+        let http = HttpClient::new()?;
+        mgr.write_progress(&http).await;
+
+        let state = mgr
+            .realtime_session
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        assert!(state.finalized);
+        assert_eq!(
+            state
+                .final_positions
+                .get(&(data.item_id.clone(), data.play_session_id.clone())),
+            Some(&261)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn write_progress_failed_write_retries_close_at_intended_position()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Both the final write and the dangling-session retry fail; the
+        // retry must still be attempted, at the intended (rewound)
+        // position, not skipped and not at `start_sec`.
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing/Stopped"))
+            .and(body_partial_json(serde_json::json!({
+                "ItemId": "item-EP1",
+                "PositionTicks": 2_610_000_000_i64,
+            })))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(2)
+            .mount(&mock_server)
+            .await;
+
+        let host = mock_server.uri().trim_start_matches("http://").to_owned();
+        let mut data = dummy_data("EP1", 0);
+        data.netloc = host;
+        data.resume_rewind_sec = 5;
+
+        let mut mgr = PlayerManager::new(PlayerHandle::Stub, data.clone());
+        mgr.realtime_started.store(true, Ordering::Release);
+        if let Ok(mut state) = mgr.realtime_session.lock() {
+            state.open_session("EP1".into(), &data);
+        }
+        mgr.stop_times.insert("EP1".into(), 266);
+
+        let http = HttpClient::new()?;
+        mgr.write_progress(&http).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finish_realtime_episode_applies_resume_rewind()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing/Stopped"))
+            .and(body_partial_json(serde_json::json!({
+                "ItemId": "item-EP1",
+                "PositionTicks": 2_610_000_000_i64,
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let host = mock_server.uri().trim_start_matches("http://").to_owned();
+        let mut data = dummy_data("EP1", 0);
+        data.netloc = host;
+        data.resume_rewind_sec = 5;
+
+        let mut initial = RealtimeSessionState::default();
+        initial.open_session("EP1".into(), &data);
+        let realtime_session = Mutex::new(initial);
+        let stops = Mutex::new(HashMap::from([("EP1".to_owned(), 266)]));
+        let completed_eps = Mutex::new(HashMap::new());
+        let http = HttpClient::new()?;
+        finish_realtime_episode(
+            &http,
+            &data,
+            Some("EP1"),
+            200,
+            None,
+            &stops,
+            &completed_eps,
+            &realtime_session,
+        )
+        .await;
+
+        let state = realtime_session.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(state.open_sessions.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finish_realtime_episode_skips_when_finalization_settled_it()
     -> Result<(), Box<dyn std::error::Error>> {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
         let mock_server = MockServer::start().await;
-        // Should NOT receive any Stopped call
         Mock::given(method("POST"))
             .and(path("/emby/Sessions/Playing/Stopped"))
             .respond_with(ResponseTemplate::new(204))
@@ -5020,12 +5628,206 @@ mod tests {
         let host = mock_server.uri().trim_start_matches("http://").to_owned();
         let mut data = dummy_data("EP1", 0);
         data.netloc = host;
-        data.start_sec = 100;
+        data.resume_rewind_sec = 5;
 
-        let mut mgr = PlayerManager::new(PlayerHandle::Stub, data);
-        // delta is 5s (< 20s) and realtime_started is true
-        mgr.realtime_started.store(true, Ordering::Release);
-        mgr.stop_times.insert("EP1".into(), 105);
+        let realtime_session = Mutex::new(RealtimeSessionState {
+            final_positions: HashMap::from([(
+                (data.item_id.clone(), data.play_session_id.clone()),
+                261,
+            )]),
+            finalized: true,
+            ..RealtimeSessionState::default()
+        });
+        let stops = Mutex::new(HashMap::from([("EP1".to_owned(), 266)]));
+        let completed_eps = Mutex::new(HashMap::new());
+        let http = HttpClient::new()?;
+        finish_realtime_episode(
+            &http,
+            &data,
+            Some("EP1"),
+            266,
+            None,
+            &stops,
+            &completed_eps,
+            &realtime_session,
+        )
+        .await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn finish_realtime_episode_failure_keeps_session_for_cleanup()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing/Stopped"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let host = mock_server.uri().trim_start_matches("http://").to_owned();
+        let mut data = dummy_data("EP1", 0);
+        data.netloc = host;
+
+        let mut initial = RealtimeSessionState::default();
+        initial.open_session("EP1".into(), &data);
+        let realtime_session = Mutex::new(initial);
+        let stops = Mutex::new(HashMap::from([("EP1".to_owned(), 266)]));
+        let completed_eps = Mutex::new(HashMap::new());
+        let http = HttpClient::new()?;
+        finish_realtime_episode(
+            &http,
+            &data,
+            Some("EP1"),
+            266,
+            None,
+            &stops,
+            &completed_eps,
+            &realtime_session,
+        )
+        .await;
+
+        let state = realtime_session.lock().unwrap_or_else(|p| p.into_inner());
+        let session = state
+            .open_sessions
+            .get(&session_key(&data))
+            .expect("failed End keeps the session tracked");
+        assert_eq!(session.key, "EP1");
+        assert_eq!(session.close_sec, 266);
+        Ok(())
+    }
+
+    #[test]
+    fn realtime_end_state_machine_claims_and_corrects() {
+        let ep = dummy_data("EP1", 0);
+        let other = dummy_data("EP2", 0);
+        let mut state = RealtimeSessionState::default();
+        state.open_session("EP2".into(), &other);
+
+        // A different open episode is never claimed or cleared.
+        let claimed = state.begin_realtime_end(&ep).expect("send end");
+        assert!(claimed.is_none());
+        assert_eq!(state.open_sessions.len(), 1);
+
+        // The exact open episode is claimed while its End is in flight;
+        // the unrelated session stays tracked.
+        state.open_session("EP1".into(), &ep);
+        let claimed = state.begin_realtime_end(&ep).expect("send end");
+        assert!(claimed.is_some());
+        assert_eq!(state.open_sessions.len(), 1);
+        assert!(!state.open_sessions.contains_key(&session_key(&ep)));
+
+        // Failure before finalization restores the claimed session with
+        // the attempted End position as its fallback close position.
+        assert_eq!(
+            state.settle_realtime_end(&ep, claimed, 200, false),
+            None
+        );
+        assert_eq!(state.open_sessions.len(), 2);
+        let restored = state
+            .open_sessions
+            .get(&session_key(&ep))
+            .expect("failed End restores the session");
+        assert_eq!(restored.close_sec, 200);
+
+        // Re-claim for the finalization scenarios below.
+        assert!(state.begin_realtime_end(&ep).expect("send end").is_some());
+        assert_eq!(state.open_sessions.len(), 1);
+
+        // Finalization settled a different position mid-flight: correct it.
+        state.finalized = true;
+        state.final_positions.insert(session_key(&ep), 261);
+        assert_eq!(
+            state.settle_realtime_end(&ep, None, 200, true),
+            Some(261)
+        );
+        // Same position already sent successfully: nothing to correct.
+        assert_eq!(state.settle_realtime_end(&ep, None, 261, true), None);
+        // Failed End after finalization: re-send is the retry.
+        assert_eq!(
+            state.settle_realtime_end(&ep, None, 261, false),
+            Some(261)
+        );
+        // Once settled by finalization, a new End is skipped entirely.
+        assert!(state.begin_realtime_end(&ep).is_none());
+    }
+
+    #[test]
+    fn realtime_end_failure_without_settled_position_retries_at_end() {
+        let ep = dummy_data("EP1", 0);
+        let mut state = RealtimeSessionState {
+            finalized: true,
+            ..RealtimeSessionState::default()
+        };
+        // No settled position exists for this episode (e.g. a middle
+        // episode left under the completion threshold): a failed End is
+        // retried once at the switch-time position.
+        assert_eq!(
+            state.settle_realtime_end(&ep, None, 200, false),
+            Some(200)
+        );
+        // A successful End already closed the session; nothing to retry.
+        assert_eq!(state.settle_realtime_end(&ep, None, 200, true), None);
+    }
+
+    #[tokio::test]
+    async fn write_progress_closes_all_tracked_sessions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        let host = mock_server.uri().trim_start_matches("http://").to_owned();
+        let mut ep1 = dummy_data("EP1", 0);
+        ep1.netloc = host.clone();
+        let mut ep2 = dummy_data("EP2", 200);
+        ep2.netloc = host;
+
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing/Stopped"))
+            .and(body_partial_json(serde_json::json!({
+                "ItemId": "item-EP1",
+                "PositionTicks": 1_500_000_000_i64,
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing/Stopped"))
+            .and(body_partial_json(serde_json::json!({
+                "ItemId": "item-EP2",
+                "PositionTicks": 2_000_000_000_i64,
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        // EP1's switch-time End failed at 150s, so its session stays
+        // tracked with that fallback position; EP2 is still open from its
+        // successful Start and falls back to `start_sec` (200s).
+        let mut state = RealtimeSessionState::default();
+        state.open_session("EP1".into(), &ep1);
+        state.open_session("EP2".into(), &ep2);
+        let claimed = state.begin_realtime_end(&ep1).expect("send end");
+        assert_eq!(
+            state.settle_realtime_end(&ep1, claimed, 150, false),
+            None
+        );
+
+        let mgr = PlayerManager::new(PlayerHandle::Stub, ep1);
+        {
+            let mut guard = mgr
+                .realtime_session
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *guard = state;
+        }
 
         let http = HttpClient::new()?;
         mgr.write_progress(&http).await;

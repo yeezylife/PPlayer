@@ -62,7 +62,10 @@ impl Drop for MaskingWriter {
             return;
         }
         let raw = String::from_utf8_lossy(&self.buf);
-        let masked = self.masker.mask(&raw);
+        // Strip styling before masking so structured `key=value` rules see
+        // plain text; otherwise ANSI escapes between a field name and `=`
+        // hide secrets that stripping afterwards would reveal.
+        let masked = mask_event(&self.masker, &raw);
         // Logging must never crash the process; ignore IO errors.
         let stdout = io::stdout();
         let mut lock = stdout.lock();
@@ -71,12 +74,15 @@ impl Drop for MaskingWriter {
         if let Some(file) = &self.file
             && let Ok(mut f) = file.lock()
         {
-            // Strip ANSI colour codes before writing to file; the rotating
-            // writer flushes internally.
-            let plain = strip_ansi(&masked);
-            let _ = f.write(plain.as_bytes());
+            // The rotating writer flushes internally.
+            let _ = f.write(masked.as_bytes());
         }
     }
+}
+
+/// Strip ANSI styling, then apply the masker to the plain event text.
+fn mask_event(masker: &Masker, raw: &str) -> String {
+    masker.mask(&strip_ansi(raw))
 }
 
 /// Strip ANSI SGR escape sequences (`ESC [ … m`) from `s`.
@@ -255,11 +261,11 @@ pub fn init(
     let filter = build_initial_filter(level);
     let (filter_layer, handle) = reload::Layer::new(filter);
 
-    use std::io::IsTerminal as _;
-    let use_ansi = std::io::stdout().is_terminal();
-
     let fmt_layer = tracing_subscriber::fmt::layer()
-        .with_ansi(use_ansi)
+        // Masking runs on plain text (see `mask_event`), and file logs are
+        // plain anyway; emitting ANSI only to strip it again is wasteful and
+        // previously broke key=value rules when masking ran first.
+        .with_ansi(false)
         .with_target(false)
         .with_level(true)
         .with_thread_ids(false)
@@ -298,5 +304,13 @@ mod tests {
     fn build_level_filter_warn_is_global() {
         let f = build_level_filter("warn");
         let _ = format!("{f:?}");
+    }
+
+    #[test]
+    fn ansi_wrapped_fields_are_masked_after_stripping() {
+        let masker = Masker::new(true);
+        let raw = "\x1b[3mnetloc\x1b[0m\x1b[2m=\x1b[0m\
+                   \x1b[3mmedia.example.com:8096\x1b[0m";
+        assert_eq!(mask_event(&masker, raw), "netloc=media.ex_mix_host_:8096");
     }
 }

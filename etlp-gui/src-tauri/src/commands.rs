@@ -351,6 +351,7 @@ pub struct ConfigDto {
     pub mix_log: bool,
     pub disable_progress_report: bool,
     pub completion_percent: u32,
+    pub resume_rewind_sec: u32,
     pub chapters_priority: String,
     // [playlist]
     pub item_limit: u32,
@@ -416,6 +417,7 @@ impl From<&Config> for ConfigDto {
             mix_log: c.dev.mix_log,
             disable_progress_report: c.dev.disable_progress_report,
             completion_percent: c.dev.completion_percent,
+            resume_rewind_sec: c.dev.resume_rewind_sec,
             chapters_priority: match c.dev.chapters_priority {
                 etlp_config::ChaptersPriority::Fallback => {
                     "fallback".to_string()
@@ -3670,11 +3672,11 @@ fn default_config_template() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        GithubRelease, GithubReleaseAsset, GuiState, configured_listen_port,
-        effective_update_channel, is_listen_port_field, listen_port_changed,
-        needs_server_reload, read_lines_before, release_asset_url,
-        resolve_nightly_update, resolve_stable_update, scan_system_fonts,
-        version_gt,
+        Config, ConfigDto, GithubRelease, GithubReleaseAsset, GuiState,
+        configured_listen_port, effective_update_channel, is_listen_port_field,
+        listen_port_changed, needs_server_reload, read_lines_before,
+        release_asset_url, resolve_nightly_update, resolve_stable_update,
+        scan_system_fonts, version_gt,
     };
     use std::io::Write as _;
     use std::sync::Arc;
@@ -3686,6 +3688,20 @@ mod tests {
         assert!(is_listen_port_field("server", "listen_port"));
         assert!(!is_listen_port_field("server", "other"));
         assert!(!is_listen_port_field("dev", "listen_port"));
+    }
+
+    #[test]
+    fn config_dto_serializes_resume_rewind_sec() {
+        // The settings page reads this field from `get_config`; if the DTO
+        // drops it, the UI silently falls back to the default (2) and no
+        // longer reflects the value actually saved in the config file.
+        let mut cfg =
+            Config::with_defaults(std::path::PathBuf::from("config.toml"));
+        cfg.dev.resume_rewind_sec = 5;
+        let dto = ConfigDto::from(&cfg);
+        assert_eq!(dto.resume_rewind_sec, 5);
+        let json = serde_json::to_value(&dto).expect("serialize dto");
+        assert_eq!(json["resume_rewind_sec"], 5);
     }
 
     #[test]

@@ -34,6 +34,7 @@ pub async fn realtime_progress(
     event: PlaybackEvent,
     paused: bool,
 ) -> Result<()> {
+    let pos_sec = pos_sec.max(0);
     match data.server {
         Server::Plex => Ok(()), // Plex does not use Sessions/Playing
         Server::Emby => {
@@ -177,6 +178,39 @@ const EMBY_TICKS_PER_SEC: i64 = 10_000_000;
 /// Plex timeline is in milliseconds.
 const PLEX_MS_PER_SEC: i64 = 1000;
 
+/// Compute the effective stop position reported to the media server after
+/// applying `data.resume_rewind_sec` for incomplete playback.
+pub fn apply_resume_rewind(data: &PlaybackData, stop_sec: i64) -> i64 {
+    // A negative sample is corrupt, not a position: clamp before anything
+    // else so every consumer (including the rewind == 0 path) agrees with
+    // `effective_written_stop_sec` and never reports negative ticks.
+    let stop_sec = stop_sec.max(0);
+    let rewind = data.resume_rewind_sec.max(0);
+    if !data.is_complete_at(stop_sec) && rewind > 0 {
+        stop_sec.saturating_sub(rewind).max(0)
+    } else {
+        stop_sec
+    }
+}
+
+/// Compute the effective stop position that [`update_progress`] will write to
+/// the media server, or `None` if progress reporting is skipped (`.iso`/`.m3u8`
+/// or exceeding [`MAX_STOP_SEC`]).
+pub fn effective_written_stop_sec(
+    data: &PlaybackData,
+    stop_sec: i64,
+) -> Option<i64> {
+    let ext = extension_lower(&data.file_path);
+    if ext == "iso" || ext == "m3u8" {
+        return None;
+    }
+    let stop_sec = apply_resume_rewind(data, stop_sec);
+    if stop_sec > MAX_STOP_SEC {
+        return None;
+    }
+    Some(stop_sec)
+}
+
 /// Write back the stop position to the originating server.
 ///
 /// `update_success` indicates the realtime reporter already opened a session,
@@ -193,26 +227,29 @@ pub async fn update_progress(
         tracing::info!("skip update progress because media is .{ext}");
         return Ok(());
     }
-    // Match Python: pull back a couple seconds for resume so the user does not
-    // miss the last sentence, but keep the full position when completed.
-    let stop_sec = if !data.is_complete_at(stop_sec) && stop_sec > 5 {
-        stop_sec - 2
-    } else {
-        stop_sec
-    };
-    if stop_sec > MAX_STOP_SEC {
-        tracing::error!("stop_sec {stop_sec} too large, skip update");
+    // Pull back a configurable number of seconds for resume so the user does
+    // not miss the last sentence, while keeping the full position when
+    // completed.
+    let reported_sec = apply_resume_rewind(data, stop_sec);
+    if reported_sec > MAX_STOP_SEC {
+        tracing::error!("stop_sec {reported_sec} too large, skip update");
         return Ok(());
     }
 
     match data.server {
         Server::Emby => {
-            emby_stopped(client, data, stop_sec, update_success).await
+            emby_stopped(client, data, reported_sec, update_success).await
         }
         Server::Jellyfin => {
-            jellyfin_stopped(client, data, stop_sec, update_success).await
+            jellyfin_stopped(client, data, reported_sec, update_success).await
         }
-        Server::Plex => plex_stopped(client, data, stop_sec).await,
+        // Plex's early-stop unscrobble decision must see the position the
+        // user actually reached, not the rewound resume point: with a large
+        // rewind, judging by the reported position would unscrobble (clear)
+        // progress for stops well past the early-stop window.
+        Server::Plex => {
+            plex_stopped(client, data, reported_sec, stop_sec.max(0)).await
+        }
     }
 }
 
@@ -392,12 +429,16 @@ async fn jellyfin_stopped(
         .await
 }
 
+/// `reported_sec` is the rewound resume position sent on the timeline;
+/// `reached_sec` is the position actually reached, which alone decides the
+/// early-stop unscrobble below.
 async fn plex_stopped(
     client: &HttpClient,
     data: &PlaybackData,
-    stop_sec: i64,
+    reported_sec: i64,
+    reached_sec: i64,
 ) -> Result<()> {
-    let ticks = stop_sec * PLEX_MS_PER_SEC;
+    let ticks = reported_sec * PLEX_MS_PER_SEC;
     let duration = (data.total_sec * PLEX_MS_PER_SEC).to_string();
     let ticks_s = ticks.to_string();
     let rating_key = data.rating_key.clone().unwrap_or_default();
@@ -418,7 +459,7 @@ async fn plex_stopped(
         )
         .await?;
 
-    if stop_sec > 30 {
+    if reached_sec > 30 {
         return Ok(());
     }
     // Early stop: unscrobble so it is not marked watched.
@@ -436,12 +477,7 @@ async fn plex_stopped(
         .map(|_| ())
 }
 
-/// Query the media server's `Items/{item_id}/PlaybackInfo` endpoint to probe
-/// missing runtime ticks (common for newly imported `.strm` media).
-///
-/// Returns `Some((total_sec, matched_source_id))` when the server reports a
-/// non-zero `RunTimeTicks`, or `None` if the runtime is still missing or request failed.
-/// Probed runtime information returned by [etch_playback_runtime].
+/// Probed runtime information returned by [`fetch_playback_runtime`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PlaybackRuntimeInfo {
     pub total_sec: i64,
@@ -449,6 +485,12 @@ pub struct PlaybackRuntimeInfo {
     pub media_source_id: Option<String>,
 }
 
+/// Query the media server's `Items/{item_id}/PlaybackInfo` endpoint to probe
+/// missing runtime ticks (common for newly imported `.strm` media).
+///
+/// Returns `Some(PlaybackRuntimeInfo)` when the server reports a non-zero
+/// `RunTimeTicks`, or `None` if the runtime is still missing or the request
+/// failed.
 pub async fn fetch_playback_runtime(
     client: &HttpClient,
     data: &PlaybackData,
@@ -469,10 +511,17 @@ pub async fn fetch_playback_runtime(
         Server::Plex => return None,
     };
     let dev_id = wire_device_id(&data.device_id);
-    let params: Vec<(&str, &str)> = vec![
-        ("X-Emby-Token", data.api_key.as_str()),
-        ("X-Emby-Device-Id", dev_id.as_str()),
-    ];
+    let mut params: Vec<(&str, &str)> = match data.server {
+        Server::Emby => vec![
+            ("X-Emby-Token", data.api_key.as_str()),
+            ("X-Emby-Device-Id", dev_id.as_str()),
+        ],
+        Server::Jellyfin => vec![("X-Emby-Token", data.api_key.as_str())],
+        _ => return None,
+    };
+    if !data.user_id.is_empty() {
+        params.push(("UserId", data.user_id.as_str()));
+    }
 
     let resp: serde_json::Value = match client
         .get_json_with_headers(&url, &params, &data_headers(data))
@@ -527,7 +576,7 @@ pub async fn fetch_playback_runtime(
 
 #[cfg(test)]
 mod tests {
-    use wiremock::matchers::{method, path, query_param};
+    use wiremock::matchers::{method, path, path_regex, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
@@ -622,5 +671,161 @@ mod tests {
         let mut data = emby_data(&server.uri());
         data.user_id = "U1".into();
         mark_as_played(&client, &data).await.expect("mark played");
+    }
+
+    #[tokio::test]
+    async fn fetch_playback_runtime_passes_user_id_for_jellyfin()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/Items/100/PlaybackInfo"))
+            .and(query_param("X-Emby-Token", "KEY"))
+            .and(query_param("UserId", "JF-USER"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "MediaSources": [{
+                    "Id": "src-1",
+                    "ItemId": "100",
+                    "RunTimeTicks": 15_000_000_000_i64
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = HttpClient::new()?;
+        let mut data = emby_data(&server.uri());
+        data.server = Server::Jellyfin;
+        data.user_id = "JF-USER".into();
+        data.media_source_id = "src-1".into();
+
+        let info = fetch_playback_runtime(&client, &data).await;
+        assert_eq!(
+            info,
+            Some(PlaybackRuntimeInfo {
+                total_sec: 1500,
+                item_id: Some("100".into()),
+                media_source_id: Some("src-1".into()),
+            })
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn update_progress_respects_resume_rewind_sec()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::body_partial_json;
+
+        let client = HttpClient::new()?;
+
+        // Default (0): exact stop_sec reported.
+        let s1 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing/Stopped"))
+            .and(body_partial_json(json!({
+                "PositionTicks": 266_i64 * EMBY_TICKS_PER_SEC
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&s1)
+            .await;
+        let data1 = emby_data(&s1.uri());
+        update_progress(&client, &data1, 266, true).await?;
+
+        // Configured rewind (5s): incomplete stop_sec pulled back by 5s.
+        let s2 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing/Stopped"))
+            .and(body_partial_json(json!({
+                "PositionTicks": 261_i64 * EMBY_TICKS_PER_SEC
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&s2)
+            .await;
+        let mut data2 = emby_data(&s2.uri());
+        data2.resume_rewind_sec = 5;
+        update_progress(&client, &data2, 266, true).await?;
+
+        // Completed item (>= 90% of 1200s): rewind is NOT applied.
+        let s3 = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing/Stopped"))
+            .and(body_partial_json(json!({
+                "PositionTicks": 1150_i64 * EMBY_TICKS_PER_SEC
+            })))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&s3)
+            .await;
+        let mut data3 = emby_data(&s3.uri());
+        data3.resume_rewind_sec = 5;
+        update_progress(&client, &data3, 1150, true).await?;
+
+        Ok(())
+    }
+
+    #[test]
+    fn negative_stop_sec_clamps_to_zero_everywhere() {
+        let mut data = emby_data("http://127.0.0.1:9");
+        // rewind == 0 must not leak the negative value through.
+        assert_eq!(apply_resume_rewind(&data, -5), 0);
+        assert_eq!(effective_written_stop_sec(&data, -5), Some(0));
+        data.resume_rewind_sec = 5;
+        assert_eq!(apply_resume_rewind(&data, -5), 0);
+        assert_eq!(effective_written_stop_sec(&data, -5), Some(0));
+    }
+
+    #[tokio::test]
+    async fn plex_unscrobble_judges_reached_not_rewound_position()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let client = HttpClient::new()?;
+
+        // Plex paths start with a literal colon (`/:/timeline`), which the
+        // HTTP client percent-encodes, hence the regex matchers.
+        // Reached 90s with a 60s rewind: timeline reports 30s, but the stop
+        // is past the 30s early-stop window, so no unscrobble may clear it.
+        let s1 = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/%3A/timeline$"))
+            .and(query_param("state", "stopped"))
+            .and(query_param("time", "30000"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&s1)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/%3A/unscrobble$"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&s1)
+            .await;
+        let mut data1 = emby_data(&s1.uri());
+        data1.server = Server::Plex;
+        data1.resume_rewind_sec = 60;
+        update_progress(&client, &data1, 90, true).await?;
+
+        // Reached exactly 30s: still an early stop, unscrobble fires even
+        // though the rewound timeline position is 0.
+        let s2 = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/%3A/timeline$"))
+            .and(query_param("state", "stopped"))
+            .and(query_param("time", "0"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&s2)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/%3A/unscrobble$"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&s2)
+            .await;
+        let mut data2 = emby_data(&s2.uri());
+        data2.server = Server::Plex;
+        data2.resume_rewind_sec = 60;
+        update_progress(&client, &data2, 30, true).await?;
+
+        Ok(())
     }
 }

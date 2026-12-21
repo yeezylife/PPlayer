@@ -13,7 +13,8 @@ pub use client::{
     build_media_download_client,
 };
 pub use progress::{
-    PlaybackEvent, PlaybackRuntimeInfo, fetch_playback_runtime, mark_as_played,
+    PlaybackEvent, PlaybackRuntimeInfo, apply_resume_rewind,
+    effective_written_stop_sec, fetch_playback_runtime, mark_as_played,
     realtime_progress, update_progress,
 };
 pub use redirect::{RedirectCache, cache_key};

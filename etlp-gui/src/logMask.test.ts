@@ -60,6 +60,17 @@ test("guard-case family redacts in every casing", () => {
     assert.equal(maskSensitive("/uSeRs/alice/Items"), "/uSeRs/***/Items");
 });
 
+test("debug-escaped windows user directories redact", () => {
+    assert.equal(
+        maskSensitive(String.raw`file="C:\\Users\\alice\\AppData"`),
+        String.raw`file="C:\\Users\\***\\AppData"`,
+    );
+    assert.equal(
+        maskSensitive(String.raw`file="C:\\Users\\Public\\x"`),
+        String.raw`file="C:\\Users\\Public\\x"`,
+    );
+});
+
 test("bare and mapped IPv6 redact wholesale", () => {
     assert.equal(maskSensitive("peer [fd00::1234]:8096"), "peer ***:8096");
     assert.equal(maskSensitive("peer fd00::1234 end"), "peer *** end");

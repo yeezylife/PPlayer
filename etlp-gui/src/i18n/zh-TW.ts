@@ -209,9 +209,13 @@ export const zhTW: typeof zhCN = {
     sys_trakt_enabled: "啟用 Trakt 同步",
     sys_trakt_enabled_desc: "關閉後不再同步任何觀看資料到 Trakt",
     sys_trakt_setup_title: "設定步驟",
-    sys_trakt_setup_step1: "1. 在 Trakt 建立應用程式：",
+    sys_trakt_setup_step1:
+        "1. 填入 Trakt 應用程式 ID 與密鑰：可直接複用相容公共專案的憑證，或在 Trakt 自行建立應用程式：",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
-    sys_trakt_setup_step2: "2. 建立時「Redirect uri」填入下方位址：",
+    sys_trakt_setup_step2:
+        "2. 自行建立時表單必填的「Redirect uri」可填入下方位址（預設使用裝置碼授權，複用公共憑證時無需符合此位址）：",
+    sys_trakt_setup_step3:
+        "3. 填完下方設定後，點擊右上角「重新整理授權」，在彈出的網頁中確認即可完成登入",
     sys_trakt_setup_copy: "複製",
     sys_trakt_setup_copied: "已複製重新導向連結",
     sys_trakt_setup_copy_failed: "複製失敗，請手動選取複製",

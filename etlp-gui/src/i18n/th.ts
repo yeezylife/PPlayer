@@ -205,9 +205,13 @@ export const th: typeof zhCN = {
     sys_trakt_enabled: "เปิดการซิงค์ Trakt",
     sys_trakt_enabled_desc: "เมื่อปิด จะไม่ซิงค์ข้อมูลการรับชมไปยัง Trakt",
     sys_trakt_setup_title: "การตั้งค่า",
-    sys_trakt_setup_step1: "1. สร้างแอปบน Trakt: ",
+    sys_trakt_setup_step1:
+        "1. กรอก Trakt Client ID และ Client Secret — ใช้ข้อมูลแอปสาธารณะที่เข้ากันได้ หรือสร้างแอปของคุณเองบน Trakt: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
-    sys_trakt_setup_step2: "2. ตั้งค่า 'Redirect uri' ของแอปเป็นที่อยู่ด้านล่าง:",
+    sys_trakt_setup_step2:
+        "2. เมื่อสร้างแอปเอง ให้กรอกที่อยู่ด้านล่างในช่อง 'Redirect uri' ที่จำเป็นต้องระบุ (ระบบใช้การยืนยันด้วยรหัสอุปกรณ์เป็นค่าเริ่มต้น จึงไม่จำเป็นต้องตรงกับที่อยู่นี้เมื่อใช้ข้อมูลสาธารณะ):",
+    sys_trakt_setup_step3:
+        '3. หลังกรอกข้อมูลด้านล่างเสร็จแล้ว คลิก "รีเฟรชการอนุญาต" ที่มุมขวาบนและกดยืนยันบนหน้าเว็บที่เปิดขึ้น',
     sys_trakt_setup_copy: "คัดลอก",
     sys_trakt_setup_copied: "คัดลอก Redirect URI แล้ว",
     sys_trakt_setup_copy_failed: "คัดลอกล้มเหลว — เลือกและคัดลอกด้วยตนเอง",

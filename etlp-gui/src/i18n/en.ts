@@ -217,9 +217,13 @@ export const en: typeof zhCN = {
     sys_trakt_enabled: "Enable Trakt Sync",
     sys_trakt_enabled_desc: "When off, no viewing data is synced to Trakt",
     sys_trakt_setup_title: "Setup",
-    sys_trakt_setup_step1: "1. Create an app on Trakt: ",
+    sys_trakt_setup_step1:
+        "1. Enter a Trakt Client ID & Secret — reuse compatible public app credentials, or create your own app on Trakt: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
-    sys_trakt_setup_step2: '2. Set the app\'s "Redirect uri" to the address below:',
+    sys_trakt_setup_step2:
+        '2. When creating your own app, enter the address below for the required "Redirect uri" (device-code auth is used by default and does not require matching this URI when reusing public credentials):',
+    sys_trakt_setup_step3:
+        '3. After filling in the fields below, click "Refresh authorization" at the top right and approve in the opened page.',
     sys_trakt_setup_copy: "Copy",
     sys_trakt_setup_copied: "Redirect URI copied",
     sys_trakt_setup_copy_failed: "Copy failed — please select and copy manually",

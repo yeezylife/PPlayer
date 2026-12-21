@@ -209,9 +209,13 @@ export const ru: typeof zhCN = {
     sys_trakt_enabled_desc:
         "Если выключено, данные просмотров не синхронизируются с Trakt",
     sys_trakt_setup_title: "Настройка",
-    sys_trakt_setup_step1: "1. Создайте приложение на Trakt: ",
+    sys_trakt_setup_step1:
+        "1. Введите Client ID и Client Secret Trakt — можно использовать совместимые публичные данные приложения или создать своё приложение на Trakt: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
-    sys_trakt_setup_step2: "2. Укажите «Redirect uri» приложения как адрес ниже:",
+    sys_trakt_setup_step2:
+        "2. При создании собственного приложения укажите адрес ниже в обязательном поле «Redirect uri» (по умолчанию используется авторизация по коду устройства, и при использовании публичных данных совпадение этого адреса не требуется):",
+    sys_trakt_setup_step3:
+        "3. После заполнения полей ниже нажмите «Обновить авторизацию» в правом верхнем углу и подтвердите вход на открывшейся странице.",
     sys_trakt_setup_copy: "Копировать",
     sys_trakt_setup_copied: "URI перенаправления скопирован",
     sys_trakt_setup_copy_failed: "Не удалось скопировать — выделите и скопируйте вручную",

@@ -202,9 +202,13 @@ export const he: typeof zhCN = {
     sys_trakt_enabled: "הפעל סנכרון Trakt",
     sys_trakt_enabled_desc: "כאשר כבוי, נתוני צפייה לא יסונכרנו ל-Trakt",
     sys_trakt_setup_title: "הגדרה",
-    sys_trakt_setup_step1: "1. צור אפליקציה ב-Trakt: ",
+    sys_trakt_setup_step1:
+        "1. הזן Trakt Client ID ו-Client Secret — ניתן להשתמש בפרטי אפליקציה ציבורית תואמת או ליצור אפליקציה משלך ב-Trakt: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
-    sys_trakt_setup_step2: "2. הגדר את ה-'Redirect uri' של האפליקציה לכתובת למטה:",
+    sys_trakt_setup_step2:
+        "2. בעת יצירת אפליקציה משלך, הזן את הכתובת למטה בשדה החובה 'Redirect uri' (אימות באמצעות קוד מכשיר משמש כברירת מחדל ואינו דורש התאמה של כתובת זו בעת שימוש בפרטים ציבוריים):",
+    sys_trakt_setup_step3:
+        '3. לאחר מילוי השדות למטה, לחץ על "רענן הרשאה" בפינה העליונה ואשר בדף שייפתח.',
     sys_trakt_setup_copy: "העתק",
     sys_trakt_setup_copied: "URI ההפניה הועתק",
     sys_trakt_setup_copy_failed: "ההעתקה נכשלה — בחר והעתק ידנית",

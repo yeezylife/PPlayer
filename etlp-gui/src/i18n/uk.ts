@@ -211,9 +211,13 @@ export const uk: typeof zhCN = {
     sys_trakt_enabled: "Увімкнути синхронізацію Trakt",
     sys_trakt_enabled_desc: "Якщо вимкнено, дані перегляду не синхронізуються з Trakt",
     sys_trakt_setup_title: "Налаштування",
-    sys_trakt_setup_step1: "1. Створіть застосунок на Trakt: ",
+    sys_trakt_setup_step1:
+        "1. Введіть Client ID і Client Secret Trakt — можна повторно використати сумісні публічні облікові дані або створити власний застосунок на Trakt: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
-    sys_trakt_setup_step2: "2. Установіть «Redirect uri» застосунку на адресу нижче:",
+    sys_trakt_setup_step2:
+        "2. Під час створення власного застосунку вкажіть адресу нижче в обов’язковому полі «Redirect uri» (типово використовується авторизація за кодом пристрою, тому для публічних даних збіг цієї адреси не потрібен):",
+    sys_trakt_setup_step3:
+        "3. Після заповнення полів нижче натисніть «Оновити авторизацію» у правому верхньому куті та підтвердьте вхід на відкритій сторінці.",
     sys_trakt_setup_copy: "Копіювати",
     sys_trakt_setup_copied: "URI перенаправлення скопійовано",
     sys_trakt_setup_copy_failed: "Не вдалося скопіювати — виділіть і скопіюйте вручну",

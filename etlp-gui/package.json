@@ -2,6 +2,9 @@
   "name": "etlp-gui",
   "private": true,
   "version": "0.2.4",
+  "engines": {
+    "node": ">=22.18"
+  },
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -11,7 +14,8 @@
     "lint": "eslint src",
     "lint:fix": "eslint src --fix",
     "format": "prettier --write src",
-    "format:check": "prettier --check src"
+    "format:check": "prettier --check src",
+    "test": "node --test src/logMask.test.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

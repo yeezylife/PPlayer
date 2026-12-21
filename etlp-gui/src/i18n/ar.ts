@@ -207,9 +207,13 @@ export const ar: typeof zhCN = {
     sys_trakt_enabled: "تفعيل مزامنة Trakt",
     sys_trakt_enabled_desc: "عند الإيقاف، لن تتم مزامنة أي بيانات مشاهدة إلى Trakt",
     sys_trakt_setup_title: "الإعداد",
-    sys_trakt_setup_step1: "1. أنشئ تطبيقًا على Trakt: ",
+    sys_trakt_setup_step1:
+        "1. أدخل معرّف التطبيق وسر التطبيق لـ Trakt — يمكنك إعادة استخدام بيانات تطبيق عام متوافق أو إنشاء تطبيقك الخاص على Trakt: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
-    sys_trakt_setup_step2: "2. اضبط «Redirect uri» للتطبيق على العنوان أدناه:",
+    sys_trakt_setup_step2:
+        "2. عند إنشاء تطبيقك الخاص، أدخل العنوان أدناه في حقل «Redirect uri» المطلوب (تُستخدم المصادقة برمز الجهاز افتراضيًا ولا تشترط مطابقة هذا العنوان عند استخدام بيانات تطبيق عام):",
+    sys_trakt_setup_step3:
+        "3. بعد تعبئة الحقول أدناه، انقر على «تحديث التفويض» أعلى اليمين ووافق في الصفحة التي ستفتح.",
     sys_trakt_setup_copy: "نسخ",
     sys_trakt_setup_copied: "تم نسخ عنوان إعادة التوجيه",
     sys_trakt_setup_copy_failed: "تعذّر النسخ — يُرجى التحديد والنسخ يدويًا",

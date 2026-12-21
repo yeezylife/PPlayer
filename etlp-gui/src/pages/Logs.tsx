@@ -11,6 +11,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useI18n } from "../i18n";
 import { useDocumentVisible } from "../hooks/useDocumentVisible";
+import { maskSensitive } from "../logMask";
 
 interface LogResponse {
     lines: string[];
@@ -62,66 +63,6 @@ interface ParsedLine {
     time: string;
     level: "info" | "warn" | "error" | "debug" | "trace" | "raw";
     content: string;
-}
-
-// Display-only anonymizer for the Logs view. Heuristically redacts values that
-// could identify a user or server when sharing a screenshot. It never touches
-// the on-disk log file — file redaction is governed by the `mix_log` setting.
-// Key=value rules cover device id, tokens and user/account names; bare IPv4
-// addresses and URL hosts are matched structurally.
-const ANON_KV_RULES: { re: RegExp; replace: string }[] = [
-    // Secrets: api_key, token, access/refresh token, X-Emby-Token, ...
-    {
-        re: /\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|x-emby-token|x-mediabrowser-token)["']?\s*[:=]\s*["']?)[^\s"'&,}]+/gi,
-        replace: "$1***",
-    },
-    // Bearer tokens in Authorization headers.
-    { re: /\bBearer\s+[A-Za-z0-9._-]+/gi, replace: "Bearer ***" },
-    // Device identifiers.
-    {
-        re: /\b((?:device[_-]?id|x-emby-device-id)["']?\s*[:=]\s*["']?)[^\s"'&,}]+/gi,
-        replace: "$1***",
-    },
-    // Numeric / opaque user ids (kept distinct from usernames below).
-    {
-        re: /\b((?:user[_-]?id|userid)["']?\s*[:=]\s*["']?)[^\s"'&,}]+/gi,
-        replace: "$1***",
-    },
-    // Account names, incl. Bangumi / Trakt usernames passed as key=value.
-    {
-        re: /\b((?:user[_-]?name|username|nickname)["']?\s*[:=]\s*["']?)[^\s"'&,}]+/gi,
-        replace: "$1***",
-    },
-    // Bare `user=…` tracing field (Bangumi `debug!(user = %username, …)`); the
-    // `[:=]` must follow `user` directly, so `user_id`/`user_name` are untouched
-    // here and handled by their own rules above.
-    {
-        re: /\b(user["']?\s*[:=]\s*["']?)[^\s"'&,}]+/gi,
-        replace: "$1***",
-    },
-    // Bangumi / Trakt user slug embedded in a URL path, e.g. /users/alice.
-    { re: /\/users\/[^/\s"'?]+/gi, replace: "/users/***" },
-];
-
-// Keep the scheme and the leading half of the host so the masked URL stays
-// recognizable, mirroring the file-level `mix_host_gen` placeholder.
-function maskUrlHost(line: string): string {
-    return line.replace(
-        /(https?:\/\/)([^/\s:"']+)(:\d+)?/gi,
-        (_m, scheme: string, host: string, port = "") => {
-            const keep = host.slice(0, Math.floor(host.length / 2));
-            return `${scheme}${keep}***${port}`;
-        },
-    );
-}
-
-function maskSensitive(line: string): string {
-    let out = maskUrlHost(line);
-    for (const { re, replace } of ANON_KV_RULES) {
-        out = out.replace(re, replace);
-    }
-    // Bare IPv4 addresses anywhere in the remaining text.
-    return out.replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, "***.***.***.***");
 }
 
 function parseLogClearFailure(error: unknown): LogClearFailure | null {

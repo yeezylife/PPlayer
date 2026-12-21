@@ -3941,14 +3941,17 @@ function TraktSetupGuide({
                         {t("sys_trakt_setup_link")}
                     </a>
                 </li>
-                <li>{t("sys_trakt_setup_step2")}</li>
+                <li>
+                    {t("sys_trakt_setup_step2")}
+                    <div className="settings-note-copy">
+                        <code>{redirectUri}</code>
+                        <button className="btn" onClick={() => void copyRedirect()}>
+                            {t("sys_trakt_setup_copy")}
+                        </button>
+                    </div>
+                </li>
+                <li>{t("sys_trakt_setup_step3")}</li>
             </ol>
-            <div className="settings-note-copy">
-                <code>{redirectUri}</code>
-                <button className="btn" onClick={() => void copyRedirect()}>
-                    {t("sys_trakt_setup_copy")}
-                </button>
-            </div>
         </div>
     );
 }

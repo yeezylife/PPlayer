@@ -204,9 +204,13 @@ export const ko: typeof zhCN = {
     sys_trakt_enabled: "Trakt 동기화 켜기",
     sys_trakt_enabled_desc: "끄면 시청 데이터가 Trakt로 동기화되지 않습니다",
     sys_trakt_setup_title: "설정",
-    sys_trakt_setup_step1: "1. Trakt에서 앱을 만듭니다: ",
+    sys_trakt_setup_step1:
+        "1. Trakt Client ID와 Secret을 입력합니다. 호환되는 공개 프로젝트 자격 증명을 그대로 사용하거나 Trakt에서 직접 앱을 만들 수 있습니다: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
-    sys_trakt_setup_step2: '2. 앱의 "Redirect uri"를 아래 주소로 설정합니다:',
+    sys_trakt_setup_step2:
+        '2. 앱을 직접 만들 때 필수 항목인 "Redirect uri"에 아래 주소를 입력합니다(기본 기기 코드 인증은 공개 자격 증명 재사용 시 이 주소 일치가 필요하지 않습니다):',
+    sys_trakt_setup_step3:
+        '3. 아래 설정을 입력한 뒤 오른쪽 상단의 "인증 갱신"을 클릭하고 열리는 페이지에서 승인하면 로그인이 완료됩니다.',
     sys_trakt_setup_copy: "복사",
     sys_trakt_setup_copied: "리다이렉트 URI를 복사했습니다",
     sys_trakt_setup_copy_failed: "복사에 실패했습니다 — 수동으로 선택하여 복사하세요",

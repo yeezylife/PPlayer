@@ -496,6 +496,7 @@ fn create_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let _tray = tray_builder
         .tooltip(labels.tooltip)
         .menu(&menu)
+        .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => {
                 show_main_window(app);
@@ -513,12 +514,13 @@ fn create_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
-            use tauri::tray::TrayIconEvent;
+            use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
             // Left-click: bring the window to front. Do NOT rebuild the
             // menu here — rebuilding while the menu animation is in
             // progress causes visible flicker on macOS.
             if let TrayIconEvent::Click {
-                button: tauri::tray::MouseButton::Left,
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
                 ..
             } = event
             {

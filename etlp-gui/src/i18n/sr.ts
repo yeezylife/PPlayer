@@ -207,9 +207,13 @@ export const sr: typeof zhCN = {
     sys_trakt_enabled_desc:
         "Када је искључено, подаци о гледању се не синхронизују са Trakt",
     sys_trakt_setup_title: "Подешавање",
-    sys_trakt_setup_step1: "1. Направите апликацију на Trakt-у: ",
+    sys_trakt_setup_step1:
+        "1. Унесите Trakt Client ID и Client Secret — можете користити компатибилне јавне податке апликације или направити сопствену на Trakt-у: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
-    sys_trakt_setup_step2: "2. Поставите 'Redirect uri' апликације на адресу испод:",
+    sys_trakt_setup_step2:
+        "2. Приликом прављења сопствене апликације унесите адресу испод у обавезно поље 'Redirect uri' (подразумевано се користи ауторизација кодом уређаја и код јавних података поклапање ове адресе није потребно):",
+    sys_trakt_setup_step3:
+        "3. Након попуњавања поља испод кликните на „Освежи ауторизацију“ у горњем десном углу и потврдите на отвореној страници.",
     sys_trakt_setup_copy: "Копирај",
     sys_trakt_setup_copied: "URI преусмеравања је копиран",
     sys_trakt_setup_copy_failed: "Копирање није успело — означите и копирајте ручно",

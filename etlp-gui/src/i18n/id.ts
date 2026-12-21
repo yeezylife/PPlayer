@@ -208,9 +208,13 @@ export const id: typeof zhCN = {
     sys_trakt_enabled_desc:
         "Jika mati, tidak ada data tontonan yang disinkronkan ke Trakt",
     sys_trakt_setup_title: "Pengaturan",
-    sys_trakt_setup_step1: "1. Buat aplikasi di Trakt: ",
+    sys_trakt_setup_step1:
+        "1. Masukkan Client ID & Client Secret Trakt — gunakan kredensial aplikasi publik yang kompatibel atau buat aplikasi sendiri di Trakt: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
-    sys_trakt_setup_step2: "2. Atur 'Redirect uri' aplikasi ke alamat di bawah:",
+    sys_trakt_setup_step2:
+        "2. Saat membuat aplikasi sendiri, isi kolom wajib 'Redirect uri' dengan alamat di bawah (otorisasi kode perangkat digunakan secara bawaan dan tidak mensyaratkan kecocokan URI ini saat memakai kredensial publik):",
+    sys_trakt_setup_step3:
+        '3. Setelah mengisi kolom di bawah, klik "Perbarui Otorisasi" di kanan atas lalu setujui di halaman yang terbuka.',
     sys_trakt_setup_copy: "Salin",
     sys_trakt_setup_copied: "Redirect URI disalin",
     sys_trakt_setup_copy_failed: "Gagal menyalin — pilih dan salin secara manual",

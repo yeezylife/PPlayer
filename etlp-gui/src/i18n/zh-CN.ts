@@ -206,9 +206,13 @@ export const zhCN = {
     sys_trakt_enabled: "启用 Trakt 同步",
     sys_trakt_enabled_desc: "关闭后不再同步任何观看数据到 Trakt",
     sys_trakt_setup_title: "配置步骤",
-    sys_trakt_setup_step1: "1. 在 Trakt 创建应用：",
+    sys_trakt_setup_step1:
+        "1. 填入 Trakt 应用 ID 与密钥：可直接复用兼容公共项目的凭据，或在 Trakt 自行创建应用：",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
-    sys_trakt_setup_step2: "2. 创建时「Redirect uri」填入下方地址：",
+    sys_trakt_setup_step2:
+        "2. 自行创建时表单必填的「Redirect uri」可填入下方地址（默认使用设备码授权，复用公共凭据时无需匹配此地址）：",
+    sys_trakt_setup_step3:
+        "3. 填完下方配置后，点击右上角「刷新授权」，在弹出的网页中确认即可完成登录",
     sys_trakt_setup_copy: "复制",
     sys_trakt_setup_copied: "已复制重定向链接",
     sys_trakt_setup_copy_failed: "复制失败，请手动选择复制",

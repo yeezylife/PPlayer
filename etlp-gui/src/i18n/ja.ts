@@ -204,9 +204,13 @@ export const ja: typeof zhCN = {
     sys_trakt_enabled: "Trakt同期を有効化",
     sys_trakt_enabled_desc: "オフにすると、視聴データはTraktへ同期されません",
     sys_trakt_setup_title: "セットアップ",
-    sys_trakt_setup_step1: "1. Trakt でアプリを作成します：",
+    sys_trakt_setup_step1:
+        "1. Trakt の Client ID と Client Secret を入力します。互換性のある公開プロジェクトの認証情報をそのまま使うか、Trakt でアプリを作成してください：",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
-    sys_trakt_setup_step2: "2. アプリの「Redirect uri」を以下のアドレスに設定します：",
+    sys_trakt_setup_step2:
+        "2. 新規作成時の必須項目「Redirect uri」には以下のアドレスを入力します（デフォルトのデバイスコード認証では、公開認証情報を流用する際にこのアドレスの一致は不要です）：",
+    sys_trakt_setup_step3:
+        "3. 下の設定を入力後、右上の「認証を更新」をクリックし、開いたページで承認してログインを完了します",
     sys_trakt_setup_copy: "コピー",
     sys_trakt_setup_copied: "リダイレクト URI をコピーしました",
     sys_trakt_setup_copy_failed: "コピーに失敗しました。手動で選択してコピーしてください",

@@ -212,10 +212,13 @@ export const es: typeof zhCN = {
     sys_trakt_enabled_desc:
         "Al desactivarlo, no se sincronizan datos de visualización con Trakt",
     sys_trakt_setup_title: "Configuración",
-    sys_trakt_setup_step1: "1. Crea una app en Trakt: ",
+    sys_trakt_setup_step1:
+        "1. Introduce un Client ID y Client Secret de Trakt: puedes reutilizar credenciales públicas compatibles o crear tu propia app en Trakt: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
     sys_trakt_setup_step2:
-        "2. Establece la «Redirect uri» de la app en la dirección siguiente:",
+        '2. Al crear tu propia app, introduce la dirección de abajo en el campo obligatorio "Redirect uri" (la autorización por código de dispositivo se usa por defecto y no exige coincidencia al reutilizar credenciales públicas):',
+    sys_trakt_setup_step3:
+        "3. Tras rellenar los campos de abajo, haz clic en «Actualizar autorización» arriba a la derecha y confirma en la página abierta.",
     sys_trakt_setup_copy: "Copiar",
     sys_trakt_setup_copied: "URI de redirección copiada",
     sys_trakt_setup_copy_failed: "Error al copiar: selecciona y copia manualmente",

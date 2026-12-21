@@ -1129,6 +1129,7 @@ dependencies = [
 name = "etlp-logging"
 version = "0.2.4"
 dependencies = [
+ "regex",
  "tracing",
  "tracing-subscriber",
 ]

@@ -210,9 +210,13 @@ export const sk: typeof zhCN = {
     sys_trakt_enabled_desc:
         "Po vypnutí sa žiadne údaje o sledovaní nebudú synchronizovať do Trakt",
     sys_trakt_setup_title: "Nastavenie",
-    sys_trakt_setup_step1: "1. Vytvorte aplikáciu na Trakt: ",
+    sys_trakt_setup_step1:
+        "1. Zadajte Trakt Client ID a Client Secret — môžete použiť kompatibilné verejné prihlasovacie údaje alebo si vytvoriť vlastnú aplikáciu na Trakt: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
-    sys_trakt_setup_step2: "2. Nastavte „Redirect uri” aplikácie na adresu nižšie:",
+    sys_trakt_setup_step2:
+        "2. Pri vytváraní vlastnej aplikácie zadajte nižšie uvedenú adresu do povinného poľa „Redirect uri” (predvolene sa používa autorizácia kódom zariadenia, ktorá pri verejných údajoch nevyžaduje zhodu tejto adresy):",
+    sys_trakt_setup_step3:
+        "3. Po vyplnení polí nižšie kliknite vpravo hore na „Obnoviť autorizáciu” a potvrďte na otvorenej stránke.",
     sys_trakt_setup_copy: "Kopírovať",
     sys_trakt_setup_copied: "URI presmerovania skopírované",
     sys_trakt_setup_copy_failed: "Kopírovanie zlyhalo — vyberte a skopírujte ručne",

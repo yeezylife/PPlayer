@@ -210,10 +210,13 @@ export const de: typeof zhCN = {
     sys_trakt_enabled_desc:
         "Wenn deaktiviert, werden keine Wiedergabedaten an Trakt synchronisiert",
     sys_trakt_setup_title: "Einrichtung",
-    sys_trakt_setup_step1: "1. Eine App auf Trakt erstellen: ",
+    sys_trakt_setup_step1:
+        "1. Trakt Client ID & Secret eingeben — kompatible öffentliche App-Zugangsdaten wiederverwenden oder eine eigene App auf Trakt erstellen: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
     sys_trakt_setup_step2:
-        "2. Die „Redirect uri” der App auf die folgende Adresse setzen:",
+        "2. Beim Erstellen einer eigenen App die untenstehende Adresse als Pflichtfeld „Redirect uri“ eintragen (standardmäßig wird Device-Code-Auth verwendet, sodass öffentliche Zugangsdaten diese URI nicht abgleichen müssen):",
+    sys_trakt_setup_step3:
+        "3. Nach dem Ausfüllen oben rechts auf „Autorisierung aktualisieren“ klicken und auf der geöffneten Seite bestätigen.",
     sys_trakt_setup_copy: "Kopieren",
     sys_trakt_setup_copied: "Redirect-URI kopiert",
     sys_trakt_setup_copy_failed:

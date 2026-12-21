@@ -206,10 +206,13 @@ export const tr: typeof zhCN = {
     sys_trakt_enabled: "Trakt eşitlemesini etkinleştir",
     sys_trakt_enabled_desc: "Kapalıyken izleme verileri Trakt ile eşitlenmez",
     sys_trakt_setup_title: "Kurulum",
-    sys_trakt_setup_step1: "1. Trakt'ta bir uygulama oluşturun: ",
+    sys_trakt_setup_step1:
+        "1. Trakt Client ID ve Client Secret girin — uyumlu herkese açık uygulama bilgilerini kullanabilir veya Trakt'ta kendi uygulamanızı oluşturabilirsiniz: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
     sys_trakt_setup_step2:
-        "2. Uygulamanın 'Redirect uri'sini aşağıdaki adrese ayarlayın:",
+        "2. Kendi uygulamanızı oluştururken zorunlu 'Redirect uri' alanına aşağıdaki adresi girin (varsayılan cihaz kodu yetkilendirmesi, herkese açık bilgilerde bu adresin eşleşmesini gerektirmez):",
+    sys_trakt_setup_step3:
+        '3. Aşağıdaki alanları doldurduktan sonra sağ üstteki "Yetkilendirmeyi Yenile" düğmesine tıklayıp açılan sayfada onaylayın.',
     sys_trakt_setup_copy: "Kopyala",
     sys_trakt_setup_copied: "Yönlendirme URI'si kopyalandı",
     sys_trakt_setup_copy_failed: "Kopyalanamadı — seçip manuel olarak kopyalayın",

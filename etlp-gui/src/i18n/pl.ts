@@ -211,9 +211,13 @@ export const pl: typeof zhCN = {
     sys_trakt_enabled_desc:
         "Po wyłączeniu żadne dane oglądania nie będą synchronizowane z Trakt",
     sys_trakt_setup_title: "Konfiguracja",
-    sys_trakt_setup_step1: "1. Utwórz aplikację na Trakt: ",
+    sys_trakt_setup_step1:
+        "1. Wprowadź Client ID i Client Secret Trakt — użyj zgodnych publicznych danych aplikacji lub utwórz własną aplikację na Trakt: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
-    sys_trakt_setup_step2: "2. Ustaw 'Redirect uri' aplikacji na poniższy adres:",
+    sys_trakt_setup_step2:
+        "2. Podczas tworzenia własnej aplikacji wpisz poniższy adres w wymaganym polu 'Redirect uri' (domyślnie używana jest autoryzacja kodem urządzenia, która nie wymaga zgodności tego adresu przy publicznych danych):",
+    sys_trakt_setup_step3:
+        "3. Po wypełnieniu pól poniżej kliknij „Odśwież autoryzację” w prawym górnym rogu i potwierdź na otwartej stronie.",
     sys_trakt_setup_copy: "Kopiuj",
     sys_trakt_setup_copied: "Redirect URI skopiowany",
     sys_trakt_setup_copy_failed:

@@ -47,17 +47,17 @@ redirect_check_host = []
 # Disable the playlist when the current episode is the last available one.
 last_ep_disable_playlist = true
 version_prefer = [
-  "mawen1250", "LittleBakas!", "ANE", "Fussoir", "Henshin", "ANK",
-  "Beatrice-Raws", "VCB", "ADE", "philosophy-raws", "Snow-Raws",
-  "AI-Raws", "7³ACG", "简繁特效", "Nest", "NEO·QSW", "诸神字幕组",
-  "拨雪寻春", "澄空学园", "北宇治", "霜庭云花", "绿茶字幕组", "SweetSub",
-  "三明治摆烂组", "星空字幕组", "喵萌奶茶屋", "桜都字幕组", "千夏字幕组",
-  "简繁日", "@LoliHouse", "&LoliHouse", "晚街与灯", "今晚月色真美",
-  "出格君", "简日", "双语", "字幕组", "字幕社", "组", "Sub", "简体",
-  "内嵌", "Netflix", "NF", "Crunchyroll", "CR", "LoliHouse",
-  "HMAX", "Disney", "iTunes", "APTV", "AppleTV", "AMZN", "Amazon",
-  "friDay", "CatchPlay", "LINETV", "Viu", "KKTV", "B-Global",
-  "BiliBili", "Abema", "内封", "简繁内封", "简繁", "Baha"
+  "mawen1250", "LittleBakas!", "ANE", "Fussoir", "Henshin", "ANK-Raws",
+  "Beatrice-Raws", "VCB", "ADE", "简繁特效", "Nest", "philosophy-raws",
+  "Snow-Raws", "AI-Raws", "7³ACG", "NEO·QSW", "诸神字幕组", "拨雪寻春",
+  "SweetSub", "绿茶字幕组", "北宇治字幕组", "&LoliHouse", "澄空学园",
+  "霜庭云花Sub", "三明治摆烂组", "星空字幕组", "喵萌奶茶屋", "桜都字幕组",
+  "千夏字幕组", "简繁日", "@LoliHouse", "晚街与灯", "今晚月色真美",
+  "出格君", "简日", "双语", "字幕组", "字幕社", "组", "Sub", "LoliHouse",
+  "简体", "内嵌", "Netflix", "NF", "Crunchyroll", "CR", "HMAX", "Disney",
+  "iTunes", "APTV", "AppleTV", "AMZN", "Amazon", "friDay", "CatchPlay",
+  "LINETV", "Viu", "KKTV", "B-Global", "BiliBili", "Abema", "内封",
+  "简繁内封", "简繁", "Baha"
 ]
 
 # Use version_prefer to fill playlist slots when a perfect version match fails.
@@ -66,9 +66,9 @@ version_prefer_for_playlist = true
 # Ordered subtitle selection keywords (matched against the subtitle track name).
 subtitle_priority = [
   "中英特效", "双语特效", "简中特效", "简体特效", "特效", "中上",
-  "中英", "衣柜", "拨雪寻春", "诸神", "澄空", "北宇治", "SweetSub",
-  "千夏", "喵萌", "桜都", "豌豆", "双语", "简", "simp", "中",
-  "chi", "ass", "srt", "sup", "und", "("
+  "中英", "拨雪寻春", "诸神", "SweetSub", "澄空", "北宇治", "千夏",
+  "喵萌", "桜都", "豌豆", "简繁日", "简日", "双语", "简", "simp",
+  "中", "zh-Hans", "chi", "ass", "srt", "sup", "und"
 ]
 skip_certificate_verify = true
 
@@ -81,7 +81,7 @@ item_limit = 0
 # Regex that selects one version per episode for the playlist (empty = no filter).
 # Matches case-insensitively; leading/trailing | and internal whitespace are ignored.
 # Use TOML literal string (single quotes) to avoid backslash escaping.
-version_filter = """
+version_filter = '''
 喵萌奶茶屋|豌豆字幕组|爱恋字幕社|漫猫字幕社|北宇治字幕组|云光字幕组|织梦字幕组|千夏字幕组|
 极影字幕社|风之圣殿字幕组|风车字幕组|银色子弹字幕组|熔岩动画|MingYSub|今晚月色真美|枫叶字幕组|
 诸神字幕组|猎户发布组|SW字幕组|DAY字幕组|Xrip|AKito秋人|智械尚未危机制作|六道是我大鸽汉化组|
@@ -93,11 +93,10 @@ SweetSub|LoliHouse|VCB-Studio|7³ACG|幻之字幕组|魔穗字幕组|LittleBakas
 白恋字幕组|动漫国字幕组|IrizaRaws|FSD字幕组|FSD粉羽社|一只出格君|猫恋汉化组|OPFans枫雪动漫|
 GM-Team|酷漫字幕组|澄空学园|弗里吉亚宫内厅字幕组|愛遊結同窓会|晚街与灯|Beatrice-Raws|康复重症监护室字幕组|
 擦枪字幕组|SilverBullet|APTX4869|X酱|幻樱字幕组|永恒译制|咪梦字幕组|NEO·QSW|
-漫游字幕组|Snow-Raws|philosophy-raws|B-Global|KKTV|MyVideo|AMZN|KKTV|
-friDay|HIDIVE|Disney+?|LINETV|NF|playWEB|Viu|Amazon|
-MAX|AppleTV+?|HMAX|bilibili|BiliBili|Bilibili|ANi|Abema|
-YouTube|CatchPlay|iTunes|IQIYI|Remux|NTb|FLUX|Amor压制组|
-DSNP|银色子弹字幕组|HiveWeb|B站仮面ライダーX酱|Suzuya-Raws|前伪汉化组|RLWeb|SourGrape|
+漫游字幕组|Henshin|Fussoir|ANE|mawen1250|ANK-Raws|ADE|Snow-Raws|philosophy-raws|
+B-Global|KKTV|MyVideo|AMZN|friDay|HIDIVE|Disney(\+)?|LINETV|NF|playWEB|Viu|Amazon|
+MAX|AppleTV(\+)?|HMAX|BiliBili|ANi|Abema|YouTube|CatchPlay|iTunes|IQIYI|Remux|NTb|FLUX|Amor压制组|
+DSNP|HiveWeb|B站仮面ライダーX酱|Suzuya-Raws|前伪汉化组|RLWeb|SourGrape|
 三明治摆烂组|Prejudice-Studio|秋里乐叶galgame部|三明治代餐部|奶²|神椿观测站|西农YUI汉化组|华盟字幕社|
 百冬练习组|绿茶字幕组|虹作坊汉化组|黑白字幕组|H-Enc|Nest|Y-Raws|简繁特效|
 简繁内封|简繁日内封|简繁日英内封|简繁官字内封|官简内封|简日双语|简体内封|简体内嵌|
@@ -105,10 +104,8 @@ DSNP|银色子弹字幕组|HiveWeb|B站仮面ライダーX酱|Suzuya-Raws|前伪
 中上英下|简英|简体&英文|繁英|繁体&英文|繁體&英文|中日|简日|
 繁日|双语|内封|内嵌|..字幕组|..字幕社|..汉化组|..发布组|
 ..制作组|..压制组|..译制|...Raws|..@..|HDR|DoVi|720p|
-1080p|2160p|4k|remux|hevc|h.265|h.264|h265|
-h264|flac|aac|sdr|hdr|dv|vision|dvrip|
-bdrip|mkv|mp4|avi
-"""
+1080p|2160p|4k|bdrip|Netflix|Baha|Crunchyroll
+'''
 
 # ── Path translation ──────────────────────────────────────────────────────────
 # Each [[path_map]] entry is one src→dst pair (replaces [src]/[dst] in INI).
@@ -116,14 +113,14 @@ bdrip|mkv|mp4|avi
 # Entries are matched in order; first match wins.
 
 # Example: /mnt/disk1/movie.mkv → E:/movie.mkv
-[[path_map]]
-src = "/mnt/disk1"
-dst = "E:"
+# [[path_map]]
+# src = "/mnt/disk1"
+# dst = "E:"
 
 # Example: /mnt/disk2/media/series.mkv → F:\media\series.mkv
-[[path_map]]
-src = "/mnt/disk2/media"
-dst = 'F:\media'
+# [[path_map]]
+# src = "/mnt/disk2/media"
+# dst = 'F:\media'
 
 [gui]
 speed_limit_mb = 0

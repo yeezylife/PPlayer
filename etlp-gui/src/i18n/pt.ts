@@ -211,10 +211,13 @@ export const pt: typeof zhCN = {
     sys_trakt_enabled_desc:
         "Quando desligado, nenhum dado de visualização é sincronizado com o Trakt",
     sys_trakt_setup_title: "Configuração",
-    sys_trakt_setup_step1: "1. Crie uma aplicação no Trakt: ",
+    sys_trakt_setup_step1:
+        "1. Insira um Client ID e Client Secret do Trakt — reutilize credenciais públicas compatíveis ou crie sua própria aplicação no Trakt: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
     sys_trakt_setup_step2:
-        "2. Defina o «Redirect uri» da aplicação para o endereço abaixo:",
+        '2. Ao criar sua própria aplicação, preencha o campo obrigatório "Redirect uri" com o endereço abaixo (a autorização por código de dispositivo é usada por padrão e não exige correspondência ao reutilizar credenciais públicas):',
+    sys_trakt_setup_step3:
+        '3. Após preencher os campos abaixo, clique em "Atualizar autorização" no canto superior direito e aprove na página aberta.',
     sys_trakt_setup_copy: "Copiar",
     sys_trakt_setup_copied: "URI de redirecionamento copiado",
     sys_trakt_setup_copy_failed: "Falha ao copiar — selecione e copie manualmente",

@@ -104,12 +104,19 @@ function splitTrailingPunct(value: string): [string, string] {
     return [value.slice(0, value.length - m[0].length), m[0]];
 }
 
+// `*.plex.direct` hosts encode the LAN address in the first label
+// (`192-168-1-50.<hash>.plex.direct`); half-redaction would leak it.
+function isPlexDirectHost(host: string): boolean {
+    const lower = host.trim().replace(/\.+$/, "").toLowerCase();
+    return lower === "plex.direct" || lower.endsWith(".plex.direct");
+}
+
 function redactHostOnly(host: string): string {
     if (!host || isMaskedHost(host) || isPublicOrLocalHost(host)) {
         return host;
     }
     const bare = host.replace(/^\[/, "").replace(/\]$/, "");
-    if (isValidIpv4(bare) || isIpv6Literal(bare)) {
+    if (isValidIpv4(bare) || isIpv6Literal(bare) || isPlexDirectHost(bare)) {
         return "***";
     }
     const keep = bare.slice(0, Math.floor(bare.length / 2));
@@ -140,7 +147,7 @@ function replaceKvIfSecret(line: string, re: RegExp, placeholder: string): strin
 }
 
 const SECRET_KV_RE =
-    /\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|token|x-emby-token|x-mediabrowser-token|x-plex-token|client[_-]?id|client[_-]?secret|trakt-api-key|password|passwd|secret|session[_-]?id)["']?\s*[:=]\s*["']?)([^\s"'&,})<>]+)/gi;
+    /\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|token|x-emby-token|x-mediabrowser-token|x-plex-token|x-plex-client-identifier|client[_-]?identifier|client[_-]?id|auth[_-]?key|signature|sig|sign|client[_-]?secret|trakt-api-key|password|passwd|secret|session[_-]?id)["']?\s*[:=]\s*["']?)([^\s"'&,})<>]+)/gi;
 
 const COOKIE_PREFIX_RE = /\b(?:set-cookie|cookie)["']?[ \t]*[:=][ \t]*/gi;
 
@@ -213,8 +220,36 @@ export function maskUrlHost(line: string): string {
     );
 }
 
+function maskBareEmail(line: string, plexOnly: boolean): string {
+    // Bare email addresses: hide the account, keep public domains readable.
+    return line.replace(
+        /\b([^\s@"'<>/ :]+)@([^\s@"'<>/]+\.[^\s@"'<>/]+)/gi,
+        (full, user: string, domainRaw: string) => {
+            const [domain, suffix] = splitTrailingPunct(domainRaw);
+            if (
+                isAlreadyMasked(user) ||
+                isMaskedHost(domain) ||
+                (plexOnly && !isPlexDirectHost(domain))
+            )
+                return full;
+            if (isPublicOrLocalHost(domain)) return `***@${domain}${suffix}`;
+            return `***@${redactHostOnly(domain)}${suffix}`;
+        },
+    );
+}
+
 export function maskSensitive(line: string): string {
-    let out = maskUrlHost(line);
+    // Bare email on a plex.direct domain before the plex.direct
+    // pre-pass: replacing the domain with a dot-less placeholder
+    // first would stop the email rule (which requires a dot)
+    // matching, leaving the account part visible. Restricted to
+    // plex.direct domains so `host=user:pass@emby` still reaches
+    // the host-kv userinfo handling intact.
+    let out = maskBareEmail(line, true);
+    // Bare `*.plex.direct` next, before URL half-redaction can
+    // preserve the encoded LAN IP in the first label.
+    out = out.replace(/\b(?:[a-z0-9-]+\.)+plex\.direct\b/gi, "***");
+    out = maskUrlHost(out);
 
     // Bare `netloc=` / `host=` / `server_host=` values without scheme.
     out = out.replace(HOST_KV_RE, (full, prefix: string, raw: string) => {
@@ -330,16 +365,7 @@ export function maskSensitive(line: string): string {
         },
     );
 
-    // Bare email addresses: hide the account, keep public domains readable.
-    out = out.replace(
-        /\b([^\s@"'<>/ :]+)@([^\s@"'<>/]+\.[^\s@"'<>/]+)/gi,
-        (full, user: string, domainRaw: string) => {
-            const [domain, suffix] = splitTrailingPunct(domainRaw);
-            if (isAlreadyMasked(user) || isMaskedHost(domain)) return full;
-            if (isPublicOrLocalHost(domain)) return `***@${domain}${suffix}`;
-            return `***@${redactHostOnly(domain)}${suffix}`;
-        },
-    );
+    out = maskBareEmail(out, false);
 
     // Bare / bracketed IPv6 outside a URL or host kv, e.g. the SocketAddr
     // debug form `peer [fd00::1234]:8096`. Candidates are validated, so

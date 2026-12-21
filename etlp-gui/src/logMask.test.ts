@@ -230,3 +230,30 @@ test("enable_host entries with port and IPv6", () => {
         "enable_host=***:8096, em***:8096",
     );
 });
+
+test("plex.direct, client identifier and signed-url params", () => {
+    assert.equal(
+        maskSensitive("https://192-168-1-50.abc123.plex.direct:32400/x"),
+        "https://***:32400/x",
+    );
+    assert.equal(maskSensitive("host=192-168-1-50.abc123.plex.direct"), "host=***");
+    assert.equal(
+        maskSensitive("peer 192-168-1-50.abc123.plex.direct end"),
+        "peer *** end",
+    );
+    assert.equal(
+        maskSensitive("mail alice@192-168-1-50.abc123.plex.direct end"),
+        "mail ***@*** end",
+    );
+    assert.equal(
+        maskSensitive("X-Plex-Client-Identifier=abc123"),
+        "X-Plex-Client-Identifier=***",
+    );
+    assert.equal(maskSensitive("client_identifier=abc123"), "client_identifier=***");
+    assert.equal(
+        maskSensitive(
+            "redirect_next_ep=https://emby.private.example/x?sig=abc123&sign=def456&auth_key=ghi789",
+        ),
+        "redirect_next_ep=https://emby.priva***/x?sig=***&sign=***&auth_key=***",
+    );
+});

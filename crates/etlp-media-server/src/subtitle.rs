@@ -1,7 +1,9 @@
 //! Subtitle track selection.
 //!
 //! Given all media streams and the subtitle index requested by the player
-//! (`>0` selected, `-1` unspecified, `-3` playlist external-only probe),
+//! (`>=0` selected, `-1` unspecified, `-3` playlist external-only probe,
+//! `<= -1000` synthetic index stamped on an explicitly picked
+//! DeliveryUrl-only external track by the local selector),
 //! decide the embedded subtitle index to force (`sub_inner_idx`, mpv `--sid`)
 //! and/or the external subtitle stream to load.
 
@@ -54,6 +56,22 @@ pub fn subtitle_checker(
     priority: &[String],
 ) -> SubtitleSelection {
     let rules = PriorityRules::new(priority);
+    // A synthetic index only identifies its track via the
+    // stamp the local selector put on the PlaybackInfo stream.
+    // When no stream here carries it (the stamp landed on
+    // another version, or the DeliveryUrl differed between
+    // the detail and PlaybackInfo payloads), the pick is
+    // unresolvable in this source: degrade to `-1` auto
+    // priority selection instead of silently playing with
+    // no subtitle. A missing real index keeps the explicit
+    // no-match behaviour.
+    let sub_index = if sub_index <= -1000
+        && !streams.iter().any(|s| s.index == Some(sub_index))
+    {
+        -1
+    } else {
+        sub_index
+    };
     let mut result = SubtitleSelection {
         sub_index,
         sub_inner_idx: 0,
@@ -96,8 +114,10 @@ pub fn subtitle_checker(
         result.sub_inner_idx = (pos + 1) as i64;
     }
 
-    // Explicit selection (Index field, 0 is valid).
-    if sub_index >= 0
+    // Explicit selection (Index field, 0 is valid; synthetic
+    // indexes <= -1000 were stamped onto the picked
+    // DeliveryUrl-only track, so they match by equality too).
+    if (sub_index >= 0 || sub_index <= -1000)
         && let Some((idx, stream)) = streams
             .iter()
             .enumerate()
@@ -343,15 +363,17 @@ mod tests {
 
     #[test]
     fn exact_tie_preserves_original_stream_order() {
+        // Index order reversed against array order: exact ties
+        // keep array position, not the smaller stream Index.
         let streams = vec![
             video(),
-            sub(2, true, "[简日]喵萌奶茶屋 v1", "Chinese Simplified (ASS)"),
+            sub(5, true, "[简日]喵萌奶茶屋 v1", "Chinese Simplified (ASS)"),
             sub(3, true, "[简日]喵萌奶茶屋 v2", "Chinese Simplified (ASS)"),
         ];
         let prio: Vec<String> =
             ["喵萌", "简"].into_iter().map(ToOwned::to_owned).collect();
         let sel = subtitle_checker(&streams, -1, false, &prio);
-        assert_eq!(sel.sub_index, 2);
+        assert_eq!(sel.sub_index, 5);
     }
 
     #[test]
@@ -367,6 +389,40 @@ mod tests {
             .collect();
         let sel = subtitle_checker(&streams, -1, false, &prio);
         assert_eq!(sel.sub_index, 3);
+    }
+
+    #[test]
+    fn explicit_synthetic_index_selects_stamped_track() {
+        // The picked DeliveryUrl-only track is not the priority
+        // winner; its stamped synthetic index must select it
+        // exactly, not fall through to priority selection.
+        let mut picked = sub(-1002, true, "", "English");
+        picked.codec = Some("ass".to_owned());
+        picked.delivery_url =
+            Some("/emby/Videos/1/1/Subtitles/9/0/Stream.ass".to_owned());
+        let streams = vec![video(), sub(1, true, "", "中英双语"), picked];
+        let r = subtitle_checker(&streams, -1002, false, &priority());
+        assert_eq!(r.selected.map(|s| s.index), Some(Some(-1002)));
+        assert_eq!(r.sub_index, -1002);
+    }
+
+    #[test]
+    fn unstamped_synthetic_index_falls_back_to_auto() {
+        // No stream carries the synthetic stamp (it landed on
+        // another version, or the DeliveryUrl differed): the
+        // pick degrades to auto priority selection, not to
+        // no subtitle.
+        let streams = vec![video(), sub(1, true, "", "中英双语")];
+        let r = subtitle_checker(&streams, -1002, false, &priority());
+        assert_eq!(r.selected.map(|s| s.index), Some(Some(1)));
+        assert_eq!(r.sub_index, 1);
+        // With no addressable external, the embedded auto
+        // fallback applies the same way.
+        let streams = vec![video(), sub(2, false, "", "简体中文")];
+        let r = subtitle_checker(&streams, -1002, false, &priority());
+        assert!(r.selected.is_none());
+        assert_eq!(r.sub_inner_idx, 1);
+        assert_eq!(r.sub_index, -1);
     }
 
     #[test]

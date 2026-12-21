@@ -458,4 +458,31 @@ mod tests {
             Some("/library/streams/11")
         );
     }
+
+    #[test]
+    fn pick_subtitle_key_exact_tie_keeps_array_order() {
+        // Identical priority matches: first in array order wins,
+        // even when its stream key sorts later.
+        let streams = vec![
+            PlexStream {
+                stream_type: SUBTITLE_STREAM_TYPE,
+                selected: false,
+                key: Some("/library/streams/11".to_owned()),
+                title: Some("[简日]SweetSub v1".to_owned()),
+                display_title: "Chinese Simplified".to_owned(),
+            },
+            PlexStream {
+                stream_type: SUBTITLE_STREAM_TYPE,
+                selected: false,
+                key: Some("/library/streams/10".to_owned()),
+                title: Some("[简日]SweetSub v2".to_owned()),
+                display_title: "Chinese Simplified".to_owned(),
+            },
+        ];
+        let prio = vec!["SweetSub".to_owned(), "简".to_owned()];
+        assert_eq!(
+            pick_subtitle_key(&streams, false, &prio).as_deref(),
+            Some("/library/streams/11")
+        );
+    }
 }

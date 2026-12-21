@@ -1323,7 +1323,8 @@ $("aggFavBtn").addEventListener("click", () => {
 });
 
 async function play(itemId, mediaSourceId, startTicks,
-                    audioIndex, subtitleIndex, sourceIsDefault) {
+                    audioIndex, subtitleIndex, sourceIsDefault,
+                    subtitleDeliveryUrl) {
   // Any direct play supersedes a series still resolving its
   // next-up episode (the series path itself lands here last).
   ++playIntent;
@@ -1346,6 +1347,11 @@ async function play(itemId, mediaSourceId, startTicks,
       audio_stream_index: audioIndex === undefined ? null : audioIndex,
       subtitle_stream_index:
         subtitleIndex === undefined ? null : subtitleIndex,
+      // Stable identity of an explicitly picked
+      // DeliveryUrl-only track (synthetic index); the
+      // backend matches it in PlaybackInfo instead of
+      // trusting the position the index was minted from.
+      subtitle_delivery_url: subtitleDeliveryUrl || null,
     }});
     toast("已交给 mpv 播放");
   } catch (e) { toast(e.message); }
@@ -1458,10 +1464,21 @@ function renderDetail(item, defaults = {}) {
       $("subtitleSelect").innerHTML =
         '<option value="-1">自动</option>' +
         '<option value="-2">无字幕</option>' + subs.map(x =>
-          `<option value="${x.Index}">${esc(streamLabel(x))}</option>`
+          // Synthetic indexes (<= -1000) are positions in
+          // this payload; carry the track's DeliveryUrl as
+          // its stable identity so play resolves the exact
+          // track even if the server reorders streams since.
+          `<option value="${x.Index}"` +
+          (x.Index <= -1000 && x.DeliveryUrl
+            ? ` data-delivery-url="${esc(x.DeliveryUrl)}"` : "") +
+          `>${esc(streamLabel(x))}</option>`
         ).join("");
+      // Synthetic indexes (<= -1000) are DeliveryUrl-only
+      // tracks the backend labelled for display; preselect
+      // them like real indexes so the winner's label shows.
       $("subtitleSelect").value =
-        String(def.subtitle != null && def.subtitle >= 0
+        String(def.subtitle != null &&
+               (def.subtitle >= 0 || def.subtitle <= -1000)
                ? def.subtitle : -1);
     };
     versionSel.addEventListener("change", () => {
@@ -1470,26 +1487,31 @@ function renderDetail(item, defaults = {}) {
     });
     fillStreams();
   }
-  const choice = () => ({
-    source: $("versionSelect") ? $("versionSelect").value : null,
-    sourceDefault: !!$("versionSelect") && !versionTouched,
-    audio: $("audioSelect") ? Number($("audioSelect").value) : null,
-    subtitle: $("subtitleSelect")
-      ? Number($("subtitleSelect").value) : null,
-  });
+  const choice = () => {
+    const subSel = $("subtitleSelect");
+    const subOpt = subSel && subSel.selectedOptions[0];
+    return {
+      source: $("versionSelect") ? $("versionSelect").value : null,
+      sourceDefault: !!$("versionSelect") && !versionTouched,
+      audio: $("audioSelect") ? Number($("audioSelect").value) : null,
+      subtitle: subSel ? Number(subSel.value) : null,
+      subtitleDeliveryUrl:
+        (subOpt && subOpt.dataset.deliveryUrl) || null,
+    };
+  };
   if ($("seriesPlayBtn"))
     $("seriesPlayBtn").addEventListener("click",
       () => playSeries(item.Id));
   if ($("playBtn")) $("playBtn").addEventListener("click", () => {
     const c = choice();
     play(item.Id, c.source, undefined, c.audio, c.subtitle,
-         c.sourceDefault);
+         c.sourceDefault, c.subtitleDeliveryUrl);
   });
   if ($("playFromStartBtn"))
     $("playFromStartBtn").addEventListener("click", () => {
       const c = choice();
       play(item.Id, c.source, 0, c.audio, c.subtitle,
-           c.sourceDefault);
+           c.sourceDefault, c.subtitleDeliveryUrl);
     });
   if ($("markPlayedBtn"))
     $("markPlayedBtn").addEventListener("click", async () => {

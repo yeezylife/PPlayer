@@ -297,6 +297,15 @@ mod tests {
         assert_eq!(cmp_priority_orders(&[1], &[1, 2]), Ordering::Greater);
         // Identical match sequences tie equally.
         assert_eq!(cmp_priority_orders(&[1, 2], &[1, 2]), Ordering::Equal);
+        // Third level decides when the first two tie, both by
+        // lower order and by having an additional hit.
+        assert_eq!(cmp_priority_orders(&[1, 2, 3], &[1, 2, 4]), Ordering::Less);
+        assert_eq!(
+            cmp_priority_orders(&[1, 2, 4], &[1, 2, 3]),
+            Ordering::Greater
+        );
+        assert_eq!(cmp_priority_orders(&[1, 2, 3], &[1, 2]), Ordering::Less);
+        assert_eq!(cmp_priority_orders(&[1, 2], &[1, 2, 3]), Ordering::Greater);
     }
 
     #[test]

@@ -68,7 +68,8 @@ fn split_netloc(netloc: &str) -> (&str, String) {
 #[must_use]
 pub fn mix_host_gen(netloc: &str) -> String {
     let (host, port) = split_netloc(netloc);
-    if is_valid_ipv4(host) || is_ipv6_literal(host) {
+    if is_valid_ipv4(host) || is_ipv6_literal(host) || is_plex_direct_host(host)
+    {
         return format!("{HIDE_IP}{port}");
     }
     let keep: String = host.chars().take(host.chars().count() / 2).collect();
@@ -124,6 +125,14 @@ fn is_non_secret_literal(value: &str) -> bool {
     )
 }
 
+/// `*.plex.direct` hosts encode the server's LAN address in the
+/// first label (`192-168-1-50.<hash>.plex.direct`), so half-redacting
+/// the host still leaks the full private IP. Replace wholesale.
+fn is_plex_direct_host(host: &str) -> bool {
+    let lower = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    lower == "plex.direct" || lower.ends_with(".plex.direct")
+}
+
 fn is_valid_ipv4(host: &str) -> bool {
     // Digits only (no `+` prefix), mirroring the frontend `logMask.ts` check.
     let mut count = 0usize;
@@ -174,7 +183,8 @@ fn redact_host_only(host: &str) -> Cow<'_, str> {
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
-    if is_valid_ipv4(bare) || is_ipv6_literal(bare) {
+    if is_valid_ipv4(bare) || is_ipv6_literal(bare) || is_plex_direct_host(bare)
+    {
         return Cow::Borrowed(HIDE_IP);
     }
     Cow::Owned(mix_host_gen(host))
@@ -253,6 +263,7 @@ struct StructuredRules {
     bare_ipv4: Regex,
     bare_ipv6: Regex,
     bare_email: Regex,
+    plex_direct: Regex,
 }
 
 impl StructuredRules {
@@ -285,7 +296,7 @@ impl StructuredRules {
                 r"(?i)\b(?:set-cookie|cookie)[\x22']?[ \t]*[:=][ \t]*",
             ),
             secret_kv: compile_regex(
-                r"(?i)\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|token|x-emby-token|x-mediabrowser-token|x-plex-token|client[_-]?id|client[_-]?secret|trakt-api-key|password|passwd|secret|session[_-]?id)[\x22']?\s*[:=]\s*[\x22']?)([^\s\x22'&,})<>]+)",
+                r"(?i)\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|token|x-emby-token|x-mediabrowser-token|x-plex-token|x-plex-client-identifier|client[_-]?identifier|client[_-]?id|auth[_-]?key|signature|sig|sign|client[_-]?secret|trakt-api-key|password|passwd|secret|session[_-]?id)[\x22']?\s*[:=]\s*[\x22']?)([^\s\x22'&,})<>]+)",
             ),
             bearer_auth: compile_regex(
                 r"(?i)\b(Bearer|Basic)\s+([^\s\x22'&,})<>]+)",
@@ -327,7 +338,37 @@ impl StructuredRules {
             bare_email: compile_regex(
                 r"(?i)\b([^\s@\x22'<>/ :]+)@([^\s@\x22'<>/]+\.[^\s@\x22'<>/]+)",
             ),
+            // Bare `*.plex.direct` outside a URL/host kv; the encoded
+            // LAN IP in the first label must not survive half-redaction.
+            plex_direct: compile_regex(
+                r"(?i)\b(?:[a-z0-9-]+\.)+plex\.direct\b",
+            ),
         }
+    }
+
+    fn mask_bare_email<'a>(
+        &self,
+        out: Cow<'a, str>,
+        plex_only: bool,
+    ) -> Cow<'a, str> {
+        apply_rule(out, &self.bare_email, |caps: &Captures<'_>| {
+            let full = caps.get(0).map(|m| m.as_str()).unwrap_or_default();
+            let user = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
+            let domain_raw =
+                caps.get(2).map(|m| m.as_str()).unwrap_or_default();
+            let (domain, suffix) = split_trailing_punct(domain_raw);
+            if is_already_masked(user)
+                || is_masked_host(domain)
+                || (plex_only && !is_plex_direct_host(domain))
+            {
+                return full.to_owned();
+            }
+            if is_public_or_local_host(domain) {
+                format!("{HIDE_USER}@{domain}{suffix}")
+            } else {
+                format!("{HIDE_USER}@{}{suffix}", redact_host_only(domain))
+            }
+        })
     }
 
     fn apply<'a>(&self, input: &'a str) -> Cow<'a, str> {
@@ -337,6 +378,20 @@ impl StructuredRules {
         // Production lines carry a timestamp, so a prefilter would almost
         // never skip anyway; correctness wins over the saved scans.
         let mut out: Cow<'_, str> = Cow::Borrowed(input);
+
+        // Bare email on a plex.direct domain first: the
+        // plex.direct pre-pass below would replace the domain
+        // with a dot-less placeholder, after which the email
+        // rule (which requires a dot) could no longer match
+        // and the account part would survive. Restricted to
+        // plex.direct domains so `host=user:pass@emby` still
+        // reaches the host-kv userinfo handling intact; the
+        // general email pass runs later as before.
+        out = self.mask_bare_email(out, true);
+
+        out = apply_rule(out, &self.plex_direct, |_: &Captures<'_>| {
+            HIDE_IP.to_owned()
+        });
 
         out = apply_rule(out, &self.url_creds, |caps: &Captures<'_>| {
             let lead = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
@@ -512,21 +567,7 @@ impl StructuredRules {
             }
         });
 
-        out = apply_rule(out, &self.bare_email, |caps: &Captures<'_>| {
-            let full = caps.get(0).map(|m| m.as_str()).unwrap_or_default();
-            let user = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
-            let domain_raw =
-                caps.get(2).map(|m| m.as_str()).unwrap_or_default();
-            let (domain, suffix) = split_trailing_punct(domain_raw);
-            if is_already_masked(user) || is_masked_host(domain) {
-                return full.to_owned();
-            }
-            if is_public_or_local_host(domain) {
-                format!("{HIDE_USER}@{domain}{suffix}")
-            } else {
-                format!("{HIDE_USER}@{}{suffix}", redact_host_only(domain))
-            }
-        });
+        out = self.mask_bare_email(out, false);
 
         out = apply_rule(out, &self.bare_ipv6, |caps: &Captures<'_>| {
             let full = caps.get(0).map(|m| m.as_str()).unwrap_or_default();
@@ -1081,6 +1122,39 @@ mod tests {
         assert_eq!(
             m.mask("enable_host= user_name=alice"),
             "enable_host= user_name=_hide_user_"
+        );
+        // plex.direct encodes the LAN IP in the first label:
+        // wholesale placeholder in URL, kv and bare forms.
+        assert_eq!(
+            m.mask("https://192-168-1-50.abc123.plex.direct:32400/x"),
+            "https://_hide_ip_:32400/x"
+        );
+        assert_eq!(
+            m.mask("host=192-168-1-50.abc123.plex.direct"),
+            "host=_hide_ip_"
+        );
+        assert_eq!(
+            m.mask("peer 192-168-1-50.abc123.plex.direct end"),
+            "peer _hide_ip_ end"
+        );
+        // Email on a plex.direct domain: account must not survive
+        // the plex.direct pre-pass.
+        assert_eq!(
+            m.mask("mail alice@192-168-1-50.abc123.plex.direct end"),
+            format!("mail {HIDE_USER}@{HIDE_IP} end")
+        );
+        // Plex client identifier and signed-URL parameters.
+        assert_eq!(
+            m.mask("X-Plex-Client-Identifier=abc123"),
+            "X-Plex-Client-Identifier=_hide_api_key_"
+        );
+        assert_eq!(
+            m.mask("client_identifier=abc123"),
+            "client_identifier=_hide_api_key_"
+        );
+        assert_eq!(
+            m.mask("redirect_next_ep=https://emby.private.example/x?sig=abc123&sign=def456&auth_key=ghi789"),
+            "redirect_next_ep=https://emby.priva_mix_host_/x?sig=_hide_api_key_&sign=_hide_api_key_&auth_key=_hide_api_key_"
         );
         assert_eq!(
             m.mask("enable_host=[fd00::1234]:8096, emby:8096"),

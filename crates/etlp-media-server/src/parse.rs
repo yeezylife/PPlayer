@@ -1273,6 +1273,63 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_subtitle_index_end_to_end_and_auto_fallback() {
+        // Stamped playbackData + SubtitleStreamIndex=-1002
+        // selects the exact picked track, not the priority
+        // winner; the same request without the stamp (it
+        // landed on another version) degrades to auto
+        // priority selection instead of no subtitle.
+        let external = |index: Option<i64>, title: &str, url: &str| {
+            crate::dto::MediaStream {
+                stream_type: "Subtitle".to_owned(),
+                index,
+                is_external: true,
+                display_title: title.to_owned(),
+                codec: Some("ass".to_owned()),
+                delivery_url: Some(url.to_owned()),
+                ..crate::dto::MediaStream::default()
+            }
+        };
+        for (stamped, want) in [
+            (true, "/Videos/1/abc/Subtitles/9/Stream.ass"),
+            (false, "/Videos/1/abc/Subtitles/1/Stream.ass"),
+        ] {
+            let sample = SAMPLE
+                .replace("SubtitleStreamIndex=2", "SubtitleStreamIndex=-1002");
+            let mut received: ReceivedData =
+                serde_json::from_str(&sample).expect("payload");
+            received
+                .playback_data
+                .media_sources
+                .first_mut()
+                .unwrap()
+                .media_streams = vec![
+                crate::dto::MediaStream {
+                    stream_type: "Video".to_owned(),
+                    index: Some(0),
+                    ..crate::dto::MediaStream::default()
+                },
+                external(
+                    Some(1),
+                    "简体",
+                    "/Videos/1/abc/Subtitles/1/Stream.ass",
+                ),
+                external(
+                    stamped.then_some(-1002),
+                    "English",
+                    "/Videos/1/abc/Subtitles/9/Stream.ass",
+                ),
+            ];
+            let data = parse_sample(&received);
+            assert_eq!(
+                data.sub.external.as_deref(),
+                Some(format!("https://h:8096{want}").as_str()),
+                "stamped={stamped}"
+            );
+        }
+    }
+
+    #[test]
     fn parses_emby_network_play() {
         let received: ReceivedData =
             serde_json::from_str(SAMPLE).expect("payload");
@@ -1921,6 +1978,45 @@ mod tests {
             Some(OtherVersionSubtitle::Index {
                 source_id: "other".to_owned(),
                 index: 3,
+                codec: "ass".to_owned(),
+            })
+        );
+    }
+
+    #[test]
+    fn sub_via_other_media_version_exact_tie_keeps_array_order() {
+        // Identical priority matches with Index order reversed
+        // against array order: first stream wins.
+        let mk = |index: i64, title: &str| crate::dto::MediaStream {
+            stream_type: "Subtitle".to_owned(),
+            index: Some(index),
+            is_external: true,
+            title: Some(title.to_owned()),
+            display_title: "Chinese Simplified (ASS)".to_owned(),
+            codec: Some("ass".to_owned()),
+            ..crate::dto::MediaStream::default()
+        };
+        let sources = vec![
+            crate::dto::MediaSource {
+                id: "cur".to_owned(),
+                media_streams: vec![],
+                ..crate::dto::MediaSource::default()
+            },
+            crate::dto::MediaSource {
+                id: "other".to_owned(),
+                media_streams: vec![
+                    mk(5, "[简日]喵萌奶茶屋 v1"),
+                    mk(3, "[简日]喵萌奶茶屋 v2"),
+                ],
+                ..crate::dto::MediaSource::default()
+            },
+        ];
+        let prio = vec!["喵萌".to_owned(), "简".to_owned()];
+        assert_eq!(
+            sub_via_other_media_version(&sources, "cur", &prio, true),
+            Some(OtherVersionSubtitle::Index {
+                source_id: "other".to_owned(),
+                index: 5,
                 codec: "ass".to_owned(),
             })
         );

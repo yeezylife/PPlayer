@@ -15,16 +15,17 @@ jobs:
       run:
         working-directory: etlp-gui
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
-          node-version: "22"
+          node-version: "22.18"
           cache: npm
           cache-dependency-path: etlp-gui/package-lock.json
       - run: npm install
       - run: npm run format:check
       - run: npx tsc --noEmit
       - run: npm run lint
+      - run: npm test
 
   build:
     name: Web Build
@@ -33,10 +34,10 @@ jobs:
       run:
         working-directory: etlp-gui
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
         with:
-          node-version: "22"
+          node-version: "22.18"
           cache: npm
           cache-dependency-path: etlp-gui/package-lock.json
       - run: npm install

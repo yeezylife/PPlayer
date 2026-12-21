@@ -11,9 +11,9 @@ jobs:
     name: macos-amd64 app
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: "22"
           cache: npm
@@ -33,7 +33,7 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ""
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: app-macos-amd64
           path: etlp-gui/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg

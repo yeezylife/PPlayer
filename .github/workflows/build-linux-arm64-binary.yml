@@ -11,7 +11,7 @@ jobs:
     name: linux-arm64 binary
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -21,7 +21,7 @@ jobs:
         shell: bash
         run: bash scripts/build-linux-binary.sh --arch arm64
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: binary-linux-arm64
           path: dist/binaries/etlp-linux-arm64.tar.gz

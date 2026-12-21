@@ -11,9 +11,9 @@ jobs:
     name: windows-portable
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: "22"
           cache: npm
@@ -34,7 +34,7 @@ jobs:
           workspaces: "etlp-gui/src-tauri -> target"
           key: windows-portable-tauri
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v6
         with:
           go-version: "1.23"
 
@@ -44,7 +44,7 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ""
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: app-windows-portable
           path: dist/Genshin-portable-x64-*.zip

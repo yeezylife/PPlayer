@@ -926,6 +926,14 @@ async fn run_player_chain(
     }
     mgr.collect_stop_times().await;
     mgr.write_progress(&http).await;
+    // Progress writeback is complete: schedule the continue-watching
+    // refresh now instead of after the (potentially slow) Trakt/Bangumi
+    // sync below, so the delay is measured from the writeback. Only
+    // Emby/Jellyfin trigger the local page's continue-watching refresh;
+    // Plex exits must not refresh the active local server.
+    if data.server.is_emby_like() {
+        crate::routes::local::notify_playback_finished(&state);
+    }
 
     let entries = mgr.completed_entries();
     sync_trakt(&state, &entries).await;
@@ -1031,6 +1039,7 @@ pub async fn recover_active_sessions(state: SharedState) {
             mgr.register_playlist(ep.media_title.clone(), ep.clone());
         }
 
+        let is_emby_like = session.data.server.is_emby_like();
         let state_clone = state.clone();
         tokio::spawn(async move {
             let (cancel_tx, mut cancel_rx) =
@@ -1046,6 +1055,9 @@ pub async fn recover_active_sessions(state: SharedState) {
             mgr.start_loops(http.clone(), Some(cancel_tx));
             mgr.collect_stop_times().await;
             mgr.write_progress(&http).await;
+            if is_emby_like {
+                crate::routes::local::notify_playback_finished(&state_clone);
+            }
 
             let entries = mgr.completed_entries();
             sync_trakt(&state_clone, &entries).await;
@@ -1164,7 +1176,6 @@ pub(crate) async fn start_emby_play(
         metrics,
     )
     .await;
-    crate::routes::local::notify_playback_finished(&state);
 }
 
 /// Fetch the season episode list from Emby and assemble the playlist.

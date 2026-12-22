@@ -2918,9 +2918,10 @@ impl LocalClient {
     ) {
         let (active, _) = self.store.active();
         let Some(active) = active else { return };
-        // The delay exists so playback progress settles on the
-        // server before fetching; only a fetch starting at or
-        // after that point may substitute for this refresh.
+        // Scheduled after the playback progress writeback finished;
+        // the delay lets the server settle the new resume point
+        // before fetching. Only a fetch starting at or after that
+        // point may substitute for this refresh.
         let not_before = now_epoch() + delay as f64;
         let me = self.clone();
         let handle = tokio::spawn(async move {
@@ -5297,9 +5298,17 @@ pub async fn local_api(
     }
 }
 
-/// Called after playback progress is reported: refresh continue-watching.
+/// Delay after playback progress has been written back to the media
+/// server before refreshing continue-watching.
+const RESUME_REFRESH_DELAY_SECS: u64 = 5;
+
+/// Called once playback progress has been written back to the media
+/// server: refresh continue-watching for the active server after a short
+/// delay so the server has settled the new resume point.
 pub fn notify_playback_finished(state: &SharedState) {
-    state.local.schedule_resume_refresh(state.clone(), 5);
+    state
+        .local
+        .schedule_resume_refresh(state.clone(), RESUME_REFRESH_DELAY_SECS);
 }
 
 #[cfg(test)]

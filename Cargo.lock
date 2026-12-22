@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "etlp"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "axum",
  "clap",
@@ -489,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "etlp-config"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "etlp-core",
  "serde",
@@ -500,7 +500,7 @@ dependencies = [
 
 [[package]]
 name = "etlp-core"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "etlp-download"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "etlp-core",
  "etlp-media-server",
@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "etlp-logging"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "regex",
  "tempfile",
@@ -537,7 +537,7 @@ dependencies = [
 
 [[package]]
 name = "etlp-media-server"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "etlp-config",
  "etlp-core",
@@ -555,14 +555,14 @@ dependencies = [
 
 [[package]]
 name = "etlp-metrics"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "tracing",
 ]
 
 [[package]]
 name = "etlp-net"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "etlp-core",
  "percent-encoding",
@@ -578,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "etlp-player"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "etlp-core",
  "etlp-net",
@@ -593,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "etlp-server"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "axum",
  "dirs",
@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "etlp-sync"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "etlp-core",
  "lru",
@@ -644,7 +644,7 @@ dependencies = [
 
 [[package]]
 name = "etlp-updater"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "clap",
  "sysinfo",

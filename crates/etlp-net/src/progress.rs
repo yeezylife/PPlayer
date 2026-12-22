@@ -193,6 +193,33 @@ pub fn apply_resume_rewind(data: &PlaybackData, stop_sec: i64) -> i64 {
     }
 }
 
+/// Outcome of resolving a stop position for progress write-back.
+enum ResolvedStop {
+    /// Position to report to the media server.
+    Effective(i64),
+    /// Media extension that skips progress reporting (`.iso` / `.m3u8`).
+    SkipExtension(String),
+    /// Position beyond [`MAX_STOP_SEC`]; treated as corrupt and skipped.
+    TooLarge(i64),
+}
+
+/// Apply the resume rewind and the skip rules in one place so
+/// [`effective_written_stop_sec`] and [`update_progress`] can never disagree.
+fn resolve_stop_for_write(data: &PlaybackData, stop_sec: i64) -> ResolvedStop {
+    let ext = extension_lower(&data.file_path);
+    if ext == "iso" || ext == "m3u8" {
+        return ResolvedStop::SkipExtension(ext);
+    }
+    // Pull back a configurable number of seconds for resume so the user does
+    // not miss the last sentence, while keeping the full position when
+    // completed.
+    let reported_sec = apply_resume_rewind(data, stop_sec);
+    if reported_sec > MAX_STOP_SEC {
+        return ResolvedStop::TooLarge(reported_sec);
+    }
+    ResolvedStop::Effective(reported_sec)
+}
+
 /// Compute the effective stop position that [`update_progress`] will write to
 /// the media server, or `None` if progress reporting is skipped (`.iso`/`.m3u8`
 /// or exceeding [`MAX_STOP_SEC`]).
@@ -200,15 +227,10 @@ pub fn effective_written_stop_sec(
     data: &PlaybackData,
     stop_sec: i64,
 ) -> Option<i64> {
-    let ext = extension_lower(&data.file_path);
-    if ext == "iso" || ext == "m3u8" {
-        return None;
+    match resolve_stop_for_write(data, stop_sec) {
+        ResolvedStop::Effective(sec) => Some(sec),
+        ResolvedStop::SkipExtension(_) | ResolvedStop::TooLarge(_) => None,
     }
-    let stop_sec = apply_resume_rewind(data, stop_sec);
-    if stop_sec > MAX_STOP_SEC {
-        return None;
-    }
-    Some(stop_sec)
 }
 
 /// Write back the stop position to the originating server.
@@ -222,19 +244,17 @@ pub async fn update_progress(
     stop_sec: i64,
     update_success: bool,
 ) -> Result<()> {
-    let ext = extension_lower(&data.file_path);
-    if ext == "iso" || ext == "m3u8" {
-        tracing::info!("skip update progress because media is .{ext}");
-        return Ok(());
-    }
-    // Pull back a configurable number of seconds for resume so the user does
-    // not miss the last sentence, while keeping the full position when
-    // completed.
-    let reported_sec = apply_resume_rewind(data, stop_sec);
-    if reported_sec > MAX_STOP_SEC {
-        tracing::error!("stop_sec {reported_sec} too large, skip update");
-        return Ok(());
-    }
+    let reported_sec = match resolve_stop_for_write(data, stop_sec) {
+        ResolvedStop::Effective(sec) => sec,
+        ResolvedStop::SkipExtension(ext) => {
+            tracing::info!("skip update progress because media is .{ext}");
+            return Ok(());
+        }
+        ResolvedStop::TooLarge(sec) => {
+            tracing::error!("stop_sec {sec} too large, skip update");
+            return Ok(());
+        }
+    };
 
     match data.server {
         Server::Emby => {

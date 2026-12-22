@@ -16,6 +16,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use etlp_config::matching::{PriorityRules, cmp_priority_orders};
+use etlp_media_server::SYNTHETIC_SUBTITLE_INDEX_BASE;
 use etlp_net::{HttpClient, RawRequest, auth_headers, wire_device_id};
 
 use crate::state::SharedState;
@@ -3853,25 +3854,27 @@ fn subtitle_orders(rules: &PriorityRules, s: &Value) -> Vec<usize> {
         format!("{},{}", str_field(s, "Title"), str_field(s, "DisplayTitle"));
     rules.orders(&title)
 }
+/// The stream's `DeliveryUrl` when it is loadable verbatim,
+/// mirroring `MediaStream::usable_delivery_url`: trimmed,
+/// server-relative (single leading `/`, not
+/// protocol-relative `//`), and not a `sup` bitmap track.
+fn usable_delivery_url(s: &Value) -> Option<&str> {
+    let url = str_field(s, "DeliveryUrl").trim();
+    let is_sup = str_field(s, "Codec").trim().eq_ignore_ascii_case("sup");
+    (url.starts_with('/') && !url.starts_with("//") && !is_sup).then_some(url)
+}
 /// Whether an external subtitle stream is addressable the same
 /// way the backend pool defines it (`subtitle_checker`): a
 /// non-negative `Index` (via the `/Subtitles/{index}/Stream`
-/// URL) or a usable `DeliveryUrl` — trimmed, server-relative
-/// (single leading `/`, not protocol-relative `//`), and not a
-/// `sup` bitmap track, mirroring `MediaStream::usable_delivery_url`.
+/// URL) or a usable `DeliveryUrl` (see `usable_delivery_url`).
 /// One with neither must not count as an external subtitle, or
 /// the detail default would skip the embedded fallback that
 /// direct play applies.
 fn external_addressable(s: &Value) -> bool {
-    if s.get("Index")
+    s.get("Index")
         .and_then(Value::as_i64)
         .is_some_and(|i| i >= 0)
-    {
-        return true;
-    }
-    let url = str_field(s, "DeliveryUrl").trim();
-    let is_sup = str_field(s, "Codec").trim().eq_ignore_ascii_case("sup");
-    url.starts_with('/') && !url.starts_with("//") && !is_sup
+        || usable_delivery_url(s).is_some()
 }
 /// Synthetic display index for an addressable external subtitle
 /// with no real `Index` (DeliveryUrl-only): `-1000 - pos`, where
@@ -3883,10 +3886,10 @@ fn external_addressable(s: &Value) -> bool {
 /// `synthetic_subtitle_delivery_url`) instead of silently
 /// degrading to auto priority selection.
 fn synthetic_subtitle_index(pos: usize) -> i64 {
-    -1000 - pos as i64
+    SYNTHETIC_SUBTITLE_INDEX_BASE - pos as i64
 }
 fn is_synthetic_subtitle_index(index: i64) -> bool {
-    index <= -1000
+    index <= SYNTHETIC_SUBTITLE_INDEX_BASE
 }
 /// Normalize a client subtitle choice: real indexes, `-1` (auto),
 /// `-2` (none) and synthetic indexes pass through; anything else
@@ -3908,7 +3911,8 @@ fn synthetic_subtitle_delivery_url(
     source: &Value,
     synthetic: i64,
 ) -> Option<String> {
-    let pos = usize::try_from(-1000 - synthetic).ok()?;
+    let pos =
+        usize::try_from(SYNTHETIC_SUBTITLE_INDEX_BASE - synthetic).ok()?;
     let stream = source
         .get("MediaStreams")
         .and_then(Value::as_array)?
@@ -3922,16 +3926,16 @@ fn synthetic_subtitle_delivery_url(
 /// The `DeliveryUrl` identity the detail page sends with an
 /// explicit synthetic pick: `None` when the field is absent
 /// (an older page; resolve by position against the detail
-/// cache instead), `Some(None)` when present but unusable
-/// (never fall back to position, which could name another
-/// track), `Some(Some(url))` when usable. The value only
-/// ever travels page -> local backend; it is matched against
+/// cache instead), `Some(None)` when present but unusable —
+/// including `null`, which the current page sends whenever
+/// the pick carries no identity — so a synthetic pick whose
+/// identity went missing degrades to auto instead of falling
+/// back to a position that could name another track, and
+/// `Some(Some(url))` when usable. The value only ever
+/// travels page -> local backend; it is matched against
 /// PlaybackInfo streams, never sent to the server.
 fn subtitle_delivery_url_choice(body: &Value) -> Option<Option<String>> {
     let raw = body.get("subtitle_delivery_url")?;
-    if raw.is_null() {
-        return None;
-    }
     let url = raw.as_str().map(str::trim).filter(|u| {
         u.len() <= 2048
             && u.starts_with('/')
@@ -3940,6 +3944,21 @@ fn subtitle_delivery_url_choice(body: &Value) -> Option<Option<String>> {
     });
     Some(url.map(str::to_owned))
 }
+/// Whether resolving this subtitle pick can need the detail
+/// cache captured before the play fetch overwrites it: only
+/// a synthetic pick from a page that sent no DeliveryUrl
+/// identity at all resolves by position against that cache.
+/// Every other play — ordinary indexes, auto, none, and
+/// synthetic picks carrying (or explicitly lacking) an
+/// identity — skips the cache read entirely. (A synthetic
+/// pick whose version pin later drops still reads it; the
+/// read is wasted, never wrong.)
+fn needs_detail_cache_for_synthetic(
+    subtitle: i64,
+    choice: &Option<Option<String>>,
+) -> bool {
+    is_synthetic_subtitle_index(subtitle) && choice.is_none()
+}
 /// Stamp the synthetic index onto the stream with the same
 /// `DeliveryUrl` in the source playback will actually use —
 /// the pinned source, or the version-preference winner when
@@ -3947,7 +3966,14 @@ fn subtitle_delivery_url_choice(body: &Value) -> Option<Option<String>> {
 /// exactly the picked track by index. A match only in some
 /// other version does not count: stamping it would report
 /// success while the selected source has no such track.
-/// Returns whether a stream was stamped.
+/// The matched stream must also be loadable by that URL
+/// (`usable_delivery_url`): stamping a `sup` or otherwise
+/// unusable stream would make the pipeline build an invalid
+/// `/Subtitles/{synthetic}/0/Stream` request instead of
+/// degrading to auto. A stream that gained a real `Index`
+/// in PlaybackInfo still stamps — it is the same track, and
+/// playback loads it by DeliveryUrl either way. Returns
+/// whether a stream was stamped.
 fn stamp_synthetic_subtitle(
     cfg: &LocalCfg,
     playback: &mut Value,
@@ -3985,7 +4011,7 @@ fn stamp_synthetic_subtitle(
     for stream in streams.iter_mut() {
         if str_field(stream, "Type") == "Subtitle"
             && is_true(stream.get("IsExternal"))
-            && str_field(stream, "DeliveryUrl").trim() == delivery_url
+            && usable_delivery_url(stream) == Some(delivery_url)
             && let Some(obj) = stream.as_object_mut()
         {
             obj.insert("Index".to_owned(), json!(synthetic));
@@ -4336,6 +4362,20 @@ impl LocalClient {
             .get("media_source_is_default")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        // Synthetic indexes (<= -1000) are explicit picks of
+        // DeliveryUrl-only tracks, resolved to the exact
+        // stream after the PlaybackInfo fetch below; other
+        // values below -2 keep the old clamp to -2 (none).
+        // Parsed here, before the fetch, because whether the
+        // pick needs the pre-fetch detail cache (below) is
+        // decided from it and the DeliveryUrl identity.
+        let requested_subtitle = parse_subtitle_choice(clamp_int(
+            body.get("subtitle_stream_index"),
+            i64::MIN / 2,
+            999,
+            -1,
+        ));
+        let delivery_url_choice = subtitle_delivery_url_choice(body);
         // Captured before the fetch so an invalidation
         // landing mid-flight (refresh, logout) also stops
         // the cache write-back below, same as cached_get,
@@ -4346,12 +4386,14 @@ impl LocalClient {
         let params = p(&[("Fields", DETAIL_FIELDS)]);
         // The detail payload as the page saw it, captured
         // before the fetch and its cache write-back replace
-        // it: a synthetic subtitle index minted from that
-        // payload is a stream position in it, and resolving
-        // the position against the fresh item below could
+        // it — but only when the pick actually resolves by
+        // position against it (a synthetic index from a page
+        // that sent no DeliveryUrl identity): that index is
+        // a stream position in the payload the page saw, and
+        // resolving it against the fresh item below could
         // name a different track if the server reordered
-        // streams since. (Pages that send the picked track's
-        // DeliveryUrl do not need this; see below.)
+        // streams since. Every other play skips the cache
+        // read and its JSON parse entirely.
         // The fetch asks for user data explicitly: the resume
         // position below is read from UserData, and a response
         // without it would restart playback from zero. The
@@ -4367,8 +4409,12 @@ impl LocalClient {
         let item_path = format!("Users/{uid}/Items/{item_id}");
         let detail_cache_file =
             self.cache_file(&server, &entry, "item", &item_path, &params);
-        let cached_detail =
-            self.read_cache(&detail_cache_file).map(|(_, data)| data);
+        let cached_detail = needs_detail_cache_for_synthetic(
+            requested_subtitle,
+            &delivery_url_choice,
+        )
+        .then(|| self.read_cache(&detail_cache_file).map(|(_, data)| data))
+        .flatten();
         let main = self
             .get(http, &server, &entry, &item_path, &fetch_params, 15)
             .await?;
@@ -4465,20 +4511,10 @@ impl LocalClient {
         } else {
             clamp_int(body.get("audio_stream_index"), -1, 999, -1)
         };
-        // Synthetic indexes (<= -1000) are explicit picks of
-        // DeliveryUrl-only tracks, resolved to the exact
-        // stream after the PlaybackInfo fetch below; other
-        // values below -2 keep the old clamp to -2 (none).
-        let subtitle = parse_subtitle_choice(clamp_int(
-            body.get("subtitle_stream_index"),
-            i64::MIN / 2,
-            999,
-            -1,
-        ));
-        let mut subtitle = if pin_dropped && subtitle != -2 {
+        let mut subtitle = if pin_dropped && requested_subtitle != -2 {
             -1
         } else {
-            subtitle
+            requested_subtitle
         };
         let mut params = p(&[
             ("UserId", &uid),
@@ -4526,7 +4562,7 @@ impl LocalClient {
         // (synthetic indexes never reach the server). A pick
         // that no longer resolves falls back to auto.
         if is_synthetic_subtitle_index(subtitle) {
-            let delivery_url = match subtitle_delivery_url_choice(body) {
+            let delivery_url = match delivery_url_choice {
                 Some(choice) => choice,
                 None => {
                     let minting = cached_detail.as_ref().unwrap_or(&main);
@@ -5644,15 +5680,64 @@ mod tests {
             playback.pointer("/MediaSources/1/MediaStreams/0/Index"),
             None
         );
-        // Page-sent DeliveryUrl identity: absent and null
-        // mean resolve by position; a usable path passes;
-        // anything else is present-but-unusable.
+        // A matched stream that cannot load by its
+        // DeliveryUrl must not stamp: a `sup` track carrying
+        // the same URL would otherwise be selected and build
+        // an invalid synthetic-index subtitle request. The
+        // scan continues past it to a usable duplicate, and
+        // a usable stream that gained a real Index in
+        // PlaybackInfo still stamps (same track, loaded by
+        // DeliveryUrl).
+        let sup = json!({"Type": "Subtitle", "IsExternal": true,
+             "Codec": "sup", "Title": "English sup",
+             "DeliveryUrl": "/Videos/1/abc/Subtitles/9/Stream.ass"});
+        let mut playback = json!({"MediaSources": [
+            {"Id": "s1", "MediaStreams": [sup.clone()]},
+        ]});
+        assert!(!stamp_synthetic_subtitle(
+            &cfg,
+            &mut playback,
+            synthetic_subtitle_index(2),
+            "/Videos/1/abc/Subtitles/9/Stream.ass",
+            Some("s1")
+        ));
+        assert_eq!(
+            playback.pointer("/MediaSources/0/MediaStreams/0/Index"),
+            None
+        );
+        let ass = json!({"Type": "Subtitle", "IsExternal": true,
+             "Codec": "ass", "Title": "English", "Index": 7,
+             "DeliveryUrl": "/Videos/1/abc/Subtitles/9/Stream.ass"});
+        let mut playback = json!({"MediaSources": [
+            {"Id": "s1", "MediaStreams": [sup, ass]},
+        ]});
+        assert!(stamp_synthetic_subtitle(
+            &cfg,
+            &mut playback,
+            synthetic_subtitle_index(2),
+            "/Videos/1/abc/Subtitles/9/Stream.ass",
+            Some("s1")
+        ));
+        assert_eq!(
+            playback.pointer("/MediaSources/0/MediaStreams/0/Index"),
+            None
+        );
+        assert_eq!(
+            playback
+                .pointer("/MediaSources/0/MediaStreams/1/Index")
+                .and_then(Value::as_i64),
+            Some(synthetic_subtitle_index(2))
+        );
+        // Page-sent DeliveryUrl identity: only an absent
+        // field means resolve by position (older page);
+        // `null` and anything else unusable is
+        // present-but-unusable and degrades to auto.
         assert_eq!(subtitle_delivery_url_choice(&json!({})), None);
         assert_eq!(
             subtitle_delivery_url_choice(
                 &json!({"subtitle_delivery_url": null})
             ),
-            None
+            Some(None)
         );
         assert_eq!(
             subtitle_delivery_url_choice(&json!({
@@ -5669,6 +5754,29 @@ mod tests {
                 Some(None),
                 "bad={bad}"
             );
+        }
+        for bad in [json!(7), json!(true), json!(["/x"]), json!({"u": "/x"})] {
+            assert_eq!(
+                subtitle_delivery_url_choice(
+                    &json!({"subtitle_delivery_url": bad})
+                ),
+                Some(None),
+                "bad={bad}"
+            );
+        }
+        // The pre-fetch detail cache is read only for a
+        // synthetic pick with no identity field at all;
+        // ordinary plays and identity-carrying (or
+        // explicitly identity-less) synthetic picks skip it.
+        let synthetic = synthetic_subtitle_index(2);
+        assert!(needs_detail_cache_for_synthetic(synthetic, &None));
+        assert!(!needs_detail_cache_for_synthetic(synthetic, &Some(None)));
+        assert!(!needs_detail_cache_for_synthetic(
+            synthetic,
+            &Some(Some("/Videos/1/abc/Subtitles/9/Stream.ass".to_owned()))
+        ));
+        for ordinary in [7, -1, -2] {
+            assert!(!needs_detail_cache_for_synthetic(ordinary, &None));
         }
     }
 

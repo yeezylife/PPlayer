@@ -44,7 +44,9 @@ pub use playlist::{
 pub use plex::{PlexParseConfig, PlexReceivedData, parse_received_data_plex};
 pub use prefer::version_prefer_for_playlist;
 pub use received::ReceivedData;
-pub use subtitle::{SubtitleSelection, subtitle_checker};
+pub use subtitle::{
+    SYNTHETIC_SUBTITLE_INDEX_BASE, SubtitleSelection, subtitle_checker,
+};
 pub use version::{match_version_range, select_version_index};
 pub use version_filter::{
     VersionFilterInput, episode_key, filter_by_raw_name, paths_equal,

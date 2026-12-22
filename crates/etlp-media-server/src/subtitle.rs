@@ -11,6 +11,16 @@ use etlp_config::matching::{PriorityRules, cmp_priority_orders};
 
 use crate::dto::MediaStream;
 
+/// Base of the synthetic subtitle indexes the local selector
+/// mints for DeliveryUrl-only external tracks: the index for
+/// stream position `pos` is `SYNTHETIC_SUBTITLE_INDEX_BASE -
+/// pos`, so every synthetic index is at or below the base,
+/// distinct from `-1` (auto), `-2` (none) and `-3` (playlist
+/// probe). The selector stamps the index onto the picked
+/// stream in the PlaybackInfo payload; `page.html` mirrors
+/// the `-1000` literal, pinned by a selector test.
+pub const SYNTHETIC_SUBTITLE_INDEX_BASE: i64 = -1000;
+
 /// The resolved subtitle selection.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SubtitleSelection {
@@ -65,7 +75,7 @@ pub fn subtitle_checker(
     // priority selection instead of silently playing with
     // no subtitle. A missing real index keeps the explicit
     // no-match behaviour.
-    let sub_index = if sub_index <= -1000
+    let sub_index = if sub_index <= SYNTHETIC_SUBTITLE_INDEX_BASE
         && !streams.iter().any(|s| s.index == Some(sub_index))
     {
         -1
@@ -117,7 +127,7 @@ pub fn subtitle_checker(
     // Explicit selection (Index field, 0 is valid; synthetic
     // indexes <= -1000 were stamped onto the picked
     // DeliveryUrl-only track, so they match by equality too).
-    if (sub_index >= 0 || sub_index <= -1000)
+    if (sub_index >= 0 || sub_index <= SYNTHETIC_SUBTITLE_INDEX_BASE)
         && let Some((idx, stream)) = streams
             .iter()
             .enumerate()

@@ -435,6 +435,7 @@ export const tr: typeof zhCN = {
     logs_mpv: "mpv Günlüğü",
     logs_filter: "Filtrele…",
     logs_clear: "Temizle",
+    logs_clear_confirm: "Emin misiniz?",
     logs_clearing: "Temizleniyor…",
     logs_bottom: "↓ Alta Git",
     logs_empty: "Günlük çıktısı bekleniyor…",

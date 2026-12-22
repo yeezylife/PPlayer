@@ -438,6 +438,7 @@ export const zhTW: typeof zhCN = {
     logs_mpv: "mpv 日誌",
     logs_filter: "篩選…",
     logs_clear: "清空",
+    logs_clear_confirm: "確認清空？",
     logs_clearing: "清空中…",
     logs_bottom: "↓ 底部",
     logs_empty: "等待日誌輸出…",

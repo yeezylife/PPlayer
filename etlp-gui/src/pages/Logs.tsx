@@ -149,6 +149,7 @@ export default function Logs({
     const [loadingOlder, setLoadingOlder] = useState(false);
     const [hasOlder, setHasOlder] = useState(false);
     const [clearing, setClearing] = useState(false);
+    const [confirmClear, setConfirmClear] = useState(false);
     // A user-picked mpv log file; falls back to the config-derived default.
     // Restored from localStorage so a manual pick survives a restart and keeps
     // priority over the default until the user resets it.
@@ -169,6 +170,15 @@ export default function Logs({
     const loadingOlderRef = useRef(false);
     const loadEpochRef = useRef(0);
     const scrollRafRef = useRef<number | null>(null);
+    const confirmClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    const resetConfirmClear = useCallback(() => {
+        if (confirmClearTimerRef.current !== null) {
+            clearTimeout(confirmClearTimerRef.current);
+            confirmClearTimerRef.current = null;
+        }
+        setConfirmClear(false);
+    }, []);
 
     useEffect(() => {
         invoke<LogPaths>("get_log_paths")
@@ -298,6 +308,29 @@ export default function Logs({
         setHasOlder(false);
         setAutoScroll(true);
     }, [clearing, source, effectiveMpvPath, paths?.app_log, addToast, t]);
+
+    const handleClearClick = useCallback(() => {
+        if (clearing) return;
+        if (!confirmClear) {
+            setConfirmClear(true);
+            if (confirmClearTimerRef.current !== null) {
+                clearTimeout(confirmClearTimerRef.current);
+            }
+            confirmClearTimerRef.current = setTimeout(() => {
+                confirmClearTimerRef.current = null;
+                setConfirmClear(false);
+            }, 3000);
+            return;
+        }
+        resetConfirmClear();
+        void clearLog();
+    }, [clearing, confirmClear, resetConfirmClear, clearLog]);
+
+    useEffect(() => {
+        return () => {
+            resetConfirmClear();
+        };
+    }, [source, effectiveMpvPath, active, resetConfirmClear]);
 
     // Reset the buffer when the log source changes (cleanup runs before the
     // polling effect restarts), so a source swap drops the old file's lines.
@@ -524,48 +557,57 @@ export default function Logs({
                             {t("logs_anon")}
                         </button>
                         <button
-                            className="btn log-toolbar-btn"
-                            onClick={() => void clearLog()}
+                            className={`btn log-toolbar-btn log-clear-btn${confirmClear ? " btn-danger" : ""}`}
+                            onClick={handleClearClick}
+                            onBlur={() => {
+                                if (confirmClear) resetConfirmClear();
+                            }}
                             disabled={clearing}
                         >
-                            {clearing ? t("logs_clearing") : t("logs_clear")}
+                            {clearing
+                                ? t("logs_clearing")
+                                : confirmClear
+                                  ? t("logs_clear_confirm")
+                                  : t("logs_clear")}
                         </button>
-                        {!autoScroll && (
-                            <button
-                                className="btn btn-primary log-toolbar-btn"
-                                onClick={() => {
-                                    if (bodyRef.current)
-                                        bodyRef.current.scrollTop =
-                                            bodyRef.current.scrollHeight;
-                                    setAutoScroll(true);
-                                }}
-                            >
-                                {t("logs_bottom")}
-                            </button>
-                        )}
                     </div>
                 </div>
 
-                <div className="log-body" ref={bodyRef} onScroll={handleScroll}>
-                    {displayed.length === 0 ? (
-                        <span className="log-empty">
-                            {source === "mpv" && !hasMpv
-                                ? t("logs_no_mpv")
-                                : t("logs_empty")}
-                        </span>
-                    ) : (
-                        <>
-                            {(loadingOlder || hasOlder) && (
-                                <div className="log-older-hint">
-                                    {loadingOlder
-                                        ? t("logs_loading_older")
-                                        : t("logs_scroll_older")}
-                                </div>
-                            )}
-                            {displayed.map((line, i) => (
-                                <LogLineView key={i} raw={line} />
-                            ))}
-                        </>
+                <div className="log-body-wrap">
+                    <div className="log-body" ref={bodyRef} onScroll={handleScroll}>
+                        {displayed.length === 0 ? (
+                            <span className="log-empty">
+                                {source === "mpv" && !hasMpv
+                                    ? t("logs_no_mpv")
+                                    : t("logs_empty")}
+                            </span>
+                        ) : (
+                            <>
+                                {(loadingOlder || hasOlder) && (
+                                    <div className="log-older-hint">
+                                        {loadingOlder
+                                            ? t("logs_loading_older")
+                                            : t("logs_scroll_older")}
+                                    </div>
+                                )}
+                                {displayed.map((line, i) => (
+                                    <LogLineView key={i} raw={line} />
+                                ))}
+                            </>
+                        )}
+                    </div>
+                    {!autoScroll && (
+                        <button
+                            className="btn btn-primary log-toolbar-btn log-bottom-fab"
+                            onClick={() => {
+                                if (bodyRef.current)
+                                    bodyRef.current.scrollTop =
+                                        bodyRef.current.scrollHeight;
+                                setAutoScroll(true);
+                            }}
+                        >
+                            {t("logs_bottom")}
+                        </button>
                     )}
                 </div>
             </div>

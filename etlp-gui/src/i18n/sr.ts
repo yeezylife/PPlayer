@@ -434,6 +434,7 @@ export const sr: typeof zhCN = {
     logs_mpv: "mpv лог",
     logs_filter: "Филтрирај…",
     logs_clear: "Очисти",
+    logs_clear_confirm: "Потврдити?",
     logs_clearing: "Чишћење…",
     logs_bottom: "↓ На дно",
     logs_empty: "Чека се испис лога…",

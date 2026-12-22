@@ -426,6 +426,7 @@ export const ko: typeof zhCN = {
     logs_mpv: "mpv 로그",
     logs_filter: "필터…",
     logs_clear: "지우기",
+    logs_clear_confirm: "정말 지울까요?",
     logs_clearing: "지우는 중…",
     logs_bottom: "↓ 맨 아래",
     logs_empty: "로그 출력을 기다리는 중…",

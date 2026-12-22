@@ -440,6 +440,7 @@ export const uk: typeof zhCN = {
     logs_mpv: "Журнал mpv",
     logs_filter: "Фільтрувати…",
     logs_clear: "Очистити",
+    logs_clear_confirm: "Точно очистити?",
     logs_clearing: "Очищення…",
     logs_bottom: "↓ Униз",
     logs_empty: "Очікування виводу журналу…",

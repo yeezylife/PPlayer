@@ -448,6 +448,7 @@ export const es: typeof zhCN = {
     logs_mpv: "Registro de mpv",
     logs_filter: "Filtrar…",
     logs_clear: "Borrar",
+    logs_clear_confirm: "¿Confirmar?",
     logs_clearing: "Borrando…",
     logs_bottom: "↓ Abajo",
     logs_empty: "Esperando la salida del registro…",

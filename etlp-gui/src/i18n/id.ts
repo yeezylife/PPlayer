@@ -439,6 +439,7 @@ export const id: typeof zhCN = {
     logs_mpv: "Log mpv",
     logs_filter: "Filter…",
     logs_clear: "Bersihkan",
+    logs_clear_confirm: "Yakin bersihkan?",
     logs_clearing: "Membersihkan…",
     logs_bottom: "↓ Ke Bawah",
     logs_empty: "Menunggu output log…",

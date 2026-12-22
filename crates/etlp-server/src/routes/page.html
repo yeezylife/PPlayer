@@ -626,7 +626,7 @@ let libraryViews = [];       // views of the current server
 const emptyLibRows = new Set();  // home rows known to be empty
 let currentView = null;      // null = 首页, otherwise library id
 let listStart = 0, listTotal = 0, listParent = null, listSearch = null;
-let listSort = "added";
+let listSort = "year";
 // Home library rows reuse the list page's first-page parameters so
 // both share one local cache entry; keep them built in one place.
 // Must stay >= 24: home rows render 24 of this first page, so a
@@ -951,11 +951,11 @@ function bindRows(root) {
   root.querySelectorAll(".row-link").forEach(btn => {
     if (btn._bound) return;
     btn._bound = true;
-    // The row is sorted by date added; open the library the same
+    // The row is sorted by year; open the library the same
     // way (and on the shared cache entry), whatever sort the
     // list page was left on.
     btn.addEventListener("click", () => {
-      listSort = "added";
+      listSort = "year";
       showView(btn.dataset.lib);
     });
   });
@@ -1618,7 +1618,7 @@ async function renderSeasons(seriesId, currentEpisodeId, currentSeasonId) {
   } catch (e) { toast(e.message); }
 }
 
-// Two extra poster rows under 最新添加: libraries named 新番 first,
+// Two extra poster rows under 最新上映: libraries named 新番 first,
 // then 动漫, then the rest in server order. Poster rows only make
 // sense for video libraries; the items query returns
 // Movie/Series/Video, so music/book/photo libraries would render
@@ -1652,7 +1652,7 @@ function homeRowLibraries() {
 // (worst case the stale posters simply stay). Background
 // redraws (keepExisting, from the version poll) read the
 // local cache the refresh/hide already updated, costing no
-// request. 最新添加 and the library rows fill in
+// request. 最新上映 and the library rows fill in
 // asynchronously like each other: neither gates the resume
 // paint nor the second phase's forced refresh, and the
 // second phase reuses the first phase's latest row instead
@@ -1716,7 +1716,7 @@ async function renderHome(seq, keepExisting = false,
     $("content").querySelectorAll("[data-lib-row]").forEach(el =>
       keptSections.set(el.dataset.libRow, el));
   } else {
-    // 最新添加 lives in its own section node, like the
+    // 最新上映 lives in its own section node, like the
     // library rows, so the paint below can carry the node
     // (skeleton, kept cards, or already-filled latest) into
     // the new DOM and a still-pending latest fetch can fill
@@ -1725,7 +1725,7 @@ async function renderHome(seq, keepExisting = false,
       rowHeadHtml("继续播放", null, "resume") +
       `<div class="row-scroll">${skeletonCards(rowSkeletonCount(267, 24), true)}</div>` +
       `<div data-latest-row>` +
-      rowHeadHtml("最新添加", null, "latest") +
+      rowHeadHtml("最新上映", null, "latest") +
       `<div class="row-scroll">${skeletonCards(rowSkeletonCount(177, 24))}</div></div>` +
       rowLibs.map(libSkeleton).join("");
     bindRows($("content"));  // skeleton row titles are already links
@@ -1738,7 +1738,7 @@ async function renderHome(seq, keepExisting = false,
     });
   // Library rows fetch in parallel with the base rows but render
   // after them: a slow library request must not gate
-  // 继续播放/最新添加 behind its skeleton. Same parameters as
+  // 继续播放/最新上映 behind its skeleton. Same parameters as
   // the library list's first page (listParams), so this shares
   // its local cache entry, list-tier TTL included: rows refresh
   // on 刷新数据 or TTL expiry, like the list page, and opening
@@ -1751,10 +1751,10 @@ async function renderHome(seq, keepExisting = false,
   // request while that fetch is still in flight.
   const libRequest = opts.skipLib ? Promise.resolve([])
     : Promise.all(rowLibs.map(v =>
-        api("items?" + listParams(v.Id, 0, "added"))
+        api("items?" + listParams(v.Id, 0, "year"))
           .then(r => ({ok: true, items: r.items}))
           .catch(() => ({ok: false, items: []}))));
-  // 最新添加 fetches in parallel but fills its section
+  // 最新上映 fetches in parallel but fills its section
   // asynchronously, exactly like the library rows: a slow
   // or dead latest request must not gate the resume paint
   // or the second phase's forced refresh behind it.
@@ -1763,7 +1763,8 @@ async function renderHome(seq, keepExisting = false,
   // requesting again could double a server request (latest
   // failure or api_days=0 leaves no cache to absorb it).
   const latestRequest = opts.skipLatest ? null
-    : api("latest?limit=24")
+    : api("items?" + new URLSearchParams(
+        {start: 0, limit: 24, sort: "year"}))
         .then(r => ({ok: true, items: r.items}))
         .catch(() => ({ok: false, items: []}));
   // 暂无内容 only once every row has settled: resume painted,
@@ -1813,7 +1814,7 @@ async function renderHome(seq, keepExisting = false,
         const row0 = section.querySelector(".row-scroll");
         if (row0) keptScroll.set("latest", row0.scrollLeft);
         section.innerHTML =
-          rowHeadHtml("最新添加", null, "latest") +
+          rowHeadHtml("最新上映", null, "latest") +
           `<div class="row-scroll">${latest.items.map(item => cardHtml(item)).join("")}</div>`;
         bindCards(section);
         bindRows(section);
@@ -2048,7 +2049,13 @@ async function refreshTabs() {
          <span class="side-label">${esc(v.Name || "")}</span></button>`)
       .join("");
   $("viewTabs").querySelectorAll("button").forEach(btn =>
-    btn.addEventListener("click", () => showView(btn.dataset.id || null)));
+    btn.addEventListener("click", () => {
+      // Entering a library from the sidebar defaults to year
+      // order, same as the home rows and the initial listSort;
+      // a manual sort choice only lasts within that visit.
+      listSort = "year";
+      showView(btn.dataset.id || null);
+    }));
 }
 
 let lastActiveServer = null;

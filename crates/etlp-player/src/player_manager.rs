@@ -399,6 +399,10 @@ enum StartReport {
     /// Playback continues normally; the opened session is tracked for
     /// cleanup.
     Tracked,
+    /// `Start` failed while playback was still active: playback continues
+    /// and the possibly-open session is tracked for cleanup, but the
+    /// `Start` is unconfirmed, so `realtime_started` stays unset.
+    Unconfirmed,
     /// Finalization began or finished while `Start` was in flight. The
     /// loop should stop; a close position is returned when finalization
     /// already finished (otherwise the correction is queued).
@@ -409,8 +413,10 @@ enum StartReport {
 /// it is reconciled after the final writes and dangling-session closes.
 #[derive(Debug)]
 enum PendingCorrection {
-    /// A `Playing` report succeeded: re-close at the settled position when
-    /// one exists, otherwise at the report's own position.
+    /// A `Playing` report settled, successfully or with an error whose
+    /// server-side outcome is unknown (a timeout may still have been
+    /// processed): re-close at the settled position when one exists,
+    /// otherwise at the report's own position.
     Playing { ep: PlaybackData, pos_sec: i64 },
     /// A switch-time `End` succeeded: re-close at the settled position when
     /// it differs from `end_sec`.
@@ -418,9 +424,10 @@ enum PendingCorrection {
     /// A switch-time `End` failed: retry at the settled position when one
     /// exists, otherwise at the switch-time position.
     EndFailed { ep: PlaybackData, end_sec: i64 },
-    /// A `Start` opened a session in flight: close at the settled position
-    /// when one exists, otherwise at the position the `Start` reported (or
-    /// the episode's `start_sec` when no position was sampled yet).
+    /// A `Start` settled in flight, successfully or with an error whose
+    /// server-side outcome is unknown: close at the settled position when
+    /// one exists, otherwise at the position the `Start` reported (or the
+    /// episode's `start_sec` when no position was sampled yet).
     StartOpened {
         ep: PlaybackData,
         pos_sec: Option<i64>,
@@ -431,8 +438,10 @@ enum PendingCorrection {
 /// the phases of `write_progress` settling the player exit.
 #[derive(Debug, Default)]
 struct RealtimeSessionState {
-    /// Sessions opened by a successful `Start` that have not been confirmed
-    /// closed, keyed by `(item_id, play_session_id)`. Keeping all of them
+    /// Sessions that may be open on the server and have not been confirmed
+    /// closed, keyed by `(item_id, play_session_id)`: opened by a
+    /// successful `Start`, or by a failed one whose server-side outcome is
+    /// unknown. Keeping all of them
     /// (not just the latest) preserves failed `End`s while another episode
     /// starts, so the exit cleanup can still close them.
     open_sessions: HashMap<SessionKey, OpenSession>,
@@ -497,7 +506,8 @@ impl RealtimeSessionState {
         self.phase == FinalizationPhase::Active
     }
 
-    /// Track a session opened by a successful `Start`.
+    /// Track a session a `Start` opened, or may have opened when the
+    /// request failed with an unknown server-side outcome.
     fn open_session(&mut self, key: String, ep: &PlaybackData) {
         self.open_sessions.insert(
             session_key(ep),
@@ -516,20 +526,32 @@ impl RealtimeSessionState {
         }
     }
 
-    /// Record the outcome of a successful `Start`.
+    /// Record the outcome of a `Start` report.
     ///
-    /// While active, the opened session is tracked for the dangling-session
-    /// cleanup. If `write_progress` is finalizing, the newly opened session
-    /// is queued to be closed after the final writes instead of racing
-    /// them. Once finalization fully finished, returns the position at
-    /// which to close it immediately: the settled final position when one
-    /// exists, otherwise the position the `Start` reported, then
-    /// `start_sec` when no position was sampled.
+    /// While active, the session is tracked for the dangling-session
+    /// cleanup whether the `Start` succeeded or failed: a failure leaves
+    /// the server-side outcome unknown, and a session the server did open
+    /// must still be closable when the final write is missing or fails.
+    /// Tracking an unconfirmed session is safe because its fallback close
+    /// position starts at `start_sec` (or the sampled start position),
+    /// about the resume point playback began from, and a successful final
+    /// write suppresses the dangling close. Once finalization has begun,
+    /// success and failure are reconciled the
+    /// same way: an error or timeout leaves the server-side outcome
+    /// unknown, and a `Start` the server did process after the final
+    /// `Stopped` could reopen the session at the start position. If
+    /// `write_progress` is finalizing, the close is queued after the
+    /// final writes instead of racing them. Once finalization fully
+    /// finished, returns the position at which to close it immediately:
+    /// the settled final position when one exists, otherwise the
+    /// position the `Start` reported, then `start_sec` when no position
+    /// was sampled.
     fn settle_start_report(
         &mut self,
         key: String,
         ep: &PlaybackData,
         pos_sec: Option<i64>,
+        success: bool,
     ) -> StartReport {
         match self.phase {
             FinalizationPhase::Active => {
@@ -537,7 +559,11 @@ impl RealtimeSessionState {
                 if let Some(pos_sec) = pos_sec {
                     self.observe_position(ep, pos_sec);
                 }
-                StartReport::Tracked
+                if success {
+                    StartReport::Tracked
+                } else {
+                    StartReport::Unconfirmed
+                }
             }
             FinalizationPhase::Finalizing => {
                 self.pending_corrections
@@ -556,13 +582,19 @@ impl RealtimeSessionState {
     /// Record the outcome of a `Playing` report sent at `pos_sec`.
     ///
     /// A successful report advances the open session's fallback close
-    /// position. If `write_progress` is finalizing while the request was in
-    /// flight, the correction is queued so it is sent only after the final
-    /// writes and dangling closes finish (never racing the final `Stopped`).
-    /// Once finalization fully finished, returns the position at which to
-    /// re-send `End` immediately: the settled final write position when one
-    /// exists, otherwise the late report's own position (never a stale
-    /// fallback close position, which could move the resume point
+    /// position; a failed one does not, since it is not confirmed to have
+    /// landed. Once finalization has begun, however, success and failure
+    /// are reconciled the same way: an error or timeout leaves the
+    /// server-side outcome unknown, and a report the server did process
+    /// after the final `Stopped` could move the resume point back to the
+    /// heartbeat position or reopen the session. If `write_progress` is
+    /// finalizing while the request was in flight, the correction is
+    /// queued so it is sent only after the final writes and dangling
+    /// closes finish (never racing the final `Stopped`). Once
+    /// finalization fully finished, returns the position at which to
+    /// re-send `End` immediately: the settled final write position when
+    /// one exists, otherwise the late report's own position (never a
+    /// stale fallback close position, which could move the resume point
     /// backwards).
     fn settle_playing_report(
         &mut self,
@@ -570,14 +602,12 @@ impl RealtimeSessionState {
         pos_sec: i64,
         success: bool,
     ) -> Option<i64> {
-        if !success {
-            return None;
-        }
         let pos_sec = pos_sec.max(0);
         match self.phase {
             FinalizationPhase::Active => {
-                if let Some(session) =
-                    self.open_sessions.get_mut(&session_key(ep))
+                if success
+                    && let Some(session) =
+                        self.open_sessions.get_mut(&session_key(ep))
                 {
                     session.close_sec = pos_sec;
                 }
@@ -4452,7 +4482,9 @@ impl SeekReportCoalescer {
 /// followed by a corrective `End` at the settled position after the final
 /// writes (or immediately once finalization finished), because a late
 /// `Sessions/Playing/Progress` arriving after `Stopped` can overwrite the
-/// settled resume point on Emby/Jellyfin. Successful reports also advance the
+/// settled resume point on Emby/Jellyfin. A failed in-flight report is
+/// corrected the same way: an error or timeout does not prove the server
+/// never processed it. Successful reports also advance the
 /// open session's fallback close position so a later dangling-session close
 /// never falls back to `start_sec`.
 async fn send_playing_report(
@@ -4496,6 +4528,70 @@ async fn send_playing_report(
         return PlayingReport::Finalized;
     }
     PlayingReport::Sent(reported.is_ok())
+}
+
+/// Send a `Start` report for `ep` when the playing episode changes.
+///
+/// Nothing is sent once `write_progress` has started finalizing. The
+/// outcome is settled whether the request succeeded or failed: a failed
+/// `Start` may still have opened a session on the server, so while active
+/// it is tracked for the dangling-session cleanup (without setting
+/// `realtime_started`, which only a confirmed `Start` may set), and once
+/// finalization has begun it is reconciled with a corrective `End` like a
+/// successful one. Returns `true` when the loop should stop because
+/// finalization owns the exit.
+#[allow(clippy::too_many_arguments)]
+async fn send_start_report(
+    http: &HttpClient,
+    ep: &PlaybackData,
+    title: &str,
+    pos_sec_opt: Option<i64>,
+    paused: bool,
+    realtime_session: &Mutex<RealtimeSessionState>,
+    realtime_started: &AtomicBool,
+) -> bool {
+    let accepting = match realtime_session.lock() {
+        Ok(g) => g.accepts_new_report(),
+        Err(p) => p.into_inner().accepts_new_report(),
+    };
+    if !accepting {
+        return true;
+    }
+    let started = realtime_progress(
+        http,
+        ep,
+        pos_sec_opt.unwrap_or(0),
+        PlaybackEvent::Start,
+        paused,
+    )
+    .await
+    .is_ok();
+    let outcome = {
+        let mut state = match realtime_session.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        state.settle_start_report(title.to_owned(), ep, pos_sec_opt, started)
+    };
+    match outcome {
+        StartReport::Tracked => {
+            realtime_started.store(true, Ordering::Release);
+            false
+        }
+        StartReport::Unconfirmed => false,
+        StartReport::Finalized(Some(close_sec)) => {
+            let _ = realtime_progress(
+                http,
+                ep,
+                close_sec,
+                PlaybackEvent::End,
+                false,
+            )
+            .await;
+            true
+        }
+        StartReport::Finalized(None) => true,
+    }
 }
 
 /// Finish the outgoing episode in [`realtime_playing_feedback_loop`]: cancel
@@ -4763,48 +4859,19 @@ async fn realtime_playing_feedback_loop_inner(
                 )
                 .await;
             }
-            let accepting = match realtime_session.lock() {
-                Ok(g) => g.accepts_new_report(),
-                Err(p) => p.into_inner().accepts_new_report(),
-            };
-            if !accepting {
-                break;
-            }
             let start_pos = pos_sec_opt.unwrap_or(0);
-            if realtime_progress(
+            if send_start_report(
                 &http,
                 ep,
-                start_pos,
-                PlaybackEvent::Start,
+                &title,
+                pos_sec_opt,
                 paused,
+                &realtime_session,
+                &realtime_started,
             )
             .await
-            .is_ok()
             {
-                let outcome = {
-                    let mut state = match realtime_session.lock() {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                    state.settle_start_report(title.clone(), ep, pos_sec_opt)
-                };
-                match outcome {
-                    StartReport::Tracked => {
-                        realtime_started.store(true, Ordering::Release);
-                    }
-                    StartReport::Finalized(Some(close_sec)) => {
-                        let _ = realtime_progress(
-                            &http,
-                            ep,
-                            close_sec,
-                            PlaybackEvent::End,
-                            false,
-                        )
-                        .await;
-                        break;
-                    }
-                    StartReport::Finalized(None) => break,
-                }
+                break;
             }
             last_key = Some(title.clone());
             last_ep = Some(ep.clone());
@@ -6549,6 +6616,21 @@ mod tests {
     #[tokio::test]
     async fn write_progress_reconciles_inflight_playing_after_final_write()
     -> Result<(), Box<dyn std::error::Error>> {
+        run_inflight_playing_scenario(204).await
+    }
+
+    /// Same scenario with the in-flight `Playing` failing: an error does
+    /// not prove the server never processed it, so the corrective `End`
+    /// must still be sent at the settled final position.
+    #[tokio::test]
+    async fn write_progress_reconciles_failed_inflight_playing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        run_inflight_playing_scenario(500).await
+    }
+
+    async fn run_inflight_playing_scenario(
+        progress_status: u16,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
@@ -6633,7 +6715,9 @@ mod tests {
                     // Request targets carry the token query string;
                     // match on the path component only.
                     let path = path.split('?').next().unwrap_or("");
+                    let mut status = 204;
                     if path.ends_with("/Sessions/Playing/Progress") {
+                        status = progress_status;
                         events
                             .lock()
                             .await
@@ -6666,9 +6750,11 @@ mod tests {
                                 .push(("correction-request".into(), body));
                         }
                     }
-                    let response = b"HTTP/1.1 204 No Content\r\n\
-                        Content-Length: 0\r\nConnection: close\r\n\r\n";
-                    let _ = socket.write_all(response).await;
+                    let response = format!(
+                        "HTTP/1.1 {status} X\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
                 });
             }
         });
@@ -7225,17 +7311,19 @@ mod tests {
         );
 
         // Once finalized, reports are suppressed. A report already in
-        // flight that succeeded is re-closed at the settled final write
-        // position when one exists; without an authoritative write it is
-        // re-closed at its own position, never the stale fallback close
-        // position. A failed report changed nothing server-side and needs
-        // no re-close.
+        // flight is re-closed at the settled final write position when
+        // one exists; without an authoritative write it is re-closed at
+        // its own position, never the stale fallback close position. A
+        // failed report is re-closed the same way: an error or timeout
+        // does not prove the server never processed it, so it may still
+        // have landed after the final `Stopped`.
         state.phase = FinalizationPhase::Finalized;
         assert!(!state.accepts_new_report());
         assert_eq!(state.settle_playing_report(&ep, 400, true), Some(400));
-        assert_eq!(state.settle_playing_report(&ep, 200, false), None);
+        assert_eq!(state.settle_playing_report(&ep, 200, false), Some(200));
         state.final_positions.insert(session_key(&ep), 261);
         assert_eq!(state.settle_playing_report(&ep, 200, true), Some(261));
+        assert_eq!(state.settle_playing_report(&ep, 200, false), Some(261));
         // Without a settled or open session, the late report's own
         // position is used; negative samples clamp to zero.
         assert_eq!(state.settle_playing_report(&other, 90, true), Some(90));
@@ -7283,8 +7371,7 @@ mod tests {
         assert!(!state.accepts_new_report());
 
         // A successful in-flight Playing does not advance the open
-        // session while finalization owns the final position; a failed
-        // one changed nothing server-side and queues nothing.
+        // session while finalization owns the final position.
         assert_eq!(state.settle_playing_report(&ep, 400, true), None);
         assert_eq!(
             state
@@ -7293,13 +7380,12 @@ mod tests {
                 .map(|s| s.close_sec),
             Some(100)
         );
-        assert_eq!(state.settle_playing_report(&ep, 10, false), None);
 
         // A Start that succeeded while finalizing is closed after the
         // final writes instead of racing them, at the Start's actual
         // position when no authoritative final position exists.
         assert!(matches!(
-            state.settle_start_report("EP2".into(), &other, None),
+            state.settle_start_report("EP2".into(), &other, None, true),
             StartReport::Finalized(None)
         ));
         assert!(!state.open_sessions.contains_key(&session_key(&other)));
@@ -7307,7 +7393,7 @@ mod tests {
         // An authoritative final position wins over the Start position.
         let settled = dummy_data("EP3", 300);
         assert!(matches!(
-            state.settle_start_report("EP3".into(), &settled, Some(320)),
+            state.settle_start_report("EP3".into(), &settled, Some(320), true),
             StartReport::Finalized(None)
         ));
 
@@ -7327,11 +7413,11 @@ mod tests {
         };
         assert_eq!(fallback.settle_playing_report(&other, 215, true), None);
         assert!(matches!(
-            fallback.settle_start_report("EP2".into(), &other, Some(220)),
+            fallback.settle_start_report("EP2".into(), &other, Some(220), true),
             StartReport::Finalized(None)
         ));
         assert!(matches!(
-            fallback.settle_start_report("EP2".into(), &other, None),
+            fallback.settle_start_report("EP2".into(), &other, None, true),
             StartReport::Finalized(None)
         ));
         assert_eq!(
@@ -7343,26 +7429,118 @@ mod tests {
             ]
         );
 
+        // A failed in-flight Playing queues the same correction: an
+        // error or timeout does not prove the server never processed
+        // it. The authoritative final position wins when one exists;
+        // otherwise the report's own position is used.
+        let mut failed = RealtimeSessionState {
+            phase: FinalizationPhase::Finalizing,
+            ..RealtimeSessionState::default()
+        };
+        assert_eq!(failed.settle_playing_report(&ep, 400, false), None);
+        failed.final_positions.insert(session_key(&ep), 261);
+        assert_eq!(failed.take_pending_corrections(), vec![(ep.clone(), 261)]);
+        assert_eq!(failed.settle_playing_report(&other, 215, false), None);
+        assert_eq!(
+            failed.take_pending_corrections(),
+            vec![(other.clone(), 215)]
+        );
+
+        // A failed in-flight Start queues the same close for the same
+        // reason, with the same position precedence.
+        assert!(matches!(
+            failed.settle_start_report("EP1".into(), &ep, Some(220), false),
+            StartReport::Finalized(None)
+        ));
+        assert_eq!(failed.take_pending_corrections(), vec![(ep.clone(), 261)]);
+        assert!(matches!(
+            failed.settle_start_report("EP2".into(), &other, Some(220), false),
+            StartReport::Finalized(None)
+        ));
+        assert_eq!(
+            failed.take_pending_corrections(),
+            vec![(other.clone(), 220)]
+        );
+        assert!(matches!(
+            failed.settle_start_report("EP2".into(), &other, None, false),
+            StartReport::Finalized(None)
+        ));
+        assert_eq!(
+            failed.take_pending_corrections(),
+            vec![(other.clone(), 200)]
+        );
+
+        // While still active, a failed Start is unconfirmed but its
+        // possibly-open session is tracked for the dangling-session
+        // cleanup, at the sampled start position; a later successful
+        // Playing advances its fallback close position. Without a sampled
+        // position the fallback is `start_sec`.
+        let mut active = RealtimeSessionState::default();
+        assert!(matches!(
+            active.settle_start_report("EP1".into(), &ep, Some(220), false),
+            StartReport::Unconfirmed
+        ));
+        assert_eq!(
+            active
+                .open_sessions
+                .get(&session_key(&ep))
+                .map(|s| s.close_sec),
+            Some(220)
+        );
+        assert_eq!(active.settle_playing_report(&ep, 300, true), None);
+        assert_eq!(
+            active
+                .open_sessions
+                .get(&session_key(&ep))
+                .map(|s| s.close_sec),
+            Some(300)
+        );
+        assert!(matches!(
+            active.settle_start_report("EP2".into(), &other, None, false),
+            StartReport::Unconfirmed
+        ));
+        assert_eq!(
+            active
+                .open_sessions
+                .get(&session_key(&other))
+                .map(|s| s.close_sec),
+            Some(200)
+        );
+        assert!(active.pending_corrections.is_empty());
+
         // Once finalization finishes, settlements close immediately with
         // the same precedence. A negative sampled position clamps to zero.
         state.phase = FinalizationPhase::Finalized;
         assert_eq!(state.settle_playing_report(&ep, 400, true), Some(261));
         assert_eq!(state.settle_playing_report(&other, 90, true), Some(90));
         assert!(matches!(
-            state.settle_start_report("EP1".into(), &ep, Some(220)),
+            state.settle_start_report("EP1".into(), &ep, Some(220), true),
             StartReport::Finalized(Some(261))
         ));
         assert!(matches!(
-            state.settle_start_report("EP2".into(), &other, Some(220)),
+            state.settle_start_report("EP2".into(), &other, Some(220), true),
             StartReport::Finalized(Some(220))
         ));
         assert!(matches!(
-            state.settle_start_report("EP2".into(), &other, None),
+            state.settle_start_report("EP2".into(), &other, None, true),
             StartReport::Finalized(Some(200))
         ));
         assert!(matches!(
-            state.settle_start_report("EP2".into(), &other, Some(-5)),
+            state.settle_start_report("EP2".into(), &other, Some(-5), true),
             StartReport::Finalized(Some(0))
+        ));
+        // Failed Starts close immediately too, with the same precedence.
+        assert!(matches!(
+            state.settle_start_report("EP1".into(), &ep, Some(220), false),
+            StartReport::Finalized(Some(261))
+        ));
+        assert!(matches!(
+            state.settle_start_report("EP2".into(), &other, Some(220), false),
+            StartReport::Finalized(Some(220))
+        ));
+        assert!(matches!(
+            state.settle_start_report("EP2".into(), &other, None, false),
+            StartReport::Finalized(Some(200))
         ));
     }
 
@@ -7412,6 +7590,226 @@ mod tests {
         });
         let outcome = send_playing_report(&http, &ep, 42, false, &state).await;
         assert!(matches!(outcome, PlayingReport::Finalized));
+    }
+
+    /// A failed `Start` is settled in every phase, not dropped: while
+    /// active its possibly-open session is tracked without setting
+    /// `realtime_started`; if finalization begins while it is in flight
+    /// its correction is queued; if finalization finishes first the
+    /// corrective `End` is sent immediately at the settled position.
+    /// Pins the loop-side `started = false` wiring.
+    #[tokio::test]
+    async fn failed_start_report_is_reconciled_in_every_phase()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let http = HttpClient::new()?;
+
+        // Active: tracked as unconfirmed, loop continues.
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/emby/Sessions/Playing"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+        let mut ep = dummy_data("EP1", 100);
+        ep.netloc = mock_server.uri().trim_start_matches("http://").to_owned();
+        let state = Mutex::new(RealtimeSessionState::default());
+        let started = AtomicBool::new(false);
+        let stop = send_start_report(
+            &http,
+            &ep,
+            "EP1",
+            Some(220),
+            false,
+            &state,
+            &started,
+        )
+        .await;
+        assert!(!stop);
+        assert!(!started.load(Ordering::Acquire));
+        {
+            let state = state.lock().unwrap_or_else(|p| p.into_inner());
+            assert_eq!(
+                state
+                    .open_sessions
+                    .get(&session_key(&ep))
+                    .map(|s| s.close_sec),
+                Some(220)
+            );
+        }
+        drop(mock_server);
+
+        // Finalizing/finalized: the Start is sent while active and
+        // finalization begins (or finishes) while its failure response is
+        // still in flight. A Notify barrier holds the response until the
+        // phase has been moved, so the interleaving is deterministic
+        // instead of depending on a response delay outlasting the test
+        // thread's scheduling.
+        for phase in
+            [FinalizationPhase::Finalizing, FinalizationPhase::Finalized]
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+            use tokio::sync::Notify;
+
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            ep.netloc = listener.local_addr()?.to_string();
+            let start_seen = Arc::new(Notify::new());
+            let release_start = Arc::new(Notify::new());
+            let events = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+            let server = {
+                let start_seen = start_seen.clone();
+                let release_start = release_start.clone();
+                let events = events.clone();
+                tokio::spawn(async move {
+                    while let Ok((mut socket, _)) = listener.accept().await {
+                        let start_seen = start_seen.clone();
+                        let release_start = release_start.clone();
+                        let events = events.clone();
+                        tokio::spawn(async move {
+                            let mut buf = Vec::new();
+                            let mut chunk = [0u8; 1024];
+                            let (path, body) = loop {
+                                let Ok(n) = socket.read(&mut chunk).await
+                                else {
+                                    return;
+                                };
+                                if n == 0 {
+                                    return;
+                                }
+                                buf.extend_from_slice(
+                                    chunk.get(..n).unwrap_or(&[]),
+                                );
+                                let Some(head_end) = buf
+                                    .windows(4)
+                                    .position(|w| w == b"\r\n\r\n")
+                                else {
+                                    continue;
+                                };
+                                let head = String::from_utf8_lossy(
+                                    buf.get(..head_end).unwrap_or(&[]),
+                                );
+                                let path = head
+                                    .lines()
+                                    .next()
+                                    .and_then(|line| {
+                                        line.split_whitespace().nth(1)
+                                    })
+                                    .unwrap_or("")
+                                    .split('?')
+                                    .next()
+                                    .unwrap_or("")
+                                    .to_owned();
+                                let content_len = head
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (name, value) =
+                                            line.split_once(':')?;
+                                        name.trim()
+                                            .eq_ignore_ascii_case(
+                                                "content-length",
+                                            )
+                                            .then(|| {
+                                                value
+                                                    .trim()
+                                                    .parse::<usize>()
+                                                    .ok()
+                                            })
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if buf.len() < head_end + 4 + content_len {
+                                    continue;
+                                }
+                                let body = String::from_utf8_lossy(
+                                    buf.get(
+                                        head_end + 4
+                                            ..head_end + 4 + content_len,
+                                    )
+                                    .unwrap_or(&[]),
+                                )
+                                .into_owned();
+                                break (path, body);
+                            };
+                            let is_start = path.ends_with("/Sessions/Playing");
+                            if let Ok(mut events) = events.lock() {
+                                events.push((path, body));
+                            }
+                            let status = if is_start {
+                                start_seen.notify_one();
+                                release_start.notified().await;
+                                500
+                            } else {
+                                204
+                            };
+                            let response = format!(
+                                "HTTP/1.1 {status} X\r\n\
+                                 Content-Length: 0\r\n\
+                                 Connection: close\r\n\r\n"
+                            );
+                            let _ = socket.write_all(response.as_bytes()).await;
+                        });
+                    }
+                })
+            };
+
+            let state = Arc::new(Mutex::new(RealtimeSessionState::default()));
+            let started = Arc::new(AtomicBool::new(false));
+            let task = {
+                let http = http.clone();
+                let ep = ep.clone();
+                let state = state.clone();
+                let started = started.clone();
+                tokio::spawn(async move {
+                    send_start_report(
+                        &http,
+                        &ep,
+                        "EP1",
+                        Some(220),
+                        false,
+                        &state,
+                        &started,
+                    )
+                    .await
+                })
+            };
+            tokio::time::timeout(Duration::from_secs(5), start_seen.notified())
+                .await?;
+            {
+                let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
+                state.phase = phase;
+                state.final_positions.insert(session_key(&ep), 261);
+            }
+            release_start.notify_one();
+            let stop = task.await?;
+            server.abort();
+            assert!(stop);
+            assert!(!started.load(Ordering::Acquire));
+            let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
+            assert!(state.open_sessions.is_empty());
+            let events = events.lock().unwrap_or_else(|p| p.into_inner());
+            if phase == FinalizationPhase::Finalizing {
+                assert_eq!(
+                    state.take_pending_corrections(),
+                    vec![(ep.clone(), 261)]
+                );
+                assert_eq!(events.len(), 1);
+            } else {
+                assert!(state.pending_corrections.is_empty());
+                assert_eq!(events.len(), 2);
+                let correction = events.get(1).expect("correction request");
+                assert!(correction.0.ends_with("/Sessions/Playing/Stopped"));
+                let ticks =
+                    serde_json::from_str::<serde_json::Value>(&correction.1)
+                        .ok()
+                        .and_then(|v| v.get("PositionTicks")?.as_i64());
+                assert_eq!(ticks, Some(261_i64 * 10_000_000));
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

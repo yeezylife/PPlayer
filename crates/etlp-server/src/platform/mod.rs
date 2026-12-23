@@ -14,8 +14,8 @@ pub use dirs::{
 };
 pub use kill::kill_matching_processes;
 pub use path::{
-    open_folder, open_media_file, open_url, translate_path, warn_if_not_exists,
-    windows_to_wsl, wsl_to_windows,
+    open_folder, open_media_file, open_url, warn_if_not_exists, windows_to_wsl,
+    wsl_to_windows,
 };
 
 /// Activate a running window by its process ID.

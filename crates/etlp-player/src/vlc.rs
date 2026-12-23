@@ -301,6 +301,7 @@ pub struct VlcHandle {
 impl VlcHandle {
     /// Spawn VLC with HTTP interface enabled and wait for the API to respond.
     pub async fn spawn(args: &LaunchArgs) -> Result<Self, VlcError> {
+        crate::executable::validate_media_path(&args.media_path)?;
         let port = VlcPort::generate();
         let vlc_args = build_vlc_args(args, &port);
         let child = Command::new(&args.exe).args(&vlc_args).spawn()?;

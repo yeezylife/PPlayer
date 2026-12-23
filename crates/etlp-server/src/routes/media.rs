@@ -182,10 +182,26 @@ const SUB_EXT: &[&str] = &[
     "dks", "pjs", "stl", "usf", "cdg", "idx", "ttml",
 ];
 
+pub(crate) fn has_video_extension(path: &str) -> bool {
+    let Some(ext) = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+    else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    VIDEO_EXT.contains(&lower.as_str())
+}
+
 fn has_valid_extension(path: &str) -> bool {
-    let lower = path.to_ascii_lowercase();
-    let ext = lower.rsplit('.').next().unwrap_or("");
-    VIDEO_EXT.contains(&ext) || SUB_EXT.contains(&ext)
+    let Some(ext) = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+    else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    VIDEO_EXT.contains(&lower.as_str()) || SUB_EXT.contains(&lower.as_str())
 }
 
 trait IntoResponseExt {

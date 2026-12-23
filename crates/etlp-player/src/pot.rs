@@ -79,6 +79,10 @@ pub struct PotHandle {
 impl PotHandle {
     /// Spawn PotPlayer with the given arguments.
     pub fn spawn(args: &LaunchArgs) -> Result<Self, PotError> {
+        #[cfg(windows)]
+        crate::executable::validate_windows_media_path(&args.media_path)?;
+        #[cfg(not(windows))]
+        crate::executable::validate_media_path(&args.media_path)?;
         let pot_args = build_pot_args(args);
         let child = Command::new(&args.exe).args(&pot_args).spawn()?;
         let pid = child.id();
@@ -103,6 +107,10 @@ impl PotHandle {
         path: &str,
         title: Option<&str>,
     ) -> Result<(), PotError> {
+        #[cfg(windows)]
+        crate::executable::validate_windows_media_path(path)?;
+        #[cfg(not(windows))]
+        crate::executable::validate_media_path(path)?;
         let mut cmd = Command::new(&self.exe);
         cmd.arg(path).arg("/add");
         if let Some(t) = title {

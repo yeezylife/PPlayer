@@ -234,6 +234,10 @@ pub fn build_dandan_args(args: &LaunchArgs) -> (Vec<String>, DanDanLaunchMode) {
 }
 
 /// Percent-encode a URL string (RFC 3986 unreserved + sub-delimiters).
+///
+/// `&` is deliberately encoded even though RFC 3986 allows it bare, as
+/// defense in depth for the `ddplay:` URI hand-off. The protocol
+/// handler percent-decodes the URL, so query semantics are preserved.
 fn urlencoding_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -254,7 +258,6 @@ fn urlencoding_encode(s: &str) -> String {
             | b'@'
             | b'!'
             | b'$'
-            | b'&'
             | b'\''
             | b'('
             | b')'
@@ -283,6 +286,65 @@ fn urlencoding_encode(s: &str) -> String {
     out
 }
 
+/// Open a URI with the Windows shell (`ShellExecuteW`), bypassing any
+/// command interpreter so URI contents are never parsed as commands.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn open_uri_windows(uri: &str) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    const SW_SHOWNORMAL: i32 = 1;
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> isize;
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    if uri.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ddplay URI contains an embedded NUL",
+        ));
+    }
+    let operation = wide("open");
+    let file = wide(uri);
+    // SAFETY: both buffers are NUL-terminated UTF-16 and outlive the
+    // call; null hwnd/parameters/directory are documented as valid.
+    let result = unsafe {
+        ShellExecuteW(
+            0,
+            operation.as_ptr(),
+            file.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // ShellExecuteW returns a value > 32 on success; <= 32 is an
+    // SE_ERR_* error code.
+    if result > 32 {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "ShellExecuteW failed for ddplay URI (code {result})"
+        )))
+    }
+}
+
 // ── DanDanHandle ──────────────────────────────────────────────────────────────
 
 /// A running DandanPlay instance with an attached HTTP control client.
@@ -299,25 +361,31 @@ pub struct DanDanHandle {
 impl DanDanHandle {
     /// Spawn DandanPlay and wait for its HTTP API to respond.
     ///
-    /// For HTTP URLs, the player is launched via `start ddplay:url` on Windows;
-    /// for local files it is launched directly.
+    /// For HTTP URLs, the player is launched via the `ddplay:` URI scheme
+    /// (`ShellExecuteW` on Windows); local files are launched directly.
     pub async fn spawn(
         args: &LaunchArgs,
         cfg: &DanDanConfig,
     ) -> Result<Self, DanDanError> {
+        crate::executable::validate_media_path(&args.media_path)?;
         let (dandan_args, mode) = build_dandan_args(args);
         let child = match mode {
             DanDanLaunchMode::Local => {
                 Some(Command::new(&args.exe).args(&dandan_args).spawn()?)
             }
             DanDanLaunchMode::Http => {
-                // On Windows: `start "" ddplay:url` via cmd.exe
+                // On Windows, hand the `ddplay:` URI to the shell
+                // directly; never route an untrusted URI through a
+                // command interpreter.
                 #[cfg(windows)]
                 {
-                    Command::new("cmd")
-                        .args(["/C", "start", ""])
-                        .args(&dandan_args)
-                        .spawn()?;
+                    let uri = dandan_args.first().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "missing ddplay URI",
+                        )
+                    })?;
+                    open_uri_windows(uri)?;
                     None
                 }
                 #[cfg(not(windows))]
@@ -500,6 +568,14 @@ mod tests {
         let s = "http://x.com/path with space";
         let encoded = urlencoding_encode(s);
         assert!(encoded.contains("%20"));
+    }
+
+    #[test]
+    fn encode_ampersand_in_ddplay_uri() {
+        let encoded =
+            urlencoding_encode("http://example.com/movie.mkv?x=1&calc.exe");
+        assert!(!encoded.contains('&'), "{encoded}");
+        assert!(encoded.contains("%26calc.exe"), "{encoded}");
     }
 
     #[test]

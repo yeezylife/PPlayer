@@ -252,6 +252,10 @@ pub struct MpcHandle {
 impl MpcHandle {
     /// Spawn MPC-HC and wait for its web interface to respond.
     pub async fn spawn(args: &LaunchArgs) -> Result<Self, MpcError> {
+        #[cfg(windows)]
+        crate::executable::validate_windows_media_path(&args.media_path)?;
+        #[cfg(not(windows))]
+        crate::executable::validate_media_path(&args.media_path)?;
         let port = MpcPort::generate();
         let mpc_args = build_mpc_args(args, &port);
         let child = Command::new(&args.exe).args(&mpc_args).spawn()?;
@@ -283,6 +287,10 @@ impl MpcHandle {
         path: &str,
         sub_file: Option<&str>,
     ) -> Result<(), MpcError> {
+        #[cfg(windows)]
+        crate::executable::validate_windows_media_path(path)?;
+        #[cfg(not(windows))]
+        crate::executable::validate_media_path(path)?;
         let mut cmd = Command::new(&self.exe);
         cmd.arg("/add").arg(path);
         if let Some(sub) = sub_file {

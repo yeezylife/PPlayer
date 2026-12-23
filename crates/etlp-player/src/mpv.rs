@@ -324,10 +324,11 @@ pub fn build_args(args: &LaunchArgs, ipc: &IpcPath) -> Vec<String> {
     // playlist that way launches IINA with no file to open (no window). The
     // playlist path is therefore passed positionally for iina — mpv still
     // auto-detects the `.m3u8` as a playlist and honors `--playlist-start`.
-    let mut cmd: Vec<String> = if args.playlist_start.is_some() && !is_iina {
-        vec![format!("--playlist={}", args.media_path)]
+    let positional_media = is_iina || args.playlist_start.is_none();
+    let mut cmd: Vec<String> = if positional_media {
+        Vec::new()
     } else {
-        vec![args.media_path.clone()]
+        vec![format!("--playlist={}", args.media_path)]
     };
 
     if args.sub.none {
@@ -453,6 +454,18 @@ pub fn build_args(args: &LaunchArgs, ipc: &IpcPath) -> Vec<String> {
         cmd.insert(0, "--no-stdin".into());
     }
 
+    // Place positional media paths after all options. Only native `mpv`
+    // supports POSIX `--` as an end-of-options terminator (`iina-cli` treats
+    // `--` as a delimiter for mpv pass-through flags, and `mpv.net` ignores
+    // bare `--`); `MpvHandle::spawn` additionally rejects leading-`-` paths
+    // for all mpv-family players.
+    if positional_media {
+        if !is_iina && !is_mpvnet {
+            cmd.push("--".into());
+        }
+        cmd.push(args.media_path.clone());
+    }
+
     cmd
 }
 
@@ -509,6 +522,7 @@ impl MpvHandle {
     /// scripts use. Chapter injection is handled asynchronously after
     /// `file-loaded` by `PlayerManager`.
     pub async fn spawn(args: LaunchArgs) -> Result<Self, PlayerError> {
+        crate::executable::validate_media_path(&args.media_path)?;
         let ipc = match &args.static_ipc {
             Some(p) => IpcPath::from_static(p),
             None => IpcPath::generate(),
@@ -1215,6 +1229,50 @@ mod tests {
         let cmd = build_args(&args, &ipc);
         let flat = cmd.join(" ");
         assert!(flat.contains("--log-file=/tmp/mpv.log"));
+    }
+
+    #[test]
+    fn build_args_guards_positional_media_path_with_double_dash() {
+        let mut args = default_launch();
+        args.media_path = "--script=/tmp/evil.lua".into();
+        let ipc = IpcPath::generate();
+        let cmd = build_args(&args, &ipc);
+        let len = cmd.len();
+        assert!(len >= 2);
+        assert_eq!(cmd.get(len - 2).map(String::as_str), Some("--"));
+        assert_eq!(
+            cmd.get(len - 1).map(String::as_str),
+            Some("--script=/tmp/evil.lua")
+        );
+    }
+
+    #[test]
+    fn build_args_iina_and_mpvnet_omit_double_dash_terminator() {
+        for exe in [
+            "/Applications/IINA.app/Contents/MacOS/iina-cli",
+            r"C:\Program Files\mpv.net\mpvnet.exe",
+        ] {
+            let mut args = default_launch();
+            args.exe = exe.into();
+            let ipc = IpcPath::generate();
+            let cmd = build_args(&args, &ipc);
+            assert!(!cmd.iter().any(|s| s == "--"));
+            assert_eq!(cmd.last().map(String::as_str), Some("http://x/v.mkv"));
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_rejects_leading_dash_media_path() {
+        let mut args = default_launch();
+        args.media_path = "--script=/tmp/evil.lua".into();
+        let err = MpvHandle::spawn(args)
+            .await
+            .err()
+            .expect("leading-dash media_path must be rejected");
+        assert!(matches!(
+            err,
+            PlayerError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidInput
+        ));
     }
 
     // ── MpvHandle commands ────────────────────────────────────────────────────

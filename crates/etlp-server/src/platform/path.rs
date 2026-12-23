@@ -6,41 +6,82 @@ use std::process::Command;
 
 use tracing::{info, warn};
 
-/// Open `path` in the platform's default file manager.
+/// Build the file-manager command for `path` (program, args).
 ///
-/// - macOS: `open`
-/// - Windows: `explorer`
-/// - Linux/WSL: `xdg-open`
-pub fn open_folder(path: &str) -> std::io::Result<()> {
-    info!("open_folder: {path:?}");
+/// macOS explicitly targets Finder so a bundle directory is shown as a
+/// folder instead of launching the application it contains.
+fn open_folder_command(path: &str) -> (&'static str, Vec<String>) {
     #[cfg(target_os = "macos")]
     {
-        Command::new("open").arg(path).spawn()?;
+        ("open", vec!["-a".into(), "Finder".into(), path.into()])
     }
     #[cfg(target_os = "windows")]
     {
-        Command::new("explorer").arg(path).spawn()?;
+        ("explorer", vec![normalize_windows_path(path)])
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        Command::new("xdg-open").arg(path).spawn()?;
+        ("xdg-open", vec![path.into()])
     }
-    Ok(())
+}
+
+/// Open `path` in the platform's default file manager.
+pub fn open_folder(path: &str) -> std::io::Result<()> {
+    info!("open_folder: {path:?}");
+    #[cfg(test)]
+    {
+        let _ = open_folder_command(path);
+        Ok(())
+    }
+    #[cfg(not(test))]
+    {
+        let (program, args) = open_folder_command(path);
+        Command::new(program).args(&args).spawn()?;
+        Ok(())
+    }
+}
+
+/// Build the player command for `file_path`, or `None` to shell-open it
+/// when no player binary is configured.
+fn open_media_file_command<'a>(
+    file_path: &str,
+    player_path: &'a str,
+) -> Option<(&'a str, Vec<String>)> {
+    if player_path.is_empty() {
+        None
+    } else {
+        Some((player_path, vec![file_path.into()]))
+    }
 }
 
 /// Launch `file_path` with the given player binary (or shell-open it).
 ///
-/// Falls back to shell-open if `player_path` is empty.
+/// Falls back to shell-open if `player_path` is empty. The media path is
+/// validated here as defense in depth, not only at the route layer.
 pub fn open_media_file(
     file_path: &str,
     player_path: &str,
 ) -> std::io::Result<()> {
     info!("open_media_file: {file_path:?} player={player_path:?}");
-    if player_path.is_empty() {
-        return open_folder(file_path);
+    #[cfg(windows)]
+    etlp_player::executable::validate_windows_media_path(file_path)?;
+    #[cfg(not(windows))]
+    etlp_player::executable::validate_media_path(file_path)?;
+    #[cfg(test)]
+    {
+        let _ = open_media_file_command(file_path, player_path);
+        Ok(())
     }
-    Command::new(player_path).arg(file_path).spawn()?;
-    Ok(())
+    #[cfg(not(test))]
+    {
+        match open_media_file_command(file_path, player_path) {
+            Some((program, args)) => {
+                Command::new(program).args(&args).spawn()?;
+                Ok(())
+            }
+            None => open_folder(file_path),
+        }
+    }
 }
 
 /// Open `url` in the platform's default web browser.
@@ -102,19 +143,9 @@ pub fn windows_to_wsl(path: &str) -> String {
     }
 }
 
-/// Apply the configured `[src]`/`[dst]` path-translation pairs to `path`.
-///
-/// Mirrors `tools.translate_path_by_config`: replaces the longest matching
-/// src prefix with its dst counterpart (first match wins).
-#[must_use]
-pub fn translate_path(path: &str, pairs: &[(String, String)]) -> String {
-    for (src, dst) in pairs {
-        if path.starts_with(src.as_str()) {
-            let remainder = path.get(src.len()..).unwrap_or("");
-            return format!("{dst}{remainder}");
-        }
-    }
-    path.to_owned()
+#[cfg(any(target_os = "windows", test))]
+fn normalize_windows_path(path: &str) -> String {
+    path.replace('/', "\\")
 }
 
 /// Log a warning if the path does not exist.
@@ -156,21 +187,49 @@ mod tests {
     }
 
     #[test]
-    fn translate_path_applies_first_matching_pair() {
-        let pairs = vec![
-            ("/mnt/disk1".to_owned(), "E:".to_owned()),
-            ("/mnt/disk2".to_owned(), "F:\\media".to_owned()),
-        ];
-        assert_eq!(translate_path("/mnt/disk1/a.mkv", &pairs), "E:/a.mkv");
+    fn normalize_windows_path_replaces_forward_slashes() {
+        assert_eq!(normalize_windows_path("E:/movie/dir"), "E:\\movie\\dir");
+        assert_eq!(normalize_windows_path("//nas/media"), "\\\\nas\\media");
         assert_eq!(
-            translate_path("/mnt/disk2/b.mkv", &pairs),
-            "F:\\media/b.mkv"
+            normalize_windows_path("E:\\already\\win"),
+            "E:\\already\\win"
         );
-        assert_eq!(translate_path("/other/path", &pairs), "/other/path");
     }
 
     #[test]
-    fn translate_path_empty_pairs_returns_original() {
-        assert_eq!(translate_path("/some/path", &[]), "/some/path");
+    fn open_folder_command_targets_file_manager() {
+        let (program, args) = open_folder_command("/tmp/media");
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            (program, args),
+            (
+                "open",
+                vec!["-a".into(), "Finder".into(), "/tmp/media".into()]
+            )
+        );
+        #[cfg(target_os = "windows")]
+        assert_eq!((program, args), ("explorer", vec![r"\tmp\media".into()]));
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        assert_eq!((program, args), ("xdg-open", vec!["/tmp/media".into()]));
+    }
+
+    #[test]
+    fn open_media_file_command_and_validation() {
+        assert_eq!(
+            open_media_file_command("/tmp/ep1.mkv", "/usr/bin/mpv"),
+            Some(("/usr/bin/mpv", vec!["/tmp/ep1.mkv".into()]))
+        );
+        assert_eq!(open_media_file_command("/tmp/ep1.mkv", ""), None);
+        assert!(
+            open_media_file("--script=/tmp/evil.lua", "/usr/bin/mpv").is_err()
+        );
+        assert!(
+            open_media_file(":sub-file=/tmp/evil.srt", "/usr/bin/mpv").is_err()
+        );
+        #[cfg(windows)]
+        let media_path = r"C:\tmp\ep1.mkv";
+        #[cfg(not(windows))]
+        let media_path = "/tmp/ep1.mkv";
+        assert!(open_media_file(media_path, "/usr/bin/mpv").is_ok());
     }
 }

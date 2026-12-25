@@ -1328,6 +1328,38 @@ fn bump_resume_version(version: &AtomicU64, before: u64) -> Option<u64> {
     }
 }
 
+/// Whether a successful mark_played should spawn the
+/// background resume refresh, which reads the *active*
+/// server's resume. A mark bound to a named non-active
+/// server (a switch raced the click) already dropped that
+/// server's resume cache inside mark_played; refreshing the
+/// active server would spend a request on data the mark did
+/// not touch. No server named (older page) keeps the
+/// historical always-refresh behavior.
+fn mark_refreshes_resume(body: &Value, active: Option<&str>) -> bool {
+    match body
+        .get("server")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        None => true,
+        Some(named) => Some(named) == active,
+    }
+}
+
+/// Whether a completed resume read should bump (and return)
+/// the global `resume_version`: only a real network refresh
+/// for the currently active server wakes other home tabs.
+/// A named non-active read (or an active read overtaken by a
+/// switch while in flight) must not churn active-server tabs.
+fn resume_bumps_version(
+    source: PayloadSource,
+    server: Option<&str>,
+    active: Option<&str>,
+) -> bool {
+    source.is_from_network() && server.is_some() && server == active
+}
+
 /// prefix -> [(item id, hidden-at epoch, pinned)]
 type HiddenResume = HashMap<String, Vec<(String, f64, bool)>>;
 
@@ -2409,8 +2441,18 @@ fn favorites_params() -> Params {
 }
 
 impl LocalClient {
-    async fn views(&self, http: &HttpClient, cfg: &LocalCfg) -> LResult<Value> {
-        let (server, entry) = self.session()?;
+    async fn views(
+        &self,
+        http: &HttpClient,
+        cfg: &LocalCfg,
+        server: Option<&str>,
+    ) -> LResult<Value> {
+        // List reads bind the tab's named server like detail
+        // reads do: another tab switching the active server
+        // must not swap this tab's libraries/posters under
+        // its stale partition label, and the response server
+        // stamps every poster with its true origin.
+        let (server, entry) = self.resolve_named_server(server)?;
         let uid = str_field(&entry, "user_id").to_owned();
         let data = self
             .cached_get(
@@ -2425,7 +2467,7 @@ impl LocalClient {
                 false,
             )
             .await?;
-        Ok(json!({"items": items_of(&data)}))
+        Ok(json!({"items": items_of(&data), "server": server}))
     }
     async fn resume(
         &self,
@@ -2434,13 +2476,16 @@ impl LocalClient {
         limit: Option<&str>,
         mode: ResumeFetch,
         not_before: f64,
+        server: Option<&str>,
     ) -> LResult<(Value, PayloadSource)> {
         // The source lets callers bump resume_version only for
         // a real refresh, and lets the page skip its
         // stale-while-revalidate second phase when the first
         // phase already attempted the network (fresh data or
-        // stale fallback after a failure).
-        let (server, entry) = self.session()?;
+        // stale fallback after a failure). A named server
+        // binds the read to the requesting tab's server;
+        // background refreshes pass None (active semantics).
+        let (server, entry) = self.resolve_named_server(server)?;
         // Captured with the session, before any queueing on
         // the fetch lock: an invalidation landing while this
         // read waits (or fetches) discards its outcome —
@@ -2581,7 +2626,7 @@ impl LocalClient {
                 it
             })
             .collect();
-        Ok((json!({"items": items}), source))
+        Ok((json!({"items": items, "server": server}), source))
     }
     async fn latest(
         &self,
@@ -2589,8 +2634,9 @@ impl LocalClient {
         cfg: &LocalCfg,
         parent: Option<&str>,
         limit: Option<&str>,
+        server: Option<&str>,
     ) -> LResult<Value> {
-        let (server, entry) = self.session()?;
+        let (server, entry) = self.resolve_named_server(server)?;
         let uid = str_field(&entry, "user_id").to_owned();
         let limit = clamp_str(limit, 1, 100, 24).to_string();
         let mut params = p(&[
@@ -2618,9 +2664,9 @@ impl LocalClient {
             )
             .await?;
         if data.is_array() {
-            return Ok(json!({"items": data}));
+            return Ok(json!({"items": data, "server": server}));
         }
-        Ok(json!({"items": items_of(&data)}))
+        Ok(json!({"items": items_of(&data), "server": server}))
     }
     async fn items(
         &self,
@@ -2628,7 +2674,8 @@ impl LocalClient {
         cfg: &LocalCfg,
         q: &HashMap<String, String>,
     ) -> LResult<Value> {
-        let (server, entry) = self.session()?;
+        let (server, entry) =
+            self.resolve_named_server(q.get("server").map(String::as_str))?;
         let uid = str_field(&entry, "user_id").to_owned();
         let (sort_by, sort_order) =
             sorts(q.get("sort").map_or("added", String::as_str));
@@ -2671,7 +2718,7 @@ impl LocalClient {
                 false,
             )
             .await?;
-        Ok(json!({"items": items_of(&data),
+        Ok(json!({"items": items_of(&data), "server": server,
                   "total": data.get("TotalRecordCount").cloned().unwrap_or(Value::Null)}))
     }
     async fn favorites_for(
@@ -2695,15 +2742,16 @@ impl LocalClient {
                 false,
             )
             .await?;
-        Ok(json!({"items": items_of(&data),
+        Ok(json!({"items": items_of(&data), "server": server,
                   "total": data.get("TotalRecordCount").cloned().unwrap_or(Value::Null)}))
     }
     async fn favorites(
         &self,
         http: &HttpClient,
         cfg: &LocalCfg,
+        server: Option<&str>,
     ) -> LResult<Value> {
-        let (server, entry) = self.session()?;
+        let (server, entry) = self.resolve_named_server(server)?;
         self.favorites_for(http, cfg, &server, &entry).await
     }
     async fn item(
@@ -2711,8 +2759,16 @@ impl LocalClient {
         http: &HttpClient,
         cfg: &LocalCfg,
         id: Option<&str>,
+        server: Option<&str>,
     ) -> LResult<Value> {
-        let (server, entry) = self.session()?;
+        // Bind to the named server like the writes do: the
+        // detail identity the page records (and later marks
+        // against) must be the server that actually served
+        // this item, even if another tab switched the active
+        // server while the request was in flight. The
+        // resolved server rides back in the response so the
+        // page adopts the backend's word, not its guess.
+        let (server, entry) = self.resolve_named_server(server)?;
         let uid = str_field(&entry, "user_id").to_owned();
         let id = valid_id(id.map(|s| Value::String(s.into())).as_ref())?;
         let params = p(&[("Fields", DETAIL_FIELDS)]);
@@ -2731,7 +2787,7 @@ impl LocalClient {
             .await?;
         normalize_detail_subtitle_indexes(&mut data);
         let defaults = playback_defaults(cfg, &data);
-        Ok(json!({"item": data,
+        Ok(json!({"item": data, "server": server,
                   "preferred_source_id": defaults.0,
                   "source_defaults": defaults.1}))
     }
@@ -2740,8 +2796,9 @@ impl LocalClient {
         http: &HttpClient,
         cfg: &LocalCfg,
         id: Option<&str>,
+        server: Option<&str>,
     ) -> LResult<Value> {
-        let (server, entry) = self.session()?;
+        let (server, entry) = self.resolve_named_server(server)?;
         let uid = str_field(&entry, "user_id").to_owned();
         let id = valid_id(id.map(|s| Value::String(s.into())).as_ref())?;
         let params = p(&[("UserId", &uid), ("Fields", ITEM_FIELDS)]);
@@ -2758,7 +2815,7 @@ impl LocalClient {
                 false,
             )
             .await?;
-        Ok(json!({"items": items_of(&data)}))
+        Ok(json!({"items": items_of(&data), "server": server}))
     }
     async fn episodes(
         &self,
@@ -2767,18 +2824,24 @@ impl LocalClient {
         series: Option<&str>,
         season: Option<&str>,
         force: bool,
+        server: Option<&str>,
     ) -> LResult<Value> {
-        let (server, entry) = self.session()?;
-        self.episodes_for(EpisodesRequest {
-            http,
-            cfg,
-            server: &server,
-            entry: &entry,
-            series,
-            season,
-            force,
-        })
-        .await
+        let (server, entry) = self.resolve_named_server(server)?;
+        let mut data = self
+            .episodes_for(EpisodesRequest {
+                http,
+                cfg,
+                server: &server,
+                entry: &entry,
+                series,
+                season,
+                force,
+            })
+            .await?;
+        if let Some(obj) = data.as_object_mut() {
+            obj.insert("server".into(), json!(server));
+        }
+        Ok(data)
     }
     async fn episodes_for(
         &self,
@@ -2896,7 +2959,7 @@ impl LocalClient {
             return true;
         }
         match self
-            .resume(http, cfg, None, ResumeFetch::Background, not_before)
+            .resume(http, cfg, None, ResumeFetch::Background, not_before, None)
             .await
         {
             // Bump even when coalesced into another fetch: that
@@ -3253,7 +3316,11 @@ impl LocalClient {
             .get("played")
             .and_then(Value::as_bool)
             .ok_or_else(|| LocalError::bad("played 参数不对"))?;
-        let (server, entry) = self.session()?;
+        // Bind to the server the page named (the item's own):
+        // resolving the active session here could mark a
+        // same-id item on another server when a switch lands
+        // between the click and this handler.
+        let (server, entry) = self.resolve_write_target(body)?;
         let id = valid_id(body.get("item_id"))?;
         let entry = self
             .send(
@@ -3285,7 +3352,9 @@ impl LocalClient {
             .get("favorite")
             .and_then(Value::as_bool)
             .ok_or_else(|| LocalError::bad("favorite 参数不对"))?;
-        let (server, entry) = self.session()?;
+        // Same binding as mark_played: the named server, not
+        // whichever happens to be active when this runs.
+        let (server, entry) = self.resolve_write_target(body)?;
         let id = valid_id(body.get("item_id"))?;
         let entry = self
             .send(
@@ -3324,14 +3393,22 @@ impl LocalClient {
         Ok(json!({"ok": true, "favorite": favorite}))
     }
 
-    /// Resolve the (server, entry) a write should go to: the
-    /// server the item belongs to when the page names one
-    /// (resume items are tagged _server), else the active
-    /// server. A named server must be a saved one — the entry
-    /// (and its token) only ever comes from the session store,
-    /// never from the request body.
-    fn resolve_write_target(&self, body: &Value) -> LResult<(String, Value)> {
-        match body.get("server").and_then(Value::as_str) {
+    /// Resolve the (server, entry) a request should go to:
+    /// the server the item belongs to when the page names
+    /// one (resume items are tagged _server, detail reads
+    /// and writes name theirs), else the active server. A
+    /// named server must be a saved one — the entry (and its
+    /// token) only ever comes from the session store, never
+    /// from the request. Binding reads as well as writes
+    /// keeps the detail identity the page records identical
+    /// to the server that served it, so a later mark cannot
+    /// land on a same-id item elsewhere when another tab
+    /// switches the active server mid-flight.
+    fn resolve_named_server(
+        &self,
+        server: Option<&str>,
+    ) -> LResult<(String, Value)> {
+        match server {
             Some(server) if !server.is_empty() => self
                 .store
                 .entry(server)
@@ -3343,6 +3420,10 @@ impl LocalClient {
                 .ok_or_else(|| LocalError::new("该服务器已移除", 404)),
             _ => self.session(),
         }
+    }
+
+    fn resolve_write_target(&self, body: &Value) -> LResult<(String, Value)> {
+        self.resolve_named_server(body.get("server").and_then(Value::as_str))
     }
 
     /// Hide an item from continue-watching, exactly as Tsukimi
@@ -5002,7 +5083,11 @@ pub async fn local_api(
                     "search_history_rev": rev,
                     "search_history_epoch": client.store.epoch}))
             }
-            "views" => client.views(&http, &cfg).await,
+            "views" => {
+                client
+                    .views(&http, &cfg, q.get("server").map(String::as_str))
+                    .await
+            }
             "resume" => {
                 // force=1 (foreground home render: page open or
                 // returning home) bypasses the resume cache TTL
@@ -5028,6 +5113,7 @@ pub async fn local_api(
                         q.get("limit").map(String::as_str),
                         mode,
                         0.0,
+                        q.get("server").map(String::as_str),
                     )
                     .await
                 {
@@ -5054,7 +5140,12 @@ pub async fn local_api(
                                 "attempted_network".into(),
                                 json!(source.attempted_network()),
                             );
-                            if source.is_from_network() {
+                            let (active, _) = client.store.active();
+                            if resume_bumps_version(
+                                source,
+                                obj.get("server").and_then(Value::as_str),
+                                active.as_deref(),
+                            ) {
                                 // Sync other home tabs to the
                                 // refreshed cache; the returned
                                 // version lets the requesting tab
@@ -5086,18 +5177,29 @@ pub async fn local_api(
                         &cfg,
                         q.get("parent_id").map(String::as_str),
                         q.get("limit").map(String::as_str),
+                        q.get("server").map(String::as_str),
                     )
                     .await
             }
             "items" => client.items(&http, &cfg, &q).await,
             "item" => {
                 client
-                    .item(&http, &cfg, q.get("id").map(String::as_str))
+                    .item(
+                        &http,
+                        &cfg,
+                        q.get("id").map(String::as_str),
+                        q.get("server").map(String::as_str),
+                    )
                     .await
             }
             "seasons" => {
                 client
-                    .seasons(&http, &cfg, q.get("id").map(String::as_str))
+                    .seasons(
+                        &http,
+                        &cfg,
+                        q.get("id").map(String::as_str),
+                        q.get("server").map(String::as_str),
+                    )
                     .await
             }
             "episodes" => {
@@ -5108,6 +5210,7 @@ pub async fn local_api(
                         q.get("series_id").map(String::as_str),
                         q.get("season_id").map(String::as_str),
                         false,
+                        q.get("server").map(String::as_str),
                     )
                     .await
             }
@@ -5130,7 +5233,11 @@ pub async fn local_api(
                     )
                     .await
             }
-            "favorites" => client.favorites(&http, &cfg).await,
+            "favorites" => {
+                client
+                    .favorites(&http, &cfg, q.get("server").map(String::as_str))
+                    .await
+            }
             "aggregate_favorites" => {
                 Ok(client.aggregate_favorites(&http, &cfg).await)
             }
@@ -5247,20 +5354,23 @@ pub async fn local_api(
                     }),
                 "mark_played" => match client.mark_played(&http, &body).await {
                     Ok(v) => {
-                        let me = client.clone();
-                        let st = state.clone();
-                        // Only a fetch starting after the mark
-                        // landed may substitute for this refresh.
-                        let not_before = now_epoch();
-                        tokio::spawn(async move {
-                            let cfg = LocalCfg::from_state(&st);
-                            me.refresh_resume(
-                                &st.http_client(),
-                                &cfg,
-                                not_before,
-                            )
-                            .await;
-                        });
+                        let (active, _) = client.store.active();
+                        if mark_refreshes_resume(&body, active.as_deref()) {
+                            let me = client.clone();
+                            let st = state.clone();
+                            // Only a fetch starting after the mark
+                            // landed may substitute for this refresh.
+                            let not_before = now_epoch();
+                            tokio::spawn(async move {
+                                let cfg = LocalCfg::from_state(&st);
+                                me.refresh_resume(
+                                    &st.http_client(),
+                                    &cfg,
+                                    not_before,
+                                )
+                                .await;
+                            });
+                        }
                         Ok(v)
                     }
                     Err(e) => Err(e),
@@ -6724,6 +6834,248 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn mark_writes_bind_named_server() {
+        // mark_played/mark_favorite must execute on the
+        // server the page named, not the active one: a switch
+        // racing the click must not write a same-id item on
+        // the other server. Two counting servers make the
+        // destination observable.
+        let (client, dir) = test_client("mark-bind");
+        let (addr_a, count_a) = spawn_counting_server(200, "{}", 0);
+        let (addr_b, count_b) = spawn_counting_server(200, "{}", 0);
+        let server_a = format!("http://{addr_a}");
+        let server_b = format!("http://{addr_b}");
+        client.store.put(
+            &server_a,
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        client.store.put(
+            &server_b,
+            json!({"user_id": "ub", "token": "tb"}),
+            false,
+        );
+        let http = HttpClient::new().expect("http client");
+        client
+            .mark_played(
+                &http,
+                &json!({"item_id": "x1", "played": true,
+                        "server": server_b}),
+            )
+            .await
+            .unwrap();
+        client
+            .mark_favorite(
+                &http,
+                &json!({"item_id": "x1", "favorite": true,
+                        "server": server_b}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(count_b.load(Ordering::Acquire), 2);
+        assert_eq!(count_a.load(Ordering::Acquire), 0);
+        // Unknown named server: rejected before any request,
+        // never falls back to the active server.
+        let err = client
+            .mark_played(
+                &http,
+                &json!({"item_id": "x1", "played": true,
+                        "server": "https://evil"}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 404);
+        assert_eq!(count_a.load(Ordering::Acquire), 0);
+        assert_eq!(count_b.load(Ordering::Acquire), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn detail_reads_bind_named_server() {
+        // item/seasons/episodes must serve from the named
+        // server, not the active one, and report it back:
+        // the page records that identity and later marks
+        // against it, so a cross-tab switch mid-flight must
+        // not split content server from mark server.
+        let (client, dir) = test_client("detail-bind");
+        let (addr_a, count_a) = spawn_counting_server(200, "{}", 0);
+        let (addr_b, count_b) = spawn_counting_server(200, "{}", 0);
+        let server_a = format!("http://{addr_a}");
+        let server_b = format!("http://{addr_b}");
+        client.store.put(
+            &server_a,
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        client.store.put(
+            &server_b,
+            json!({"user_id": "ub", "token": "tb"}),
+            false,
+        );
+        let http = HttpClient::new().expect("http client");
+        // api_days=0: no disk cache to mask which server a
+        // read actually hit.
+        let cfg = LocalCfg {
+            api_days: 0,
+            ..Default::default()
+        };
+        let detail = client
+            .item(&http, &cfg, Some("x1"), Some(&server_b))
+            .await
+            .unwrap();
+        assert_eq!(str_field(&detail, "server"), server_b);
+        let seasons = client
+            .seasons(&http, &cfg, Some("x1"), Some(&server_b))
+            .await
+            .unwrap();
+        assert_eq!(str_field(&seasons, "server"), server_b);
+        let episodes = client
+            .episodes(&http, &cfg, Some("x1"), None, false, Some(&server_b))
+            .await
+            .unwrap();
+        assert_eq!(str_field(&episodes, "server"), server_b);
+        assert_eq!(count_b.load(Ordering::Acquire), 3);
+        assert_eq!(count_a.load(Ordering::Acquire), 0);
+        // Unknown named server: rejected, never served by
+        // the active server under the named identity.
+        let err = client
+            .item(&http, &cfg, Some("x1"), Some("https://evil"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 404);
+        assert_eq!(count_a.load(Ordering::Acquire), 0);
+        assert_eq!(count_b.load(Ordering::Acquire), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn list_reads_bind_named_server() {
+        // Plain lists carry no per-item _server, so the read
+        // itself must bind the tab's named server and report
+        // it back for poster stamping: another tab switching
+        // the active server must not swap this tab's list
+        // (or its later pages) to that server while posters
+        // still claim the old identity.
+        let (client, dir) = test_client("list-bind");
+        let (addr_a, count_a) =
+            spawn_counting_server(200, r#"{"Items":[{"Id":"e1"}]}"#, 0);
+        let (addr_b, count_b) =
+            spawn_counting_server(200, r#"{"Items":[{"Id":"e1"}]}"#, 0);
+        let server_a = format!("http://{addr_a}");
+        let server_b = format!("http://{addr_b}");
+        client.store.put(
+            &server_a,
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        client.store.put(
+            &server_b,
+            json!({"user_id": "ub", "token": "tb"}),
+            false,
+        );
+        let http = HttpClient::new().expect("http client");
+        let cfg = LocalCfg {
+            api_days: 0,
+            ..Default::default()
+        };
+        let views = client.views(&http, &cfg, Some(&server_b)).await.unwrap();
+        assert_eq!(str_field(&views, "server"), server_b);
+        let q: HashMap<String, String> =
+            [("server".to_owned(), server_b.clone())]
+                .into_iter()
+                .collect();
+        let items = client.items(&http, &cfg, &q).await.unwrap();
+        assert_eq!(str_field(&items, "server"), server_b);
+        let favorites = client
+            .favorites(&http, &cfg, Some(&server_b))
+            .await
+            .unwrap();
+        assert_eq!(str_field(&favorites, "server"), server_b);
+        let latest = client
+            .latest(&http, &cfg, None, None, Some(&server_b))
+            .await
+            .unwrap();
+        assert_eq!(str_field(&latest, "server"), server_b);
+        let (resume, _) = client
+            .resume(&http, &cfg, None, ResumeFetch::Home, 0.0, Some(&server_b))
+            .await
+            .unwrap();
+        assert_eq!(str_field(&resume, "server"), server_b);
+        assert_eq!(resume.pointer("/items/0/_server"), Some(&json!(server_b)));
+        assert_eq!(count_b.load(Ordering::Acquire), 5);
+        assert_eq!(count_a.load(Ordering::Acquire), 0);
+        let err = client
+            .views(&http, &cfg, Some("https://evil"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 404);
+        assert_eq!(count_a.load(Ordering::Acquire), 0);
+        assert_eq!(count_b.load(Ordering::Acquire), 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_version_gate_follows_active_server() {
+        assert!(resume_bumps_version(
+            PayloadSource::Network,
+            Some("https://a"),
+            Some("https://a")
+        ));
+        assert!(!resume_bumps_version(
+            PayloadSource::Network,
+            Some("https://b"),
+            Some("https://a")
+        ));
+        assert!(!resume_bumps_version(
+            PayloadSource::Network,
+            Some("https://b"),
+            None
+        ));
+        assert!(!resume_bumps_version(
+            PayloadSource::Network,
+            None,
+            Some("https://a")
+        ));
+        for source in [
+            PayloadSource::Cache,
+            PayloadSource::Coalesced,
+            PayloadSource::StaleFallback,
+        ] {
+            assert!(!resume_bumps_version(
+                source,
+                Some("https://a"),
+                Some("https://a")
+            ));
+        }
+    }
+
+    #[test]
+    fn mark_refresh_gate_follows_named_server() {
+        // No server named (older page): historical behavior.
+        assert!(mark_refreshes_resume(&json!({}), Some("https://a")));
+        assert!(mark_refreshes_resume(
+            &json!({"server": ""}),
+            Some("https://a")
+        ));
+        // Named the active server: refresh its resume.
+        assert!(mark_refreshes_resume(
+            &json!({"server": "https://a"}),
+            Some("https://a")
+        ));
+        // Named another server: its cache was already
+        // dropped by the mark; do not spend a refresh
+        // request on the active server.
+        assert!(!mark_refreshes_resume(
+            &json!({"server": "https://b"}),
+            Some("https://a")
+        ));
+        assert!(!mark_refreshes_resume(
+            &json!({"server": "https://b"}),
+            None
+        ));
+    }
+
     #[test]
     fn finish_hide_bumps_resume_version() {
         let (client, dir) = test_client("finish-hide");
@@ -6815,7 +7167,7 @@ mod tests {
             ResumeOutcome::Fresh(payload.clone()),
         );
         let (v, source) = client
-            .resume(&http, &cfg, None, ResumeFetch::Home, 0.0)
+            .resume(&http, &cfg, None, ResumeFetch::Home, 0.0, None)
             .await
             .unwrap();
         assert_eq!(source, PayloadSource::Coalesced);
@@ -6826,7 +7178,7 @@ mod tests {
         // record itself is not polluted by the scrub.
         client.note_hidden_resume(server, &entry, "b");
         let (v, _) = client
-            .resume(&http, &cfg, None, ResumeFetch::Home, 0.0)
+            .resume(&http, &cfg, None, ResumeFetch::Home, 0.0, None)
             .await
             .unwrap();
         assert_eq!(ids(&v), ["a"]);
@@ -6851,7 +7203,7 @@ mod tests {
             ResumeOutcome::Fresh(payload.clone()),
         );
         let (v, _) = client
-            .resume(&http, &cfg, None, ResumeFetch::Home, 0.0)
+            .resume(&http, &cfg, None, ResumeFetch::Home, 0.0, None)
             .await
             .unwrap();
         assert_eq!(ids(&v), ["a", "b"]);
@@ -6874,7 +7226,7 @@ mod tests {
             ResumeOutcome::Stale(payload.clone()),
         );
         let (v, source) = client
-            .resume(&http, &cfg, None, ResumeFetch::Cached, 0.0)
+            .resume(&http, &cfg, None, ResumeFetch::Cached, 0.0, None)
             .await
             .unwrap();
         assert_eq!(source, PayloadSource::StaleFallback);
@@ -6892,7 +7244,7 @@ mod tests {
             },
         );
         let err = client
-            .resume(&http, &cfg, None, ResumeFetch::Home, 0.0)
+            .resume(&http, &cfg, None, ResumeFetch::Home, 0.0, None)
             .await
             .unwrap_err();
         assert_eq!(err.status, 403);
@@ -6908,6 +7260,7 @@ mod tests {
                 None,
                 ResumeFetch::Background,
                 now_epoch() + 60.0,
+                None,
             )
             .await
             .unwrap_err();
@@ -6932,7 +7285,7 @@ mod tests {
         client.clear_cache("api", None).unwrap();
         assert!(client.fetch_attempts.lock().unwrap().resume.is_none());
         let err = client
-            .resume(&http, &cfg, None, ResumeFetch::Home, 0.0)
+            .resume(&http, &cfg, None, ResumeFetch::Home, 0.0, None)
             .await
             .unwrap_err();
         assert_eq!(err.status, 502);
@@ -7549,7 +7902,10 @@ mod tests {
         // The item fetch wrote the detail cache back: the
         // next detail open is served locally, already
         // lists both versions and preselects the encode.
-        let detail = client.item(&http, &cfg, Some("285908")).await.unwrap();
+        let detail = client
+            .item(&http, &cfg, Some("285908"), None)
+            .await
+            .unwrap();
         assert_eq!(lines.lock().unwrap().len(), 2);
         assert_eq!(
             field(field(&detail, "item"), "MediaSources")
@@ -7639,7 +7995,10 @@ mod tests {
         let url = field(&payload, "playbackUrl").as_str().unwrap();
         assert!(url.contains("MediaSourceId=mediasource_2"), "{url}");
         assert_eq!(lines.lock().unwrap().len(), 2);
-        let _ = client.item(&http, &cfg, Some("285908")).await.unwrap();
+        let _ = client
+            .item(&http, &cfg, Some("285908"), None)
+            .await
+            .unwrap();
         assert_eq!(lines.lock().unwrap().len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -7697,7 +8056,10 @@ mod tests {
         // Detail still serves the seeded version list
         // locally; the source-less play fetch did not
         // overwrite it.
-        let detail = client.item(&http, &cfg, Some("285908")).await.unwrap();
+        let detail = client
+            .item(&http, &cfg, Some("285908"), None)
+            .await
+            .unwrap();
         assert_eq!(lines.lock().unwrap().len(), 2);
         assert_eq!(
             field(field(&detail, "item"), "MediaSources")
@@ -7951,8 +8313,8 @@ mod tests {
             ..Default::default()
         };
         let (a, b) = tokio::join!(
-            client.resume(&http, &cfg, None, ResumeFetch::Home, 0.0),
-            client.resume(&http, &cfg, None, ResumeFetch::Home, 0.0),
+            client.resume(&http, &cfg, None, ResumeFetch::Home, 0.0, None),
+            client.resume(&http, &cfg, None, ResumeFetch::Home, 0.0, None),
         );
         let (a, a_source) = a.unwrap();
         let (b, b_source) = b.unwrap();
@@ -7970,7 +8332,7 @@ mod tests {
         assert_eq!(requests.load(Ordering::Acquire), 1);
         // Sequential read inside the window: still no request.
         let (_, source) = client
-            .resume(&http, &cfg, None, ResumeFetch::Home, 0.0)
+            .resume(&http, &cfg, None, ResumeFetch::Home, 0.0, None)
             .await
             .unwrap();
         assert_eq!(source, PayloadSource::Coalesced);
@@ -7999,23 +8361,23 @@ mod tests {
             ..Default::default()
         };
         let (a, b) = tokio::join!(
-            client.latest(&http, &cfg, None, None),
-            client.latest(&http, &cfg, None, None),
+            client.latest(&http, &cfg, None, None, None),
+            client.latest(&http, &cfg, None, None, None),
         );
         assert_eq!(a.unwrap().pointer("/items/0/Id"), Some(&json!("a")));
         assert_eq!(b.unwrap().pointer("/items/0/Id"), Some(&json!("a")));
         assert_eq!(requests.load(Ordering::Acquire), 1);
-        client.latest(&http, &cfg, None, None).await.unwrap();
+        client.latest(&http, &cfg, None, None, None).await.unwrap();
         assert_eq!(requests.load(Ordering::Acquire), 1);
         // Different parent: different cache file, real fetch.
         client
-            .latest(&http, &cfg, Some("lib1"), None)
+            .latest(&http, &cfg, Some("lib1"), None, None)
             .await
             .unwrap();
         assert_eq!(requests.load(Ordering::Acquire), 2);
         // Explicit invalidation drops the record.
         client.clear_cache("api", None).unwrap();
-        client.latest(&http, &cfg, None, None).await.unwrap();
+        client.latest(&http, &cfg, None, None, None).await.unwrap();
         assert_eq!(requests.load(Ordering::Acquire), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8095,10 +8457,10 @@ mod tests {
             api_days: 30,
             ..Default::default()
         };
-        let v = client.latest(&http, &cfg, None, None).await.unwrap();
+        let v = client.latest(&http, &cfg, None, None, None).await.unwrap();
         assert_eq!(v.pointer("/items/0/Id"), Some(&json!("old")));
         assert_eq!(requests.load(Ordering::Acquire), 1);
-        let v = client.latest(&http, &cfg, None, None).await.unwrap();
+        let v = client.latest(&http, &cfg, None, None, None).await.unwrap();
         assert_eq!(v.pointer("/items/0/Id"), Some(&json!("old")));
         assert_eq!(requests.load(Ordering::Acquire), 1);
         let _ = std::fs::remove_dir_all(&dir);
@@ -8127,7 +8489,7 @@ mod tests {
             ..Default::default()
         };
         let (first, _) =
-            tokio::join!(client.latest(&http, &cfg, None, None), async {
+            tokio::join!(client.latest(&http, &cfg, None, None, None), async {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 client.clear_cache("api", None).unwrap();
             },);
@@ -8136,7 +8498,7 @@ mod tests {
         // No write-back, no record: this read reaches the
         // server again rather than hitting a fresh-stamped
         // pre-clear cache file.
-        client.latest(&http, &cfg, None, None).await.unwrap();
+        client.latest(&http, &cfg, None, None, None).await.unwrap();
         assert_eq!(requests.load(Ordering::Acquire), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8165,8 +8527,8 @@ mod tests {
             ..Default::default()
         };
         let (a, b, _) = tokio::join!(
-            client.latest(&http, &cfg, None, None),
-            client.latest(&http, &cfg, None, None),
+            client.latest(&http, &cfg, None, None, None),
+            client.latest(&http, &cfg, None, None, None),
             async {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 client.clear_cache("api", None).unwrap();
@@ -8175,11 +8537,11 @@ mod tests {
         a.unwrap();
         b.unwrap();
         assert_eq!(requests.load(Ordering::Acquire), 2);
-        client.latest(&http, &cfg, None, None).await.unwrap();
+        client.latest(&http, &cfg, None, None, None).await.unwrap();
         assert_eq!(requests.load(Ordering::Acquire), 3);
         // And that third, post-clear fetch records normally:
         // a fourth read inside the window is served locally.
-        client.latest(&http, &cfg, None, None).await.unwrap();
+        client.latest(&http, &cfg, None, None, None).await.unwrap();
         assert_eq!(requests.load(Ordering::Acquire), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8209,13 +8571,13 @@ mod tests {
             ..Default::default()
         };
         let (a, b) = tokio::join!(
-            client.item(&http, &cfg, Some("a")),
-            client.item(&http, &cfg, Some("a")),
+            client.item(&http, &cfg, Some("a"), None),
+            client.item(&http, &cfg, Some("a"), None),
         );
         a.unwrap();
         b.unwrap();
         assert_eq!(requests.load(Ordering::Acquire), 1);
-        client.item(&http, &cfg, Some("a")).await.unwrap();
+        client.item(&http, &cfg, Some("a"), None).await.unwrap();
         assert_eq!(requests.load(Ordering::Acquire), 1);
         let q = |term: &str| -> HashMap<String, String> {
             [("search".to_string(), term.to_string())]
@@ -8250,16 +8612,16 @@ mod tests {
             ..Default::default()
         };
         client
-            .episodes(&http, &cfg, Some("s1"), None, true)
+            .episodes(&http, &cfg, Some("s1"), None, true, None)
             .await
             .unwrap();
         client
-            .episodes(&http, &cfg, Some("s1"), None, true)
+            .episodes(&http, &cfg, Some("s1"), None, true, None)
             .await
             .unwrap();
         assert_eq!(requests.load(Ordering::Acquire), 2);
         client
-            .episodes(&http, &cfg, Some("s1"), None, false)
+            .episodes(&http, &cfg, Some("s1"), None, false, None)
             .await
             .unwrap();
         assert_eq!(requests.load(Ordering::Acquire), 2);
@@ -8568,8 +8930,8 @@ mod tests {
             ..Default::default()
         };
         let (a, b) = tokio::join!(
-            client.resume(&http, &cfg, None, ResumeFetch::Home, 0.0),
-            client.resume(&http, &cfg, None, ResumeFetch::Home, 0.0),
+            client.resume(&http, &cfg, None, ResumeFetch::Home, 0.0, None),
+            client.resume(&http, &cfg, None, ResumeFetch::Home, 0.0, None),
         );
         assert_eq!(a.unwrap_err().status, 502);
         assert_eq!(b.unwrap_err().status, 502);

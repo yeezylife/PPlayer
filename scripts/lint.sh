@@ -146,6 +146,8 @@ suite_web() {
         node "${SCRIPT_DIR}/test-series-play.js" || rc=1
     _step "search history (page)" \
         node "${SCRIPT_DIR}/test-search-history.js" || rc=1
+    _step "played toggle (page)" \
+        node "${SCRIPT_DIR}/test-played-toggle.js" || rc=1
     return "${rc}"
 }
 

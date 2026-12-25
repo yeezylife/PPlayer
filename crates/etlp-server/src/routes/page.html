@@ -380,7 +380,7 @@
   .episodes { display:flex; flex-direction:column; gap:8px;
     margin-top:10px; }
   .episode { display:flex; gap:14px; align-items:center;
-    padding:9px 12px; background:#fdfbfb;
+    position:relative; padding:9px 36px 9px 12px; background:#fdfbfb;
     border:1px solid var(--line-soft); border-radius:10px;
     cursor:pointer; }
   .episode:hover { background:#fff; border-color:var(--line); }
@@ -388,6 +388,20 @@
     border-radius:7px; background:#e9e1e1; flex:none; }
   .episode .sub { color:var(--muted); font-size:12.5px;
     margin-top:3px; }
+  /* Played check in the row's top-right corner, plus the
+     "· 已看" label: both keyed off data-played so a local
+     mark/unmark toggle (context menu or detail button) only
+     flips that attribute and needs no re-render. The right
+     padding above is always reserved so toggling the check
+     never rewraps the title. */
+  .episode .played-check { position:absolute; top:9px; right:10px;
+    width:16px; height:16px; border-radius:50%; background:#2fbf4f;
+    display:none; align-items:center; justify-content:center;
+    box-shadow:0 1px 3px rgba(0,0,0,.2); pointer-events:none; }
+  .episode .played-check svg { width:10px; height:10px; display:block; }
+  .episode[data-played="1"] .played-check { display:flex; }
+  .episode .watched-label { display:none; }
+  .episode[data-played="1"] .watched-label { display:inline; }
   #toast { position:fixed; left:50%; bottom:30px;
     transform:translateX(-50%); background:rgba(44,38,38,.92);
     color:#fff; padding:11px 20px; border-radius:9px; display:none;
@@ -691,15 +705,135 @@ function listParams(parent, start, sort) {
   const params = new URLSearchParams(
     {start, limit: LIST_PAGE_LIMIT, sort});
   if (parent) params.set("parent_id", parent);
+  // Bind the list to this tab's server: another tab
+  // switching the backend's active server must not swap
+  // this tab's posters (or later pages) to that server
+  // under this tab's partition label.
+  if (state && state.server) params.set("server", state.server);
   return params;
 }
 let renderSeq = 0;           // drops out-of-order async renders
 let currentDetailId = null;
+// Played toggles sync the visible episode rows and the
+// detail mark button the moment the mark request lands,
+// wherever it was issued from (context menu on a poster or
+// row, detail button) and whatever page is showing by then:
+// a series toggle only touches the list whose
+// data-series-id matches, an episode toggle only its row.
+// Toggles are also logged with a sequence number so an
+// episodes fetch that started before a toggle landed can
+// replay it onto the rows it renders (that fetch may carry
+// pre-toggle state); a fetch started after the toggle reads
+// fresh data — the backend invalidated the episodes cache
+// before answering the mark — and replays none. Sequence
+// numbers, not timestamps: timer precision must not be able
+// to merge a toggle with a fetch start.
+let playedToggleSeq = 0;
+const playedToggles = [];
+// The open detail page's mark-button sync, registered by
+// renderDetail: {id, series, seriesId, server, apply(played)}
+// over that render's UserData and button. seriesId is the
+// series the detail belongs to (itself for a series detail,
+// the parent series for an episode detail, null otherwise),
+// so a series toggle landing on an episode detail syncs its
+// button too. server scopes every match: item ids are only
+// unique per server (mirror libraries, the same server added
+// twice), so a toggle issued on one server must never sync
+// another server's detail or rows. Replaced on every detail
+// render and cleared wherever currentDetailId is cleared.
+let detailPlayedSync = null;
+// seriesId names an episode toggle's parent series when the
+// issuing entry point knows it (poster dataset, episode
+// row, detail item), so belonging is never inferred from
+// which rows happen to be rendered. server is the server
+// the mark request was issued against, captured at click
+// time like the card and direction.
+function notePlayedToggle(id, series, played, seriesId, server) {
+  const t = {seq: ++playedToggleSeq, id: String(id), series, played,
+             seriesId: series ? String(id)
+               : seriesId ? String(seriesId) : null,
+             server: server ? String(server) : null};
+  playedToggles.push(t);
+  if (playedToggles.length > 20) playedToggles.shift();
+  syncPlayedToggle(t);
+}
+function syncPlayedToggle(t) {
+  const list = document.getElementById("episodeList");
+  const rows = list ? list.querySelectorAll(".episode") : [];
+  // Rows only sync when the rendered list belongs to the
+  // toggle's server; a stale list from another server (or a
+  // same-id series on it) must not flip.
+  if (list && t.server === (list.dataset.server || null)) {
+    if (t.series) {
+      if (list.dataset.seriesId === t.id)
+        rows.forEach(el => el.dataset.played = t.played ? "1" : "");
+    } else {
+      rows.forEach(el => {
+        if (el.dataset.id === t.id)
+          el.dataset.played = t.played ? "1" : "";
+      });
+    }
+  }
+  if (!detailPlayedSync) return;
+  const result = detailPlayedResult(t, detailPlayedSync, list, rows);
+  if (result !== undefined) detailPlayedSync.apply(result);
+}
+// What one toggle implies for a detail page's mark button,
+// or undefined when it implies nothing definite. Exact item
+// and series-toggle-on-its-episode are definite both ways.
+// Unmarking one episode definitively unmarks its series;
+// marking one does not definitively mark it (the rest of
+// the series may still be unwatched), so only the unmark
+// direction syncs the series button. Belonging comes from
+// the toggle's seriesId; the visible-row check is only a
+// fallback for entry points that did not know it.
+function detailPlayedResult(t, d, list, rows) {
+  if (t.server !== (d.server || null)) return undefined;
+  if (d.id === t.id || (t.series && d.seriesId === t.id))
+    return t.played;
+  if (d.series && !t.series && !t.played &&
+      (t.seriesId === d.id ||
+       (!t.seriesId && list && list.dataset.seriesId === d.id &&
+        [...rows].some(el => el.dataset.id === t.id))))
+    return false;
+  return undefined;
+}
+// Replay toggles that landed while the detail item fetch
+// was in flight: that response may predate them, and no
+// detailPlayedSync existed yet to receive them live.
+// toggleMark is playedToggleSeq captured before the fetch
+// started; a fetch started after a toggle reads fresh data
+// (the backend drops the item cache before answering
+// mark_played), so older toggles must not replay.
+function replayDetailPlayedToggles(toggleMark) {
+  if (!detailPlayedSync) return;
+  const list = document.getElementById("episodeList");
+  const rows = list ? list.querySelectorAll(".episode") : [];
+  for (const t of playedToggles) {
+    if (t.seq <= toggleMark) continue;
+    const result = detailPlayedResult(t, detailPlayedSync, list, rows);
+    if (result !== undefined) detailPlayedSync.apply(result);
+  }
+}
+function applyPlayedToggles(rows, seriesId, toggleMark, server) {
+  for (const t of playedToggles) {
+    if (t.seq <= toggleMark) continue;
+    if (t.server !== (server || null)) continue;
+    rows.forEach(el => {
+      if ((t.series && t.id === String(seriesId)) ||
+          (!t.series && el.dataset.id === t.id))
+        el.dataset.played = t.played ? "1" : "";
+    });
+  }
+}
 let currentPage = "home";  // home|list|detail|favorites|aggregate|aggregate-favorites|panel
 function pushHistory(navState) {
   // Tag with the current server: after switching/removing/editing a
   // server, Back must not replay another server's item ids.
-  navState.server = state ? state.server : null;
+  // A caller that already knows the item's server (detail
+  // entry points) presets it and wins over the active one.
+  if (!navState.server)
+    navState.server = state ? state.server : null;
   try { history.pushState(navState, ""); } catch (e) { /* file:// */ }
 }
 function pushPanelHistory(kind) {
@@ -741,16 +875,19 @@ async function api(path, options = {}) {
   return data;
 }
 
-function imgUrl(item, type = "Primary") {
+function imgUrl(item, type = "Primary", server = null) {
   let tag = item.ImageTags && item.ImageTags[type];
   if (!tag && type === "Thumb") tag = item.ThumbImageTag;
   if (!tag && type === "Backdrop")
     tag = item.BackdropImageTags && item.BackdropImageTags[0];
   if (!tag) return null;
+  const imgServer = item._server || server;
   let url = "/local/img?item=" + encodeURIComponent(item.Id) +
          "&type=" + type + "&tag=" + encodeURIComponent(tag);
-  if (item._server && (!state || item._server !== state.server))
-    url += "&server=" + encodeURIComponent(item._server);
+  // Always bind the image to its confirmed server when known,
+  // even when it matches this tab's state.server: another tab
+  // may have switched the backend's active server meanwhile.
+  if (imgServer) url += "&server=" + encodeURIComponent(imgServer);
   return url;
 }
 
@@ -848,11 +985,21 @@ function gridSkeletonCount() {
   return Math.min(36, cols * 2);
 }
 
-function cardHtml(item, variant, resume = false) {
+// server is the list response's confirmed origin, stamped
+// onto posters whose items carry no _server of their own
+// (plain lists/favorites; aggregate and resume items are
+// pre-tagged). Without it dataset.server stays empty and
+// detail/mark identity falls back to possibly stale
+// tab state.
+function cardHtml(item, variant, resume = false, server = null) {
   const wide = variant === "wide";
+  const imgServer = item._server || server || null;
   const url = wide && item.Type !== "Episode"
-    ? imgUrl(item, "Thumb") || imgUrl(item, "Backdrop") || imgUrl(item)
-    : imgUrl(item) || imgUrl(item, "Thumb");
+    ? imgUrl(item, "Thumb", imgServer) ||
+      imgUrl(item, "Backdrop", imgServer) ||
+      imgUrl(item, "Primary", imgServer)
+    : imgUrl(item, "Primary", imgServer) ||
+      imgUrl(item, "Thumb", imgServer);
   const ud = item.UserData || {};
   let progress = "";
   if (ud.PlaybackPositionTicks && item.RunTimeTicks) {
@@ -882,7 +1029,7 @@ function cardHtml(item, variant, resume = false) {
   return `<div class="card${wide ? " wide" : ""}${
         progress ? " has-progress" : ""}" data-id="${esc(item.Id)}"
       data-type="${esc(item.Type)}"
-      data-server="${esc(item._server || "")}"
+      data-server="${esc(imgServer || "")}"
       data-played="${ud.Played ? "1" : ""}"
       data-series="${esc(item.SeriesId || "")}"
       data-fav="${ud.IsFavorite ? "1" : ""}"
@@ -906,7 +1053,8 @@ function bindCards(root) {
     // page; direct play is context-menu only.
     el.addEventListener("click", async () => {
       if (await ensureServer(el.dataset.server))
-        openItem(el.dataset.id, el.dataset.type);
+        openItem(el.dataset.id, el.dataset.type, true,
+                 el.dataset.server || null);
     });
     el.addEventListener("keydown", e => {
       if (e.repeat) return;
@@ -1120,9 +1268,15 @@ document.addEventListener("contextmenu", e => {
   $("ctxFav").textContent = card.dataset.type === "Episode"
     ? (card.dataset.fav ? "取消收藏剧集" : "收藏剧集")
     : (card.dataset.fav ? "取消收藏" : "收藏");
-  if (card.dataset.type === "Episode" && card.dataset.series &&
+  // Episode rows carry data-series for the played toggle,
+  // but their favorite entry is hidden, so do not spend an
+  // item fetch refreshing its label.
+  if (!card.classList.contains("episode") &&
+      card.dataset.type === "Episode" && card.dataset.series &&
       (!card.dataset.server || card.dataset.server === state.server)) {
-    api("item?id=" + encodeURIComponent(card.dataset.series))
+    api("item?id=" + encodeURIComponent(card.dataset.series) +
+        serverQuery(card.dataset.server ||
+                    (state && state.server)))
       .then(data => {
         card.dataset.fav =
           (data.item.UserData || {}).IsFavorite ? "1" : "";
@@ -1166,29 +1320,58 @@ $("ctxPlay").addEventListener("click", () => {
 });
 $("ctxPlayed").addEventListener("click", async () => {
   hideCtxMenu();
-  if (!ctxCard || !await ensureServer(ctxCard.dataset.server)) return;
-  const played = !ctxCard.dataset.played;
+  // Capture the card and its series id now, before any
+  // await: ctxCard is reassigned by the next right-click
+  // and the page can navigate to another series while this
+  // request is in flight, so reading either at response
+  // time could flip another card or attribute the toggle
+  // to the wrong series. Episode rows carry data-series
+  // like poster cards, so the card alone is the source.
+  const card = ctxCard;
+  if (!card) return;
+  const seriesId = card.dataset.series || null;
+  // Server the mark will act on: the card's own (aggregate
+  // cards switch first in ensureServer) or the active one.
+  const server = card.dataset.server ||
+    (state && state.server) || null;
+  // Direction as shown when the menu item was clicked: an
+  // earlier toggle on this same card landing during the
+  // ensureServer wait must not flip what this click sends.
+  const played = !card.dataset.played;
+  if (!await ensureServer(card.dataset.server)) return;
   try {
     await api("mark_played", {method: "POST", body: {
-      item_id: ctxCard.dataset.id, played}});
-    ctxCard.dataset.played = played ? "1" : "";
+      item_id: card.dataset.id, played, server}});
+    card.dataset.played = played ? "1" : "";
+    notePlayedToggle(card.dataset.id,
+                     card.dataset.type === "Series", played,
+                     seriesId, server);
     toast(played ? "已标记为已看" : "已标记为未看");
   } catch (e) { toast(e.message); }
 });
 $("ctxFav").addEventListener("click", async () => {
   hideCtxMenu();
-  if (!ctxCard || !await ensureServer(ctxCard.dataset.server)) return;
-  const favorite = !ctxCard.dataset.fav;
+  // Capture card, direction, target and server before any
+  // await, like ctxPlayed: ctxCard is reassigned by the
+  // next right-click and a server switch can land while
+  // this request is in flight. The named server binds the
+  // backend write to the card's own server.
+  const card = ctxCard;
+  if (!card) return;
+  const favorite = !card.dataset.fav;
   // Episodes favorite their whole series, never the episode.
-  const targetId = ctxCard.dataset.type === "Episode" &&
-    ctxCard.dataset.series ? ctxCard.dataset.series
-    : ctxCard.dataset.id;
+  const targetId = card.dataset.type === "Episode" &&
+    card.dataset.series ? card.dataset.series
+    : card.dataset.id;
+  const server = card.dataset.server ||
+    (state && state.server) || null;
+  if (!await ensureServer(card.dataset.server)) return;
   try {
     await api("mark_favorite", {method: "POST", body: {
-      item_id: targetId, favorite}});
-    ctxCard.dataset.fav = favorite ? "1" : "";
+      item_id: targetId, favorite, server}});
+    card.dataset.fav = favorite ? "1" : "";
     toast(favorite ? "已收藏" : "已取消收藏");
-    if (!favorite) hideUnfavoritedCard(ctxCard);
+    if (!favorite) hideUnfavoritedCard(card);
   } catch (e) { toast(e.message); }
 });
 
@@ -1264,6 +1447,7 @@ function showBrowse() {
   hidePanels();
   $("browse").classList.remove("hidden");
   currentDetailId = null;
+  detailPlayedSync = null;
 }
 async function renderFavorites() {
   showBrowse();
@@ -1273,14 +1457,16 @@ async function renderFavorites() {
   $("content").innerHTML =
     `<div class="row-title">我的收藏</div>
      <div class="grid">${skeletonCards(gridSkeletonCount())}</div>`;
-  const data = await api("favorites");
+  const data = await api("favorites" +
+    serverQuery(state && state.server, true));
   if (seq !== renderSeq) return;
   $("content").innerHTML =
     `<div class="row-title">我的收藏${data.total > data.items.length
       ? `<span class="muted" style="font-size:12px"> 显示 ${
         data.items.length} / 共 ${data.total} 个</span>` : ""}</div>` +
     (data.items.length
-      ? `<div class="grid">${data.items.map(item => cardHtml(item)).join("")}</div>`
+      ? `<div class="grid">${data.items.map(item =>
+          cardHtml(item, undefined, false, data.server)).join("")}</div>`
       : `<p class="muted">还没有收藏，在海报上右键收藏</p>`);
   bindCards($("content"));
   window.scrollTo(0, 0);
@@ -1357,13 +1543,38 @@ async function play(itemId, mediaSourceId, startTicks,
   } catch (e) { toast(e.message); }
 }
 
-async function openItem(id, type, pushNav = true) {
-  if (pushNav) pushHistory({kind: "detail", id});
+// Query suffix binding a detail read to a named server, so
+// the backend serves it from that server even if another
+// tab switches the active one mid-flight. Empty when no
+// server is known yet (backend falls back to active).
+function serverQuery(server, first = false) {
+  return server
+    ? (first ? "?" : "&") + "server=" + encodeURIComponent(server)
+    : "";
+}
+
+async function openItem(id, type, pushNav = true, serverHint = null) {
+  // The item's own server when the entry point knows it
+  // (poster dataset, episode list), else the active one.
+  // Named in the request and confirmed by the response's
+  // server field, so detailServer is the server that
+  // actually served the item — the identity later marks
+  // bind to — never a guess from request-time state.
+  const fetchServer = serverHint ||
+    (state && state.server) || null;
+  if (pushNav)
+    pushHistory({kind: "detail", id, server: fetchServer});
   const seq = ++renderSeq;
+  // Toggles landing while this fetch is in flight may not
+  // be reflected in its response; renderDetail replays
+  // those newer than this mark onto the mark button.
+  const toggleMark = playedToggleSeq;
   try {
-    const data = await api("item?id=" + encodeURIComponent(id));
+    const data = await api("item?id=" + encodeURIComponent(id) +
+                           serverQuery(fetchServer));
     if (seq !== renderSeq) return;
-    renderDetail(data.item, data);
+    renderDetail(data.item, data, toggleMark,
+                 data.server || fetchServer);
   } catch (e) { toast(e.message); }
 }
 
@@ -1387,8 +1598,10 @@ function streamLabel(stream) {
     ("轨道 " + stream.Index);
 }
 
-function renderDetail(item, defaults = {}) {
-  const url = imgUrl(item, "Primary");
+function renderDetail(item, defaults = {},
+                      toggleMark = playedToggleSeq,
+                      detailServer = (state && state.server) || null) {
+  const url = imgUrl(item, "Primary", detailServer);
   const sources = item.MediaSources || [];
   const ud = item.UserData || {};
   const resumeMin = ud.PlaybackPositionTicks
@@ -1513,16 +1726,35 @@ function renderDetail(item, defaults = {}) {
       play(item.Id, c.source, 0, c.audio, c.subtitle,
            c.sourceDefault, c.subtitleDeliveryUrl);
     });
+  // Register this detail's mark-button sync so a toggle
+  // landing from any entry point (this button, a context
+  // menu on the row or poster) updates UserData and the
+  // button label together with the episode rows.
+  detailPlayedSync = {id: String(item.Id), series: isSeries,
+    seriesId: isSeries ? String(item.Id)
+      : item.SeriesId ? String(item.SeriesId) : null,
+    server: detailServer ? String(detailServer) : null,
+    apply: played => {
+      ud.Played = played;
+      const b = $("markPlayedBtn");
+      if (b) b.textContent = played ? "标记为未看" : "标记为已看";
+    }};
+  replayDetailPlayedToggles(toggleMark);
   if ($("markPlayedBtn"))
     $("markPlayedBtn").addEventListener("click", async () => {
       const btn = $("markPlayedBtn");
       const target = !ud.Played;
       btn.disabled = true;
       try {
+        // Name the detail's own server: the backend binds
+        // the write to it, so a switch racing the click
+        // cannot mark a same-id item on the new server,
+        // and the toggle tag matches where it landed.
         await api("mark_played", {method: "POST",
-          body: {item_id: item.Id, played: target}});
-        ud.Played = target;
-        btn.textContent = target ? "标记为未看" : "标记为已看";
+          body: {item_id: item.Id, played: target,
+                 server: detailServer}});
+        notePlayedToggle(item.Id, isSeries, target,
+                         item.SeriesId || null, detailServer);
         toast(target ? "已标记为已看" : "已标记为未看");
       } catch (e) { toast(e.message); }
       btn.disabled = false;
@@ -1538,7 +1770,8 @@ function renderDetail(item, defaults = {}) {
     if (isEpisode) {
       // Episode UserData says nothing about the series: read the
       // series item (meta-cached) for its favorite state.
-      api("item?id=" + encodeURIComponent(favId)).then(data => {
+      api("item?id=" + encodeURIComponent(favId) +
+          serverQuery(detailServer)).then(data => {
         favState = !!(data.item.UserData || {}).IsFavorite;
         favLabel();
       }).catch(() => {});
@@ -1548,7 +1781,8 @@ function renderDetail(item, defaults = {}) {
       btn.disabled = true;
       try {
         await api("mark_favorite", {method: "POST",
-          body: {item_id: favId, favorite: target}});
+          body: {item_id: favId, favorite: target,
+                 server: detailServer}});
         favState = target;
         favLabel();
         toast(target ? "已收藏" : "已取消收藏");
@@ -1560,15 +1794,26 @@ function renderDetail(item, defaults = {}) {
   const seriesId = isSeries ? item.Id : item.SeriesId;
   if (seriesId)
     renderSeasons(seriesId, isSeries ? null : item.Id,
-                  isSeries ? null : item.SeasonId);
+                  isSeries ? null : item.SeasonId, toggleMark,
+                  detailServer);
   window.scrollTo(0, 0);
 }
 
-async function renderSeasons(seriesId, currentEpisodeId, currentSeasonId) {
+async function renderSeasons(seriesId, currentEpisodeId,
+                             currentSeasonId,
+                             detailToggleMark = playedToggleSeq,
+                             detailServer = null) {
   const area = $("seriesArea");
   const seq = renderSeq;
+  // The detail's own server: seasons/episodes bind to it
+  // by name (not the active server, which another tab may
+  // have switched), and it tags the list so toggle sync
+  // can scope row matches to it.
+  const seasonsServer = detailServer ||
+    (state && state.server) || null;
   try {
-    const {items} = await api("seasons?id=" + encodeURIComponent(seriesId));
+    const {items} = await api("seasons?id=" +
+      encodeURIComponent(seriesId) + serverQuery(seasonsServer));
     if (seq !== renderSeq) return;
     if (!items.length) { area.innerHTML = '<p class="muted">没有季信息</p>'; return; }
     let activeSeason = items.findIndex(s => s.Id === currentSeasonId);
@@ -1582,31 +1827,45 @@ async function renderSeasons(seriesId, currentEpisodeId, currentSeasonId) {
         `<button data-id="${esc(s.Id)}" class="${
           i === activeSeason ? "active" : ""}">
            ${esc(s.Name || ("第 " + (s.IndexNumber ?? i + 1) + " 季"))}</button>`
-      ).join("")}</div><div class="episodes" id="episodeList"></div>`;
+      ).join("")}</div><div class="episodes" id="episodeList"
+        data-series-id="${esc(seriesId)}"
+        data-server="${esc(seasonsServer || "")}"></div>`;
     let loadSeq = 0;
     const load = async seasonId => {
       const mySeq = ++loadSeq;
+      const toggleMark = playedToggleSeq;
       const {items: eps} = await api("episodes?series_id=" +
         encodeURIComponent(seriesId) + "&season_id=" +
-        encodeURIComponent(seasonId));
+        encodeURIComponent(seasonId) + serverQuery(seasonsServer));
       if (seq !== renderSeq || mySeq !== loadSeq) return;
       $("episodeList").innerHTML = eps.map(ep => {
-        const url = imgUrl(ep, "Primary") || imgUrl(ep, "Thumb");
+        const url = imgUrl(ep, "Primary", seasonsServer) ||
+          imgUrl(ep, "Thumb", seasonsServer);
         const ud = ep.UserData || {};
-        const watched = ud.Played ? " · 已看" : "";
         const resume = ud.PlaybackPositionTicks
           ? " · 看到 " + Math.floor(ud.PlaybackPositionTicks / 600000000) + " 分钟" : "";
         const current = ep.Id === currentEpisodeId;
-        return `<div class="episode" data-id="${esc(ep.Id)}" data-type="Episode" data-played="${ud.Played ? "1" : ""}"
+        return `<div class="episode" data-id="${esc(ep.Id)}" data-type="Episode" data-series="${esc(seriesId)}" data-server="${esc(seasonsServer || "")}" data-played="${ud.Played ? "1" : ""}"
           ${current ? 'style="border-color:var(--accent)"' : ""}>
           ${url ? `<img loading="lazy" src="${esc(url)}" alt="">` : ""}
           <div style="flex:1"><div>${esc(ep.IndexNumber != null ? ep.IndexNumber + ". " : "")}${
             esc(ep.Name || "")}${current ? "（当前）" : ""}</div>
-          <div class="sub">${esc(subText(ep))}${watched}${resume}</div></div></div>`;
+          <div class="sub">${esc(subText(ep))}<span class="watched-label"> · 已看</span>${resume}</div></div>
+          <span class="played-check" aria-hidden="true"><svg viewBox="0 0 12 12"><path d="M2.4 6.4 4.9 8.9 9.6 3.2" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span></div>`;
       }).join("") || '<p class="muted">这一季没有集</p>';
-      $("episodeList").querySelectorAll(".episode").forEach(el =>
+      const rows = $("episodeList").querySelectorAll(".episode");
+      rows.forEach(el =>
         el.addEventListener("click",
-          () => openItem(el.dataset.id, "Episode")));
+          () => openItem(el.dataset.id, "Episode", true,
+                         el.dataset.server || seasonsServer)));
+      applyPlayedToggles(rows, seriesId, toggleMark, seasonsServer);
+      // Second detail replay now that rows exist: the one in
+      // renderDetail ran before this list rendered, so an
+      // episode toggle without a seriesId could not use the
+      // visible-row fallback there. Replaying the same range
+      // is idempotent (results apply in seq order, latest
+      // definite one wins), including on season switches.
+      replayDetailPlayedToggles(detailToggleMark);
     };
     area.querySelectorAll("#seasonTabs button").forEach(btn =>
       btn.addEventListener("click", () => {
@@ -1752,7 +2011,7 @@ async function renderHome(seq, keepExisting = false,
   const libRequest = opts.skipLib ? Promise.resolve([])
     : Promise.all(rowLibs.map(v =>
         api("items?" + listParams(v.Id, 0, "year"))
-          .then(r => ({ok: true, items: r.items}))
+          .then(r => ({ok: true, items: r.items, server: r.server}))
           .catch(() => ({ok: false, items: []}))));
   // 最新上映 fetches in parallel but fills its section
   // asynchronously, exactly like the library rows: a slow
@@ -1764,8 +2023,9 @@ async function renderHome(seq, keepExisting = false,
   // failure or api_days=0 leaves no cache to absorb it).
   const latestRequest = opts.skipLatest ? null
     : api("items?" + new URLSearchParams(
-        {start: 0, limit: 24, sort: "year"}))
-        .then(r => ({ok: true, items: r.items}))
+        {start: 0, limit: 24, sort: "year"}) +
+        serverQuery(state && state.server))
+        .then(r => ({ok: true, items: r.items, server: r.server}))
         .catch(() => ({ok: false, items: []}));
   // 暂无内容 only once every row has settled: resume painted,
   // latest and library fetches done, and — in the two-phase
@@ -1815,7 +2075,8 @@ async function renderHome(seq, keepExisting = false,
         if (row0) keptScroll.set("latest", row0.scrollLeft);
         section.innerHTML =
           rowHeadHtml("最新上映", null, "latest") +
-          `<div class="row-scroll">${latest.items.map(item => cardHtml(item)).join("")}</div>`;
+          `<div class="row-scroll">${latest.items.map(item =>
+            cardHtml(item, undefined, false, latest.server)).join("")}</div>`;
         bindCards(section);
         bindRows(section);
         restoreScroll(section);
@@ -1828,8 +2089,9 @@ async function renderHome(seq, keepExisting = false,
   // rejection.
   if (latestRequest) finishLatest().catch(() => {});
   const resume = await api(
-    "resume?limit=24" + (forceResume ? "&force=1" : ""))
-    .then(r => ({ok: true, items: r.items,
+    "resume?limit=24" + (forceResume ? "&force=1" : "") +
+    serverQuery(state && state.server))
+    .then(r => ({ok: true, items: r.items, server: r.server,
                  version: r.resume_version ?? null,
                  attemptedNetwork: !!r.attempted_network}))
     .catch(() => ({ok: false, items: []}));
@@ -1852,7 +2114,8 @@ async function renderHome(seq, keepExisting = false,
   if (resume.items.length)
     html += rowHeadHtml("继续播放", null, "resume") +
       `<div class="row-scroll">${resume.items
-        .map(item => cardHtml(item, "wide", true)).join("")}</div>`;
+        .map(item => cardHtml(item, "wide", true,
+                              resume.server)).join("")}</div>`;
   // Carry the latest section node over the swap — skeleton,
   // kept posters, or a latest result that already landed —
   // so a pending fill still finds it in the new DOM, in
@@ -1928,7 +2191,8 @@ async function renderHome(seq, keepExisting = false,
     const row0 = section.querySelector(".row-scroll");
     if (row0) keptScroll.set("lib:" + v.Id, row0.scrollLeft);
     section.innerHTML = rowHeadHtml(v.Name || "", v.Id) +
-      `<div class="row-scroll">${items.map(item => cardHtml(item)).join("")}</div>`;
+      `<div class="row-scroll">${items.map(item =>
+        cardHtml(item, undefined, false, res.server)).join("")}</div>`;
     bindCards(section);
     bindRows(section);
     restoreScroll(section);
@@ -1980,7 +2244,8 @@ async function renderList(append = false) {
   const grid = $("listGrid");
   if (!append) grid.innerHTML = "";
   const before = grid.children.length;
-  grid.insertAdjacentHTML("beforeend", data.items.map(item => cardHtml(item)).join(""));
+  grid.insertAdjacentHTML("beforeend", data.items.map(item =>
+    cardHtml(item, undefined, false, data.server)).join(""));
   bindCards(grid);
   listStart += data.items.length;
   const more = $("moreBtn");
@@ -1993,6 +2258,7 @@ async function renderList(append = false) {
 async function showView(viewId, pushNav = true, keepExisting = false,
                         forceResume = undefined) {
   currentDetailId = null;
+  detailPlayedSync = null;
   if (pushNav) pushHistory(viewId
     ? {kind: "list", view: viewId} : {kind: "home"});
   const seq = ++renderSeq;
@@ -2039,8 +2305,16 @@ function hidePanels() {
     $(id).classList.add("hidden");
 }
 
+let tabsSeq = 0;
 async function refreshTabs() {
-  const {items} = await api("views");
+  const seq = ++tabsSeq;
+  const reqServer = state && state.server;
+  const data = await api("views" + serverQuery(reqServer, true));
+  const resServer = data.server || reqServer;
+  if (seq !== tabsSeq ||
+      (resServer && state && state.server && resServer !== state.server))
+    return;
+  const items = data.items;
   libraryViews = items;
   $("viewTabs").innerHTML = items.map(v =>
       `<button data-id="${esc(v.Id)}" class="side-item"
@@ -2189,11 +2463,12 @@ window.addEventListener("popstate", async e => {
   $("browse").classList.remove("hidden");
   try {
     if (nav.kind === "detail" && nav.id) {
-      await openItem(nav.id, null, false);
+      await openItem(nav.id, null, false, nav.server || null);
     } else if (nav.kind === "list" && nav.view) {
       await showView(nav.view, false);
     } else if (nav.kind === "search" && nav.term) {
       currentDetailId = null;
+      detailPlayedSync = null;
       listParent = null; listSearch = nav.term;
       renderSeq++;
       await renderList();
@@ -2439,6 +2714,7 @@ async function renderAggregate(term) {
   $("loginPanel").classList.add("hidden");
   $("browse").classList.remove("hidden");
   currentDetailId = null;
+  detailPlayedSync = null;
   currentPage = "aggregate";
   setSideActive(null);
   clearViewActive();
@@ -2791,6 +3067,10 @@ $("removeServerBtn").addEventListener("click", async () => {
     state = await api("logout", {method: "POST", body: {server: state.server}});
     renderState();
     if (state.logged_in) { await refreshTabs(); await showView(null, false); }
+    else {
+      currentDetailId = null;
+      detailPlayedSync = null;
+    }
   } catch (e) { toast(e.message); }
 });
 async function doSearch() {
@@ -2800,6 +3080,8 @@ async function doSearch() {
   if (!term) { showView(currentView); return; }
   recordSearch(term);
   pushHistory({kind: "search", term});
+  currentDetailId = null;
+  detailPlayedSync = null;
   listParent = null; listSearch = term;
   renderSeq++;
   try { await renderList(); } catch (e) { toast(e.message); }

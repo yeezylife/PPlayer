@@ -184,9 +184,185 @@ fn build_tray_menu(
         .build()
 }
 
+/// On Windows portable builds, lazily ensure `HKCU\Software\Classes\AppUserModelId\{identifier}`
+/// exists with `DisplayName` and optional `IconUri` once per process before the
+/// first desktop notification is sent. Registration failure is logged and
+/// never blocks startup or the notification itself.
+#[cfg(target_os = "windows")]
+fn ensure_portable_aumid(app: &tauri::AppHandle) {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    if !etlp_server::platform::is_portable() {
+        return;
+    }
+    INIT.call_once(|| {
+        const EMBEDDED_APP_ICON: &[u8] =
+            include_bytes!("../../public/app-icon.png");
+        let cfg = app.config();
+        let identifier = cfg.identifier.as_str();
+        let display_name = cfg.product_name.as_deref().unwrap_or("etlp");
+        let icon_uri = etlp_server::platform::data_dir().and_then(|dir| {
+            let path = dir.join("app_icon.png");
+            if !path.exists()
+                && let Err(e) = std::fs::create_dir_all(&dir)
+                    .and_then(|()| std::fs::write(&path, EMBEDDED_APP_ICON))
+            {
+                tracing::warn!(
+                    "failed to materialize portable notification icon at {}: {e}",
+                    path.display()
+                );
+                return None;
+            }
+            Some(path.to_string_lossy().into_owned())
+        });
+        if let Err(e) =
+            register_hkcu_aumid(identifier, display_name, icon_uri.as_deref())
+        {
+            tracing::warn!("portable AUMID registration failed: {e}");
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn register_hkcu_aumid(
+    identifier: &str,
+    display_name: &str,
+    icon_uri: Option<&str>,
+) -> Result<(), String> {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE,
+        REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegQueryValueExW,
+        RegSetValueExW,
+    };
+    use windows::core::PCWSTR;
+
+    struct RegKeyGuard(HKEY);
+    impl Drop for RegKeyGuard {
+        fn drop(&mut self) {
+            // SAFETY: handle was created by RegCreateKeyExW and is owned here.
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+
+    fn to_wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn read_reg_sz(hkey: HKEY, name: &str) -> Option<String> {
+        let wide_name = to_wide_nul(name);
+        let mut val_type = REG_VALUE_TYPE::default();
+        let mut byte_len: u32 = 0;
+        // SAFETY: querying required buffer size for a string registry value.
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(wide_name.as_ptr()),
+                None,
+                Some(&mut val_type),
+                None,
+                Some(&mut byte_len),
+            )
+        };
+        if status.is_err() || val_type != REG_SZ || byte_len == 0 {
+            return None;
+        }
+        let u16_len = (byte_len as usize).div_ceil(2);
+        let mut buf: Vec<u16> = vec![0; u16_len];
+        let mut actual_bytes = byte_len;
+        // SAFETY: buffer is sized to hold `actual_bytes` bytes.
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(wide_name.as_ptr()),
+                None,
+                Some(&mut val_type),
+                Some(buf.as_mut_ptr().cast::<u8>()),
+                Some(&mut actual_bytes),
+            )
+        };
+        if status.is_err() {
+            return None;
+        }
+        let len = (actual_bytes as usize / 2).min(buf.len());
+        let trimmed = buf
+            .get(..len)
+            .map(|s| {
+                let end = s.iter().position(|&c| c == 0).unwrap_or(s.len());
+                s.get(..end).unwrap_or(s)
+            })
+            .unwrap_or(&[]);
+        Some(String::from_utf16_lossy(trimmed))
+    }
+
+    fn write_reg_sz(hkey: HKEY, name: &str, value: &str) -> Result<(), String> {
+        let wide_name = to_wide_nul(name);
+        let wide_val = to_wide_nul(value);
+        let byte_slice = unsafe {
+            std::slice::from_raw_parts(
+                wide_val.as_ptr().cast::<u8>(),
+                wide_val.len() * std::mem::size_of::<u16>(),
+            )
+        };
+        // SAFETY: wide_name and byte_slice are valid null-terminated UTF-16.
+        let status = unsafe {
+            RegSetValueExW(
+                hkey,
+                PCWSTR(wide_name.as_ptr()),
+                None,
+                REG_SZ,
+                Some(byte_slice),
+            )
+        };
+        if status.is_ok() {
+            Ok(())
+        } else {
+            Err(format!("RegSetValueExW({name}) failed: {status:?}"))
+        }
+    }
+
+    let subkey = to_wide_nul(&format!(
+        "Software\\Classes\\AppUserModelId\\{identifier}"
+    ));
+    let mut hkey = HKEY::default();
+    // SAFETY: creating/opening HKCU AppUserModelId key (no elevation required).
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_READ | KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if status.is_err() {
+        return Err(format!("RegCreateKeyExW failed: {status:?}"));
+    }
+    let guard = RegKeyGuard(hkey);
+
+    if read_reg_sz(guard.0, "DisplayName").as_deref() != Some(display_name) {
+        write_reg_sz(guard.0, "DisplayName", display_name)?;
+    }
+    if let Some(icon) = icon_uri
+        && read_reg_sz(guard.0, "IconUri").as_deref() != Some(icon)
+    {
+        write_reg_sz(guard.0, "IconUri", icon)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn ensure_portable_aumid(_app: &tauri::AppHandle) {}
+
 /// Show a best-effort system notification. Failures (e.g. permissions denied)
 /// are ignored so notification problems never affect the app.
 fn notify(app: &tauri::AppHandle, title: &str, body: &str) {
+    ensure_portable_aumid(app);
     use tauri_plugin_notification::NotificationExt as _;
     let _ = app.notification().builder().title(title).body(body).show();
 }
@@ -259,7 +435,12 @@ fn migrate_autostart(app: &tauri::AppHandle, legacy_pref: bool) {
                  General → Login Items, please remove it manually.",
             )
         };
-        notify(app, title, body);
+        let app_handle = app.clone();
+        let title = title.to_owned();
+        let body = body.to_owned();
+        drop(tauri::async_runtime::spawn_blocking(move || {
+            notify(&app_handle, &title, &body);
+        }));
     }
 
     // 3. Drop the redundant persisted preference; OS state is now the truth.
@@ -1005,7 +1186,12 @@ pub fn run() {
                                 } else {
                                     format!("Failed to start service: {e}")
                                 };
-                                notify(&app_handle, "etlp", &body);
+                                let notify_handle = app_handle.clone();
+                                drop(tauri::async_runtime::spawn_blocking(
+                                    move || {
+                                        notify(&notify_handle, "etlp", &body);
+                                    },
+                                ));
                             }
                         }
                     }

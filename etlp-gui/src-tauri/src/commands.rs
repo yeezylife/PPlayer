@@ -1423,6 +1423,56 @@ fn build_bangumi_api() -> Result<Option<etlp_sync::BangumiApi>, String> {
     Ok(Some(api))
 }
 
+/// Start the Trakt OAuth Device Code flow: request a code, open the activation
+/// page, and poll in the background until authorized.
+async fn begin_trakt_device_flow(
+    app: &tauri::AppHandle,
+    mut api: etlp_sync::TraktApi,
+) -> Result<String, String> {
+    use tauri_plugin_opener::OpenerExt as _;
+
+    let code_resp = api
+        .request_device_code()
+        .await
+        .map_err(|e| format!("request trakt device code: {e}"))?;
+    let url = if !code_resp.verification_url.is_empty() {
+        format!(
+            "{}/{}",
+            code_resp.verification_url.trim_end_matches('/'),
+            code_resp.user_code
+        )
+    } else {
+        format!("https://trakt.tv/activate/{}", code_resp.user_code)
+    };
+    info!(
+        user_code = %code_resp.user_code,
+        verification_url = %url,
+        "refresh_trakt_auth: opening device activation page"
+    );
+    app.opener()
+        .open_url(&url, None::<&str>)
+        .map_err(|e| format!("open trakt authorize page: {e}"))?;
+
+    tauri::async_runtime::spawn(async move {
+        match api
+            .poll_device_token(
+                &code_resp.device_code,
+                code_resp.interval,
+                code_resp.expires_in,
+            )
+            .await
+        {
+            Ok(_token) => {
+                info!("refresh_trakt_auth: trakt token acquired");
+            }
+            Err(e) => {
+                warn!("refresh_trakt_auth: device flow failed: {e}");
+            }
+        }
+    });
+    Ok(AUTH_OPENED.to_owned())
+}
+
 /// Refresh the Trakt authorization.
 ///
 /// Loads the saved token and tries to refresh it; if no valid token can be
@@ -1433,60 +1483,36 @@ fn build_bangumi_api() -> Result<Option<etlp_sync::BangumiApi>, String> {
 pub async fn refresh_trakt_auth(
     app: tauri::AppHandle,
 ) -> Result<String, String> {
-    use tauri_plugin_opener::OpenerExt as _;
-
     let Some(mut api) = build_trakt_api()? else {
         return Err(ERR_NOT_CONFIGURED.to_owned());
     };
+
+    let has_token = match api.load_token() {
+        Ok(has_token) => has_token,
+        Err(e) => return Err(format!("trakt auth failed: {e}")),
+    };
+    if !has_token {
+        return begin_trakt_device_flow(&app, api).await;
+    }
 
     match api.ensure_auth().await {
         Ok(true) => {
             info!("refresh_trakt_auth: authorization valid");
             Ok(AUTH_VALID.to_owned())
         }
-        Ok(false) => {
-            let code_resp = api
-                .request_device_code()
-                .await
-                .map_err(|e| format!("request trakt device code: {e}"))?;
-            let url = if !code_resp.verification_url.is_empty() {
-                format!(
-                    "{}/{}",
-                    code_resp.verification_url.trim_end_matches('/'),
-                    code_resp.user_code
-                )
-            } else {
-                format!("https://trakt.tv/activate/{}", code_resp.user_code)
-            };
-            info!(
-                user_code = %code_resp.user_code,
-                verification_url = %url,
-                "refresh_trakt_auth: opening device activation page"
-            );
-            app.opener()
-                .open_url(&url, None::<&str>)
-                .map_err(|e| format!("open trakt authorize page: {e}"))?;
-
-            tauri::async_runtime::spawn(async move {
-                match api
-                    .poll_device_token(
-                        &code_resp.device_code,
-                        code_resp.interval,
-                        code_resp.expires_in,
-                    )
-                    .await
-                {
-                    Ok(_token) => {
-                        info!("refresh_trakt_auth: trakt token acquired");
-                    }
-                    Err(e) => {
-                        warn!("refresh_trakt_auth: device flow failed: {e}");
-                    }
-                }
-            });
-            Ok(AUTH_OPENED.to_owned())
+        Ok(false) => begin_trakt_device_flow(&app, api).await,
+        Err(
+            e @ (etlp_sync::SyncError::Io(_) | etlp_sync::SyncError::Json(_)),
+        ) => {
+            warn!("refresh_trakt_auth: local token/response error: {e}");
+            Err(format!("trakt auth failed: {e}"))
         }
-        Err(e) => Err(format!("trakt auth failed: {e}")),
+        Err(e) => {
+            warn!(
+                "refresh_trakt_auth: token refresh failed, starting device flow: {e}"
+            );
+            begin_trakt_device_flow(&app, api).await
+        }
     }
 }
 
@@ -1530,7 +1556,26 @@ pub async fn test_trakt_auth() -> Result<bool, String> {
     let Some(mut api) = build_trakt_api()? else {
         return Err(ERR_NOT_CONFIGURED.to_owned());
     };
-    let ok = api.ensure_auth().await.map_err(|e| format!("{e}"))?;
+    let has_token = match api.load_token() {
+        Ok(has_token) => has_token,
+        Err(e) => return Err(format!("{e}")),
+    };
+    if !has_token {
+        info!(ok = false, "test_trakt_auth");
+        return Ok(false);
+    }
+    let ok = match api.ensure_auth().await {
+        Ok(ok) => ok,
+        Err(
+            e @ (etlp_sync::SyncError::Io(_) | etlp_sync::SyncError::Json(_)),
+        ) => return Err(format!("{e}")),
+        Err(e) => {
+            warn!(
+                "test_trakt_auth: token refresh failed, treating as unauthorized: {e}"
+            );
+            false
+        }
+    };
     info!(ok, "test_trakt_auth");
     Ok(ok)
 }

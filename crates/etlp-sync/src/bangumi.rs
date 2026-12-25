@@ -52,9 +52,6 @@ const BGM_CACHE_CAPACITY: u64 = 2048;
 /// API pre-screening.
 const UNRANKED_AIRED_TITLE_SIMILARITY: f64 = 0.9;
 
-/// Minimum title score required after the wider fuzzy premiere-date retry.
-const FUZZY_RETRY_TITLE_MIN_SCORE: f64 = 0.9;
-
 /// Raw JSON cache for BGM read-only API responses.
 ///
 /// Keyed by an opaque string (`"search:{kw}:{from}"`, `"subject:{id}"`, …).
@@ -552,8 +549,10 @@ impl BangumiApi {
         .await?;
         let val: serde_json::Value =
             crate::curl::json_logged(DOMAIN, resp).await?;
-        self.cache.insert(cache_key, val.clone()).await;
-        serde_json::from_value(val).map_err(SyncError::Json)
+        let parsed: BangumiSubject =
+            serde_json::from_value(val.clone()).map_err(SyncError::Json)?;
+        self.cache.insert(cache_key, val).await;
+        Ok(parsed)
     }
 
     /// Fetch all main episodes (type=0) for a subject (Moka-cached).
@@ -591,25 +590,32 @@ impl BangumiApi {
             .await?;
             let page: serde_json::Value =
                 crate::curl::json_logged(DOMAIN, resp).await?;
-            if total == 0 {
-                total = page.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+            if offset == 0 {
+                total = page
+                    .get("total")
+                    .and_then(|v| v.as_u64())
+                    .ok_or(SyncError::MissingField { field: "total" })?;
             }
             let items = page
                 .get("data")
                 .and_then(|d| d.as_array())
-                .cloned()
-                .unwrap_or_default();
+                .ok_or(SyncError::MissingField { field: "data" })?;
             let fetched = items.len() as u64;
-            all_data.extend(items);
+            all_data.extend(items.iter().cloned());
             offset += fetched;
-            if fetched == 0 || offset >= total {
+            if offset >= total {
                 break;
+            }
+            if fetched == 0 {
+                return Err(SyncError::MissingField { field: "data" });
             }
         }
 
         let list_val = serde_json::json!({ "total": total, "data": all_data });
-        self.cache.insert(cache_key, list_val.clone()).await;
-        serde_json::from_value(list_val).map_err(SyncError::Json)
+        let list: BangumiEpisodeList = serde_json::from_value(list_val.clone())
+            .map_err(SyncError::Json)?;
+        self.cache.insert(cache_key, list_val).await;
+        Ok(list)
     }
 
     /// Fetch subjects related to `subject_id` (sequel/prequel/alternate, Moka-cached).
@@ -632,21 +638,24 @@ impl BangumiApi {
         .await?;
         let val: serde_json::Value =
             crate::curl::json_logged(DOMAIN, resp).await?;
-        self.cache.insert(cache_key, val.clone()).await;
-        serde_json::from_value(val).map_err(SyncError::Json)
+        let parsed: Vec<BangumiRelated> =
+            serde_json::from_value(val.clone()).map_err(SyncError::Json)?;
+        self.cache.insert(cache_key, val).await;
+        Ok(parsed)
     }
 
     /// Fetch [`bangumi_web::SubjectDetail`] for one subject using the JSON API.
     ///
     /// Delegates to the cached `get_subject` and `get_episodes` calls so
     /// concurrent requests for the same subject are served from the Moka cache.
+    /// Propagates network/API errors instead of swallowing them as missing.
     pub(crate) async fn fetch_subject_detail_api(
         &self,
         subject_id: u64,
-    ) -> Option<crate::bangumi_web::SubjectDetail> {
+    ) -> Result<crate::bangumi_web::SubjectDetail> {
         use crate::bangumi_web::{EpEntry, SubjectDetail};
 
-        let subject = self.get_subject(subject_id).await.ok()?;
+        let subject = self.get_subject(subject_id).await?;
         let start_date = subject.date.clone();
         let (name, name_jp) = if subject.name_cn.is_empty() {
             (subject.name.clone(), None)
@@ -654,16 +663,9 @@ impl BangumiApi {
             (subject.name_cn.clone(), Some(subject.name.clone()))
         };
 
-        let ep_list = match self.get_episodes(subject_id).await {
-            Ok(l) => l,
-            Err(e) => {
-                debug!(
-                    subject_id,
-                    "bangumi: detail fetch episodes failed: {e}"
-                );
-                return None;
-            }
-        };
+        let ep_list = self.get_episodes(subject_id).await.inspect_err(|e| {
+            debug!(subject_id, "bangumi: detail fetch episodes failed: {e}");
+        })?;
 
         let mut episodes: Vec<EpEntry> = ep_list
             .data
@@ -693,7 +695,7 @@ impl BangumiApi {
             "bangumi: detail_fetch_api"
         );
 
-        Some(SubjectDetail {
+        Ok(SubjectDetail {
             subject_id,
             name,
             name_jp,
@@ -957,11 +959,8 @@ impl BangumiApi {
         limit: u32,
         air_date_from: Option<&str>,
         air_date_to: Option<&str>,
-    ) -> Vec<crate::bangumi_web::SubjectCandidate> {
-        use crate::bangumi_web::{
-            BANGUMI_CANDIDATE_PRESCREEN_SCORE, SubjectCandidate,
-            base_match_score,
-        };
+    ) -> Result<Vec<crate::bangumi_web::SubjectCandidate>> {
+        use crate::bangumi_web::{SubjectCandidate, base_match_score};
 
         let cache_key: Arc<str> = format!(
             "search:{}:{}:{}",
@@ -993,65 +992,70 @@ impl BangumiApi {
             air_date: Option<String>,
         }
 
-        let page_val: serde_json::Value = if let Some(cached) =
-            self.cache.get(&cache_key).await
-        {
-            cached
-        } else {
-            // V0 search path — url() already includes the /v0 prefix.
-            let url = format!(
-                "{}/{PATH_SEARCH_SUBJECTS}?limit={limit}&offset=0",
-                self.base_url.trim_end_matches('/')
-            );
-            // Deliberately omit `sort` — BGM defaults to match ranking.
-            let mut air_date: Vec<String> = Vec::new();
-            if let Some(from) = air_date_from {
-                air_date.push(format!(">={from}"));
-            }
-            if let Some(to) = air_date_to {
-                air_date.push(format!("<={to}"));
-            }
-            let body = if air_date.is_empty() {
-                serde_json::json!({
-                    "keyword": keyword.trim(),
-                    "filter": { "type": [2], "nsfw": true }
-                })
+        let page_val: serde_json::Value =
+            if let Some(cached) = self.cache.get(&cache_key).await {
+                cached
             } else {
-                serde_json::json!({
-                    "keyword": keyword.trim(),
-                    "filter": {
-                        "type": [2],
-                        "nsfw": true,
-                        "air_date": air_date
-                    }
-                })
-            };
+                // V0 search path — url() already includes the /v0 prefix.
+                let url = format!(
+                    "{}/{PATH_SEARCH_SUBJECTS}?limit={limit}&offset=0",
+                    self.base_url.trim_end_matches('/')
+                );
+                // Deliberately omit `sort` — BGM defaults to match ranking.
+                let mut air_date: Vec<String> = Vec::new();
+                if let Some(from) = air_date_from {
+                    air_date.push(format!(">={from}"));
+                }
+                if let Some(to) = air_date_to {
+                    air_date.push(format!("<={to}"));
+                }
+                let body = if air_date.is_empty() {
+                    serde_json::json!({
+                        "keyword": keyword.trim(),
+                        "filter": { "type": [2], "nsfw": true }
+                    })
+                } else {
+                    serde_json::json!({
+                        "keyword": keyword.trim(),
+                        "filter": {
+                            "type": [2],
+                            "nsfw": true,
+                            "air_date": air_date
+                        }
+                    })
+                };
 
-            // No auth header: v0 search rejects tokens with 400.
-            let resp = match self
-                .http
-                .post(&url)
-                .headers(self.anon_headers())
-                .json(&body)
-                .send()
+                // No auth header: v0 search rejects tokens with 400.
+                // Retry transient failures (429/502/503/504/timeout/connect)
+                // consistently with detail/episode/relation requests.
+                let resp = crate::curl::send_logged(
+                    DOMAIN,
+                    self.http
+                        .post(&url)
+                        .headers(self.anon_headers())
+                        .json(&body),
+                )
                 .await
-            {
-                Ok(r) => r,
-                Err(e) => {
+                .inspect_err(|e| {
                     debug!(keyword, "bangumi: api_search failed: {e}");
-                    return Vec::new();
-                }
+                })?;
+                let val: serde_json::Value =
+                    crate::curl::json_logged(DOMAIN, resp).await?;
+                // Validate `data` before inserting into the shared cache so a
+                // malformed HTTP 200 payload is never cached as empty.
+                let data_val = val
+                    .get("data")
+                    .ok_or(SyncError::MissingField { field: "data" })?;
+                let _: Vec<Entry> = serde_json::from_value(data_val.clone())
+                    .inspect_err(|e| {
+                        debug!(
+                            keyword,
+                            "bangumi: api_search data parse failed: {e}"
+                        );
+                    })?;
+                self.cache.insert(cache_key, val.clone()).await;
+                val
             };
-            let val: serde_json::Value = match resp.json().await {
-                Ok(v) => v,
-                Err(e) => {
-                    debug!(keyword, "bangumi: api_search parse failed: {e}");
-                    return Vec::new();
-                }
-            };
-            self.cache.insert(cache_key, val.clone()).await;
-            val
-        };
 
         // Today as UNIX-days converted to a YYYY-MM-DD string; used to pass
         // the "rare new anime" exception for entries without rank or score.
@@ -1063,10 +1067,13 @@ impl BangumiApi {
             days_to_date(secs / 86_400)
         })();
 
-        let entries: Vec<Entry> = page_val
+        let data_val = page_val
             .get("data")
-            .and_then(|d| serde_json::from_value(d.clone()).ok())
-            .unwrap_or_default();
+            .ok_or(SyncError::MissingField { field: "data" })?;
+        let entries: Vec<Entry> = serde_json::from_value(data_val.clone())
+            .inspect_err(|e| {
+                debug!(keyword, "bangumi: api_search data parse failed: {e}");
+            })?;
 
         let candidates: Vec<SubjectCandidate> = entries
             .into_iter()
@@ -1114,15 +1121,13 @@ impl BangumiApi {
                         return None;
                     }
                 }
-                let pass = sim >= BANGUMI_CANDIDATE_PRESCREEN_SCORE;
                 debug!(
                     subject_id = e.id,
                     name = %name,
                     score = sim,
-                    result = if pass { "pass" } else { "skip" },
-                    "bangumi: api_candidate_prescreen"
+                    "bangumi: api_candidate_kept"
                 );
-                pass.then_some(SubjectCandidate {
+                Some(SubjectCandidate {
                     subject_id: e.id,
                     name,
                     name_jp,
@@ -1136,7 +1141,7 @@ impl BangumiApi {
             air_date_from = air_date_from.unwrap_or("none"),
             "bangumi: api_search"
         );
-        candidates
+        Ok(candidates)
     }
 }
 
@@ -1172,86 +1177,78 @@ pub struct WebScrapeReq<'a> {
     pub episode_air_date: Option<&'a str>,
 }
 
-#[derive(Debug, Default)]
-struct FailedCandidates {
-    /// Initial search candidates (from `collect_details`) whose detail fetch failed.
-    seed: std::collections::HashMap<u64, (String, f64)>,
-    /// Expanded candidates (from chain / worldview traversal) whose detail fetch failed.
-    expanded: std::collections::HashMap<u64, (String, f64)>,
+/// Result of collecting candidates for one search stage.
+struct CollectedStage {
+    /// Loaded candidate details (the locked `data[0]` root subject).
+    details: Vec<crate::bangumi_web::SubjectDetail>,
+    /// Remaining candidates from the same search response whose details are
+    /// deferred until after root full-chain and worldview fallbacks fail.
+    deferred: Vec<crate::bangumi_web::SubjectCandidate>,
 }
 
-impl FailedCandidates {
-    fn record(
-        target: &mut std::collections::HashMap<u64, (String, f64)>,
-        candidate: &crate::bangumi_web::SubjectCandidate,
-        all_keywords: &[&str],
-    ) {
-        let score = all_keywords
-            .iter()
-            .map(|k| {
-                crate::bangumi_web::base_match_score(
-                    k,
-                    &candidate.name,
-                    candidate.name_jp.as_deref().unwrap_or(""),
-                )
-            })
-            .fold(0.0_f64, f64::max);
-        target
-            .entry(candidate.subject_id)
-            .and_modify(|(_, prev)| {
-                if score > *prev {
-                    *prev = score;
-                }
-            })
-            .or_insert_with(|| (candidate.name.clone(), score));
-    }
+/// Maximum number of deferred candidates probed in Step 4c fallback so they
+/// cannot blow past `MAX_CHAIN_SUBJECTS` or amplify unrelated error surfaces.
+const MAX_DEFERRED_CANDIDATES: usize = 5;
 
-    fn record_seed(
-        &mut self,
-        candidate: &crate::bangumi_web::SubjectCandidate,
-        all_keywords: &[&str],
-    ) {
-        Self::record(&mut self.seed, candidate, all_keywords);
+/// Fetch anime-filtered `(id, relation)` edges for `subject_id`, caching them
+/// in `scrape_cache.related_edges` across directional probing, full-chain
+/// fallback, and worldview expansion. HTTP 404 is treated as an empty list and
+/// cached so subsequent steps never re-fetch it; transient errors propagate.
+async fn fetch_related_cached(
+    api: &BangumiApi,
+    subject_id: u64,
+    scrape_cache: &mut crate::bangumi_web::ScrapeCache,
+) -> Result<Vec<(u64, String)>> {
+    if let Some(cached) = scrape_cache.related_edges.get(&subject_id) {
+        return Ok(cached.clone());
     }
-
-    fn record_expanded(
-        &mut self,
-        candidate: &crate::bangumi_web::SubjectCandidate,
-        all_keywords: &[&str],
-    ) {
-        Self::record(&mut self.expanded, candidate, all_keywords);
-    }
-}
-
-fn related_to_candidate(
-    r: &BangumiRelated,
-) -> crate::bangumi_web::SubjectCandidate {
-    let (name, name_jp) = if r.name_cn.is_empty() {
-        (r.name.clone(), None)
-    } else {
-        (r.name_cn.clone(), Some(r.name.clone()))
+    let edges: Vec<(u64, String)> = match api
+        .get_related_subjects(subject_id)
+        .await
+    {
+        Ok(r) => r
+            .into_iter()
+            .filter(|rel| rel.is_anime())
+            .map(|rel| (rel.id, rel.relation))
+            .collect(),
+        Err(SyncError::Api { status: 404, .. }) => Vec::new(),
+        Err(e) => {
+            debug!(subject_id, "bangumi: related subjects fetch failed: {e}");
+            return Err(e);
+        }
     };
-    crate::bangumi_web::SubjectCandidate {
-        subject_id: r.id,
-        name,
-        name_jp,
+    scrape_cache.related_edges.insert(subject_id, edges.clone());
+    Ok(edges)
+}
+
+/// Load `SubjectDetail` for `subject_id` from `scrape_cache` or via API.
+/// Propagates transient network/API errors instead of swallowing them.
+async fn load_subject_detail(
+    api: &BangumiApi,
+    subject_id: u64,
+    scrape_cache: &mut crate::bangumi_web::ScrapeCache,
+) -> Result<crate::bangumi_web::SubjectDetail> {
+    if let Some(d) = scrape_cache.subject_details.get(&subject_id).cloned() {
+        return Ok(d);
     }
+    let detail = api.fetch_subject_detail_api(subject_id).await?;
+    scrape_cache
+        .subject_details
+        .insert(subject_id, detail.clone());
+    Ok(detail)
 }
 
-struct CollectState<'a> {
-    seen: &'a mut std::collections::HashSet<u64>,
-    details: &'a mut Vec<crate::bangumi_web::SubjectDetail>,
-    failed_candidates: &'a mut FailedCandidates,
-}
-
+#[allow(clippy::too_many_arguments)]
 async fn search_and_collect_keyword_v0(
     keyword: &str,
     all_keywords: &[&str],
     scrape_cache: &mut crate::bangumi_web::ScrapeCache,
     api: &BangumiApi,
     air_dates: (Option<&str>, Option<&str>),
-    state: &mut CollectState<'_>,
-) {
+    apply_root_gate: bool,
+    seen: &mut std::collections::HashSet<u64>,
+    collected: &mut CollectedStage,
+) -> Result<()> {
     use std::collections::hash_map::Entry;
 
     let (air_date_from, air_date_to) = air_dates;
@@ -1270,7 +1267,7 @@ async fn search_and_collect_keyword_v0(
                 air_date_from,
                 air_date_to,
             )
-            .await;
+            .await?;
         e.insert(results);
     }
     let candidates = scrape_cache
@@ -1279,30 +1276,53 @@ async fn search_and_collect_keyword_v0(
         .map(|v| v.to_vec())
         .unwrap_or_default();
 
-    for candidate in candidates {
-        let id = candidate.subject_id;
-        if !state.seen.insert(id) {
-            continue;
-        }
-        if let Entry::Vacant(e) = scrape_cache.subject_details.entry(id)
-            && let Some(d) = api.fetch_subject_detail_api(id).await
-        {
-            e.insert(d);
-        }
-        if let Some(d) = scrape_cache.subject_details.get(&id).cloned() {
-            state.details.push(d);
-        } else {
-            state
-                .failed_candidates
-                .record_seed(&candidate, all_keywords);
+    let Some((first, rest)) = candidates.split_first() else {
+        return Ok(());
+    };
+
+    // Stage 1 / Stage 2 (date-windowed) lock the raw unreleased-filtered
+    // `data[0]` directly. Only unbounded Stage 3 checks a lenient `>= 0.5`
+    // score (including `title_contains`) against the current query keyword.
+    let score = crate::bangumi_web::base_match_score(
+        keyword,
+        &first.name,
+        first.name_jp.as_deref().unwrap_or(""),
+    );
+    if apply_root_gate && score < crate::bangumi_web::BANGUMI_ROOT_MIN_SCORE {
+        debug!(
+            subject_id = first.subject_id,
+            name = %first.name,
+            score,
+            "bangumi: Stage 3 data[0] below root similarity gate, trying next keyword"
+        );
+        return Ok(());
+    }
+    if seen.insert(first.subject_id) {
+        let d =
+            load_subject_detail(api, first.subject_id, scrape_cache).await?;
+        info!(
+            subject_id = d.subject_id,
+            name = %d.name,
+            score,
+            apply_root_gate,
+            "bangumi: root subject locked via data[0]"
+        );
+        collected.details.push(d);
+    }
+    for cand in rest {
+        if !seen.contains(&cand.subject_id) {
+            collected.deferred.push(cand.clone());
         }
     }
+    Ok(())
 }
 
-/// Collect [`SubjectDetail`]s for all candidates found by `keywords` (and fallback `alt_titles`).
+/// Collect [`SubjectDetail`]s for one search stage using tiered keyword
+/// short-circuiting (primary keywords in order → TMDB `alt_titles` fallback).
 ///
-/// `air_date_from` / `air_date_to` are pre-computed `"YYYY-MM-DD"` bounds passed
-/// directly to the BGM search API filter. Pass `None` for an unbounded edge.
+/// Propagates transient network/API errors as `Err` so the caller aborts
+/// instead of misinterpreting a timeout as zero search hits.
+#[allow(clippy::too_many_arguments)]
 async fn collect_details(
     keywords: &[&str],
     alt_titles: &[String],
@@ -1310,8 +1330,8 @@ async fn collect_details(
     api: &BangumiApi,
     air_date_from: Option<&str>,
     air_date_to: Option<&str>,
-    failed_candidates: &mut FailedCandidates,
-) -> Vec<crate::bangumi_web::SubjectDetail> {
+    apply_root_gate: bool,
+) -> Result<CollectedStage> {
     let all_keywords: Vec<&str> = keywords
         .iter()
         .copied()
@@ -1320,15 +1340,13 @@ async fn collect_details(
 
     let mut seen: std::collections::HashSet<u64> =
         std::collections::HashSet::new();
-    let mut details = Vec::new();
-    let air_dates = (air_date_from, air_date_to);
-    let mut state = CollectState {
-        seen: &mut seen,
-        details: &mut details,
-        failed_candidates,
+    let mut collected = CollectedStage {
+        details: Vec::new(),
+        deferred: Vec::new(),
     };
+    let air_dates = (air_date_from, air_date_to);
 
-    // ── Phase 1: v0 search with primary keywords (within premiere air_date window) ──
+    // ── Phase 1: v0 search with primary keywords (short-circuit on first hit) ──
     for keyword in keywords.iter().filter(|k| !k.trim().is_empty()) {
         search_and_collect_keyword_v0(
             keyword.trim(),
@@ -1336,14 +1354,19 @@ async fn collect_details(
             scrape_cache,
             api,
             air_dates,
-            &mut state,
+            apply_root_gate,
+            &mut seen,
+            &mut collected,
         )
-        .await;
+        .await?;
+        if !collected.details.is_empty() {
+            break;
+        }
     }
 
     // ── Phase 2: v0 search with TMDB alt_titles fallback (within same air_date window) ──
-    // Triggered only when primary keywords returned 0 candidates (e.g. rare localized titles).
-    if state.details.is_empty() {
+    // Triggered only when primary keywords returned 0 valid candidates.
+    if collected.details.is_empty() {
         for alt in alt_titles.iter().filter(|a| !a.trim().is_empty()) {
             let alt_trimmed = alt.trim();
             if keywords.iter().any(|k| k.eq_ignore_ascii_case(alt_trimmed)) {
@@ -1355,26 +1378,113 @@ async fn collect_details(
                 scrape_cache,
                 api,
                 air_dates,
-                &mut state,
+                apply_root_gate,
+                &mut seen,
+                &mut collected,
             )
-            .await;
-            if !state.details.is_empty() {
+            .await?;
+            if !collected.details.is_empty() {
                 break;
             }
         }
     }
 
-    details
+    Ok(collected)
+}
+
+/// Outcome of directional hop-by-hop chain probing.
+enum DirectionalOutcome {
+    Matched(u64),
+    Ambiguous,
+    DeadEnd,
+}
+
+/// Directionally expand from the locked root subject hop-by-hop along a single
+/// relation (`"续集"` or `"前传"`), returning as soon as a BFS layer yields an
+/// `episode_air_date` hit.
+///
+/// Propagates transient network/API errors as `Err` to abort resolution.
+async fn probe_chain_directionally(
+    req: &WebScrapeReq<'_>,
+    ep_date: &str,
+    root_id: u64,
+    direction_relation: &str,
+    api: &BangumiApi,
+    details: &mut Vec<crate::bangumi_web::SubjectDetail>,
+    scrape_cache: &mut crate::bangumi_web::ScrapeCache,
+) -> Result<DirectionalOutcome> {
+    use std::collections::HashSet;
+
+    const MAX_CHAIN_SUBJECTS: usize = 30;
+
+    let mut in_result: HashSet<u64> =
+        details.iter().map(|d| d.subject_id).collect();
+    let mut visited: HashSet<u64> = HashSet::new();
+    let mut current_layer: Vec<u64> = vec![root_id];
+
+    while !current_layer.is_empty() && in_result.len() < MAX_CHAIN_SUBJECTS {
+        let mut next_layer: Vec<u64> = Vec::new();
+        let before_len = details.len();
+
+        for id in current_layer {
+            if !visited.insert(id) {
+                continue;
+            }
+            if in_result.len() >= MAX_CHAIN_SUBJECTS {
+                break;
+            }
+            let related = fetch_related_cached(api, id, scrape_cache).await?;
+            for (rid, _) in
+                related.iter().filter(|(_, rel)| rel == direction_relation)
+            {
+                if in_result.len() >= MAX_CHAIN_SUBJECTS {
+                    break;
+                }
+                if in_result.insert(*rid) {
+                    let detail =
+                        load_subject_detail(api, *rid, scrape_cache).await?;
+                    details.push(detail);
+                    next_layer.push(*rid);
+                }
+            }
+        }
+
+        if details.len() > before_len {
+            let layer_details = details.get(before_len..).unwrap_or_default();
+            let ranked = rank_candidates(
+                req.keywords,
+                req.alt_titles,
+                req.season_premiere_date,
+                layer_details,
+            );
+            let hits = collect_air_date_hits(&ranked, ep_date, scrape_cache);
+            if !hits.is_empty() {
+                return match select_air_date_winner(
+                    req,
+                    ep_date,
+                    &hits,
+                    scrape_cache,
+                ) {
+                    Some(winner) => Ok(DirectionalOutcome::Matched(winner)),
+                    None => Ok(DirectionalOutcome::Ambiguous),
+                };
+            }
+        }
+
+        current_layer = next_layer;
+    }
+
+    Ok(DirectionalOutcome::DeadEnd)
 }
 
 /// Walk the prequel/sequel relation chain from every subject currently in `details`.
+///
+/// Propagates transient network/API errors as `Err` to abort resolution.
 async fn enrich_with_chain(
     api: &BangumiApi,
     details: &mut Vec<crate::bangumi_web::SubjectDetail>,
     scrape_cache: &mut crate::bangumi_web::ScrapeCache,
-    all_keywords: &[&str],
-    failed_candidates: &mut FailedCandidates,
-) {
+) -> Result<()> {
     use std::collections::{HashSet, VecDeque};
 
     const MAX_CHAIN_SUBJECTS: usize = 30;
@@ -1388,13 +1498,19 @@ async fn enrich_with_chain(
     // the bug where a shared "walked" set collapsed every later pool to the raw
     // search hits.
     let mut visited: HashSet<u64> = HashSet::new();
-    let mut queue: VecDeque<u64> = in_result.iter().copied().collect();
+    // Seed the queue in `details` order so `root` (index 0) is always expanded
+    // first, and track incremental additions separately from `details.len()` so
+    // a directional probe hitting its 30-node cap before a dead end cannot
+    // starve Step 4a from expanding the opposite direction or alt adaptations.
+    let mut queue: VecDeque<u64> =
+        details.iter().map(|d| d.subject_id).collect();
+    let mut added: usize = 0;
 
     while let Some(id) = queue.pop_front() {
         if !visited.insert(id) {
             continue;
         }
-        if in_result.len() >= MAX_CHAIN_SUBJECTS {
+        if added >= MAX_CHAIN_SUBJECTS {
             break;
         }
 
@@ -1404,85 +1520,58 @@ async fn enrich_with_chain(
         // has no sequel, covering Fate/TYPE-MOON style multi-branch IPs without
         // blindly flooding the queue with every related subject. The resolved
         // edge list is cached so each subject's relations are fetched once.
-        let neighbours: Vec<crate::bangumi_web::SubjectCandidate> =
-            match scrape_cache.chain_relations.get(&id) {
-                Some(cached) => cached.clone(),
-                None => {
-                    let related = match api.get_related_subjects(id).await {
-                        Ok(r) => r,
-                        Err(e) => {
-                            debug!(
-                                subject_id = id,
-                                "bangumi: chain walk error: {e}"
-                            );
-                            scrape_cache.chain_relations.insert(id, Vec::new());
-                            continue;
-                        }
-                    };
+        let neighbours: Vec<u64> = match scrape_cache.chain_relations.get(&id) {
+            Some(cached) => cached.clone(),
+            None => {
+                let related =
+                    fetch_related_cached(api, id, scrape_cache).await?;
 
-                    let has_sequel = related
+                let has_sequel = related.iter().any(|(_, rel)| rel == "续集");
+                let mut edges: Vec<u64> = related
+                    .iter()
+                    .filter(|(_, rel)| rel == "前传" || rel == "续集")
+                    .map(|(rid, _)| *rid)
+                    .collect();
+
+                if !has_sequel {
+                    let alt: Vec<u64> = related
                         .iter()
-                        .any(|r| r.is_anime() && r.relation == "续集");
-                    let mut edges: Vec<crate::bangumi_web::SubjectCandidate> =
-                        related
-                            .iter()
-                            .filter(|r| {
-                                r.is_anime()
-                                    && (r.relation == "前传"
-                                        || r.relation == "续集")
-                            })
-                            .map(related_to_candidate)
-                            .collect();
-
-                    if !has_sequel {
-                        let alt: Vec<crate::bangumi_web::SubjectCandidate> =
-                            related
-                                .iter()
-                                .filter(|r| {
-                                    r.is_anime() && r.relation == "不同演绎"
-                                })
-                                .map(related_to_candidate)
-                                .collect();
-                        if !alt.is_empty() {
-                            debug!(
-                                subject_id = id,
-                                count = alt.len(),
-                                "bangumi: no sequel, queuing alternate \
-                                 adaptation as secondary"
-                            );
-                        }
-                        edges.extend(alt);
+                        .filter(|(_, rel)| rel == "不同演绎")
+                        .map(|(rid, _)| *rid)
+                        .collect();
+                    if !alt.is_empty() {
+                        debug!(
+                            subject_id = id,
+                            count = alt.len(),
+                            "bangumi: no sequel, queuing alternate adaptation \
+                             as secondary"
+                        );
                     }
-
-                    scrape_cache.chain_relations.insert(id, edges.clone());
-                    edges
+                    edges.extend(alt);
                 }
-            };
 
-        for neighbour in neighbours {
-            let rid = neighbour.subject_id;
+                scrape_cache.chain_relations.insert(id, edges.clone());
+                edges
+            }
+        };
+
+        for rid in neighbours {
             if in_result.insert(rid) {
-                let detail = if let Some(d) =
-                    scrape_cache.subject_details.get(&rid).cloned()
-                {
-                    d
-                } else {
-                    let Some(d) = api.fetch_subject_detail_api(rid).await
-                    else {
-                        failed_candidates
-                            .record_expanded(&neighbour, all_keywords);
-                        continue;
-                    };
-                    scrape_cache.subject_details.insert(rid, d.clone());
-                    d
-                };
+                if added >= MAX_CHAIN_SUBJECTS {
+                    break;
+                }
+                let detail =
+                    load_subject_detail(api, rid, scrape_cache).await?;
                 details.push(detail);
+                added += 1;
             }
             // Always traverse through `rid` (even when already in the pool) so
             // its neighbours are reachable; `visited` prevents re-expansion.
             queue.push_back(rid);
         }
     }
+
+    Ok(())
 }
 
 const MAX_DIFF_WORLDVIEW_SUBJECTS: usize = 15;
@@ -1551,9 +1640,7 @@ async fn enrich_with_worldview_relation(
     details: &mut Vec<crate::bangumi_web::SubjectDetail>,
     scrape_cache: &mut crate::bangumi_web::ScrapeCache,
     visited: &mut std::collections::HashSet<u64>,
-    all_keywords: &[&str],
-    failed_candidates: &mut FailedCandidates,
-) -> Vec<u64> {
+) -> Result<Vec<u64>> {
     use std::collections::VecDeque;
 
     let mut new_subjects: Vec<u64> = Vec::new();
@@ -1581,55 +1668,26 @@ async fn enrich_with_worldview_relation(
         if new_subjects.len() >= req.max_subjects {
             break;
         }
-        let related = match api.get_related_subjects(seed).await {
-            Ok(r) => r,
-            Err(e) => {
-                debug!(
-                    subject_id = seed,
-                    "bangumi: fallback related subjects error: {e}"
-                );
-                continue;
-            }
-        };
+        let related = fetch_related_cached(api, seed, scrape_cache).await?;
 
-        for r in related {
-            if r.relation == req.relation_name
-                && r.is_anime()
-                && visited.insert(r.id)
-            {
-                let detail = if let Some(d) =
-                    scrape_cache.subject_details.get(&r.id).cloned()
-                {
-                    Some(d)
-                } else if let Some(d) = api.fetch_subject_detail_api(r.id).await
-                {
-                    scrape_cache.subject_details.insert(r.id, d.clone());
-                    Some(d)
-                } else {
-                    failed_candidates.record_expanded(
-                        &related_to_candidate(&r),
-                        all_keywords,
+        for (rid, rel) in related {
+            if rel == req.relation_name && visited.insert(rid) {
+                let d = load_subject_detail(api, rid, scrape_cache).await?;
+                if is_strictly_future(&d) {
+                    debug!(
+                        subject_id = rid,
+                        name = %d.name,
+                        start_date = ?d.start_date,
+                        target_air_date = ?req.ep_date,
+                        "bangumi: subject premiered after target air_date; skipping candidate and pruning sequels"
                     );
-                    None
-                };
-
-                if let Some(d) = detail {
-                    if is_strictly_future(&d) {
-                        debug!(
-                            subject_id = r.id,
-                            name = %d.name,
-                            start_date = ?d.start_date,
-                            target_air_date = ?req.ep_date,
-                            "bangumi: subject premiered after target air_date; skipping candidate and pruning sequels"
-                        );
-                        continue;
-                    }
-                    sequel_queue.push_back(r.id);
-                    details.push(d);
-                    new_subjects.push(r.id);
-                    if new_subjects.len() >= req.max_subjects {
-                        break;
-                    }
+                    continue;
+                }
+                sequel_queue.push_back(rid);
+                details.push(d);
+                new_subjects.push(rid);
+                if new_subjects.len() >= req.max_subjects {
+                    break;
                 }
             }
         }
@@ -1640,58 +1698,32 @@ async fn enrich_with_worldview_relation(
         if new_subjects.len() >= req.max_subjects {
             break;
         }
-        let related = match api.get_related_subjects(id).await {
-            Ok(r) => r,
-            Err(e) => {
-                debug!(
-                    subject_id = id,
-                    "bangumi: fallback sequel walk error: {e}"
-                );
-                continue;
-            }
-        };
+        let related = fetch_related_cached(api, id, scrape_cache).await?;
 
-        for r in related {
-            if r.relation == "续集" && r.is_anime() && visited.insert(r.id) {
-                let detail = if let Some(d) =
-                    scrape_cache.subject_details.get(&r.id).cloned()
-                {
-                    Some(d)
-                } else if let Some(d) = api.fetch_subject_detail_api(r.id).await
-                {
-                    scrape_cache.subject_details.insert(r.id, d.clone());
-                    Some(d)
-                } else {
-                    failed_candidates.record_expanded(
-                        &related_to_candidate(&r),
-                        all_keywords,
+        for (rid, rel) in related {
+            if rel == "续集" && visited.insert(rid) {
+                let d = load_subject_detail(api, rid, scrape_cache).await?;
+                if is_strictly_future(&d) {
+                    debug!(
+                        subject_id = rid,
+                        name = %d.name,
+                        start_date = ?d.start_date,
+                        target_air_date = ?req.ep_date,
+                        "bangumi: sequel premiered after target air_date; skipping candidate and pruning further sequels"
                     );
-                    None
-                };
-
-                if let Some(d) = detail {
-                    if is_strictly_future(&d) {
-                        debug!(
-                            subject_id = r.id,
-                            name = %d.name,
-                            start_date = ?d.start_date,
-                            target_air_date = ?req.ep_date,
-                            "bangumi: sequel premiered after target air_date; skipping candidate and pruning further sequels"
-                        );
-                        continue;
-                    }
-                    sequel_queue.push_back(r.id);
-                    details.push(d);
-                    new_subjects.push(r.id);
-                    if new_subjects.len() >= req.max_subjects {
-                        break;
-                    }
+                    continue;
+                }
+                sequel_queue.push_back(rid);
+                details.push(d);
+                new_subjects.push(rid);
+                if new_subjects.len() >= req.max_subjects {
+                    break;
                 }
             }
         }
     }
 
-    new_subjects
+    Ok(new_subjects)
 }
 
 /// Select the subject whose `start_date` is closest to `anchor_date`.
@@ -1938,265 +1970,188 @@ fn select_by_title(
 }
 
 /// Fuzzy variant of [`select_subject_by_start_date`] used in Stage 2.4.
-///
-/// Identical logic, but enforces a strict title-similarity minimum on the final
-/// winner to compensate for the wider ±15-day premiere-date window that
-/// produces the candidate pool.  A low-similarity winner from a tight date
-/// window is usually correct; from a 15-day window it is more likely a false
-/// positive, so the stricter gate is justified.
-fn select_subject_by_start_date_fuzzy(
-    series: &str,
-    keywords: &[&str],
-    alt_titles: &[String],
-    anchor_date: &str,
-    details: &[crate::bangumi_web::SubjectDetail],
+/// Pick the winning subject from non-empty `hits` that matched `ep_date`.
+fn select_air_date_winner(
+    req: &WebScrapeReq<'_>,
+    ep_date: &str,
+    hits: &[u64],
+    scrape_cache: &crate::bangumi_web::ScrapeCache,
 ) -> Option<u64> {
-    let with_dates: Vec<(&crate::bangumi_web::SubjectDetail, i64)> = details
-        .iter()
-        .filter_map(|d| {
-            let diff = date_diff_days(d.start_date.as_deref()?, anchor_date)?;
-            Some((d, diff))
-        })
-        .collect();
-
-    if with_dates.is_empty() {
-        warn!(
-            series,
-            "bangumi: fuzzy retry — candidates have no start_date, \
-             add an ID mapping in Settings → Bangumi"
-        );
-        return None;
-    }
-
-    let min_diff = with_dates.iter().map(|(_, d)| *d).min()?;
-    let closest: Vec<&crate::bangumi_web::SubjectDetail> = with_dates
-        .iter()
-        .filter(|(_, d)| *d == min_diff)
-        .map(|(s, _)| *s)
-        .collect();
-
-    let all_kws: Vec<&str> = keywords
-        .iter()
-        .copied()
-        .chain(alt_titles.iter().map(|s| s.as_str()))
-        .collect();
-
-    let mut scored: Vec<(f64, u64)> = closest
-        .iter()
-        .map(|d| {
-            let score = all_kws
-                .iter()
-                .map(|k| {
-                    crate::bangumi_web::base_match_score(
-                        k,
-                        &d.name,
-                        d.name_jp.as_deref().unwrap_or(""),
-                    )
-                })
-                .fold(0.0_f64, f64::max);
-            debug!(
-                subject_id = d.subject_id,
-                name = %d.name,
-                score,
-                date_diff_days = min_diff,
-                "bangumi: fuzzy_retry_score"
-            );
-            (score, d.subject_id)
-        })
-        .collect();
-
-    scored.sort_by(|(a, _), (b, _)| {
-        b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let &(best, best_id) = scored.first()?;
-    if best < FUZZY_RETRY_TITLE_MIN_SCORE {
-        warn!(
-            series,
-            best_score = best,
-            min_required = FUZZY_RETRY_TITLE_MIN_SCORE,
-            "bangumi: fuzzy retry — title similarity below threshold, \
-             add an ID mapping in Settings → Bangumi"
-        );
-        return None;
-    }
-
-    let top: Vec<u64> = scored
-        .iter()
-        .filter(|(s, _)| (s - best).abs() < 1e-9)
-        .map(|(_, id)| *id)
-        .collect();
-
-    match top.as_slice() {
-        [id] => {
-            let name = details
-                .iter()
-                .find(|d| d.subject_id == *id)
+    match hits {
+        [] => None,
+        [single] => {
+            let name = scrape_cache
+                .subject_details
+                .get(single)
                 .map(|d| d.name.as_str())
                 .unwrap_or("");
             info!(
-                subject_id = best_id,
+                subject_id = single,
                 name,
-                score = best,
-                date_diff_days = min_diff,
-                "bangumi: subject selected via fuzzy retry"
+                episode_air_date = ep_date,
+                "bangumi: subject selected — episode air_date matched"
             );
-            Some(*id)
+            Some(*single)
         }
-        _ => {
+        tied => {
+            // Multiple subjects share an episode on this date → break tie
+            // by subject-title similarity against series name + alt titles.
+            let all_kws: Vec<&str> = req
+                .keywords
+                .iter()
+                .copied()
+                .chain(req.alt_titles.iter().map(|s| s.as_str()))
+                .collect();
+
+            let mut scored: Vec<(f64, u64)> = tied
+                .iter()
+                .filter_map(|&sid| {
+                    let d = scrape_cache.subject_details.get(&sid)?;
+                    let score = all_kws
+                        .iter()
+                        .map(|k| {
+                            crate::bangumi_web::base_match_score(
+                                k,
+                                &d.name,
+                                d.name_jp.as_deref().unwrap_or(""),
+                            )
+                        })
+                        .fold(0.0_f64, f64::max);
+                    debug!(
+                        subject_id = sid,
+                        name = %d.name,
+                        score,
+                        "bangumi: ep_date_tie_score"
+                    );
+                    Some((score, sid))
+                })
+                .collect();
+
+            scored.sort_by(|(a, _), (b, _)| {
+                b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal)
+            });
+
+            let &(best_score, best_id) = scored.first()?;
+
+            // Reject if similarity is below threshold.
+            if best_score < crate::bangumi_web::BANGUMI_TITLE_MIN_SCORE {
+                warn!(
+                    series = req.series,
+                    best_score,
+                    "bangumi: episode-date tie, title similarity too low — \
+                     add an ID mapping in Settings → Bangumi"
+                );
+                return None;
+            }
+
+            // Reject if levenshtein distance > 5 for every keyword.
+            let best_detail = scrape_cache.subject_details.get(&best_id)?;
+            let nm_chars: Vec<char> =
+                best_detail.name.to_lowercase().chars().collect();
+            let min_lev = all_kws
+                .iter()
+                .map(|k| {
+                    let kw_chars: Vec<char> =
+                        k.to_lowercase().chars().collect();
+                    crate::bangumi_web::levenshtein(&kw_chars, &nm_chars)
+                })
+                .min()
+                .unwrap_or(usize::MAX);
+
+            if min_lev > 5 {
+                warn!(
+                    series = req.series,
+                    subject_id = best_id,
+                    name = %best_detail.name,
+                    min_lev,
+                    "bangumi: episode-date tie, title deviation too large \
+                     (>{} chars) — \
+                     add an ID mapping in Settings → Bangumi",
+                    5
+                );
+                return None;
+            }
+
+            // Ensure a unique winner (not tied on score too).
+            let top: Vec<u64> = scored
+                .iter()
+                .filter(|(s, _)| (s - best_score).abs() < 1e-9)
+                .map(|(_, id)| *id)
+                .collect();
+
+            match top.as_slice() {
+                [id] => {
+                    info!(
+                        subject_id = id,
+                        name = %best_detail.name,
+                        score = best_score,
+                        target_air_date = ep_date,
+                        "bangumi: subject selected — \
+                         episode-date tie broken by title"
+                    );
+                    Some(*id)
+                }
+                _ => {
+                    warn!(
+                        series = req.series,
+                        tied = ?top,
+                        "bangumi: subjects still tied on episode-date \
+                         and title — \
+                         add an ID mapping in Settings → Bangumi"
+                    );
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Steps:
+/// 1. Compute the search window: `search_floor_date ± 2 days` (the series'
+///    first air date; falls back to `season_premiere_date`).
+/// 2. Search the BGM v0 JSON API with tiered keyword short-circuiting
+///    (Stage 1 `±2 days` → Stage 2 `±15 days` → Stage 3 unbounded pure-text v0).
+///    Transient network/API errors abort immediately instead of escalating.
+/// 3. For TV episodes with `episode_air_date`, lock `data[0]` (passing the
+///    similarity gate) as the root subject, check it directly first, then probe
+///    directionally hop-by-hop along `续集` or `前传`, falling back to full-chain
+///    and worldview expansion only on a dead end.
+/// 4. When `episode_air_date` is absent, select the subject with `start_date`
+///    closest to `season_premiere_date`; break ties by title similarity.
+///
+/// Returns the Bangumi subject ID, or `None` when resolution fails or aborts.
+pub async fn resolve_by_web_scrape_with_chain(
+    req: &WebScrapeReq<'_>,
+    scrape_cache: &mut crate::bangumi_web::ScrapeCache,
+    api: &BangumiApi,
+) -> Option<u64> {
+    match resolve_by_web_scrape_with_chain_result(req, scrape_cache, api).await
+    {
+        Ok(id) => id,
+        Err(e) => {
             warn!(
-                series,
-                tied = ?top,
-                "bangumi: fuzzy retry — subjects still tied after title \
-                 scoring — add an ID mapping in Settings → Bangumi"
+                series = req.series,
+                "bangumi: aborting subject resolution due to transient API \
+                 error: {e}"
             );
             None
         }
     }
 }
 
-/// Resolve a Bangumi subject ID for the given [`WebScrapeReq`].
-///
-/// Steps:
-/// 1. Compute the search window: `search_floor_date ± 2 days` (the series'
-///    first air date; falls back to `season_premiere_date`).
-/// 2. Search the BGM v0 JSON API with that filter (Stage 1); retry with ±15 day
-///    fuzzy window when normal window returns nothing (Stage 2); fallback to
-///    unbounded pure-text v0 search when both return nothing (Stage 3).
-/// 3. Enrich results via prequel/sequel relation chain.
-/// 4. Select the subject with `start_date` closest to `season_premiere_date`;
-///    break ties by TMDB alternative-title similarity.
-///
-/// Returns the Bangumi subject ID, or `None` when resolution fails.
-pub async fn resolve_by_web_scrape_with_chain(
+/// Resolve a Bangumi subject ID for the given [`WebScrapeReq`], distinguishing
+/// a transient network/API/parse error (`Err`) from a normal not-found result
+/// (`Ok(None)`). Callers such as `play.rs` MUST skip alternate-date retries on
+/// `Err`.
+pub async fn resolve_by_web_scrape_with_chain_result(
     req: &WebScrapeReq<'_>,
     scrape_cache: &mut crate::bangumi_web::ScrapeCache,
     api: &BangumiApi,
-) -> Option<u64> {
-    let all_kws: Vec<&str> = req
-        .keywords
-        .iter()
-        .copied()
-        .chain(req.alt_titles.iter().map(|s| s.as_str()))
-        .collect();
-    let mut failed_candidates = FailedCandidates::default();
-    let mut initial_ids: std::collections::HashSet<u64> =
-        std::collections::HashSet::new();
-    let mut seed_best_score = 0.0_f64;
-
-    let selected = resolve_by_web_scrape_with_chain_inner(
-        req,
-        &all_kws,
-        scrape_cache,
-        api,
-        &mut failed_candidates,
-        &mut initial_ids,
-        &mut seed_best_score,
-    )
-    .await?;
-
-    // Guard against degraded selection when a strictly higher-scoring candidate
-    // (e.g. the main series vs. a mini-theater spinoff airing within ±2 days)
-    // was dropped from the pool due to a detail/episodes fetch failure.
-    if (!failed_candidates.seed.is_empty()
-        || !failed_candidates.expanded.is_empty())
-        && let Some(selected_detail) =
-            scrape_cache.subject_details.get(&selected)
-    {
-        let selected_score = all_kws
-            .iter()
-            .map(|k| {
-                crate::bangumi_web::base_match_score(
-                    k,
-                    &selected_detail.name,
-                    selected_detail.name_jp.as_deref().unwrap_or(""),
-                )
-            })
-            .fold(0.0_f64, f64::max);
-
-        // 1. Expanded failures (chain / worldview neighbours) compete directly
-        //    against `selected_score`.
-        if let Some((&failed_id, (failed_name, failed_score))) =
-            failed_candidates
-                .expanded
-                .iter()
-                .filter(|(id, _)| {
-                    !scrape_cache.subject_details.contains_key(id)
-                })
-                .max_by(|(_, (_, a)), (_, (_, b))| {
-                    a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
-                })
-            && *failed_score > selected_score + 1e-9
-        {
-            warn!(
-                series = req.series,
-                selected_id = selected,
-                selected_name = %selected_detail.name,
-                selected_score,
-                failed_id,
-                failed_name = %failed_name,
-                failed_score = *failed_score,
-                "bangumi: aborting subject selection — higher-scoring \
-                 expanded candidate failed detail fetch"
-            );
-            return None;
-        }
-
-        // 2. Seed failures (initial search pool): when `selected` came from
-        //    chain/worldview expansion (e.g. a renamed sequel or spinoff), use
-        //    `selected_score.max(seed_best_score)` as the baseline so a failed
-        //    low-priority OVA in the initial window does not block a sequel
-        //    expanded from a loaded higher-scoring main-series seed.
-        let seed_threshold = if initial_ids.contains(&selected) {
-            selected_score
-        } else {
-            selected_score.max(seed_best_score)
-        };
-        if let Some((&failed_id, (failed_name, failed_score))) =
-            failed_candidates
-                .seed
-                .iter()
-                .filter(|(id, _)| {
-                    !scrape_cache.subject_details.contains_key(id)
-                })
-                .max_by(|(_, (_, a)), (_, (_, b))| {
-                    a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
-                })
-            && *failed_score > seed_threshold + 1e-9
-        {
-            warn!(
-                series = req.series,
-                selected_id = selected,
-                selected_name = %selected_detail.name,
-                selected_score,
-                seed_threshold,
-                failed_id,
-                failed_name = %failed_name,
-                failed_score = *failed_score,
-                "bangumi: aborting subject selection — higher-scoring \
-                 seed candidate failed detail fetch"
-            );
-            return None;
-        }
-    }
-
-    Some(selected)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn resolve_by_web_scrape_with_chain_inner(
-    req: &WebScrapeReq<'_>,
-    all_kws: &[&str],
-    scrape_cache: &mut crate::bangumi_web::ScrapeCache,
-    api: &BangumiApi,
-    failed_candidates: &mut FailedCandidates,
-    initial_ids: &mut std::collections::HashSet<u64>,
-    seed_best_score: &mut f64,
-) -> Option<u64> {
+) -> Result<Option<u64>> {
     // Search window: the series' first air date when available, else the
     // current season's premiere, widened to `floor ± 2 days`. Anchoring on the
-    // franchise premiere keeps the franchise's earliest subject in the pool;
-    // the relation chain then expands to later/earlier seasons.
+    // franchise premiere keeps the franchise's earliest subject as the root;
+    // directional probing then expands to later/earlier seasons on demand.
     let floor = req.search_floor_date.or(req.season_premiere_date);
     let air_date_from: Option<String> =
         floor.and_then(|d| date_subtract_days(d, 2));
@@ -2211,21 +2166,24 @@ async fn resolve_by_web_scrape_with_chain_inner(
         "bangumi: searching subjects"
     );
 
-    // Stage 1: Windowed v0 search (floor ± 2 days)
-    let mut details = collect_details(
+    // Stage 1: Windowed v0 search (floor ± 2 days) — directly trust `data[0]`
+    // when a date window is present. If `floor` is missing or unparseable,
+    // Stage 1 degenerates into an unbounded pure-text search and MUST apply
+    // the lenient `>= 0.5` root similarity gate just like Stage 3.
+    let stage1_unbounded = air_date_from.is_none() && air_date_to.is_none();
+    let mut collected = collect_details(
         req.keywords,
         req.alt_titles,
         scrape_cache,
         api,
         air_date_from.as_deref(),
         air_date_to.as_deref(),
-        failed_candidates,
+        stage1_unbounded,
     )
-    .await;
+    .await?;
 
-    // Stage 2: Fuzzy date retry (floor ± 15 days) if normal window returned nothing
-    let mut is_fuzzy = false;
-    if details.is_empty() {
+    // Stage 2: Fuzzy date retry (floor ± 15 days) if normal window returned nothing.
+    if collected.details.is_empty() {
         let fuzzy_window = floor.and_then(|d| {
             Some((date_subtract_days(d, 15)?, date_add_days(d, 15)?))
         });
@@ -2237,43 +2195,41 @@ async fn resolve_by_web_scrape_with_chain_inner(
                 "bangumi: no subjects found with normal window; \
                  retrying with ±15 day fuzzy window"
             );
-            details = collect_details(
+            collected = collect_details(
                 req.keywords,
                 req.alt_titles,
                 scrape_cache,
                 api,
                 Some(&fuzzy_from),
                 Some(&fuzzy_to),
-                failed_candidates,
+                false,
             )
-            .await;
-            if !details.is_empty() {
-                is_fuzzy = true;
-            }
+            .await?;
         }
     }
 
-    // Stage 3: Unbounded pure-text v0 search fallback if date-windowed searches returned nothing
-    if details.is_empty() && floor.is_some() {
+    // Stage 3: Unbounded pure-text v0 search fallback — apply lenient `>= 0.5`
+    // root similarity gate (including `title_contains`) against current keyword.
+    if collected.details.is_empty() && !stage1_unbounded {
         warn!(
             series = req.series,
             "bangumi: no subjects found within date windows; \
              falling back to unbounded pure-text v0 search"
         );
-        details = collect_details(
+        collected = collect_details(
             req.keywords,
             req.alt_titles,
             scrape_cache,
             api,
             None,
             None,
-            failed_candidates,
+            true,
         )
-        .await;
-        if !details.is_empty() {
-            is_fuzzy = true;
-        }
+        .await?;
     }
+
+    let mut details = collected.details;
+    let deferred = collected.deferred;
 
     if details.is_empty() {
         warn!(
@@ -2281,313 +2237,273 @@ async fn resolve_by_web_scrape_with_chain_inner(
             "bangumi: no subjects found — \
              add an ID mapping in Settings → Bangumi"
         );
-        return None;
+        return Ok(None);
     }
 
-    for d in &details {
-        initial_ids.insert(d.subject_id);
-        let score = all_kws
-            .iter()
-            .map(|k| {
-                crate::bangumi_web::base_match_score(
-                    k,
-                    &d.name,
-                    d.name_jp.as_deref().unwrap_or(""),
-                )
-            })
-            .fold(0.0_f64, f64::max);
-        if score > *seed_best_score {
-            *seed_best_score = score;
+    // Movies and TV entries without an episode air_date use the exact same
+    // `data[0]` lock rule and return directly without relation-chain expansion.
+    let Some(ep_date) = req.episode_air_date else {
+        let id = details.first().map(|d| d.subject_id);
+        if let Some(sid) = id {
+            let name =
+                details.first().map(|d| d.name.as_str()).unwrap_or_default();
+            info!(
+                subject_id = sid,
+                name,
+                "bangumi: subject locked directly without episode_air_date"
+            );
+        }
+        return Ok(id);
+    };
+
+    // Step 2: Check locked root subject directly (0 relation-chain requests).
+    let ranked_root = rank_candidates(
+        req.keywords,
+        req.alt_titles,
+        req.season_premiere_date,
+        &details,
+    );
+    let root_hits = collect_air_date_hits(&ranked_root, ep_date, scrape_cache);
+    if !root_hits.is_empty() {
+        return Ok(select_air_date_winner(
+            req,
+            ep_date,
+            &root_hits,
+            scrape_cache,
+        ));
+    }
+
+    // Step 3: Directional hop-by-hop probe along `续集` or `前传` based on
+    // whether `ep_date` is later or earlier than the root subject's start.
+    if let Some(root) = details.first().cloned() {
+        let direction = match (
+            date_to_days(ep_date),
+            root.start_date.as_deref().and_then(date_to_days),
+        ) {
+            (Some(ep_days), Some(root_days)) if ep_days < root_days => "前传",
+            _ => "续集",
+        };
+        debug!(
+            subject_id = root.subject_id,
+            direction,
+            episode_air_date = ep_date,
+            "bangumi: root missed air_date; probing relation chain \
+             directionally"
+        );
+        match probe_chain_directionally(
+            req,
+            ep_date,
+            root.subject_id,
+            direction,
+            api,
+            &mut details,
+            scrape_cache,
+        )
+        .await?
+        {
+            DirectionalOutcome::Matched(id) => return Ok(Some(id)),
+            DirectionalOutcome::Ambiguous => return Ok(None),
+            DirectionalOutcome::DeadEnd => {}
         }
     }
 
-    enrich_with_chain(
-        api,
-        &mut details,
-        scrape_cache,
-        all_kws,
-        failed_candidates,
-    )
-    .await;
+    // Step 4a: Dead-end fallback — expand the locked root's full prequel/sequel/
+    // alt-adaptation chain FIRST (before touching deferred candidates) so
+    // deferred entries can never exhaust `MAX_CHAIN_SUBJECTS` (30).
+    enrich_with_chain(api, &mut details, scrape_cache).await?;
 
     info!(
         series = req.series,
         count = details.len(),
-        "bangumi: candidate pool after chain enrichment"
+        "bangumi: candidate pool after full-chain fallback"
     );
 
-    // Primary path: match the target episode's air_date against each subject's
-    // episode list. Candidates are pre-ranked by (date_diff ASC, title_score
-    // DESC) so a unique hit on the top-ranked subject is the fast path.
-    if let Some(ep_date) = req.episode_air_date {
-        let ranked = rank_candidates(
-            req.keywords,
-            req.alt_titles,
-            req.season_premiere_date,
-            &details,
-        );
+    let ranked = rank_candidates(
+        req.keywords,
+        req.alt_titles,
+        req.season_premiere_date,
+        &details,
+    );
+    let mut hits = collect_air_date_hits(&ranked, ep_date, scrape_cache);
 
-        let mut hits = collect_air_date_hits(&ranked, ep_date, scrape_cache);
+    // Step 4b: When the full prequel/sequel chain fails to match, fall back to
+    // alternate worldviews (不同世界观) and then same worldviews (相同世界观).
+    if hits.is_empty() {
+        let seeds: Vec<u64> = details.iter().map(|d| d.subject_id).collect();
+        let mut visited: std::collections::HashSet<u64> =
+            seeds.iter().copied().collect();
 
-        // When the primary prequel/sequel chain fails to match the target episode's
-        // air_date, fall back to alternate worldviews (不同世界观) and then same
-        // worldviews (相同世界观), following sequels within each reached worldview.
+        let before_diff_len = details.len();
+
+        // Fallback stage 1: Different Worldview (不同世界观, e.g. JoJo Part 7 SBR)
+        let diff_req = WorldviewReq {
+            relation_name: "不同世界观",
+            seeds: &seeds,
+            max_subjects: MAX_DIFF_WORLDVIEW_SUBJECTS,
+            ep_date: Some(ep_date),
+        };
+        let diff_wv = enrich_with_worldview_relation(
+            api,
+            &diff_req,
+            &mut details,
+            scrape_cache,
+            &mut visited,
+        )
+        .await?;
+
+        if !diff_wv.is_empty() {
+            info!(
+                series = req.series,
+                count = diff_wv.len(),
+                "bangumi: candidate pool expanded via different worldview"
+            );
+            let new_details =
+                details.get(before_diff_len..).unwrap_or_default();
+            let ranked_diff = rank_candidates(
+                req.keywords,
+                req.alt_titles,
+                req.season_premiere_date,
+                new_details,
+            );
+            hits = collect_air_date_hits(&ranked_diff, ep_date, scrape_cache);
+        }
+
+        // Fallback stage 2: Same Worldview (相同世界观, e.g. Toaru / Railgun)
         if hits.is_empty() {
-            let seeds: Vec<u64> =
-                details.iter().map(|d| d.subject_id).collect();
-            let mut visited: std::collections::HashSet<u64> =
-                seeds.iter().copied().collect();
-
-            let before_diff_len = details.len();
-
-            // Fallback stage 1: Different Worldview (不同世界观, e.g. JoJo Part 7 SBR)
-            let diff_req = WorldviewReq {
-                relation_name: "不同世界观",
+            let before_same_len = details.len();
+            let same_req = WorldviewReq {
+                relation_name: "相同世界观",
                 seeds: &seeds,
-                max_subjects: MAX_DIFF_WORLDVIEW_SUBJECTS,
+                max_subjects: MAX_SAME_WORLDVIEW_SUBJECTS,
                 ep_date: Some(ep_date),
             };
-            let diff_wv = enrich_with_worldview_relation(
+            let same_wv = enrich_with_worldview_relation(
                 api,
-                &diff_req,
+                &same_req,
                 &mut details,
                 scrape_cache,
                 &mut visited,
-                all_kws,
-                failed_candidates,
             )
-            .await;
+            .await?;
 
-            if !diff_wv.is_empty() {
+            if !same_wv.is_empty() {
                 info!(
                     series = req.series,
-                    count = diff_wv.len(),
-                    "bangumi: candidate pool expanded via different worldview"
+                    count = same_wv.len(),
+                    "bangumi: candidate pool expanded via same worldview"
                 );
                 let new_details =
-                    details.get(before_diff_len..).unwrap_or_default();
-                let ranked_diff = rank_candidates(
+                    details.get(before_same_len..).unwrap_or_default();
+                let ranked_same = rank_candidates(
                     req.keywords,
                     req.alt_titles,
                     req.season_premiere_date,
                     new_details,
                 );
                 hits =
-                    collect_air_date_hits(&ranked_diff, ep_date, scrape_cache);
-            }
-
-            // Fallback stage 2: Same Worldview (相同世界观, e.g. Toaru / Railgun)
-            if hits.is_empty() {
-                let before_same_len = details.len();
-                let same_req = WorldviewReq {
-                    relation_name: "相同世界观",
-                    seeds: &seeds,
-                    max_subjects: MAX_SAME_WORLDVIEW_SUBJECTS,
-                    ep_date: Some(ep_date),
-                };
-                let same_wv = enrich_with_worldview_relation(
-                    api,
-                    &same_req,
-                    &mut details,
-                    scrape_cache,
-                    &mut visited,
-                    all_kws,
-                    failed_candidates,
-                )
-                .await;
-
-                if !same_wv.is_empty() {
-                    info!(
-                        series = req.series,
-                        count = same_wv.len(),
-                        "bangumi: candidate pool expanded via same worldview"
-                    );
-                    let new_details =
-                        details.get(before_same_len..).unwrap_or_default();
-                    let ranked_same = rank_candidates(
-                        req.keywords,
-                        req.alt_titles,
-                        req.season_premiere_date,
-                        new_details,
-                    );
-                    hits = collect_air_date_hits(
-                        &ranked_same,
-                        ep_date,
-                        scrape_cache,
-                    );
-                }
+                    collect_air_date_hits(&ranked_same, ep_date, scrape_cache);
             }
         }
-
-        match hits.as_slice() {
-            [] => {
-                let all_candidates_have_dates = !details.is_empty()
-                    && details.iter().all(|d| {
-                        !d.episodes.is_empty()
-                            && d.episodes.iter().any(|ep| {
-                                ep.airdate
-                                    .as_deref()
-                                    .is_some_and(|a| !a.trim().is_empty())
-                            })
-                    });
-
-                if all_candidates_have_dates {
-                    warn!(
-                        series = req.series,
-                        episode_air_date = ep_date,
-                        "bangumi: no subject contains an episode matching \
-                         target air_date — \
-                         add an ID mapping in Settings → Bangumi"
-                    );
-                    return None;
-                }
-
-                debug!(
-                    series = req.series,
-                    episode_air_date = ep_date,
-                    "bangumi: candidate episodes lack air dates; \
-                     falling back to season premiere date / title"
-                );
-            }
-            [single] => {
-                let name = scrape_cache
-                    .subject_details
-                    .get(single)
-                    .map(|d| d.name.as_str())
-                    .unwrap_or("");
-                info!(
-                    subject_id = single,
-                    name,
-                    episode_air_date = ep_date,
-                    "bangumi: subject selected — episode air_date matched"
-                );
-                return Some(*single);
-            }
-            tied => {
-                // Multiple subjects share an episode on this date → break tie
-                // by subject-title similarity against series name + alt titles.
-                let all_kws: Vec<&str> = req
-                    .keywords
-                    .iter()
-                    .copied()
-                    .chain(req.alt_titles.iter().map(|s| s.as_str()))
-                    .collect();
-
-                let mut scored: Vec<(f64, u64)> = tied
-                    .iter()
-                    .filter_map(|&sid| {
-                        let d = scrape_cache.subject_details.get(&sid)?;
-                        let score = all_kws
-                            .iter()
-                            .map(|k| {
-                                crate::bangumi_web::base_match_score(
-                                    k,
-                                    &d.name,
-                                    d.name_jp.as_deref().unwrap_or(""),
-                                )
-                            })
-                            .fold(0.0_f64, f64::max);
-                        debug!(
-                            subject_id = sid,
-                            name = %d.name,
-                            score,
-                            "bangumi: ep_date_tie_score"
-                        );
-                        Some((score, sid))
-                    })
-                    .collect();
-
-                scored.sort_by(|(a, _), (b, _)| {
-                    b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal)
-                });
-
-                let &(best_score, best_id) = scored.first()?;
-
-                // Reject if similarity is below threshold.
-                if best_score < crate::bangumi_web::BANGUMI_TITLE_MIN_SCORE {
-                    warn!(
-                        series = req.series,
-                        best_score,
-                        "bangumi: episode-date tie, title similarity too low — \
-                         add an ID mapping in Settings → Bangumi"
-                    );
-                    return None;
-                }
-
-                // Reject if levenshtein distance > 5 for every keyword.
-                let best_detail = scrape_cache.subject_details.get(&best_id)?;
-                let nm_chars: Vec<char> =
-                    best_detail.name.to_lowercase().chars().collect();
-                let min_lev = all_kws
-                    .iter()
-                    .map(|k| {
-                        let kw_chars: Vec<char> =
-                            k.to_lowercase().chars().collect();
-                        crate::bangumi_web::levenshtein(&kw_chars, &nm_chars)
-                    })
-                    .min()
-                    .unwrap_or(usize::MAX);
-
-                if min_lev > 5 {
-                    warn!(
-                        series = req.series,
-                        subject_id = best_id,
-                        name = %best_detail.name,
-                        min_lev,
-                        "bangumi: episode-date tie, title deviation too large \
-                         (>{} chars) — \
-                         add an ID mapping in Settings → Bangumi",
-                        5
-                    );
-                    return None;
-                }
-
-                // Ensure a unique winner (not tied on score too).
-                let top: Vec<u64> = scored
-                    .iter()
-                    .filter(|(s, _)| (s - best_score).abs() < 1e-9)
-                    .map(|(_, id)| *id)
-                    .collect();
-
-                match top.as_slice() {
-                    [id] => {
-                        info!(
-                            subject_id = id,
-                            name = %best_detail.name,
-                            score = best_score,
-                            target_air_date = ep_date,
-                            "bangumi: subject selected — \
-                             episode-date tie broken by title"
-                        );
-                        return Some(*id);
-                    }
-                    _ => {
-                        warn!(
-                            series = req.series,
-                            tied = ?top,
-                            "bangumi: subjects still tied on episode-date \
-                             and title — \
-                             add an ID mapping in Settings → Bangumi"
-                        );
-                        return None;
-                    }
-                }
-            }
-        };
     }
 
-    // Fallback when no episode air_date is available: rank by start_date
-    // proximity, then by title similarity.
-    if let Some(anchor) = req.season_premiere_date {
-        if is_fuzzy {
-            return select_subject_by_start_date_fuzzy(
-                req.series,
+    // Step 4c: Bounded deferred fallback — only probed after root full-chain
+    // and worldview fallbacks both miss.
+    if hits.is_empty() && !deferred.is_empty() {
+        let before_deferred_len = details.len();
+        let all_kws: Vec<&str> = req
+            .keywords
+            .iter()
+            .copied()
+            .chain(req.alt_titles.iter().map(|s| s.as_str()))
+            .collect();
+        let mut existing_ids: std::collections::HashSet<u64> =
+            details.iter().map(|d| d.subject_id).collect();
+        let eligible: Vec<_> = deferred
+            .into_iter()
+            .filter(|cand| existing_ids.insert(cand.subject_id))
+            .filter(|cand| {
+                let score = all_kws
+                    .iter()
+                    .map(|k| {
+                        crate::bangumi_web::base_match_score(
+                            k,
+                            &cand.name,
+                            cand.name_jp.as_deref().unwrap_or(""),
+                        )
+                    })
+                    .fold(0.0_f64, f64::max);
+                score >= crate::bangumi_web::BANGUMI_CANDIDATE_PRESCREEN_SCORE
+            })
+            .take(MAX_DEFERRED_CANDIDATES)
+            .collect();
+
+        for cand in eligible {
+            let d =
+                load_subject_detail(api, cand.subject_id, scrape_cache).await?;
+            details.push(d);
+        }
+
+        if details.len() > before_deferred_len {
+            let deferred_details =
+                details.get(before_deferred_len..).unwrap_or_default();
+            info!(
+                series = req.series,
+                count = deferred_details.len(),
+                "bangumi: probing bounded deferred fallback candidates"
+            );
+            let ranked_deferred = rank_candidates(
                 req.keywords,
                 req.alt_titles,
-                anchor,
-                &details,
+                req.season_premiere_date,
+                deferred_details,
             );
+            hits =
+                collect_air_date_hits(&ranked_deferred, ep_date, scrape_cache);
+            // Keep deferred details only when one matches `ep_date`; otherwise
+            // truncate so a dateless OVA/spinoff cannot flip
+            // `all_candidates_have_dates` to `false` and leak into fallback
+            // selection.
+            if hits.is_empty() {
+                details.truncate(before_deferred_len);
+            }
         }
+    }
+
+    if hits.is_empty() {
+        let all_candidates_have_dates = !details.is_empty()
+            && details.iter().all(|d| {
+                !d.episodes.is_empty()
+                    && d.episodes.iter().any(|ep| {
+                        ep.airdate
+                            .as_deref()
+                            .is_some_and(|a| !a.trim().is_empty())
+                    })
+            });
+
+        if all_candidates_have_dates {
+            warn!(
+                series = req.series,
+                episode_air_date = ep_date,
+                "bangumi: no subject contains an episode matching \
+                 target air_date — \
+                 add an ID mapping in Settings → Bangumi"
+            );
+            return Ok(None);
+        }
+
+        debug!(
+            series = req.series,
+            episode_air_date = ep_date,
+            "bangumi: candidate episodes lack air dates; \
+             falling back to season premiere date / title"
+        );
+    } else {
+        return Ok(select_air_date_winner(req, ep_date, &hits, scrape_cache));
+    }
+
+    // Fallback when candidate episodes lack air dates: select by start_date
+    // proximity, then by title similarity.
+    if let Some(anchor) = req.season_premiere_date {
         let id = select_subject_by_start_date(
             req.series,
             req.keywords,
@@ -2596,11 +2512,16 @@ async fn resolve_by_web_scrape_with_chain_inner(
             &details,
         );
         if id.is_some() {
-            return id;
+            return Ok(id);
         }
     }
 
-    select_by_title(req.series, req.keywords, req.alt_titles, &details)
+    Ok(select_by_title(
+        req.series,
+        req.keywords,
+        req.alt_titles,
+        &details,
+    ))
 }
 
 // ── Subject ID cache ────────────────────────────────────────────────────────────
@@ -3342,6 +3263,93 @@ mod tests {
         assert_eq!(eps.data.first().map(|e| e.id), Some(1001));
     }
 
+    #[tokio::test]
+    async fn get_episodes_rejects_malformed_payload_without_caching() {
+        let server = MockServer::start().await;
+        // Missing `data` on first attempt must fail and must not poison cache.
+        Mock::given(method("GET"))
+            .and(path("/episodes"))
+            .and(wiremock::matchers::query_param("subject_id", "77"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "total": 2 })),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/episodes"))
+            .and(wiremock::matchers::query_param("subject_id", "77"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "total": 1,
+                    "data": [
+                        { "id": 2001, "sort": 1.0, "ep": 1.0,
+                          "date": "2024-02-01" },
+                    ],
+                }),
+            ))
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let err = api.get_episodes(77).await.unwrap_err();
+        assert!(matches!(err, SyncError::MissingField { field: "data" }));
+        // Cache was not poisoned: the retry hits the server and succeeds.
+        let eps = api.get_episodes(77).await.unwrap();
+        assert_eq!(eps.data.len(), 1);
+        assert_eq!(eps.data.first().map(|e| e.id), Some(2001));
+
+        // Missing `total` on the first page must also fail.
+        Mock::given(method("GET"))
+            .and(path("/episodes"))
+            .and(wiremock::matchers::query_param("subject_id", "78"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "data": [] })),
+            )
+            .mount(&server)
+            .await;
+        let err = api.get_episodes(78).await.unwrap_err();
+        assert!(matches!(err, SyncError::MissingField { field: "total" }));
+
+        // Malformed follow-up page must abort rather than caching truncated data.
+        let page1: Vec<serde_json::Value> = (1..=100u64)
+            .map(|i| {
+                serde_json::json!({
+                    "id": 3000 + i, "sort": i as f64, "ep": i as f64,
+                    "date": "2024-03-01"
+                })
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/episodes"))
+            .and(wiremock::matchers::query_param("subject_id", "79"))
+            .and(wiremock::matchers::query_param("offset", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "total": 101, "data": page1 }),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/episodes"))
+            .and(wiremock::matchers::query_param("subject_id", "79"))
+            .and(wiremock::matchers::query_param("offset", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "total": 101, "data": null }),
+            ))
+            .mount(&server)
+            .await;
+        let err = api.get_episodes(79).await.unwrap_err();
+        assert!(matches!(err, SyncError::MissingField { field: "data" }));
+        assert!(
+            api.cache
+                .get(&Arc::<str>::from("episodes:79"))
+                .await
+                .is_none()
+        );
+    }
+
     // ── get_related_subjects ──────────────────────────────────────────────────
 
     #[tokio::test]
@@ -3383,7 +3391,8 @@ mod tests {
         let api = make_api(&server).await;
         let results = api
             .search_subjects_api("AnimeA", &["AnimeA"], 50, None, None)
-            .await;
+            .await
+            .unwrap();
         assert!(results.is_empty());
     }
 
@@ -3415,7 +3424,8 @@ mod tests {
                 Some("2025-01-01"),
                 None,
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results.first().map(|c| c.subject_id), Some(516416));
     }
@@ -3449,7 +3459,8 @@ mod tests {
                 Some("2020-07-01"),
                 Some("2020-07-05"),
             )
-            .await;
+            .await
+            .unwrap();
         assert!(results.is_empty());
     }
 
@@ -4870,13 +4881,17 @@ mod tests {
     #[tokio::test]
     async fn resolve_selects_subject_with_closest_start_date() {
         let server = MockServer::start().await;
-        // Subject 100: start_date far from premiere → loses
-        // Subject 200: start_date matches premiere → wins
+        // Under unified `data[0]` locking (no episode_air_date), the top
+        // Bangumi match (100) is locked directly without fetching subject 200.
         mount_api_search(&server, vec![(100, "AnimeA"), (200, "AnimeA")]).await;
         mount_api_subject(&server, 100, "AnimeA", Some("2024-01-07")).await;
         mount_api_episodes(&server, 100, (1..=12).collect()).await;
-        mount_api_subject(&server, 200, "AnimeA", Some("2024-04-07")).await;
-        mount_api_episodes(&server, 200, (1..=12).collect()).await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/200"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
 
         let api = make_api(&server).await;
         let mut cache = crate::bangumi_web::ScrapeCache::default();
@@ -4890,7 +4905,7 @@ mod tests {
             episode_air_date: None,
         };
         let id = resolve_by_web_scrape_with_chain(&req, &mut cache, &api).await;
-        assert_eq!(id, Some(200));
+        assert_eq!(id, Some(100));
     }
 
     #[tokio::test]
@@ -5048,13 +5063,17 @@ mod tests {
     #[tokio::test]
     async fn resolve_returns_none_when_still_tied_after_title() {
         let server = MockServer::start().await;
-        // Both subjects have same name and same start date → tied even after
-        // title scoring → None.
+        // Under unified `data[0]` locking (no episode_air_date), the top match
+        // (100) wins directly without tie-breaking against `data[1]` (200).
         mount_api_search(&server, vec![(100, "AnimeA"), (200, "AnimeA")]).await;
         mount_api_subject(&server, 100, "AnimeA", Some("2024-04-07")).await;
         mount_api_episodes(&server, 100, (1..=12).collect()).await;
-        mount_api_subject(&server, 200, "AnimeA", Some("2024-04-07")).await;
-        mount_api_episodes(&server, 200, (1..=12).collect()).await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/200"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
 
         let api = make_api(&server).await;
         let mut cache = crate::bangumi_web::ScrapeCache::default();
@@ -5068,7 +5087,7 @@ mod tests {
             episode_air_date: None,
         };
         let id = resolve_by_web_scrape_with_chain(&req, &mut cache, &api).await;
-        assert_eq!(id, None);
+        assert_eq!(id, Some(100));
     }
 
     #[tokio::test]
@@ -5247,7 +5266,8 @@ mod tests {
         let api = make_api(&server).await;
         let results = api
             .search_subjects_api("AnimeA", &["AnimeA"], 10, None, None)
-            .await;
+            .await
+            .unwrap();
         assert!(results.is_empty());
     }
 
@@ -5533,7 +5553,7 @@ mod tests {
                       "name_cn": "", "relation": "前传" }
                 ]),
             ))
-            .expect(1)
+            .expect(0)
             .mount(&server)
             .await;
 
@@ -6034,19 +6054,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn aborts_selection_when_higher_scoring_candidate_detail_fetch_fails()
-    {
+    async fn stage1_detail_fetch_error_aborts_without_stage2_or_stage3_fallback()
+     {
         let server = MockServer::start().await;
 
-        // Main series (420628, score 1.0) and mini-theater spinoff (461203, score 0.75)
-        // both appear in search results.
-        mount_api_search(
-            &server,
-            vec![(420628, "药屋少女的呢喃"), (461203, "猫猫的呢喃")],
-        )
-        .await;
+        // Stage 1 windowed search returns main series 420628.
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "filter": { "air_date": [">=2023-10-20"] }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "total": 1,
+                    "data": [{
+                        "id": 420628,
+                        "name": "薬屋のひとりごと",
+                        "name_cn": "药屋少女的呢喃",
+                        "rank": 50,
+                        "rating": { "score": 8.2 }
+                    }]
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
 
-        // Main series subject succeeds, but its /episodes endpoint fails.
+        // Stage 2 / Stage 3 must NEVER be invoked when Stage 1 fails on detail fetch.
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "filter": { "air_date": [">=2023-10-07"] }
+            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "total": 0, "data": [] }),
+                ),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+
         mount_api_subject(
             &server,
             420628,
@@ -6054,29 +6102,17 @@ mod tests {
             Some("2023-10-21"),
         )
         .await;
+        // /episodes returns 500 error → must abort resolution cleanly.
         Mock::given(method("GET"))
             .and(path("/episodes"))
             .and(wiremock::matchers::query_param("subject_id", "420628"))
-            .respond_with(ResponseTemplate::new(404))
-            .mount(&server)
-            .await;
-
-        // Spinoff loads cleanly and has an episode within ±2 days of target air_date.
-        mount_api_subject(&server, 461203, "猫猫的呢喃", Some("2023-10-23"))
-            .await;
-        mount_api_episodes_with_dates(&server, 461203, vec![(1, "2023-10-23")])
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/subjects/461203/subjects"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!([])),
-            )
+            .respond_with(ResponseTemplate::new(500))
             .mount(&server)
             .await;
 
         let api = make_api(&server).await;
         let mut cache = crate::bangumi_web::ScrapeCache::default();
-        let kws: &[&str] = &["药屋少女的呢喃"];
+        let kws: &[&str] = &["药屋少女的呢喃", "薬屋のひとりごと"];
         let req = WebScrapeReq {
             series: "药屋少女的呢喃",
             keywords: kws,
@@ -6086,48 +6122,19 @@ mod tests {
             episode_air_date: Some("2023-10-22"),
         };
 
-        // Must abort rather than degrading to the lower-scoring spinoff 461203.
         let id = resolve_by_web_scrape_with_chain(&req, &mut cache, &api).await;
         assert_eq!(id, None);
     }
 
     #[tokio::test]
-    async fn allows_selection_when_only_lower_scoring_candidate_detail_fetch_fails()
-     {
+    async fn stage1_search_error_aborts_without_fallback() {
         let server = MockServer::start().await;
 
-        // Main series (420628, score 1.0) and spinoff (461203, score 0.75).
-        mount_api_search(
-            &server,
-            vec![(420628, "药屋少女的呢喃"), (461203, "猫猫的呢喃")],
-        )
-        .await;
-
-        // Main series loads cleanly and matches episode air_date.
-        mount_api_subject(
-            &server,
-            420628,
-            "药屋少女的呢喃",
-            Some("2023-10-21"),
-        )
-        .await;
-        mount_api_episodes_with_dates(&server, 420628, vec![(1, "2023-10-21")])
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/subjects/420628/subjects"))
-            .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!([])),
-            )
-            .mount(&server)
-            .await;
-
-        // Lower-scoring spinoff fails its episodes fetch.
-        mount_api_subject(&server, 461203, "猫猫的呢喃", Some("2023-10-23"))
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/episodes"))
-            .and(wiremock::matchers::query_param("subject_id", "461203"))
-            .respond_with(ResponseTemplate::new(404))
+        // Stage 1 search returns HTTP 500 → must abort without calling Stage 2/3.
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
             .mount(&server)
             .await;
 
@@ -6143,22 +6150,51 @@ mod tests {
             episode_air_date: Some("2023-10-22"),
         };
 
-        // Failure of a lower-scoring candidate must NOT block the main series.
         let id = resolve_by_web_scrape_with_chain(&req, &mut cache, &api).await;
-        assert_eq!(id, Some(420628));
+        assert_eq!(id, None);
     }
 
     #[tokio::test]
-    async fn aborts_selection_when_higher_scoring_chain_sequel_detail_fetch_fails()
-     {
+    async fn root_hit_short_circuits_second_keyword_and_skips_chain_fetch() {
         let server = MockServer::start().await;
 
-        // Season 1 main series (420628) and spinoff (461203) both load cleanly.
-        mount_api_search(
-            &server,
-            vec![(420628, "药屋少女的呢喃"), (461203, "猫猫的呢喃")],
-        )
-        .await;
+        // First keyword ("药屋少女的呢喃") returns 420628.
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "keyword": "药屋少女的呢喃"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "total": 1,
+                    "data": [{
+                        "id": 420628,
+                        "name": "薬屋のひとりごと",
+                        "name_cn": "药屋少女的呢喃",
+                        "rank": 50,
+                        "rating": { "score": 8.2 }
+                    }]
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Second keyword ("薬屋のひとりごと") MUST NOT be queried once first hits.
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "keyword": "薬屋のひとりごと"
+            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "total": 0, "data": [] }),
+                ),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+
         mount_api_subject(
             &server,
             420628,
@@ -6168,32 +6204,73 @@ mod tests {
         .await;
         mount_api_episodes_with_dates(&server, 420628, vec![(1, "2023-10-21")])
             .await;
-        mount_api_subject(&server, 461203, "猫猫的呢喃", Some("2023-10-23"))
-            .await;
-        mount_api_episodes_with_dates(&server, 461203, vec![(1, "2023-10-23")])
+
+        // Relation chain MUST NOT be fetched when root directly matches ep_date.
+        Mock::given(method("GET"))
+            .and(path("/subjects/420628/subjects"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([])),
+            )
+            .expect(0)
+            .mount(&server)
             .await;
 
-        // Both link to their Season 2 sequels via 续集.
+        let api = make_api(&server).await;
+        let mut cache = crate::bangumi_web::ScrapeCache::default();
+        let kws: &[&str] = &["药屋少女的呢喃", "薬屋のひとりごと"];
+        let req = WebScrapeReq {
+            series: "药屋少女的呢喃",
+            keywords: kws,
+            alt_titles: &[],
+            search_floor_date: Some("2023-10-22"),
+            season_premiere_date: Some("2023-10-22"),
+            episode_air_date: Some("2023-10-22"),
+        };
+
+        let id = resolve_by_web_scrape_with_chain(&req, &mut cache, &api).await;
+        assert_eq!(id, Some(420628));
+    }
+
+    #[tokio::test]
+    async fn directional_sequel_probe_stops_at_season2_without_fetching_season3_or_prequel()
+     {
+        let server = MockServer::start().await;
+
+        // Root is Season 1 (420628, started 2023-10-21).
+        mount_api_search(&server, vec![(420628, "药屋少女的呢喃")]).await;
+        mount_api_subject(
+            &server,
+            420628,
+            "药屋少女的呢喃",
+            Some("2023-10-21"),
+        )
+        .await;
+        mount_api_episodes_with_dates(&server, 420628, vec![(1, "2023-10-21")])
+            .await;
+
+        // Season 1 links to Season 2 (续集) and an old prequel (前传).
         Mock::given(method("GET"))
             .and(path("/subjects/420628/subjects"))
             .respond_with(ResponseTemplate::new(200).set_body_json(
                 serde_json::json!([
-                    { "id": 486347, "name": "薬屋のひとりごと 第2期", "name_cn": "药屋少女的呢喃 第二季", "relation": "续集", "type": 2 }
-                ]),
-            ))
-            .mount(&server)
-            .await;
-        Mock::given(method("GET"))
-            .and(path("/subjects/461203/subjects"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                serde_json::json!([
-                    { "id": 533096, "name": "猫猫のひとりごと 第2期", "name_cn": "猫猫的呢喃 第二季", "relation": "续集", "type": 2 }
+                    { "id": 486347, "name": "薬屋のひとりごと 第2期", "name_cn": "药屋少女的呢喃 第二季", "relation": "续集", "type": 2 },
+                    { "id": 9005, "name": "OldPrequel", "relation": "前传", "type": 2 }
                 ]),
             ))
             .mount(&server)
             .await;
 
-        // Main Season 2 (486347) fails episodes fetch.
+        // Prequel 9005 MUST NOT be fetched when target episode is later than S1.
+        Mock::given(method("GET"))
+            .and(path("/subjects/9005"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "id": 9005, "name": "OldPrequel" }),
+            ))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        // Season 2 matches target air_date 2025-01-10.
         mount_api_subject(
             &server,
             486347,
@@ -6201,32 +6278,20 @@ mod tests {
             Some("2025-01-10"),
         )
         .await;
-        Mock::given(method("GET"))
-            .and(path("/episodes"))
-            .and(wiremock::matchers::query_param("subject_id", "486347"))
-            .respond_with(ResponseTemplate::new(404))
-            .mount(&server)
-            .await;
-
-        // Spinoff Season 2 (533096) loads cleanly and airs within ±2 days of target.
-        mount_api_subject(
-            &server,
-            533096,
-            "猫猫的呢喃 第二季",
-            Some("2025-01-13"),
-        )
-        .await;
         mount_api_episodes_with_dates(
             &server,
-            533096,
-            vec![(25, "2025-01-13")],
+            486347,
+            vec![(25, "2025-01-10")],
         )
         .await;
+
+        // Season 2's relations (Season 3) MUST NOT be fetched once S2 matches.
         Mock::given(method("GET"))
-            .and(path("/subjects/533096/subjects"))
+            .and(path("/subjects/486347/subjects"))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(serde_json::json!([])),
             )
+            .expect(0)
             .mount(&server)
             .await;
 
@@ -6238,56 +6303,595 @@ mod tests {
             keywords: kws,
             alt_titles: &[],
             search_floor_date: Some("2023-10-22"),
-            season_premiere_date: Some("2025-01-11"),
-            episode_air_date: Some("2025-01-11"),
+            season_premiere_date: Some("2025-01-10"),
+            episode_air_date: Some("2025-01-10"),
         };
 
-        // Must abort rather than degrading to spinoff Season 2 (533096).
         let id = resolve_by_web_scrape_with_chain(&req, &mut cache, &api).await;
-        assert_eq!(id, None);
+        assert_eq!(id, Some(486347));
     }
 
     #[tokio::test]
-    async fn allows_chain_sequel_when_only_lower_scoring_seed_ova_fails() {
+    async fn directional_dead_end_falls_back_to_full_chain() {
         let server = MockServer::start().await;
 
-        // Initial search returns main Season 1 (1000, score 1.0) and an OVA (1001, score 0.9).
-        mount_api_search(
-            &server,
-            vec![(1000, "化物语"), (1001, "化物语 特典")],
-        )
-        .await;
-
-        // Main Season 1 loads cleanly and links to renamed sequel 2000 (伪物语, score < 0.9).
-        mount_api_subject(&server, 1000, "化物语", Some("2009-07-03")).await;
-        mount_api_episodes_with_dates(&server, 1000, vec![(1, "2009-07-03")])
+        // Root 500 started 2020-01-01; target episode aired 2024-01-10 (later),
+        // so directional probe checks `续集` first, finds none (dead end),
+        // then falls back to full chain which follows `不同演绎` to 600.
+        mount_api_search(&server, vec![(500, "BranchAnime")]).await;
+        mount_api_subject(&server, 500, "BranchAnime", Some("2020-01-01"))
             .await;
+        mount_api_episodes_with_dates(&server, 500, vec![(1, "2020-01-01")])
+            .await;
+
         Mock::given(method("GET"))
-            .and(path("/subjects/1000/subjects"))
+            .and(path("/subjects/500/subjects"))
             .respond_with(ResponseTemplate::new(200).set_body_json(
                 serde_json::json!([
-                    { "id": 2000, "name": "偽物語", "name_cn": "伪物语", "relation": "续集", "type": 2 }
+                    { "id": 600, "name": "BranchAnime Remake", "relation": "不同演绎", "type": 2 }
                 ]),
             ))
             .mount(&server)
             .await;
 
-        // Low-priority OVA (1001) fails episodes fetch.
-        mount_api_subject(&server, 1001, "化物语 特典", Some("2009-07-03"))
+        mount_api_subject(
+            &server,
+            600,
+            "BranchAnime Remake",
+            Some("2024-01-10"),
+        )
+        .await;
+        mount_api_episodes_with_dates(&server, 600, vec![(1, "2024-01-10")])
             .await;
-        Mock::given(method("GET"))
-            .and(path("/episodes"))
-            .and(wiremock::matchers::query_param("subject_id", "1001"))
-            .respond_with(ResponseTemplate::new(404))
+
+        let api = make_api(&server).await;
+        let mut cache = crate::bangumi_web::ScrapeCache::default();
+        let kws: &[&str] = &["BranchAnime"];
+        let req = WebScrapeReq {
+            series: "BranchAnime",
+            keywords: kws,
+            alt_titles: &[],
+            search_floor_date: Some("2020-01-01"),
+            season_premiere_date: Some("2024-01-10"),
+            episode_air_date: Some("2024-01-10"),
+        };
+
+        let id = resolve_by_web_scrape_with_chain(&req, &mut cache, &api).await;
+        assert_eq!(id, Some(600));
+    }
+
+    #[tokio::test]
+    async fn search_subjects_api_malformed_data_aborts_without_stage2_fallback()
+    {
+        let server = MockServer::start().await;
+
+        // Stage 1 returns HTTP 200 with malformed `data` (not an array).
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "filter": { "air_date": [">=2023-10-20"] }
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "total": 1, "data": "not-an-array" }),
+            ))
+            .expect(1)
             .mount(&server)
             .await;
 
-        // Sequel 2000 loads cleanly and matches target episode air_date.
-        mount_api_subject(&server, 2000, "伪物语", Some("2012-01-07")).await;
-        mount_api_episodes_with_dates(&server, 2000, vec![(1, "2012-01-07")])
+        // Stage 2 / Stage 3 must NEVER run when Stage 1 payload is malformed.
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "filter": { "air_date": [">=2023-10-07"] }
+            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "total": 0, "data": [] }),
+                ),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let mut cache = crate::bangumi_web::ScrapeCache::default();
+        let kws: &[&str] = &["药屋少女的呢喃"];
+        let req = WebScrapeReq {
+            series: "药屋少女的呢喃",
+            keywords: kws,
+            alt_titles: &[],
+            search_floor_date: Some("2023-10-22"),
+            season_premiere_date: Some("2023-10-22"),
+            episode_air_date: Some("2023-10-22"),
+        };
+
+        let res =
+            resolve_by_web_scrape_with_chain_result(&req, &mut cache, &api)
+                .await;
+        assert!(res.is_err());
+    }
+
+    #[tokio::test]
+    async fn search_subjects_api_retries_transient_503() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let server = MockServer::start().await;
+        let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let attempts_clone = attempts.clone();
+
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .respond_with(move |_req: &wiremock::Request| {
+                let n = attempts_clone.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    ResponseTemplate::new(503)
+                } else {
+                    ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({
+                            "total": 1,
+                            "data": [{
+                                "id": 420628,
+                                "name": "药屋少女的呢喃",
+                                "name_cn": "药屋少女的呢喃",
+                                "rank": 10,
+                                "rating": { "score": 8.2 }
+                            }]
+                        }),
+                    )
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let results = api
+            .search_subjects_api(
+                "药屋少女的呢喃",
+                &["药屋少女的呢喃"],
+                50,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results.first().map(|c| c.subject_id), Some(420628));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn movie_locks_data0_directly_without_chain_fetch() {
+        let server = MockServer::start().await;
+
+        mount_api_search(&server, vec![(100, "MovieA"), (200, "MovieB")]).await;
+        mount_api_subject(&server, 100, "MovieA", Some("2024-05-01")).await;
+        mount_api_episodes(&server, 100, vec![1]).await;
+        // Second candidate and relation chain must NOT be fetched.
+        Mock::given(method("GET"))
+            .and(path("/subjects/200"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/subjects/2000/subjects"))
+            .and(path("/subjects/100/subjects"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([])),
+            )
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let mut cache = crate::bangumi_web::ScrapeCache::default();
+        let kws: &[&str] = &["MovieA", "MovieAlt"];
+        let req = WebScrapeReq {
+            series: "MovieA",
+            keywords: kws,
+            alt_titles: &[],
+            search_floor_date: None,
+            season_premiere_date: Some("2024-05-01"),
+            episode_air_date: None,
+        };
+        let id = resolve_by_web_scrape_with_chain(&req, &mut cache, &api).await;
+        assert_eq!(id, Some(100));
+    }
+
+    #[tokio::test]
+    async fn stage1_blindly_locks_data0_for_noisy_and_spinoff_titles() {
+        let server = MockServer::start().await;
+
+        // Noisy query (`"斗破苍穹 啊手动阀手动阀"`) has edit similarity < 0.5
+        // against `"斗破苍穹"`, yet Stage 1 must still blindly lock `data[0]`.
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "keyword": "斗破苍穹 啊手动阀手动阀"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "total": 1,
+                    "data": [{
+                        "id": 2001,
+                        "name": "斗破苍穹",
+                        "name_cn": "斗破苍穹",
+                        "rank": 100,
+                        "rating": { "score": 6.8 }
+                    }]
+                }),
+            ))
+            .mount(&server)
+            .await;
+        mount_api_subject(&server, 2001, "斗破苍穹", Some("2017-01-07")).await;
+        mount_api_episodes_with_dates(&server, 2001, vec![(1, "2017-01-07")])
+            .await;
+
+        // Spinoff query (`"斗破苍穹 Q版小剧场"`) must lock the spinoff directly.
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "keyword": "斗破苍穹 Q版小剧场"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "total": 2,
+                    "data": [
+                        { "id": 2002, "name": "斗破苍穹 Q版小剧场", "name_cn": "斗破苍穹 Q版小剧场", "rank": 200, "rating": { "score": 6.0 } },
+                        { "id": 2001, "name": "斗破苍穹", "name_cn": "斗破苍穹", "rank": 100, "rating": { "score": 6.8 } }
+                    ]
+                }),
+            ))
+            .mount(&server)
+            .await;
+        mount_api_subject(
+            &server,
+            2002,
+            "斗破苍穹 Q版小剧场",
+            Some("2017-01-07"),
+        )
+        .await;
+        mount_api_episodes_with_dates(&server, 2002, vec![(1, "2017-01-07")])
+            .await;
+
+        let api = make_api(&server).await;
+        let mut cache = crate::bangumi_web::ScrapeCache::default();
+
+        let kws_noisy: &[&str] = &["斗破苍穹 啊手动阀手动阀"];
+        let req_noisy = WebScrapeReq {
+            series: "斗破苍穹",
+            keywords: kws_noisy,
+            alt_titles: &[],
+            search_floor_date: Some("2017-01-07"),
+            season_premiere_date: Some("2017-01-07"),
+            episode_air_date: Some("2017-01-07"),
+        };
+        assert_eq!(
+            resolve_by_web_scrape_with_chain(&req_noisy, &mut cache, &api)
+                .await,
+            Some(2001)
+        );
+
+        let kws_spinoff: &[&str] = &["斗破苍穹 Q版小剧场"];
+        let req_spinoff = WebScrapeReq {
+            series: "斗破苍穹 Q版小剧场",
+            keywords: kws_spinoff,
+            alt_titles: &[],
+            search_floor_date: Some("2017-01-07"),
+            season_premiere_date: Some("2017-01-07"),
+            episode_air_date: Some("2017-01-07"),
+        };
+        assert_eq!(
+            resolve_by_web_scrape_with_chain(&req_spinoff, &mut cache, &api)
+                .await,
+            Some(2002)
+        );
+    }
+
+    #[tokio::test]
+    async fn stage3_low_score_data0_does_not_promote_data1() {
+        let server = MockServer::start().await;
+
+        // Stage 1 and Stage 2 return empty.
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "filter": { "air_date": [">=2024-03-30"] }
+            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "total": 0, "data": [] }),
+                ),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .and(wiremock::matchers::body_partial_json(serde_json::json!({
+                "filter": { "air_date": [">=2024-03-17"] }
+            })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "total": 0, "data": [] }),
+                ),
+            )
+            .mount(&server)
+            .await;
+
+        // Stage 3 unbounded search has an unrelated `data[0]` (< 0.3) and a
+        // matching `data[1]`. Must NOT drop `data[0]` and promote `data[1]`.
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "total": 2,
+                    "data": [
+                        { "id": 10, "name": "zzzzzzzzzz", "name_cn": "", "rank": 10, "rating": { "score": 7.0 } },
+                        { "id": 20, "name": "TargetTitle", "name_cn": "", "rank": 11, "rating": { "score": 8.0 } }
+                    ]
+                }),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/20"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let mut cache = crate::bangumi_web::ScrapeCache::default();
+        let kws: &[&str] = &["TargetTitle"];
+        let req = WebScrapeReq {
+            series: "TargetTitle",
+            keywords: kws,
+            alt_titles: &[],
+            search_floor_date: Some("2024-04-01"),
+            season_premiere_date: Some("2024-04-01"),
+            episode_air_date: Some("2024-04-01"),
+        };
+
+        let res =
+            resolve_by_web_scrape_with_chain_result(&req, &mut cache, &api)
+                .await
+                .unwrap();
+        assert_eq!(res, None);
+    }
+
+    #[tokio::test]
+    async fn deferred_over_30_does_not_starve_root_full_chain() {
+        let server = MockServer::start().await;
+
+        // Build 1 root (1) + 35 deferred candidates (1000..1035).
+        let mut data = vec![serde_json::json!({
+            "id": 1, "name": "ChainRoot", "name_cn": "", "rank": 1, "rating": { "score": 8.0 }
+        })];
+        for i in 1000u64..1035 {
+            data.push(serde_json::json!({
+                "id": i, "name": format!("ChainRoot Extra {i}"), "name_cn": "", "rank": 500, "rating": { "score": 5.0 }
+            }));
+        }
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "total": data.len(), "data": data }),
+            ))
+            .mount(&server)
+            .await;
+
+        mount_api_subject(&server, 1, "ChainRoot", Some("2020-01-01")).await;
+        mount_api_episodes_with_dates(&server, 1, vec![(1, "2020-01-01")])
+            .await;
+        // Root has only `不同演绎` (no `续集`), so Step 3 hits DeadEnd and Step 4a
+        // must expand `root` FIRST (finding 2) before touching any deferred item.
+        Mock::given(method("GET"))
+            .and(path("/subjects/1/subjects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!([
+                    { "id": 2, "name": "ChainRoot Alt", "relation": "不同演绎", "type": 2 }
+                ]),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount_api_subject(&server, 2, "ChainRoot Alt", Some("2024-02-01"))
+            .await;
+        mount_api_episodes_with_dates(&server, 2, vec![(1, "2024-02-01")])
+            .await;
+
+        // None of the deferred entries should be fetched since Step 4a hits.
+        Mock::given(method("GET"))
+            .and(path("/subjects/1000"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let mut cache = crate::bangumi_web::ScrapeCache::default();
+        let kws: &[&str] = &["ChainRoot"];
+        let req = WebScrapeReq {
+            series: "ChainRoot",
+            keywords: kws,
+            alt_titles: &[],
+            search_floor_date: Some("2020-01-01"),
+            season_premiere_date: Some("2024-02-01"),
+            episode_air_date: Some("2024-02-01"),
+        };
+
+        assert_eq!(
+            resolve_by_web_scrape_with_chain(&req, &mut cache, &api).await,
+            Some(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn related_404_is_cached_across_steps() {
+        let server = MockServer::start().await;
+
+        mount_api_search(&server, vec![(3001, "SoloAnime")]).await;
+        mount_api_subject(&server, 3001, "SoloAnime", Some("2023-01-01")).await;
+        mount_api_episodes_with_dates(&server, 3001, vec![(1, "2023-01-01")])
+            .await;
+
+        // HTTP 404 on /subjects/3001/subjects must be queried ONLY once across
+        // Step 3 (directional probe) and Step 4a/4b (full chain + worldview).
+        Mock::given(method("GET"))
+            .and(path("/subjects/3001/subjects"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let mut cache = crate::bangumi_web::ScrapeCache::default();
+        let kws: &[&str] = &["SoloAnime"];
+        let req = WebScrapeReq {
+            series: "SoloAnime",
+            keywords: kws,
+            alt_titles: &[],
+            search_floor_date: Some("2023-01-01"),
+            season_premiere_date: Some("2023-01-01"),
+            episode_air_date: Some("2024-06-01"),
+        };
+
+        assert_eq!(
+            resolve_by_web_scrape_with_chain_result(&req, &mut cache, &api)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_result_distinguishes_transient_error_from_not_found() {
+        let server_err = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server_err)
+            .await;
+        let api_err = make_api(&server_err).await;
+        let mut cache_err = crate::bangumi_web::ScrapeCache::default();
+        let kws: &[&str] = &["SomeAnime"];
+        let req = WebScrapeReq {
+            series: "SomeAnime",
+            keywords: kws,
+            alt_titles: &[],
+            search_floor_date: Some("2024-01-01"),
+            season_premiere_date: Some("2024-01-01"),
+            episode_air_date: Some("2024-01-01"),
+        };
+        assert!(
+            resolve_by_web_scrape_with_chain_result(
+                &req,
+                &mut cache_err,
+                &api_err
+            )
+            .await
+            .is_err()
+        );
+
+        let server_ok = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "total": 0, "data": [] }),
+                ),
+            )
+            .mount(&server_ok)
+            .await;
+        let api_ok = make_api(&server_ok).await;
+        let mut cache_ok = crate::bangumi_web::ScrapeCache::default();
+        assert_eq!(
+            resolve_by_web_scrape_with_chain_result(
+                &req,
+                &mut cache_ok,
+                &api_ok
+            )
+            .await
+            .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn unbounded_stage1_applies_root_similarity_gate() {
+        let server = MockServer::start().await;
+
+        // No floor / premiere date → Stage 1 itself is an unbounded pure-text
+        // search. An unrelated `data[0]` must be rejected by the lenient 0.5
+        // gate instead of being blindly locked (and must not promote `data[1]`).
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "total": 2,
+                    "data": [
+                        { "id": 10, "name": "zzzzzzzzzz", "name_cn": "", "rank": 10, "rating": { "score": 7.0 } },
+                        { "id": 20, "name": "TargetMovie", "name_cn": "", "rank": 11, "rating": { "score": 8.0 } }
+                    ]
+                }),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/10"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/20"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let mut cache = crate::bangumi_web::ScrapeCache::default();
+        let kws: &[&str] = &["TargetMovie"];
+        let req = WebScrapeReq {
+            series: "TargetMovie",
+            keywords: kws,
+            alt_titles: &[],
+            search_floor_date: None,
+            season_premiere_date: None,
+            episode_air_date: None,
+        };
+
+        assert_eq!(
+            resolve_by_web_scrape_with_chain_result(&req, &mut cache, &api)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_without_episode_dates_does_not_bypass_all_candidates_have_dates()
+     {
+        let server = MockServer::start().await;
+
+        // `data[0]` (root) has dated episodes that do NOT match target air_date.
+        // `data[1]` (deferred OVA) matches title score >= 0.3 but has NO
+        // episode air dates. It must be truncated after missing in Step 4c so
+        // `all_candidates_have_dates` stays `true` and resolution returns None
+        // instead of falling back to `select_subject_by_start_date`.
+        mount_api_search(
+            &server,
+            vec![(4001, "DatedRoot"), (4002, "DatedRoot OVA")],
+        )
+        .await;
+        mount_api_subject(&server, 4001, "DatedRoot", Some("2024-01-01")).await;
+        mount_api_episodes_with_dates(&server, 4001, vec![(1, "2024-01-01")])
+            .await;
+        mount_api_subject(&server, 4002, "DatedRoot OVA", Some("2024-01-01"))
+            .await;
+        mount_api_episodes(&server, 4002, vec![]).await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/4001/subjects"))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(serde_json::json!([])),
             )
@@ -6296,19 +6900,275 @@ mod tests {
 
         let api = make_api(&server).await;
         let mut cache = crate::bangumi_web::ScrapeCache::default();
-        let kws: &[&str] = &["化物语"];
+        let kws: &[&str] = &["DatedRoot"];
         let req = WebScrapeReq {
-            series: "化物语",
+            series: "DatedRoot",
             keywords: kws,
             alt_titles: &[],
-            search_floor_date: Some("2009-07-03"),
-            season_premiere_date: Some("2012-01-07"),
-            episode_air_date: Some("2012-01-07"),
+            search_floor_date: Some("2024-01-01"),
+            season_premiere_date: Some("2024-01-01"),
+            episode_air_date: Some("2024-06-01"),
         };
 
-        // Sequel 2000 expanded from loaded main seed (1.0) must NOT be blocked
-        // by failed lower-scoring OVA (0.9) in the initial search window.
-        let id = resolve_by_web_scrape_with_chain(&req, &mut cache, &api).await;
-        assert_eq!(id, Some(2000));
+        let res =
+            resolve_by_web_scrape_with_chain_result(&req, &mut cache, &api)
+                .await
+                .unwrap();
+        assert_eq!(res, None);
+    }
+
+    #[tokio::test]
+    async fn directional_dead_end_at_30_nodes_still_expands_opposite_direction()
+    {
+        let server = MockServer::start().await;
+
+        // Root 100 starts 2020-01-01 and target episode is 2024-01-01, while
+        // `续集` has a 32-node dead-end chain (101..=132) that exhausts Step 3's
+        // 30-node cap, and the real matching episode sits on `前传` (99).
+        mount_api_search(&server, vec![(100, "LongChain")]).await;
+        mount_api_subject(&server, 100, "LongChain", Some("2020-01-01")).await;
+        mount_api_episodes_with_dates(&server, 100, vec![(1, "2020-01-01")])
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/100/subjects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!([
+                    { "id": 101, "name": "Seq 101", "relation": "续集", "type": 2 },
+                    { "id": 99, "name": "Prev 99", "relation": "前传", "type": 2 }
+                ]),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        for id in 101u64..=132 {
+            mount_api_subject(
+                &server,
+                id,
+                &format!("Seq {id}"),
+                Some("2021-01-01"),
+            )
+            .await;
+            mount_api_episodes_with_dates(&server, id, vec![(1, "2021-01-01")])
+                .await;
+            let body = if id < 132 {
+                serde_json::json!([
+                    { "id": id + 1, "name": format!("Seq {}", id + 1), "relation": "续集", "type": 2 }
+                ])
+            } else {
+                serde_json::json!([])
+            };
+            Mock::given(method("GET"))
+                .and(path(format!("/subjects/{id}/subjects")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+
+        mount_api_subject(&server, 99, "Prev 99", Some("2024-01-01")).await;
+        mount_api_episodes_with_dates(&server, 99, vec![(1, "2024-01-01")])
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/99/subjects"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([])),
+            )
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let mut cache = crate::bangumi_web::ScrapeCache::default();
+        let kws: &[&str] = &["LongChain"];
+        let req = WebScrapeReq {
+            series: "LongChain",
+            keywords: kws,
+            alt_titles: &[],
+            search_floor_date: Some("2020-01-01"),
+            season_premiere_date: Some("2024-01-01"),
+            episode_air_date: Some("2024-01-01"),
+        };
+
+        let res =
+            resolve_by_web_scrape_with_chain_result(&req, &mut cache, &api)
+                .await
+                .unwrap();
+        assert_eq!(res, Some(99));
+    }
+
+    #[tokio::test]
+    async fn get_subject_malformed_payload_is_not_cached() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let server = MockServer::start().await;
+        let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let attempts_clone = attempts.clone();
+
+        Mock::given(method("GET"))
+            .and(path("/subjects/12345"))
+            .respond_with(move |_req: &wiremock::Request| {
+                let n = attempts_clone.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({ "unexpected": true }),
+                    )
+                } else {
+                    ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!({
+                            "id": 12345,
+                            "name": "Original Title",
+                            "name_cn": "中文标题",
+                            "date": "2024-04-01",
+                            "platform": "TV"
+                        }),
+                    )
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let err = api.get_subject(12345).await.unwrap_err();
+        assert!(matches!(err, SyncError::Json(_)));
+        let cache_key: Arc<str> = "subject:12345".into();
+        assert!(api.cache.get(&cache_key).await.is_none());
+
+        let subj = api.get_subject(12345).await.unwrap();
+        assert_eq!(subj.id, 12345);
+        assert_eq!(subj.name_cn, "中文标题");
+        assert!(api.cache.get(&cache_key).await.is_some());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn get_related_subjects_malformed_payload_is_not_cached() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let server = MockServer::start().await;
+        let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let attempts_clone = attempts.clone();
+
+        Mock::given(method("GET"))
+            .and(path("/subjects/23456/subjects"))
+            .respond_with(move |_req: &wiremock::Request| {
+                let n = attempts_clone.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "error": "bad" }))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(
+                        serde_json::json!([
+                            {
+                                "id": 23457,
+                                "type": 2,
+                                "name": "Sequel",
+                                "name_cn": "续篇",
+                                "relation": "续集"
+                            }
+                        ]),
+                    )
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let err = api.get_related_subjects(23456).await.unwrap_err();
+        assert!(matches!(err, SyncError::Json(_)));
+        let cache_key: Arc<str> = "related:23456".into();
+        assert!(api.cache.get(&cache_key).await.is_none());
+
+        let rels = api.get_related_subjects(23456).await.unwrap();
+        assert_eq!(rels.len(), 1);
+        assert_eq!(rels.first().map(|r| r.id), Some(23457));
+        assert!(api.cache.get(&cache_key).await.is_some());
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn get_episodes_truncated_empty_page_errors_without_caching() {
+        use wiremock::matchers::query_param;
+        let server = MockServer::start().await;
+
+        let first_page: Vec<serde_json::Value> = (1..=100)
+            .map(|i| {
+                serde_json::json!({
+                    "id": 1000 + i,
+                    "sort": i as f64,
+                    "ep": i,
+                    "type": 0,
+                    "name": format!("Ep {i}"),
+                    "name_cn": "",
+                    "airdate": "2024-01-01"
+                })
+            })
+            .collect();
+
+        Mock::given(method("GET"))
+            .and(path("/episodes"))
+            .and(query_param("subject_id", "34567"))
+            .and(query_param("offset", "0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "total": 101,
+                    "data": first_page
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/episodes"))
+            .and(query_param("subject_id", "34567"))
+            .and(query_param("offset", "100"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "total": 101,
+                    "data": []
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let err = api.get_episodes(34567).await.unwrap_err();
+        assert!(matches!(err, SyncError::MissingField { field: "data" }));
+        let cache_key: Arc<str> = "episodes:34567".into();
+        assert!(api.cache.get(&cache_key).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn unparseable_floor_date_does_not_repeat_stage3_search() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search/subjects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "total": 0,
+                    "data": []
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let mut cache = crate::bangumi_web::ScrapeCache::default();
+        let kws: &[&str] = &["UnparseableDateShow"];
+        let req = WebScrapeReq {
+            series: "UnparseableDateShow",
+            keywords: kws,
+            alt_titles: &[],
+            search_floor_date: Some("invalid-date"),
+            season_premiere_date: None,
+            episode_air_date: Some("2024-01-01"),
+        };
+
+        let res =
+            resolve_by_web_scrape_with_chain_result(&req, &mut cache, &api)
+                .await
+                .unwrap();
+        assert_eq!(res, None);
     }
 }

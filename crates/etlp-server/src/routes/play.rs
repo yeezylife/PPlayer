@@ -1631,14 +1631,12 @@ fn trakt_item_from_ids(
 /// successful series reads are cached (see
 /// [`fetch_series_trakt_ids_cached`]); the value is `None` when the series
 /// was read but carries no usable external id.
-type ShowIdsCache = std::collections::HashMap<
-    (String, String, String, String, String),
-    Option<etlp_sync::TraktIds>,
->;
+type ShowIdsKey = (String, String, String, String, String);
 
-fn show_ids_cache_key(
-    data: &PlaybackData,
-) -> (String, String, String, String, String) {
+type ShowIdsCache =
+    std::collections::HashMap<ShowIdsKey, Option<etlp_sync::TraktIds>>;
+
+fn show_ids_cache_key(data: &PlaybackData) -> ShowIdsKey {
     (
         data.server.as_str().to_owned(),
         data.scheme.clone(),
@@ -1646,6 +1644,51 @@ fn show_ids_cache_key(
         data.user_id.clone(),
         data.series_id.clone(),
     )
+}
+
+/// How long a successful series-ID lookup is reused across settlement batches.
+const TRAKT_SHOW_IDS_TTL: std::time::Duration =
+    std::time::Duration::from_secs(30 * 60);
+/// Upper bound on the shared series-ID cache to keep memory bounded.
+const TRAKT_SHOW_IDS_CACHE_CAP: usize = 1024;
+
+/// Read a still-fresh positive entry from the cross-settlement cache.
+/// Only successful lookups are stored there (see
+/// [`shared_show_ids_insert`]); a miss or expired entry returns `None` and
+/// the caller falls through to a media-server lookup.
+fn shared_show_ids_get(
+    state: &SharedState,
+    key: &ShowIdsKey,
+) -> Option<etlp_sync::TraktIds> {
+    let map = state.trakt_show_ids.read().ok()?;
+    let (ids, at) = map.get(key)?;
+    (at.elapsed() < TRAKT_SHOW_IDS_TTL).then(|| ids.clone())
+}
+
+/// Store a successful lookup in the cross-settlement cache, pruning expired
+/// entries and evicting the oldest entry when at capacity.
+fn shared_show_ids_insert(
+    state: &SharedState,
+    key: &ShowIdsKey,
+    ids: etlp_sync::TraktIds,
+) {
+    let Ok(mut map) = state.trakt_show_ids.write() else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    map.retain(|_, (_, at)| {
+        now.saturating_duration_since(*at) < TRAKT_SHOW_IDS_TTL
+    });
+    if map.len() >= TRAKT_SHOW_IDS_CACHE_CAP
+        && !map.contains_key(key)
+        && let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, (_, at))| *at)
+            .map(|(k, _)| k.clone())
+    {
+        map.remove(&oldest);
+    }
+    map.insert(key.clone(), (ids, now));
 }
 
 /// Build a show-ids + season/number locator for an Emby-like episode, using a
@@ -1723,10 +1766,13 @@ async fn build_trakt_item(
     None
 }
 
-/// Fetch the series' Trakt ids through the per-sync cache. A transient
-/// request failure is not cached, so a later fallback retry in the same sync
-/// can still succeed; a successful read with no usable id is cached as
-/// `None` to avoid repeat lookups.
+/// Fetch the series' Trakt ids through the per-sync cache, backed by the
+/// cross-settlement positive cache in `AppState::trakt_show_ids` so repeated
+/// settlements for the same show do not re-query the media server. A
+/// transient request failure is not cached anywhere, so a later fallback
+/// retry can still succeed; a successful read with no usable id (including
+/// permanent 4xx) is cached as `None` in the per-sync cache only — never in
+/// the shared cache, which holds positive results exclusively.
 async fn fetch_series_trakt_ids_cached(
     state: &SharedState,
     data: &PlaybackData,
@@ -1736,7 +1782,14 @@ async fn fetch_series_trakt_ids_cached(
     if let Some(cached) = cache.get(&key) {
         return cached.clone();
     }
+    if let Some(cached) = shared_show_ids_get(state, &key) {
+        cache.insert(key, Some(cached.clone()));
+        return Some(cached);
+    }
     let ids = fetch_series_trakt_ids(state, data).await?;
+    if let Some(ids_ref) = &ids {
+        shared_show_ids_insert(state, &key, ids_ref.clone());
+    }
     cache.insert(key, ids.clone());
     ids
 }
@@ -1751,6 +1804,12 @@ async fn fetch_series_trakt_ids(
     state: &SharedState,
     data: &PlaybackData,
 ) -> Option<Option<etlp_sync::TraktIds>> {
+    // Only Emby-like servers expose the series item this lookup reads, and
+    // an empty series id can never resolve: report "no usable id" without
+    // issuing a request that is guaranteed to fail.
+    if !data.server.is_emby_like() || data.series_id.is_empty() {
+        return Some(None);
+    }
     let base_url = format!("{}://{}", data.scheme, data.netloc);
     let emby = EmbyClient::new(
         state.http_client(),
@@ -1786,9 +1845,58 @@ fn trakt_ids_signature(ids: &etlp_sync::TraktIds) -> String {
 struct BackfillEntry {
     primary: etlp_sync::TraktHistoryItem,
     fallback: Option<etlp_sync::TraktHistoryItem>,
+    /// Which media-server episode this entry marks, for same-batch
+    /// de-duplication against `current_items`.
+    identity: EpisodeBatchIdentity,
+}
+
+/// Identity of one episode within a settlement batch:
+/// `(server, scheme, netloc, user_id, series_id, season, index)`. The
+/// server-kind and account dimensions keep two accounts (or an Emby and a
+/// Jellyfin server) on the same host from de-duplicating each other's
+/// episodes, mirroring [`show_ids_cache_key`].
+type EpisodeBatchIdentity =
+    (String, String, String, String, String, Option<i64>, i64);
+
+fn episode_batch_identity(
+    data: &PlaybackData,
+    ep_idx: i64,
+) -> EpisodeBatchIdentity {
+    (
+        data.server.as_str().to_owned(),
+        data.scheme.clone(),
+        data.netloc.clone(),
+        data.user_id.clone(),
+        data.series_id.clone(),
+        data.season_number,
+        ep_idx,
+    )
+}
+
+/// Drop backfill entries whose episode is already queued in `current_items`
+/// (e.g. two completed episodes from the same season in one settlement
+/// batch: the later anchor's media-server watch history also lists the
+/// earlier completed episode, which the current-history path already
+/// submits — without this filter it would be marked twice in one batch).
+fn retain_backfill_not_in_current(
+    backfill_items: &mut Vec<BackfillEntry>,
+    current_items: &[(&PlaybackData, etlp_sync::TraktHistoryItem)],
+) {
+    let current: std::collections::HashSet<EpisodeBatchIdentity> =
+        current_items
+            .iter()
+            .filter_map(|(data, _)| {
+                data.index.map(|idx| episode_batch_identity(data, idx))
+            })
+            .collect();
+    if current.is_empty() {
+        return;
+    }
+    backfill_items.retain(|entry| !current.contains(&entry.identity));
 }
 
 fn build_backfill_episode_items(
+    data: &PlaybackData,
     show_ids: &etlp_sync::TraktIds,
     season: u32,
     to_mark_eps: &[&PlayedEpisode],
@@ -1811,11 +1919,13 @@ fn build_backfill_episode_items(
             items.push(BackfillEntry {
                 primary: ep_item,
                 fallback: Some(show_fallback),
+                identity: episode_batch_identity(data, ep.index),
             });
         } else {
             items.push(BackfillEntry {
                 primary: show_fallback,
                 fallback: None,
+                identity: episode_batch_identity(data, ep.index),
             });
         }
     }
@@ -1985,6 +2095,10 @@ async fn send_primary_history(
     Some((resp, total_added))
 }
 
+/// Send the fallback retry batch, if any. Returns `None` when no retry was
+/// sent, `Some(true)` when the retry succeeded with no `not_found` entries,
+/// and `Some(false)` when it errored or still reported `not_found` — the
+/// caller uses this to decide which sync-throttle guards may commit.
 #[allow(clippy::too_many_arguments)]
 async fn finish_history_with_fallback(
     api: &etlp_sync::TraktApi,
@@ -1995,7 +2109,7 @@ async fn finish_history_with_fallback(
     unmatched_nf_eps: usize,
     unresolved_ep_count: usize,
     fallback_items: &[etlp_sync::TraktHistoryItem],
-) {
+) -> Option<bool> {
     let nf_shows = non_empty_not_found_count(resp, "shows");
     let nf_seasons = non_empty_not_found_count(resp, "seasons");
     let nf_movies = non_empty_not_found_count(resp, "movies");
@@ -2014,36 +2128,54 @@ async fn finish_history_with_fallback(
         );
     }
 
-    if !fallback_items.is_empty() {
-        let n = fallback_items.len();
-        match api.add_to_history(fallback_items).await {
-            Ok(retry_resp) => {
-                log_history_response(retry_label, n, &retry_resp);
-            }
-            Err(e) => warn!("trakt {retry_label} add error: {e}"),
+    if fallback_items.is_empty() {
+        return None;
+    }
+    let n = fallback_items.len();
+    match api.add_to_history(fallback_items).await {
+        Ok(retry_resp) => {
+            let clean = !has_any_not_found(&retry_resp);
+            log_history_response(retry_label, n, &retry_resp);
+            Some(clean)
+        }
+        Err(e) => {
+            warn!("trakt {retry_label} add error: {e}");
+            Some(false)
         }
     }
 }
 
+/// Add the current items to Trakt history, retrying `not_found` episodes
+/// once via show ids + season/number. Returns the indices into `queued`
+/// that Trakt accepted (primary batch, or a clean fallback retry); the
+/// caller commits the sync-throttle guard only for those, so a failed or
+/// unmatched item stays retryable instead of being throttled as if synced.
+///
+/// `not_found` categories that cannot be pinned to a single item (movies,
+/// shows, seasons, unmatched episodes) roll back only the item kind they
+/// can belong to; everything else in the batch still counts as synced.
 async fn add_history_with_fallback(
     state: &SharedState,
     api: &etlp_sync::TraktApi,
     queued: &[(&PlaybackData, etlp_sync::TraktHistoryItem)],
     cache: &mut ShowIdsCache,
-) {
+) -> std::collections::HashSet<usize> {
     if queued.is_empty() {
-        return;
+        return std::collections::HashSet::new();
     }
     let primary_items: Vec<etlp_sync::TraktHistoryItem> =
         queued.iter().map(|(_, item)| item.clone()).collect();
     let Some((resp, total_added)) =
         send_primary_history(api, "history", &primary_items).await
     else {
-        return;
+        // Primary request failed: nothing was accepted, every guard rolls
+        // back and the whole batch can retry on the next settlement.
+        return std::collections::HashSet::new();
     };
 
     let matches = collect_not_found_episode_matches(&primary_items, &resp);
     let mut fallback_items = Vec::new();
+    let mut fallback_orig_indices: Vec<usize> = Vec::new();
     let mut unresolved_ep_count = 0usize;
     for idx in &matches.indices {
         if let Some((data, _)) = queued.get(*idx) {
@@ -2055,13 +2187,14 @@ async fn add_history_with_fallback(
                     "trakt: retrying not_found episode with show ids + season/number (numbering may differ from Trakt)"
                 );
                 fallback_items.push(fallback);
+                fallback_orig_indices.push(*idx);
             } else {
                 unresolved_ep_count += 1;
             }
         }
     }
 
-    finish_history_with_fallback(
+    let retry_clean = finish_history_with_fallback(
         api,
         "add to history",
         "history fallback",
@@ -2072,6 +2205,62 @@ async fn add_history_with_fallback(
         &fallback_items,
     )
     .await;
+
+    history_succeeded_indices(
+        &primary_items,
+        &matches,
+        &fallback_orig_indices,
+        retry_clean,
+        &resp,
+    )
+}
+
+/// Decide which queued history items Trakt accepted, from the primary
+/// response and the fallback retry outcome. Pure so the guard-commit
+/// rules stay unit-testable without a Trakt mock.
+///
+/// A matched `not_found` episode counts only when its fallback retry
+/// came back clean; a partially-clean retry rolls back every retried
+/// item rather than guessing which ones landed. Items not matched to a
+/// `not_found` episode are blocked by any unattributed `not_found`
+/// entry that could belong to them: movies by the movies list, and
+/// episodes — episode-id and show-locator alike — by unmatched
+/// `not_found` episodes (a show-locator item whose season/number is
+/// invalid on Trakt can surface there, not only under shows/seasons),
+/// with show-locator items additionally blocked by shows/seasons.
+fn history_succeeded_indices(
+    items: &[etlp_sync::TraktHistoryItem],
+    matches: &NotFoundEpisodeMatches,
+    fallback_orig_indices: &[usize],
+    retry_clean: Option<bool>,
+    resp: &serde_json::Value,
+) -> std::collections::HashSet<usize> {
+    let retry_set: std::collections::HashSet<usize> =
+        matches.indices.iter().copied().collect();
+    let unattributed_movies = non_empty_not_found_count(resp, "movies") > 0;
+    let unattributed_show_season = non_empty_not_found_count(resp, "shows") > 0
+        || non_empty_not_found_count(resp, "seasons") > 0;
+    let mut succeeded = std::collections::HashSet::new();
+    for (idx, item) in items.iter().enumerate() {
+        if retry_set.contains(&idx) {
+            if retry_clean == Some(true) && fallback_orig_indices.contains(&idx)
+            {
+                succeeded.insert(idx);
+            }
+            continue;
+        }
+        let blocked = match item.kind {
+            etlp_sync::TraktItemKind::Movie => unattributed_movies,
+            etlp_sync::TraktItemKind::Episode if item.episode.is_some() => {
+                unattributed_show_season || matches.unmatched_nf_eps > 0
+            }
+            etlp_sync::TraktItemKind::Episode => matches.unmatched_nf_eps > 0,
+        };
+        if !blocked {
+            succeeded.insert(idx);
+        }
+    }
+    succeeded
 }
 
 async fn add_backfill_history_with_fallback(
@@ -2105,7 +2294,8 @@ async fn add_backfill_history_with_fallback(
         }
     }
 
-    finish_history_with_fallback(
+    // Backfill carries no throttle guards, so the retry outcome is unused.
+    let _ = finish_history_with_fallback(
         api,
         "backfill",
         "backfill fallback",
@@ -2277,6 +2467,7 @@ async fn backfill_trakt_episodes(
     );
 
     out.extend(build_backfill_episode_items(
+        data,
         &show_ids,
         season,
         &to_mark_eps,
@@ -2386,6 +2577,12 @@ async fn sync_trakt(state: &SharedState, entries: &[SyncEntry<'_>]) {
     //   Trakt does not yet have; prefers episode provider ids and falls back
     //   to the show's ids + season/number when missing or `not_found`.
     let mut current_items: Vec<(&PlaybackData, TraktHistoryItem)> = Vec::new();
+    // Throttle guards parallel to `current_items` (same index): committed
+    // only for items Trakt accepted, dropped (rolled back) otherwise so a
+    // failed sync stays retryable — with `allow_duplicate = false` a
+    // premature timestamp would otherwise skip the item for the whole
+    // process lifetime.
+    let mut current_guards: Vec<crate::state::SyncGuard> = Vec::new();
     let mut backfill_items: Vec<BackfillEntry> = Vec::new();
     let mut show_ids_cache: ShowIdsCache = ShowIdsCache::new();
     // De-dup backfill across entries: a binged playlist re-queues the same
@@ -2409,15 +2606,17 @@ async fn sync_trakt(state: &SharedState, entries: &[SyncEntry<'_>]) {
         // - `allow_duplicate = false`: mark at most once per process run.
         // - `allow_duplicate = true`: allow re-marks after `trakt_throttle`
         //   (`0` = no throttle).
-        // This gates only the just-watched item, not the backfill below.
+        // The guard reserves the slot atomically (a concurrent settlement
+        // for the same item is throttled while this one is in flight) but
+        // only commits once Trakt accepts the item; on any failure it drops
+        // and the reservation rolls back. This gates only the just-watched
+        // item, not the backfill below, and never the scrobble path.
         let key = format!("trakt:{}:{}", data.netloc, data.item_id);
         let window = if allow_duplicate {
             trakt_throttle
         } else {
             std::time::Duration::MAX
         };
-        let throttled =
-            entry.completed && state.sync_recently_done(&key, window);
 
         // Two APIs, split by the shared completion threshold so each does its
         // own job and a watch is never recorded twice:
@@ -2426,17 +2625,29 @@ async fn sync_trakt(state: &SharedState, entries: &[SyncEntry<'_>]) {
         //   Trakt saves the resume position. Progress is floored to 1 % so
         //   Trakt does not reject it (HTTP 422).
         // build_trakt_item logs the reason when it yields None.
-        if throttled {
-            debug!(item = %data.media_title, "trakt: throttled, current skip");
-        } else if entry.completed {
-            if let Some(item) =
-                build_trakt_item(state, kind, data, &mut show_ids_cache).await
-            {
-                info!(
-                    item = %data.media_title,
-                    "trakt: queued watched item for history"
-                );
-                current_items.push((data, item));
+        if entry.completed {
+            match state.try_begin_sync(&key, window) {
+                Some(guard) => {
+                    if let Some(item) =
+                        build_trakt_item(state, kind, data, &mut show_ids_cache)
+                            .await
+                    {
+                        info!(
+                            item = %data.media_title,
+                            "trakt: queued watched item for history"
+                        );
+                        current_items.push((data, item));
+                        current_guards.push(guard);
+                    }
+                    // No usable ids: guard drops here, reservation rolls
+                    // back, and a later settlement may retry the item.
+                }
+                None => {
+                    debug!(
+                        item = %data.media_title,
+                        "trakt: throttled, current skip"
+                    );
+                }
             }
         } else if let Some(mut item) =
             build_trakt_item(state, kind, data, &mut show_ids_cache).await
@@ -2472,6 +2683,11 @@ async fn sync_trakt(state: &SharedState, entries: &[SyncEntry<'_>]) {
         }
     }
 
+    // An episode completed in this batch is already submitted via
+    // `current_items`; drop it from backfill so it is not marked twice
+    // when a later same-season anchor's watch history lists it again.
+    retain_backfill_not_in_current(&mut backfill_items, &current_items);
+
     debug!(
         current = current_items.len(),
         backfill = backfill_items.len(),
@@ -2480,9 +2696,20 @@ async fn sync_trakt(state: &SharedState, entries: &[SyncEntry<'_>]) {
 
     // Current items: added directly, no de-dup, so a re-watch records again.
     // On `not_found.episodes`, retry unmatched episode-ID items once using
-    // show_ids + season/number.
-    add_history_with_fallback(state, &api, &current_items, &mut show_ids_cache)
-        .await;
+    // show_ids + season/number. Commit each throttle guard only when Trakt
+    // accepted that item; the rest drop and roll back for a later retry.
+    let succeeded = add_history_with_fallback(
+        state,
+        &api,
+        &current_items,
+        &mut show_ids_cache,
+    )
+    .await;
+    for (idx, guard) in current_guards.into_iter().enumerate() {
+        if succeeded.contains(&idx) {
+            guard.commit();
+        }
+    }
 
     // Backfill: each item was already de-duplicated against the Trakt history
     // above. On `not_found.episodes`, retry unmatched episode-ID items once
@@ -2669,11 +2896,6 @@ async fn sync_bangumi(state: &SharedState, entries: &[SyncEntry<'_>]) {
             } else {
                 std::time::Duration::MAX
             };
-            if entry.completed && state.sync_recently_done(&key, bangumi_window)
-            {
-                debug!(item = %data.media_title, "bangumi: throttled, skip");
-                continue;
-            }
             if !entry.completed {
                 info!(
                     item = %data.media_title,
@@ -2684,6 +2906,16 @@ async fn sync_bangumi(state: &SharedState, entries: &[SyncEntry<'_>]) {
                 );
                 continue;
             }
+            // Reserve the throttle slot up front; commit only after the
+            // movie is actually marked. Resolution failure or a sync error
+            // drops the guard and rolls back, so the movie stays retryable
+            // (with `allow_duplicate = false` it must not be skipped for
+            // the whole process lifetime after one transient failure).
+            let Some(sync_guard) = state.try_begin_sync(&key, bangumi_window)
+            else {
+                debug!(item = %data.media_title, "bangumi: throttled, skip");
+                continue;
+            };
             let series_provider_ids = std::collections::BTreeMap::new();
             let subject = resolve_bangumi_subject(
                 &api,
@@ -2702,11 +2934,22 @@ async fn sync_bangumi(state: &SharedState, entries: &[SyncEntry<'_>]) {
                 &mut scrape_cache,
             )
             .await;
-            let Some(t) = subject else {
-                continue;
+            let t = match subject {
+                Ok(Some(t)) => t,
+                Ok(None) => continue,
+                Err(e) => {
+                    // Transient API error: skip this movie without marking
+                    // it throttled; the guard drops and rolls back.
+                    warn!(
+                        item = %data.media_title,
+                        "bangumi: movie subject resolution aborted: {e}"
+                    );
+                    continue;
+                }
             };
             match sync_movie_subject(&api, t.subject_id).await {
                 Ok(ids) => {
+                    sync_guard.commit();
                     info!(
                         "bangumi: movie marked {} episode(s) for subject {}",
                         ids.len(),
@@ -2776,6 +3019,15 @@ async fn sync_bangumi(state: &SharedState, entries: &[SyncEntry<'_>]) {
             .collect();
 
         let mut season_completed: Vec<(&PlaybackData, i64)> = Vec::new();
+        // Throttle guards keyed by episode index, held until the episode is
+        // consumed by a collection (marked or already watched on Bangumi).
+        // Episodes never consumed — resolution error, unmatched, mark
+        // failure — drop their guard at the end of the season pass and roll
+        // back, so they stay retryable on the next settlement.
+        let mut season_completed_guards: std::collections::HashMap<
+            i64,
+            crate::state::SyncGuard,
+        > = std::collections::HashMap::new();
         for e in &season_entries {
             let d = e.data;
             let Some(idx) = d.index else {
@@ -2798,10 +3050,17 @@ async fn sync_bangumi(state: &SharedState, entries: &[SyncEntry<'_>]) {
                     "bangumi: progress below completion threshold, \
                      current episode not marked"
                 );
-            } else if state.sync_recently_done(&key, bangumi_window) {
-                debug!(item = %d.media_title, "bangumi: throttled, skip");
-            } else {
+            } else if let Some(guard) =
+                state.try_begin_sync(&key, bangumi_window)
+            {
                 season_completed.push((d, idx));
+                // Two entries can share an episode index (multi-version
+                // files): the newer guard replaces the older, whose drop
+                // rolls its reservation back; the surviving guard commits
+                // when the index is consumed.
+                season_completed_guards.insert(idx, guard);
+            } else {
+                debug!(item = %d.media_title, "bangumi: throttled, skip");
             }
         }
 
@@ -2887,7 +3146,7 @@ async fn sync_bangumi(state: &SharedState, entries: &[SyncEntry<'_>]) {
 
         // Nothing to mark: register the subject as "watching" (enabled above).
         if pending.is_empty() {
-            if let Some(t) = resolve_bangumi_subject(
+            match resolve_bangumi_subject(
                 &api,
                 &tmdb,
                 data,
@@ -2905,16 +3164,23 @@ async fn sync_bangumi(state: &SharedState, entries: &[SyncEntry<'_>]) {
             )
             .await
             {
-                match api.ensure_collected_watching(t.subject_id).await {
-                    Ok(()) => info!(
-                        "bangumi: subject {} marked watching ({}%)",
-                        t.subject_id, entry.progress as i64
-                    ),
-                    Err(e) => warn!(
-                        "bangumi watching mark failed for {}: {e}",
-                        t.subject_id
-                    ),
+                Ok(Some(t)) => {
+                    match api.ensure_collected_watching(t.subject_id).await {
+                        Ok(()) => info!(
+                            "bangumi: subject {} marked watching ({}%)",
+                            t.subject_id, entry.progress as i64
+                        ),
+                        Err(e) => warn!(
+                            "bangumi watching mark failed for {}: {e}",
+                            t.subject_id
+                        ),
+                    }
                 }
+                Ok(None) => {}
+                Err(e) => warn!(
+                    item = %data.media_title,
+                    "bangumi: watching-mark resolution aborted: {e}"
+                ),
             }
             continue;
         }
@@ -2934,8 +3200,8 @@ async fn sync_bangumi(state: &SharedState, entries: &[SyncEntry<'_>]) {
             .and_then(|v| v.parse::<u64>().ok());
 
         // Phase 1 — anchor episode's collection.
-        if anchor_ep_index > 0
-            && let Some(t) = resolve_bangumi_subject(
+        if anchor_ep_index > 0 {
+            match resolve_bangumi_subject(
                 &api,
                 &tmdb,
                 anchor_data,
@@ -2952,37 +3218,62 @@ async fn sync_bangumi(state: &SharedState, entries: &[SyncEntry<'_>]) {
                 &mut scrape_cache,
             )
             .await
-        {
-            let anchor_consumed = process_backfill_collection(
-                &api,
-                &tmdb,
-                tmdb_series_id,
-                s_u32,
-                t.subject_id,
-                t.ep_offset,
-                date_preference,
-                &same_day_ranks,
-                &mut pending,
-                &mut touched,
-            )
-            .await;
-            // If no episode belonged to the anchor collection (e.g. only
-            // earlier split-arc episodes were pending) and the current episode
-            // was not completed, still register the anchor subject as watching
-            // when `mark_watching` is enabled.
-            if anchor_consumed == 0
-                && season_completed.is_empty()
-                && mark_watching
             {
-                match api.ensure_collected_watching(t.subject_id).await {
-                    Ok(()) => info!(
-                        "bangumi: subject {} marked watching ({}%)",
-                        t.subject_id, entry.progress as i64
-                    ),
-                    Err(e) => warn!(
-                        "bangumi watching mark failed for {}: {e}",
-                        t.subject_id
-                    ),
+                Ok(Some(t)) => {
+                    let pending_before: std::collections::HashSet<i64> =
+                        pending.keys().copied().collect();
+                    let anchor_consumed = process_backfill_collection(
+                        &api,
+                        &tmdb,
+                        tmdb_series_id,
+                        s_u32,
+                        t.subject_id,
+                        t.ep_offset,
+                        date_preference,
+                        &same_day_ranks,
+                        &mut pending,
+                        &mut touched,
+                    )
+                    .await;
+                    commit_consumed_sync_guards(
+                        &pending_before,
+                        &pending,
+                        &mut season_completed_guards,
+                    );
+                    // If no episode belonged to the anchor collection (e.g.
+                    // only earlier split-arc episodes were pending) and the
+                    // current episode was not completed, still register the
+                    // anchor subject as watching when `mark_watching` is
+                    // enabled.
+                    if anchor_consumed == 0
+                        && season_completed.is_empty()
+                        && mark_watching
+                    {
+                        match api.ensure_collected_watching(t.subject_id).await
+                        {
+                            Ok(()) => info!(
+                                "bangumi: subject {} marked watching ({}%)",
+                                t.subject_id, entry.progress as i64
+                            ),
+                            Err(e) => warn!(
+                                "bangumi watching mark failed for {}: {e}",
+                                t.subject_id
+                            ),
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    // Transient API error: skip this season entirely
+                    // instead of re-hammering the failing search endpoint
+                    // in Phase 2. Uncommitted guards drop and roll back,
+                    // so every completed episode stays retryable.
+                    warn!(
+                        item = %anchor_data.media_title,
+                        "bangumi: Phase 1 resolution aborted, \
+                         skipping season: {e}"
+                    );
+                    continue;
                 }
             }
         }
@@ -3003,7 +3294,7 @@ async fn sync_bangumi(state: &SharedState, entries: &[SyncEntry<'_>]) {
                 break;
             };
             let rem_date = pending.get(&rem_index).cloned().flatten();
-            let Some(t) = resolve_bangumi_subject(
+            let t = match resolve_bangumi_subject(
                 &api,
                 &tmdb,
                 anchor_data,
@@ -3020,11 +3311,28 @@ async fn sync_bangumi(state: &SharedState, entries: &[SyncEntry<'_>]) {
                 &mut scrape_cache,
             )
             .await
-            else {
-                // Unresolvable: drop it so the loop always makes progress.
-                let _ = pending.remove(&rem_index);
-                continue;
+            {
+                Ok(Some(t)) => t,
+                Ok(None) => {
+                    // Unresolvable: drop it so the loop always makes
+                    // progress. Its guard (if any) stays uncommitted and
+                    // rolls back at the end of the season pass.
+                    let _ = pending.remove(&rem_index);
+                    continue;
+                }
+                Err(e) => {
+                    // Transient API error: stop Phase 2 immediately so the
+                    // remaining episodes do not repeat failing requests.
+                    warn!(
+                        item = %anchor_data.media_title,
+                        episode = rem_index,
+                        "bangumi: Phase 2 resolution aborted: {e}"
+                    );
+                    break;
+                }
             };
+            let pending_before: std::collections::HashSet<i64> =
+                pending.keys().copied().collect();
             let _consumed = process_backfill_collection(
                 &api,
                 &tmdb,
@@ -3038,6 +3346,11 @@ async fn sync_bangumi(state: &SharedState, entries: &[SyncEntry<'_>]) {
                 &mut touched,
             )
             .await;
+            commit_consumed_sync_guards(
+                &pending_before,
+                &pending,
+                &mut season_completed_guards,
+            );
             if pending.contains_key(&rem_index) {
                 // Anchor was not consumed by its resolved subject: drop it so
                 // the loop cannot spin on the same episode.
@@ -3266,6 +3579,27 @@ async fn process_backfill_collection(
     consumed_count
 }
 
+/// Commit the throttle guards of episodes a collection pass consumed.
+///
+/// `process_backfill_collection` removes an episode from `pending` only
+/// when Bangumi accounted for it (freshly marked or already watched), so
+/// the set difference against the pre-pass snapshot is exactly the
+/// succeeded set. Episodes still pending keep their guard uncommitted; it
+/// drops (rolls back) when the season pass ends.
+fn commit_consumed_sync_guards(
+    pending_before: &std::collections::HashSet<i64>,
+    pending: &std::collections::BTreeMap<i64, Option<String>>,
+    guards: &mut std::collections::HashMap<i64, crate::state::SyncGuard>,
+) {
+    for idx in pending_before {
+        if !pending.contains_key(idx)
+            && let Some(guard) = guards.remove(idx)
+        {
+            guard.commit();
+        }
+    }
+}
+
 /// A resolved Bangumi subject plus the per-season episode offset to apply when
 /// marking episodes. The offset is non-zero only for user-mapping matches.
 struct BangumiTarget {
@@ -3287,8 +3621,10 @@ impl BangumiTarget {
 ///
 /// Resolution order: a user-pinned `subject_map` mapping (highest priority,
 /// carries an episode offset) → `provider_ids["Bangumi"]` → cache → title search
-/// (gated to anime by `genres`). Returns `None` when the subject cannot be
-/// determined.
+/// (gated to anime by `genres`). `Ok(None)` means the subject cannot be
+/// determined; `Err` is a transient Bangumi API error — callers must not
+/// treat it as not-found (no alternate-date retry, no Phase 2 continuation),
+/// or a failing endpoint gets hammered once per remaining episode.
 ///
 /// `series_provider_ids` should contain the provider IDs of the *series* item
 /// (fetched separately from Emby). For Emby, episode items carry episode-level
@@ -3310,7 +3646,7 @@ async fn resolve_bangumi_subject(
     cache: &mut etlp_sync::SubjectCache,
     cache_path: &std::path::Path,
     scrape_cache: &mut etlp_sync::bangumi_web::ScrapeCache,
-) -> Option<BangumiTarget> {
+) -> Result<Option<BangumiTarget>, etlp_sync::SyncError> {
     use etlp_sync::{MapProvider, match_mapping};
 
     // Highest priority: an explicit user mapping pinned to this item by its
@@ -3350,10 +3686,10 @@ async fn resolve_bangumi_subject(
                 ep_offset = m.ep_offset,
                 "bangumi: subject from user mapping"
             );
-            return Some(BangumiTarget {
+            return Ok(Some(BangumiTarget {
                 subject_id: m.subject_id,
                 ep_offset: m.ep_offset,
-            });
+            }));
         }
         warn!(
             subject_id = m.subject_id,
@@ -3380,7 +3716,7 @@ async fn resolve_bangumi_subject(
     };
     if !title_fallback {
         debug!(item = %data.media_title, "bangumi: no provider id, fallback off");
-        return None;
+        return Ok(None);
     }
     // Only anime should reach title search; bgm's keyword index is anime-only.
     let genres_passed = if genres_match(&data.genres, genres) {
@@ -3408,7 +3744,7 @@ async fn resolve_bangumi_subject(
 
     if !genres_passed {
         debug!(item = %data.media_title, "bangumi: genres gate, skip fallback");
-        return None;
+        return Ok(None);
     }
 
     let season = data.season_number.unwrap_or(1);
@@ -3422,7 +3758,7 @@ async fn resolve_bangumi_subject(
             "bangumi: S0 specials cannot be auto-resolved — \
              add an explicit ID mapping in Settings → Bangumi to sync this item"
         );
-        return None;
+        return Ok(None);
     }
 
     // Episode 0 is typically a special/recap that doesn't align with any BGM
@@ -3434,7 +3770,7 @@ async fn resolve_bangumi_subject(
             "bangumi: episode 0 cannot be auto-resolved — \
              add an explicit ID mapping in Settings → Bangumi to sync this item"
         );
-        return None;
+        return Ok(None);
     }
 
     // ── Movie resolution ───────────────────────────────────────────────────────
@@ -3492,7 +3828,7 @@ async fn resolve_bangumi_subject(
         // Use the media server's clean metadata: the localised `Name` and the
         // native `OriginalTitle`, augmented with TMDB's `original_title`.
         let mut movie_keywords: Vec<String> = Vec::new();
-        for s in [data.original_title.as_str(), data.item_name.as_str()] {
+        for s in [data.item_name.as_str(), data.original_title.as_str()] {
             let s_trimmed = s.trim();
             if !s_trimmed.is_empty()
                 && !movie_keywords
@@ -3518,7 +3854,7 @@ async fn resolve_bangumi_subject(
             movie_keywords.iter().map(|s| s.as_str()).collect();
         if movie_keyword_refs.is_empty() {
             debug!("bangumi: no title keywords for movie, skip");
-            return None;
+            return Ok(None);
         }
 
         // TMDB alternate titles are best-effort: added to the name group when
@@ -3536,14 +3872,16 @@ async fn resolve_bangumi_subject(
             // prevents failures when BGM movie episodes lack air dates.
             episode_air_date: None,
         };
-        let mut id = etlp_sync::resolve_by_web_scrape_with_chain(
+        let mut id = etlp_sync::resolve_by_web_scrape_with_chain_result(
             &req,
             scrape_cache,
             api,
         )
         .await;
 
-        if id.is_none() && tmdb_movie_id > 0 {
+        // Alternate-date retry only on a clean not-found; a transient Err
+        // propagates immediately instead of re-hitting the failing API.
+        if matches!(id, Ok(None)) && tmdb_movie_id > 0 {
             match date_preference {
                 etlp_config::DatePreference::Tmdb
                     if ep_premiere_date.is_some() =>
@@ -3559,7 +3897,7 @@ async fn resolve_bangumi_subject(
                         season_premiere_date: ep_premiere_date.as_deref(),
                         ..req
                     };
-                    id = etlp_sync::resolve_by_web_scrape_with_chain(
+                    id = etlp_sync::resolve_by_web_scrape_with_chain_result(
                         &retry_req,
                         scrape_cache,
                         api,
@@ -3586,25 +3924,28 @@ async fn resolve_bangumi_subject(
                             season_premiere_date: Some(tmdb_d),
                             ..req
                         };
-                        id = etlp_sync::resolve_by_web_scrape_with_chain(
-                            &retry_req,
-                            scrape_cache,
-                            api,
-                        )
-                        .await;
+                        id =
+                            etlp_sync::resolve_by_web_scrape_with_chain_result(
+                                &retry_req,
+                                scrape_cache,
+                                api,
+                            )
+                            .await;
                     }
                 }
                 _ => {}
             }
         }
 
-        let id = id?;
+        let Some(id) = id? else {
+            return Ok(None);
+        };
         info!(
             subject_id = id,
             title = %data.media_title,
             "bangumi: movie subject resolved"
         );
-        return Some(BangumiTarget::auto(id));
+        return Ok(Some(BangumiTarget::auto(id)));
     }
 
     // ── TV episode resolution ──────────────────────────────────────────────────
@@ -3617,7 +3958,7 @@ async fn resolve_bangumi_subject(
         if scrape_cache.cache_hit_logged.insert(id) {
             debug!(id, "bangumi: subject from cache");
         }
-        return Some(BangumiTarget::auto(id));
+        return Ok(Some(BangumiTarget::auto(id)));
     }
 
     let tmdb_series_id: Option<u64> = series_provider_ids
@@ -3646,7 +3987,7 @@ async fn resolve_bangumi_subject(
     let keyword_refs: Vec<&str> = keywords.iter().map(|s| s.as_str()).collect();
     if keyword_refs.is_empty() {
         debug!("bangumi: no title keywords for fallback, skip");
-        return None;
+        return Ok(None);
     }
 
     let s_u32 = data.season_number.and_then(|s| u32::try_from(s).ok());
@@ -3780,11 +4121,16 @@ async fn resolve_bangumi_subject(
         episode_air_date: premiere_date.as_deref(),
     };
 
-    let mut id =
-        etlp_sync::resolve_by_web_scrape_with_chain(&req, scrape_cache, api)
-            .await;
+    let mut id = etlp_sync::resolve_by_web_scrape_with_chain_result(
+        &req,
+        scrape_cache,
+        api,
+    )
+    .await;
 
-    if id.is_none() {
+    // Alternate-date retry only on a clean not-found; a transient Err
+    // propagates immediately instead of re-hitting the failing API.
+    if matches!(id, Ok(None)) {
         match date_preference {
             etlp_config::DatePreference::Tmdb if ep_premiere_date.is_some() => {
                 info!(
@@ -3799,7 +4145,7 @@ async fn resolve_bangumi_subject(
                     episode_air_date: ep_premiere_date.as_deref(),
                     ..req
                 };
-                id = etlp_sync::resolve_by_web_scrape_with_chain(
+                id = etlp_sync::resolve_by_web_scrape_with_chain_result(
                     &retry_req,
                     scrape_cache,
                     api,
@@ -3828,7 +4174,7 @@ async fn resolve_bangumi_subject(
                         episode_air_date: Some(tmdb_d),
                         ..req
                     };
-                    id = etlp_sync::resolve_by_web_scrape_with_chain(
+                    id = etlp_sync::resolve_by_web_scrape_with_chain_result(
                         &retry_req,
                         scrape_cache,
                         api,
@@ -3840,7 +4186,9 @@ async fn resolve_bangumi_subject(
         }
     }
 
-    let id = id?;
+    let Some(id) = id? else {
+        return Ok(None);
+    };
 
     info!(
         subject_id = id,
@@ -3855,7 +4203,7 @@ async fn resolve_bangumi_subject(
     {
         warn!("bangumi: subject cache write failed: {e}");
     }
-    Some(BangumiTarget::auto(id))
+    Ok(Some(BangumiTarget::auto(id)))
 }
 
 /// Whether any of `item_genres` matches the `|`-separated `pattern`.
@@ -4211,7 +4559,12 @@ mod tests {
             premiere_date: None,
         };
         let refs = vec![&ep25, &ep26_no_ids, &ep_invalid];
-        let items = super::build_backfill_episode_items(&show_ids, 1, &refs);
+        let items = super::build_backfill_episode_items(
+            &PlaybackData::default(),
+            &show_ids,
+            1,
+            &refs,
+        );
 
         assert_eq!(items.len(), 2);
 
@@ -4439,8 +4792,12 @@ mod tests {
             provider_ids: ep25_ids,
             premiere_date: None,
         };
-        let entries =
-            super::build_backfill_episode_items(&show_ids, 1, &[&ep25]);
+        let entries = super::build_backfill_episode_items(
+            &PlaybackData::default(),
+            &show_ids,
+            1,
+            &[&ep25],
+        );
 
         super::add_backfill_history_with_fallback(&api, &entries).await;
         Ok(())
@@ -4530,8 +4887,12 @@ mod tests {
             provider_ids: ep25_ids,
             premiere_date: None,
         };
-        let entries =
-            super::build_backfill_episode_items(&show_ids, 1, &[&ep24, &ep25]);
+        let entries = super::build_backfill_episode_items(
+            &PlaybackData::default(),
+            &show_ids,
+            1,
+            &[&ep24, &ep25],
+        );
 
         super::add_backfill_history_with_fallback(&api, &entries).await;
         Ok(())
@@ -5153,6 +5514,294 @@ mod tests {
     }
 
     #[test]
+    fn retain_backfill_not_in_current_drops_same_batch_episodes() {
+        let show_ids = etlp_sync::TraktIds {
+            tvdb: Some(459627),
+            ..Default::default()
+        };
+        let anchor = PlaybackData {
+            server: Server::Emby,
+            scheme: "http".into(),
+            netloc: "emby:8096".into(),
+            user_id: "u1".into(),
+            series_id: "show1".into(),
+            season_number: Some(1),
+            index: Some(6),
+            ..Default::default()
+        };
+        let ep = |index: i64| super::PlayedEpisode {
+            index,
+            provider_ids: std::collections::BTreeMap::new(),
+            premiere_date: None,
+        };
+        // Backfill queued from the E6 anchor lists E4 and E5; E5 was also
+        // completed in this batch and is already a current item.
+        let mut backfill = super::build_backfill_episode_items(
+            &anchor,
+            &show_ids,
+            1,
+            &[&ep(4), &ep(5)],
+        );
+        let mut ep5_data = anchor.clone();
+        ep5_data.index = Some(5);
+        let current = vec![(
+            &ep5_data,
+            etlp_sync::TraktHistoryItem {
+                kind: etlp_sync::TraktItemKind::Episode,
+                ids: show_ids.clone(),
+                episode: Some(etlp_sync::TraktEpisode {
+                    season: 1,
+                    number: 5,
+                }),
+                watched_at: None,
+            },
+        )];
+        super::retain_backfill_not_in_current(&mut backfill, &current);
+        assert_eq!(backfill.len(), 1);
+        assert_eq!(
+            backfill.first().map(|e| e.identity.6),
+            Some(4),
+            "only E4 remains for backfill"
+        );
+
+        // Same episode under a different account must not de-duplicate:
+        // the identity carries user_id (and server kind).
+        let mut backfill = super::build_backfill_episode_items(
+            &anchor,
+            &show_ids,
+            1,
+            &[&ep(5)],
+        );
+        let mut other_user = ep5_data.clone();
+        other_user.user_id = "u2".into();
+        let current_other = vec![(
+            &other_user,
+            etlp_sync::TraktHistoryItem {
+                kind: etlp_sync::TraktItemKind::Episode,
+                ids: show_ids,
+                episode: Some(etlp_sync::TraktEpisode {
+                    season: 1,
+                    number: 5,
+                }),
+                watched_at: None,
+            },
+        )];
+        super::retain_backfill_not_in_current(&mut backfill, &current_other);
+        assert_eq!(backfill.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn shared_show_ids_cache_hit_skips_media_server_lookup() {
+        let (state, _dir) = test_state();
+        let data = PlaybackData {
+            server: Server::Emby,
+            scheme: "http".into(),
+            netloc: "127.0.0.1:1".into(),
+            user_id: "u1".into(),
+            series_id: "show1".into(),
+            ..Default::default()
+        };
+        // Seed a fresh positive entry; the netloc points nowhere, so any
+        // media-server lookup would fail transiently and return None.
+        if let Ok(mut map) = state.trakt_show_ids.write() {
+            map.insert(
+                super::show_ids_cache_key(&data),
+                (
+                    etlp_sync::TraktIds {
+                        tmdb: Some(42),
+                        ..Default::default()
+                    },
+                    std::time::Instant::now(),
+                ),
+            );
+        }
+        let mut cache = super::ShowIdsCache::new();
+        let ids =
+            super::fetch_series_trakt_ids_cached(&state, &data, &mut cache)
+                .await;
+        assert_eq!(ids.and_then(|i| i.tmdb), Some(42));
+    }
+
+    #[tokio::test]
+    async fn fetch_series_trakt_ids_guard_returns_some_none_without_request() {
+        let (state, _dir) = test_state();
+        // Empty series id on an Emby-like server.
+        let empty_id = PlaybackData {
+            server: Server::Emby,
+            scheme: "http".into(),
+            netloc: "127.0.0.1:1".into(),
+            series_id: String::new(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            super::fetch_series_trakt_ids(&state, &empty_id).await,
+            Some(None)
+        ));
+        // Non-Emby-like server with an id.
+        let plex = PlaybackData {
+            server: Server::Plex,
+            scheme: "http".into(),
+            netloc: "127.0.0.1:1".into(),
+            series_id: "show1".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            super::fetch_series_trakt_ids(&state, &plex).await,
+            Some(None)
+        ));
+    }
+
+    /// Minimal mock for Bangumi search + TMDB lookups. Counts Bangumi
+    /// `/search/subjects` calls so tests can prove no alternate-date retry
+    /// happens after a transient error.
+    async fn spawn_mock_http_server(
+        search_status: u16,
+        search_body: &'static str,
+        tmdb_ep_air_date: &'static str,
+    ) -> Result<
+        (String, std::sync::Arc<std::sync::atomic::AtomicUsize>),
+        std::io::Error,
+    > {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let search_calls = Arc::new(AtomicUsize::new(0));
+        let calls_bg = Arc::clone(&search_calls);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let calls_conn = Arc::clone(&calls_bg);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(
+                        buf.get(..n).unwrap_or_default(),
+                    );
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (status, body) = if first_line
+                        .contains("/search/subjects")
+                    {
+                        calls_conn.fetch_add(1, Ordering::SeqCst);
+                        (search_status, search_body.to_owned())
+                    } else if first_line.contains("/episode/") {
+                        (200, format!(r#"{{"air_date":"{tmdb_ep_air_date}"}}"#))
+                    } else if first_line.contains("/alternative_titles") {
+                        (200, r#"{"results":[]}"#.to_owned())
+                    } else {
+                        (
+                                200,
+                                r#"{"original_name":"","first_air_date":"2024-05-01","genres":[]}"#
+                                    .to_owned(),
+                            )
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        Ok((format!("http://{addr}"), search_calls))
+    }
+
+    async fn resolve_with_mock(
+        search_status: u16,
+        search_body: &'static str,
+    ) -> Option<(
+        Result<Option<super::BangumiTarget>, etlp_sync::SyncError>,
+        usize,
+    )> {
+        let (base_url, search_calls) =
+            spawn_mock_http_server(search_status, search_body, "2024-05-01")
+                .await
+                .ok()?;
+        let proxy = etlp_sync::SyncProxy::new(None, None, false);
+        let api = etlp_sync::BangumiApi::new(
+            "u",
+            "t",
+            false,
+            &base_url,
+            etlp_sync::new_bgm_read_cache(),
+            proxy.clone(),
+        )
+        .ok()?;
+        let tmdb = etlp_sync::TmdbClient::new("k", &base_url, proxy).ok()?;
+        let mut data = PlaybackData {
+            item_type: "Episode".into(),
+            series_name: "TestSeries".into(),
+            season_number: Some(1),
+            index: Some(1),
+            ..Default::default()
+        };
+        data.genres.push("Animation".into());
+        let mut series_ids = std::collections::BTreeMap::new();
+        series_ids.insert("Tmdb".into(), "12345".into());
+        let mut cache = etlp_sync::SubjectCache::default();
+        let mut scrape_cache = etlp_sync::bangumi_web::ScrapeCache::default();
+        let cache_path =
+            std::path::PathBuf::from("nonexistent_test_cache.json");
+        // DatePreference::Tmdb with a differing Emby date arms the
+        // alternate-date retry: it must fire only on Ok(None), never on Err.
+        let res = super::resolve_bangumi_subject(
+            &api,
+            &tmdb,
+            &data,
+            1,
+            Some("2024-05-03".into()),
+            Some("2024-05-01".into()),
+            true,
+            etlp_config::DatePreference::Tmdb,
+            "",
+            &[],
+            &series_ids,
+            &mut cache,
+            &cache_path,
+            &mut scrape_cache,
+        )
+        .await;
+        Some((res, search_calls.load(std::sync::atomic::Ordering::SeqCst)))
+    }
+
+    #[tokio::test]
+    async fn resolve_bangumi_subject_propagates_transient_err_without_date_retry()
+     {
+        let Some((res, search_calls)) =
+            resolve_with_mock(500, r#"{"title":"Internal Error"}"#).await
+        else {
+            return;
+        };
+        assert!(res.is_err(), "transient search failure must propagate");
+        assert_eq!(
+            search_calls, 1,
+            "no alternate-date retry after a transient error"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_bangumi_subject_returns_ok_none_on_empty_search() {
+        let Some((res, search_calls)) =
+            resolve_with_mock(200, r#"{"total":0,"data":[]}"#).await
+        else {
+            return;
+        };
+        assert!(matches!(res, Ok(None)), "empty search is a clean miss");
+        // Stage 1/2/3 all ran and returned empty cleanly (3 calls; the
+        // alternate-date retry hits the scrape cache, same search window).
+        assert_eq!(search_calls, 3);
+    }
+
+    #[test]
     fn is_same_initial_path_normalizes_separators_in_mount_disk_mode() {
         assert!(super::is_same_initial_path(
             "D:/Anime/S01/E01.mkv",
@@ -5169,5 +5818,151 @@ mod tests {
             "http://emby/videos/2/original.mkv",
             false
         ));
+    }
+
+    fn history_item(
+        kind: etlp_sync::TraktItemKind,
+        episode: Option<etlp_sync::TraktEpisode>,
+    ) -> etlp_sync::TraktHistoryItem {
+        etlp_sync::TraktHistoryItem {
+            kind,
+            ids: etlp_sync::TraktIds::default(),
+            episode,
+            watched_at: None,
+        }
+    }
+
+    #[test]
+    fn history_succeeded_blocks_show_locator_on_unmatched_not_found_episode() {
+        // A show-locator item whose season/number is invalid on Trakt can
+        // surface as an unmatched `not_found` episode; it must not count
+        // as accepted (its guard would commit and, with
+        // `allow_duplicate = false`, never retry this process run).
+        let items = vec![
+            history_item(
+                etlp_sync::TraktItemKind::Episode,
+                Some(etlp_sync::TraktEpisode {
+                    season: 1,
+                    number: 5,
+                }),
+            ),
+            history_item(etlp_sync::TraktItemKind::Movie, None),
+        ];
+        let matches = super::NotFoundEpisodeMatches {
+            indices: Vec::new(),
+            unmatched_nf_eps: 1,
+        };
+        let resp = serde_json::json!({"added": {"episodes": 0, "movies": 1}});
+        let succeeded = super::history_succeeded_indices(
+            &items,
+            &matches,
+            &[],
+            None,
+            &resp,
+        );
+        assert_eq!(succeeded, std::collections::HashSet::from([1]));
+    }
+
+    #[test]
+    fn history_succeeded_retry_requires_clean_fallback() {
+        let items = vec![
+            history_item(etlp_sync::TraktItemKind::Episode, None),
+            history_item(etlp_sync::TraktItemKind::Episode, None),
+        ];
+        let matches = super::NotFoundEpisodeMatches {
+            indices: vec![0, 1],
+            unmatched_nf_eps: 0,
+        };
+        let resp = serde_json::json!({"added": {"episodes": 0}});
+        // Dirty or failed retry: no retried item commits.
+        for retry_clean in [Some(false), None] {
+            let succeeded = super::history_succeeded_indices(
+                &items,
+                &matches,
+                &[0, 1],
+                retry_clean,
+                &resp,
+            );
+            assert!(succeeded.is_empty(), "retry_clean={retry_clean:?}");
+        }
+        // Clean retry: only items that actually got a fallback commit.
+        let succeeded = super::history_succeeded_indices(
+            &items,
+            &matches,
+            &[0],
+            Some(true),
+            &resp,
+        );
+        assert_eq!(succeeded, std::collections::HashSet::from([0]));
+    }
+
+    #[test]
+    fn history_succeeded_clean_batch_and_kind_blocking() {
+        let items = vec![
+            history_item(etlp_sync::TraktItemKind::Movie, None),
+            history_item(etlp_sync::TraktItemKind::Episode, None),
+            history_item(
+                etlp_sync::TraktItemKind::Episode,
+                Some(etlp_sync::TraktEpisode {
+                    season: 2,
+                    number: 3,
+                }),
+            ),
+        ];
+        let clean = super::NotFoundEpisodeMatches {
+            indices: Vec::new(),
+            unmatched_nf_eps: 0,
+        };
+        let resp = serde_json::json!({"added": {"episodes": 2, "movies": 1}});
+        let succeeded =
+            super::history_succeeded_indices(&items, &clean, &[], None, &resp);
+        assert_eq!(succeeded, std::collections::HashSet::from([0, 1, 2]));
+
+        // Unattributed shows/seasons block only show-locator items;
+        // unattributed movies block only movies.
+        let resp = serde_json::json!({
+            "not_found": {"shows": [{"ids": {}}], "movies": [{"ids": {}}]}
+        });
+        let succeeded =
+            super::history_succeeded_indices(&items, &clean, &[], None, &resp);
+        assert_eq!(succeeded, std::collections::HashSet::from([1]));
+    }
+
+    #[test]
+    fn commit_consumed_sync_guards_commits_only_consumed() {
+        let (state, _dir) = test_state();
+        let window = std::time::Duration::MAX;
+        let mut guards: std::collections::HashMap<
+            i64,
+            crate::state::SyncGuard,
+        > = std::collections::HashMap::new();
+        for idx in [5_i64, 6] {
+            let guard = state
+                .try_begin_sync(&format!("bangumi:test:{idx}"), window)
+                .expect("first reservation");
+            guards.insert(idx, guard);
+        }
+        // Episode 5 was consumed (left pending), 6 is still pending.
+        let pending_before: std::collections::HashSet<i64> =
+            [5, 6].into_iter().collect();
+        let pending: std::collections::BTreeMap<i64, Option<String>> =
+            [(6, None)].into_iter().collect();
+        super::commit_consumed_sync_guards(
+            &pending_before,
+            &pending,
+            &mut guards,
+        );
+        // Consumed guard committed: its key stays throttled. The pending
+        // episode's guard is still held, then rolls back on drop.
+        assert!(
+            state.try_begin_sync("bangumi:test:5", window).is_none(),
+            "consumed episode must stay throttled after commit"
+        );
+        assert!(state.try_begin_sync("bangumi:test:6", window).is_none());
+        drop(guards);
+        assert!(
+            state.try_begin_sync("bangumi:test:6", window).is_some(),
+            "unconsumed episode must be retryable after rollback"
+        );
     }
 }

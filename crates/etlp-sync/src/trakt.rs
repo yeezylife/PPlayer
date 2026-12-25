@@ -557,7 +557,21 @@ impl TraktApi {
                     }
                     Err(e) => {
                         warn!("trakt: refresh failed: {e}");
-                        Ok(false)
+                        // Surface the failure (timeout / 5xx / rejected refresh
+                        // token) instead of masquerading as "no token", so the
+                        // sync layer can report an actionable failure. Trakt
+                        // returns HTTP 400 {"error":"invalid_grant"} for
+                        // expired/revoked refresh tokens; classify it as an
+                        // auth failure instead of a generic request error.
+                        let e = match e {
+                            SyncError::Api { status: 400, body }
+                                if body.contains("invalid_grant") =>
+                            {
+                                SyncError::InvalidRefreshToken
+                            }
+                            other => other,
+                        };
+                        Err(e)
                     }
                 }
             }
@@ -1295,6 +1309,32 @@ mod tests {
         let server = MockServer::start().await;
         let mut api = make_api(&server).await;
         let err = api.refresh_token().await.unwrap_err();
+        assert!(matches!(err, SyncError::InvalidRefreshToken));
+    }
+
+    #[tokio::test]
+    async fn ensure_auth_propagates_refresh_failure() {
+        let server = MockServer::start().await;
+        // Trakt's real rejected/expired refresh-token response.
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(
+                serde_json::json!({
+                    "error": "invalid_grant",
+                    "error_description": "The provided authorization grant is invalid."
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut api = make_api(&server).await;
+        let mut expired = test_token();
+        expired.expires_in = 0;
+        expired.created_at = 0;
+        api.token = Some(expired);
+
+        let err = api.ensure_auth().await.unwrap_err();
         assert!(matches!(err, SyncError::InvalidRefreshToken));
     }
 

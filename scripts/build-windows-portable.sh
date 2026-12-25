@@ -9,7 +9,7 @@
 #   updater.exe
 #   portable.bin
 #   config/   (empty marker directory)
-#   data/     (empty marker directory)
+#   data/     (contains app_icon.png for portable desktop notifications)
 #   update/   (empty marker directory)
 #
 # Run in Git Bash on Windows (or via the CI workflow).
@@ -106,8 +106,9 @@ package_portable() {
                  "${stage_dir}/data" \
                  "${stage_dir}/update"
 
-        cp "${main_exe}"    "${stage_dir}/${PRODUCT_NAME}.exe"
-        cp "${updater_exe}" "${stage_dir}/updater.exe"
+        cp "${main_exe}"                  "${stage_dir}/${PRODUCT_NAME}.exe"
+        cp "${updater_exe}"               "${stage_dir}/updater.exe"
+        cp "${GUI_DIR}/public/app-icon.png" "${stage_dir}/data/app_icon.png"
         cp "${DIST_DIR}/Player.exe" "${stage_dir}/Player.exe"
 
         # portable.bin signals the Portable detection logic in dirs.rs.

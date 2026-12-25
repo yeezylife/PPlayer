@@ -24,8 +24,8 @@ pub use bangumi::{
     BackfillCache, BackfillEpisode, BackfillMarkOutcome, BangumiApi,
     BgmReadCache, CollectionState, SubjectCache, WebScrapeReq,
     mark_backfill_in_subject, new_bgm_read_cache, normalize_title,
-    resolve_by_web_scrape_with_chain, sync_episode_by_bangumi_id,
-    sync_episodes, sync_movie_subject,
+    resolve_by_web_scrape_with_chain, resolve_by_web_scrape_with_chain_result,
+    sync_episode_by_bangumi_id, sync_episodes, sync_movie_subject,
 };
 pub use bangumi_map::{
     EpRange, MapError, MapProvider, SubjectMapping, match_mapping,

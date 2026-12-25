@@ -346,6 +346,20 @@ fn id_key(v: &Value) -> String {
     }
 }
 
+/// Cache kind for one series' episodes lists. The series
+/// hash rides in the filename so settlement scrub can
+/// select the played series' season files by name instead
+/// of reading every cached series' episodes file to find
+/// them. The id is id_key-normalized before hashing on
+/// both sides — episodes_for passes the raw spelling,
+/// scrub passes the already-normalized slot key (id_key
+/// is idempotent) — so GUID case/hyphen and numeric
+/// zero-padding variants land on the same filename.
+fn episodes_cache_kind(series_id: &str) -> String {
+    let key = id_key(&Value::String(series_id.to_owned()));
+    format!("episodes_{}", &sha_hex(&key)[..16])
+}
+
 pub fn normalize_server_url(text: &str) -> Result<String, String> {
     let text = text.trim();
     if text.is_empty() || text.chars().any(|c| c.is_control() || c == ' ') {
@@ -2880,13 +2894,14 @@ impl LocalClient {
                 valid_id(Some(&Value::String(season.into())))?,
             ));
         }
+        let kind = episodes_cache_kind(&series);
         let data = self
             .cached_get(
                 http,
                 cfg,
                 server,
                 entry,
-                "episodes",
+                &kind,
                 "meta",
                 &format!("Shows/{series}/Episodes"),
                 &params,
@@ -3876,8 +3891,8 @@ impl LocalClient {
             // series slot — deliberately neither bump nor
             // scan: with nothing to scrub or invalidate, a
             // bump would only re-read the same stale cache,
-            // and scanning on empty needles is waste. They
-            // recover on detail re-entry like any stale row.
+            // and scanning for them is waste. They recover
+            // on detail re-entry like any stale row.
             if group.unconfirmed.is_empty()
                 && group.unconfirmed_episodes.is_empty()
             {
@@ -4018,11 +4033,33 @@ impl LocalClient {
     ///
     /// Scan cost: episodes files cannot be named exactly
     /// (the cache key embeds the season item id, which
-    /// playback data does not carry), so they are listed
-    /// and text-prefiltered on the marked/unconfirmed/
-    /// series id keys — only files mentioning one of those
-    /// ids are JSON-parsed, which in practice is the played
-    /// series' season files, not every cached series. Item
+    /// playback data does not carry), but the filename
+    /// carries a hash of the series id (episodes_cache_kind)
+    /// — the filename is the index — so the directory
+    /// listing selects only the played series' season
+    /// files by name, and only those are read and parsed;
+    /// identity/slot matching on the parsed rows is the
+    /// final gate. Other series' files are never opened.
+    /// Entries lacking a series id —
+    /// a movie-only group, or episode entries without
+    /// one alongside located entries in the same group —
+    /// are skipped for episodes scrub/invalidation, with
+    /// no full-scan fallback: their episode-row state
+    /// recovers only on cache expiry or manual refresh
+    /// (a bump reread still hits the old row), while the
+    /// item loop below still applies by exact id.
+    /// Pre-upgrade episodes files (no series hash in the
+    /// name) are never read or scrubbed: each season
+    /// cache variant (season_id present/absent are
+    /// separate keys) refetches once on first use after
+    /// upgrade, detail open or play whichever comes
+    /// first. Prune reclaims the old files only when
+    /// TTL/size pruning is enabled (api_days > 0 or
+    /// cache_max_mb > 0; it runs once per process on
+    /// triggering paths); otherwise they stay on disk
+    /// until a manual cache clear or a mark-played
+    /// prefix deletion.
+    /// Item
     /// details are read by exact cache filename (the detail
     /// fetch's path+Fields are fixed), for the marked/
     /// unconfirmed ids plus the canonical episode ids the
@@ -4072,29 +4109,24 @@ impl LocalClient {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let key = Self::prefix(&group.server, &group.entry);
-        let episodes_prefix = format!("{key}_episodes_");
-        // Text-prefilter needles: normalized id keys, matched
-        // against the file text lowercased with hyphens
-        // stripped, mirroring id_key. A numeric needle is a
-        // substring of its zero-padded payload form, so
-        // padding cannot false-negative; series keys catch
-        // slot-only matches whose episode id is unrecognized.
-        let mut needles: Vec<String> = group
-            .marked
-            .iter()
-            .chain(group.unconfirmed.iter())
-            .cloned()
-            .collect();
-        for slot in group
+        // Filename prefixes of the played series' episodes
+        // files. Slot series keys are already id_key-
+        // normalized; episodes_cache_kind normalizes again
+        // (idempotent) so this matches the write side's
+        // raw-spelling hash. Empty when no entry carries a
+        // series id: the episodes scan is skipped outright
+        // rather than falling back to reading every series'
+        // files for entries that cannot be located anyway.
+        let series_prefixes: Vec<String> = group
             .marked_episodes
             .iter()
             .chain(group.unconfirmed_episodes.iter())
-        {
-            if !needles.contains(&slot.1) {
-                needles.push(slot.1.clone());
-            }
-        }
-        needles.retain(|n| !n.is_empty());
+            .map(|slot| slot.1.as_str())
+            .filter(|series| !series.is_empty())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .map(|series| format!("{key}_{}_", episodes_cache_kind(series)))
+            .collect();
         let mut canonical_raw: Vec<String> = Vec::new();
         // Canonical ids (normalized keys) whose episodes row
         // matched by exact slot, for the item-loop delete
@@ -4108,16 +4140,20 @@ impl LocalClient {
         // failure — there is simply nothing cached yet.
         let api_dir = self.api_dir();
         let mut scan_failures = 0usize;
-        let entries = match std::fs::read_dir(&api_dir) {
-            Ok(entries) => Some(entries),
-            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
-                tracing::warn!(
-                    "local episodes cache scan failed {}: {err}",
-                    api_dir.display()
-                );
-                None
+        let entries = if series_prefixes.is_empty() {
+            None
+        } else {
+            match std::fs::read_dir(&api_dir) {
+                Ok(entries) => Some(entries),
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                    tracing::warn!(
+                        "local episodes cache scan failed {}: {err}",
+                        api_dir.display()
+                    );
+                    None
+                }
+                Err(_) => None,
             }
-            Err(_) => None,
         };
         if let Some(entries) = entries {
             for e in entries {
@@ -4126,7 +4162,10 @@ impl LocalClient {
                     continue;
                 };
                 let name = e.file_name().to_string_lossy().into_owned();
-                if !name.starts_with(&episodes_prefix) {
+                if !series_prefixes
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+                {
                     continue;
                 }
                 let file = e.path();
@@ -4134,9 +4173,6 @@ impl LocalClient {
                     scan_failures += 1;
                     continue;
                 };
-                if !cache_text_may_match(&text, &needles) {
-                    continue;
-                }
                 let Some((fetched, started, mut data)) =
                     parse_cache_text(&text)
                 else {
@@ -4360,20 +4396,6 @@ fn strip_default_port(url: &str) -> String {
         }
         _ => url.to_owned(),
     }
-}
-
-/// Cheap text prefilter for the episodes scan: does this
-/// cache file mention any needle id key, under id_key's
-/// normalization (lowercase, hyphens stripped)? False
-/// positives only cost a parse; the needle forms are
-/// substrings of their payload spellings, so a file holding
-/// a marked/unconfirmed row or its series cannot miss.
-fn cache_text_may_match(text: &str, needles: &[String]) -> bool {
-    if needles.is_empty() {
-        return false;
-    }
-    let normalized = text.to_lowercase().replace('-', "");
-    needles.iter().any(|n| normalized.contains(n.as_str()))
 }
 
 /// Parse one cache envelope from its file text:
@@ -5533,7 +5555,7 @@ impl LocalClient {
             let file = self.cache_file(
                 &server,
                 &entry,
-                "episodes",
+                &episodes_cache_kind(&series_id),
                 &format!("Shows/{series_id}/Episodes"),
                 &ep_params,
             );
@@ -9089,7 +9111,7 @@ mod tests {
         let file = client.cache_file(
             &server,
             &entry,
-            "episodes",
+            &episodes_cache_kind("100"),
             "Shows/100/Episodes",
             &p(&[
                 ("UserId", "ua"),
@@ -9937,6 +9959,19 @@ mod tests {
         } else {
             p(&[])
         };
+        // Episodes fixtures land at the series-hashed name
+        // episodes_for writes: Shows/{series}/Episodes.
+        let kind_owned;
+        let kind = if kind == "episodes" {
+            let series = path
+                .strip_prefix("Shows/")
+                .and_then(|rest| rest.split('/').next())
+                .unwrap_or_default();
+            kind_owned = episodes_cache_kind(series);
+            &kind_owned
+        } else {
+            kind
+        };
         let file = client.cache_file(server, entry, kind, path, &params);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let payload = json!({
@@ -10066,6 +10101,12 @@ mod tests {
             server: "https://a".into(),
             entry: entry.clone(),
             marked: [id_key(&Value::String("ep7".into()))].into(),
+            marked_episodes: vec![(
+                id_key(&Value::String("ep7".into())),
+                id_key(&Value::String("s1".into())),
+                Some(1),
+                Some(7),
+            )],
             marked_raw: vec!["ep7".into()],
             ..PlayedGroup::default()
         };
@@ -10109,12 +10150,12 @@ mod tests {
             "Shows/s2/Episodes",
             json!({"Items": [ep_row("other7", "s2", 7)]}),
         );
-        // Same series, other season: this file mentions the
-        // series id, so it passes the text prefilter and is
-        // parsed, but it holds no unconfirmed slot or id —
-        // targeted invalidation must retain it. (The s2 file
-        // above never passes the prefilter, so it cannot
-        // guard against delete-on-prefilter-hit widening.)
+        // Same series, other season: the series-hash name
+        // filter opens and parses this file, but it holds
+        // no unconfirmed slot or id — targeted
+        // invalidation must retain it. (The s2 file above
+        // is never opened, so it cannot guard against
+        // delete-on-open widening.)
         let episodes_s1_season2 = write_played_cache(
             &client,
             "https://a",
@@ -10198,7 +10239,7 @@ mod tests {
         assert!(episodes_s2.exists(), "unrelated series untouched");
         assert!(
             episodes_s1_season2.exists(),
-            "same series other season retained despite prefilter hit"
+            "same series other season retained despite being opened"
         );
         let (_, season2_data) =
             client.read_cache(&episodes_s1_season2).unwrap();
@@ -10900,6 +10941,280 @@ mod tests {
         client.apply_played_marks(&[played_entry(&ep7, true, true)]);
         assert!(!stale.exists());
         assert!(other.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn episodes_cache_kind_normalizes_series_spelling() {
+        // GUID case/hyphen variants and numeric zero-padding
+        // must land on one filename: episodes_for hashes the
+        // raw spelling, scrub hashes the id_key-normalized
+        // slot key, so the kind helper normalizes first.
+        assert_eq!(
+            episodes_cache_kind("A1B2C3D4-E5F6-4788-99AA-BBCCDDEEFF00"),
+            episodes_cache_kind("a1b2c3d4e5f6478899aabbccddeeff00")
+        );
+        assert_eq!(episodes_cache_kind("007"), episodes_cache_kind("7"));
+        assert_ne!(episodes_cache_kind("s1"), episodes_cache_kind("s2"));
+        let (client, dir) = test_client("episodes-kind-name");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        let file = client.cache_file(
+            "https://a",
+            &entry,
+            &episodes_cache_kind("S1"),
+            "Shows/S1/Episodes",
+            &p(&[]),
+        );
+        let name = file.file_name().unwrap().to_string_lossy();
+        assert!(
+            name.contains(&format!("_{}_v1_", episodes_cache_kind("s1"))),
+            "filename carries series hash: {name}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn played_scrub_opens_only_played_series_files() {
+        let (client, dir) = test_client("played-series-filter");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        client.store.put("https://a", entry.clone(), true);
+        let row = |series: &str| {
+            json!({"Items": [
+                {"Id": "ep7", "SeriesId": series,
+                 "ParentIndexNumber": 1, "IndexNumber": 7,
+                 "UserData": {"Played": false,
+                              "PlaybackPositionTicks": 123}},
+            ]})
+        };
+        let own = write_played_cache(
+            &client,
+            "https://a",
+            &entry,
+            "episodes",
+            "Shows/s1/Episodes",
+            row("s1"),
+        );
+        // Another series' file holding the same episode id:
+        // identity alone would patch it if the scan opened
+        // every series' files; the filename filter must not.
+        let other = write_played_cache(
+            &client,
+            "https://a",
+            &entry,
+            "episodes",
+            "Shows/s2/Episodes",
+            row("s2"),
+        );
+        let other_before = std::fs::read(&other).unwrap();
+        // Pre-upgrade name (no series hash): neither read nor
+        // scrubbed; prune reclaims it, detail refetches once.
+        let old = client.api_dir().join(format!(
+            "{}_episodes_v1_{}.json",
+            LocalClient::prefix("https://a", &entry),
+            "0".repeat(64)
+        ));
+        std::fs::write(
+            &old,
+            json!({"fetched_at": 1000.0, "started_at": 900.0,
+                   "data": row("s1")})
+            .to_string(),
+        )
+        .unwrap();
+        let old_before = std::fs::read(&old).unwrap();
+        let ep7 = played_playback("a", "ua", "ep7", 7);
+        client.apply_played_marks(&[played_entry(&ep7, true, true)]);
+        let (_, data) = client.read_cache(&own).unwrap();
+        assert_eq!(
+            data.pointer("/Items/0/UserData/Played"),
+            Some(&json!(true))
+        );
+        assert_eq!(std::fs::read(&other).unwrap(), other_before);
+        assert_eq!(std::fs::read(&old).unwrap(), old_before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn played_scrub_corrupt_own_series_file_does_not_block() {
+        // With no text prefilter, a corrupt season file of
+        // the played series goes straight to parse, fails,
+        // and is counted for the summary warn — but it must
+        // neither abort the scan nor be deleted, and a good
+        // season file of the same series still scrubs. A
+        // corrupt file of another series is never opened.
+        let (client, dir) = test_client("played-corrupt-own");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        client.store.put("https://a", entry.clone(), true);
+        let good = write_played_cache(
+            &client,
+            "https://a",
+            &entry,
+            "episodes",
+            "Shows/s1/Episodes",
+            json!({"Items": [
+                {"Id": "ep7", "SeriesId": "s1",
+                 "ParentIndexNumber": 1, "IndexNumber": 7,
+                 "UserData": {"Played": false,
+                              "PlaybackPositionTicks": 123}},
+            ]}),
+        );
+        let corrupt = |series: &str| {
+            let file = client.cache_file(
+                "https://a",
+                &entry,
+                &episodes_cache_kind(series),
+                &format!("Shows/{series}/Episodes"),
+                &p(&[("SeasonId", "season2")]),
+            );
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "not json {{{").unwrap();
+            file
+        };
+        let corrupt_own = corrupt("s1");
+        let corrupt_other = corrupt("s2");
+        let ep7 = played_playback("a", "ua", "ep7", 7);
+        client.apply_played_marks(&[played_entry(&ep7, true, true)]);
+        let (_, data) = client.read_cache(&good).unwrap();
+        assert_eq!(
+            data.pointer("/Items/0/UserData/Played"),
+            Some(&json!(true)),
+            "good season file scrubbed despite corrupt sibling"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&corrupt_own).unwrap(),
+            "not json {{{",
+            "corrupt own-series file kept, not deleted"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&corrupt_other).unwrap(),
+            "not json {{{",
+            "corrupt other-series file untouched"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn played_scrub_dual_series_group() {
+        let (client, dir) = test_client("played-dual-series");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        client.store.put("https://a", entry.clone(), true);
+        let file = |series: &str, ep: &str, index: i64| {
+            write_played_cache(
+                &client,
+                "https://a",
+                &entry,
+                "episodes",
+                &format!("Shows/{series}/Episodes"),
+                json!({"Items": [
+                    {"Id": ep, "SeriesId": series,
+                     "ParentIndexNumber": 1, "IndexNumber": index,
+                     "UserData": {"Played": false,
+                                  "PlaybackPositionTicks": 3}},
+                ]}),
+            )
+        };
+        let s1 = file("s1", "ep7", 7);
+        let s2 = file("s2", "ep3", 3);
+        let ep7 = played_playback("a", "ua", "ep7", 7);
+        let mut ep3 = played_playback("a", "ua", "ep3", 3);
+        ep3.series_id = "s2".into();
+        client.apply_played_marks(&[
+            played_entry(&ep7, true, true),
+            played_entry(&ep3, true, true),
+        ]);
+        for f in [&s1, &s2] {
+            let (_, data) = client.read_cache(f).unwrap();
+            assert_eq!(
+                data.pointer("/Items/0/UserData/Played"),
+                Some(&json!(true)),
+                "{f:?} scrubbed"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn played_no_series_skips_episodes_scan_item_still_applies() {
+        let (client, dir) = test_client("played-no-series");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        client.store.put("https://a", entry.clone(), true);
+        // An episodes file whose row carries the played id:
+        // with no series slot the scan is skipped entirely,
+        // so the row stays stale until expiry/refresh, while
+        // the exact-name item file is still scrubbed. Covers
+        // both a movie and an episode missing its series id.
+        for (item_id, item_type) in [("movie1", "Movie"), ("ep7", "Episode")] {
+            let episodes = write_played_cache(
+                &client,
+                "https://a",
+                &entry,
+                "episodes",
+                "Shows/s1/Episodes",
+                json!({"Items": [
+                    {"Id": item_id, "SeriesId": "s1",
+                     "ParentIndexNumber": 1, "IndexNumber": 7,
+                     "UserData": {"Played": false,
+                                  "PlaybackPositionTicks": 123}},
+                ]}),
+            );
+            let episodes_before = std::fs::read(&episodes).unwrap();
+            let item = write_played_cache(
+                &client,
+                "https://a",
+                &entry,
+                "item",
+                &format!("Users/ua/Items/{item_id}"),
+                json!({"Id": item_id,
+                       "UserData": {"Played": false,
+                                    "PlaybackPositionTicks": 123}}),
+            );
+            let mut data = played_playback("a", "ua", item_id, 7);
+            data.series_id = String::new();
+            data.item_type = item_type.into();
+            client.apply_played_marks(&[played_entry(&data, true, true)]);
+            assert_eq!(
+                std::fs::read(&episodes).unwrap(),
+                episodes_before,
+                "{item_type}: episodes scan skipped"
+            );
+            let (_, item_data) = client.read_cache(&item).unwrap();
+            assert_eq!(
+                item_data.pointer("/UserData/Played"),
+                Some(&json!(true)),
+                "{item_type}: item scrubbed by exact name"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mark_played_deletes_series_hashed_episodes_cache() {
+        // The manual-mark invalidation deletes by the
+        // "episodes_" name prefix, which the series-hashed
+        // kind still carries.
+        let (client, dir) = test_client("mark-delete-episodes");
+        let (addr, _count) = spawn_counting_server(200, "{}", 0);
+        let server = format!("http://{addr}");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        client.store.put(&server, entry.clone(), true);
+        let episodes = write_played_cache(
+            &client,
+            &server,
+            &entry,
+            "episodes",
+            "Shows/s1/Episodes",
+            json!({"Items": []}),
+        );
+        assert!(episodes.exists());
+        let http = HttpClient::new().expect("http client");
+        client
+            .mark_played(
+                &http,
+                &json!({"item_id": "x1", "played": true,
+                        "server": server}),
+            )
+            .await
+            .unwrap();
+        assert!(!episodes.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

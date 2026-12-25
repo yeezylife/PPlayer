@@ -32,7 +32,11 @@ if (start < 0 || end < 0) throw new Error("extract failed");
 const src = html.slice(start, end)
   .replace("let playedToggleSeq", "var playedToggleSeq")
   .replace("const playedToggles", "var playedToggles")
-  .replace("let detailPlayedSync", "var detailPlayedSync");
+  .replace("let detailPlayedSync", "var detailPlayedSync")
+  .replace("let playedVersion", "var playedVersion")
+  .replace("let detailEpisodesCtx", "var detailEpisodesCtx")
+  .replace("let detailPlayedRefreshSeq",
+           "var detailPlayedRefreshSeq");
 
 // Fake episode list: rows are plain objects with a dataset,
 // the list answers querySelectorAll(".episode") with them.
@@ -46,6 +50,18 @@ function makeList(seriesId, ids, played) {
           querySelectorAll: () => rows};
 }
 const playedOf = l => l.rows.map(r => r.dataset.played);
+// Stubs for the poll-refresh code extracted with the toggle
+// slice: page globals it closes over, driven by the tests.
+const esc = s => String(s ?? "").replace(/[&<>"']/g,
+  c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;",
+         "'":"&#39;"}[c]));
+function subText(ep) { return ep.sub || ""; }
+let currentPage = "detail";
+let renderSeq = 0;
+let apiImpl = async () => ({items: []});
+const api = (...args) => apiImpl(...args);
+const serverQuery = server =>
+  server ? "&server=" + encodeURIComponent(server) : "";
 // No "use strict": eval must leak the extracted declarations.
 eval(src);
 const imgStart = html.indexOf("function imgUrl(");
@@ -63,6 +79,11 @@ function reset() {
   playedToggles.length = 0;
   detailPlayedSync = null;
   list = null;
+  playedVersion = null;
+  detailEpisodesCtx = null;
+  detailPlayedRefreshSeq = 0;
+  currentPage = "detail";
+  renderSeq = 0;
 }
 
 // Toggle lands after the detail rows already rendered (the
@@ -431,4 +452,225 @@ reset();
 for (let i = 0; i < 30; i++) notePlayedToggle(i, false, true);
 eq(playedToggles.length, 20, "toggle log capped at 20");
 
-console.log("passed " + passed);
+// ── played_version poll refresh (detail page left open) ──
+function makePlayedRows(ids) {
+  return ids.map(id => {
+    const sub = {innerHTML: "old"};
+    return {dataset: {id: String(id), played: ""}, sub,
+            querySelector: sel => sel === ".sub" ? sub : null};
+  });
+}
+(async () => {
+  // Baseline: first sight adopts without triggering, a
+  // later bump triggers once, missing field never does.
+  reset();
+  eq(notePlayedVersion(100), false, "played baseline adopts silently");
+  eq(notePlayedVersion(100), false, "same played version no trigger");
+  eq(notePlayedVersion(101), true, "played bump triggers");
+  eq(notePlayedVersion(101), false, "played bump triggers once");
+  eq(notePlayedVersion(null), false, "missing played version ignored");
+
+  // Row update: matching rows tick and rebuild .sub,
+  // absent rows keep their state untouched.
+  reset();
+  const rows = makePlayedRows(["ep7", "ep8", "ep9", "ep10"]);
+  applyEpisodePlayedRows(rows, [
+    {Id: "ep7", sub: "S1E7",
+     UserData: {Played: true, PlaybackPositionTicks: 0}},
+    {Id: "ep8", sub: "S1E8",
+     UserData: {Played: true, PlaybackPositionTicks: 0}},
+    {Id: "ep9", sub: "S1E9",
+     UserData: {Played: false, PlaybackPositionTicks: 7200000000}},
+  ]);
+  eq(rows.map(r => r.dataset.played), ["1", "1", "", ""],
+     "poll refresh ticks watched rows only");
+  eq(rows[0].sub.innerHTML.includes("watched-label") &&
+     !rows[0].sub.innerHTML.includes("看到"), true,
+     "ticked row sub drops resume text, keeps watched label");
+  eq(rows[2].sub.innerHTML.includes("看到 12 分钟"), true,
+     "in-progress row sub shows resume minutes");
+  eq(rows[3].sub.innerHTML, "old",
+     "row absent from list untouched");
+
+  // Full refresh: refetches the ctx list bound to its
+  // server, ticks rows, syncs the episode header button.
+  reset();
+  list = {dataset: {seriesId: "S1", server: "srv"},
+          rows: makePlayedRows(["ep7", "ep9"]),
+          querySelectorAll: () => list.rows};
+  detailEpisodesCtx = {seriesId: "S1", seasonId: "season1",
+                       server: "srv", seq: 0};
+  let header = null, apiPath = null;
+  detailPlayedSync = {id: "ep7", series: false, seriesId: "S1",
+                      server: "srv", apply: v => { header = v; }};
+  apiImpl = async path => {
+    apiPath = path;
+    return {items: [
+      {Id: "ep7", sub: "S1E7",
+       UserData: {Played: true, PlaybackPositionTicks: 0}},
+      {Id: "ep9", sub: "S1E9",
+       UserData: {Played: false, PlaybackPositionTicks: 0}},
+    ]};
+  };
+  await refreshDetailPlayed();
+  eq(apiPath,
+     "episodes?series_id=S1&season_id=season1&server=srv",
+     "poll refresh refetches ctx list on its server");
+  eq(playedOf(list), ["1", ""], "poll refresh ticks open detail rows");
+  eq(header, true, "poll refresh syncs episode header button");
+
+  // Season switch during the refetch drops the result.
+  reset();
+  list = {dataset: {seriesId: "S1", server: "srv"},
+          rows: makePlayedRows(["ep7"]),
+          querySelectorAll: () => list.rows};
+  detailEpisodesCtx = {seriesId: "S1", seasonId: "season1",
+                       server: "srv", seq: 0};
+  let resolveFetch;
+  apiImpl = () => new Promise(r => { resolveFetch = r; });
+  const pending = refreshDetailPlayed();
+  detailEpisodesCtx = {seriesId: "S1", seasonId: "season2",
+                       server: "srv", seq: 0};
+  resolveFetch({items: [
+    {Id: "ep7", sub: "S1E7",
+     UserData: {Played: true, PlaybackPositionTicks: 0}}]});
+  await pending;
+  eq(playedOf(list), [""], "stale poll refresh dropped after switch");
+
+  // Not on a detail page: no refetch at all.
+  reset();
+  currentPage = "home";
+  detailEpisodesCtx = {seriesId: "S1", seasonId: "season1",
+                       server: "srv", seq: 0};
+  let calls = 0;
+  apiImpl = async () => { calls++; return {items: []}; };
+  await refreshDetailPlayed();
+  eq(calls, 0, "poll refresh skipped off detail page");
+
+  // episodeSubHtml must escape server-controlled sub text:
+  // it is assigned via innerHTML on the poll refresh path.
+  reset();
+  const evilRows = makePlayedRows(["ep7"]);
+  applyEpisodePlayedRows(evilRows, [
+    {Id: "ep7", sub: '<img src=x onerror="pwn">&\'',
+     UserData: {Played: true, PlaybackPositionTicks: 0}},
+  ]);
+  eq(evilRows[0].sub.innerHTML.includes("<img"), false,
+     "poll refresh sub escapes raw html");
+  eq(evilRows[0].sub.innerHTML.includes(
+       "&lt;img src=x onerror=&quot;pwn&quot;&gt;&amp;&#39;"),
+     true, "poll refresh sub carries escaped text");
+
+  // Manual unmark during the re-read wins over the payload
+  // on both the row and the header button: the payload was
+  // read from cache state predating the unmark.
+  reset();
+  list = {dataset: {seriesId: "S1", server: "srv"},
+          rows: makePlayedRows(["ep7"]),
+          querySelectorAll: () => list.rows};
+  list.rows[0].dataset.played = "1";
+  detailEpisodesCtx = {seriesId: "S1", seasonId: "season1",
+                       server: "srv", seq: 0};
+  let header2 = true, resolveFetch2;
+  detailPlayedSync = {id: "ep7", series: false, seriesId: "S1",
+                      server: "srv", apply: v => { header2 = v; }};
+  apiImpl = () => new Promise(r => { resolveFetch2 = r; });
+  const pending2 = refreshDetailPlayed();
+  notePlayedToggle("ep7", false, false, "S1", "srv");
+  eq(playedOf(list), [""], "manual unmark syncs row live");
+  eq(header2, false, "manual unmark syncs header live");
+  resolveFetch2({items: [
+    {Id: "ep7", sub: "S1E7",
+     UserData: {Played: true, PlaybackPositionTicks: 0}}]});
+  await pending2;
+  eq(playedOf(list), [""],
+     "stale payload does not re-tick row after manual unmark");
+  eq(header2, false,
+     "stale payload does not re-tick header after manual unmark");
+
+  // Two refreshes racing: the later one lands first with
+  // played state, the earlier slow one must not flip the
+  // row back to unplayed when it finally resolves.
+  reset();
+  list = {dataset: {seriesId: "S1", server: "srv"},
+          rows: makePlayedRows(["ep7"]),
+          querySelectorAll: () => list.rows};
+  detailEpisodesCtx = {seriesId: "S1", seasonId: "season1",
+                       server: "srv", seq: 0};
+  const resolvers = [];
+  apiImpl = () => new Promise(r => { resolvers.push(r); });
+  const first = refreshDetailPlayed();
+  const second = refreshDetailPlayed();
+  resolvers[1]({items: [
+    {Id: "ep7", sub: "S1E7",
+     UserData: {Played: true, PlaybackPositionTicks: 0}}]});
+  await second;
+  eq(playedOf(list), ["1"], "latest refresh ticks row");
+  resolvers[0]({items: [
+    {Id: "ep7", sub: "S1E7",
+     UserData: {Played: false, PlaybackPositionTicks: 5}}]});
+  await first;
+  eq(playedOf(list), ["1"],
+     "earlier slow refresh dropped, row stays played");
+
+  // Failed re-read is not retried: in the cache-absent
+  // state the read is a real server request, so poll ticks
+  // at the same version must not re-request episodes; the
+  // bump is consumed and only the next playback bump (or
+  // reopening the detail page) re-reads and ticks.
+  reset();
+  list = {dataset: {seriesId: "S1", server: "srv"},
+          rows: makePlayedRows(["ep7"]),
+          querySelectorAll: () => list.rows};
+  detailEpisodesCtx = {seriesId: "S1", seasonId: "season1",
+                       server: "srv", seq: 0};
+  playedVersion = 100;
+  let attempts = 0;
+  apiImpl = async () => {
+    attempts++;
+    if (attempts === 1) throw new Error("server down");
+    return {items: [
+      {Id: "ep7", sub: "S1E7",
+       UserData: {Played: true, PlaybackPositionTicks: 0}}]};
+  };
+  eq(notePlayedVersion(101), true, "bump before failed refresh");
+  eq(await refreshDetailPlayed(), false,
+     "failed refresh reports failure");
+  eq(attempts, 1, "failed refresh read exactly once");
+  eq(playedOf(list), [""], "failed refresh leaves rows unticked");
+  // Idle poll ticks at the consumed version: the poll only
+  // refreshes on a bump, and there is no pending retry.
+  eq([notePlayedVersion(101), notePlayedVersion(101)],
+     [false, false], "consumed bump does not retrigger");
+  eq(attempts, 1, "idle poll ticks send no episodes request");
+  eq(html.includes("detailPlayedPending"), false,
+     "no pending-retry state in shipped page");
+  eq(html.includes("retryPendingDetailPlayed"), false,
+     "no pending-retry hook in shipped page");
+  // Pin the poll wiring itself (the harness slice above does
+  // not include the poll): refresh must sit inside the
+  // played_version bump branch with no else-refresh, or an
+  // idle tick would re-read episodes every 3s -- a real
+  // server request whenever the cache is absent.
+  const pollStart =
+    html.indexOf("notePlayedVersion(fresh.played_version)");
+  const pollEnd =
+    html.indexOf("if (resumeVersion === null)", pollStart);
+  eq(pollStart >= 0 && pollEnd > pollStart, true,
+     "poll played_version check present");
+  const pollFrag = html.slice(pollStart, pollEnd)
+    .replace(/\s+/g, " ").trim();
+  eq(/^notePlayedVersion\(fresh\.played_version\)\) \{? ?await refreshDetailPlayed\(\); ?\}?$/
+       .test(pollFrag), true,
+     "poll refreshes only on played_version bump, no else");
+  eq(html.split("refreshDetailPlayed();").length - 1, 2,
+     "exactly two refreshDetailPlayed call sites in page");
+  // The next playback bump re-reads and ticks then.
+  eq(notePlayedVersion(102), true, "next bump triggers");
+  eq(await refreshDetailPlayed(), true,
+     "next bump refresh succeeds");
+  eq(attempts, 2, "next bump re-reads exactly once");
+  eq(playedOf(list), ["1"], "next bump ticks the row");
+
+  console.log("passed " + passed);
+})().catch(e => { console.error(e); process.exit(1); });

@@ -2,7 +2,7 @@
 //! Port of utils/local_browser.py; PAGE_HTML reused verbatim (page.html).
 //! Browser only talks to loopback; all Emby requests carry Tsukimi identity.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,8 +16,10 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use etlp_config::matching::{PriorityRules, cmp_priority_orders};
+use etlp_core::PlaybackData;
 use etlp_media_server::SYNTHETIC_SUBTITLE_INDEX_BASE;
 use etlp_net::{HttpClient, RawRequest, auth_headers, wire_device_id};
+use etlp_player::SyncEntry;
 
 use crate::state::SharedState;
 
@@ -1095,6 +1097,17 @@ pub struct LocalClient {
     store: SessionStore,
     cache_root: PathBuf,
     resume_version: AtomicU64,
+    /// Bumped when apply_played_marks sees a confirmed mark
+    /// or an unconfirmed completion for a locally saved
+    /// server+user, so an open detail page re-reads its
+    /// episode list and ticks episodes just watched. The
+    /// bump is tied to the mark event, not to whether a
+    /// cache file happened to change: with caching disabled
+    /// or the cache cleared mid-playback there is no file
+    /// to patch, but the open page still needs the signal
+    /// (its re-read then refetches server truth). Same
+    /// epoch seed as resume_version.
+    played_version: AtomicU64,
     relogin_lock: tokio::sync::Mutex<()>,
     last_relogin: Mutex<HashMap<String, f64>>,
     pruned: AtomicBool,
@@ -1406,6 +1419,7 @@ impl LocalClient {
             // seconds stay far inside JS safe integers; only a
             // clock rollback across restarts could still collide.
             resume_version: AtomicU64::new(now_epoch() as u64),
+            played_version: AtomicU64::new(now_epoch() as u64),
             relogin_lock: tokio::sync::Mutex::new(()),
             last_relogin: Mutex::new(HashMap::new()),
             pruned: AtomicBool::new(false),
@@ -3714,6 +3728,724 @@ impl LocalClient {
             self.pin_hidden_resume(&key, id);
         }
     }
+    /// Mirror confirmed played marks into cached detail
+    /// payloads after playback write-back, so entering the
+    /// detail page shows the played check on episodes just
+    /// watched instead of the pre-play `Played=false` the
+    /// meta cache (180-day TTL by default) was populated
+    /// with at play launch. Zero server requests on the
+    /// normal path: the episodes/item cache files are
+    /// patched in place like `scrub_resume_cache` patches
+    /// resume lists.
+    ///
+    /// Only `played_marked` entries (the server acknowledged
+    /// `mark_as_played`) are patched. An entry that reached
+    /// the completion threshold without a confirmed mark
+    /// leaves the server state unknown — it may have
+    /// auto-marked on the `Stopped` position under its own
+    /// threshold, or not — so the cache files actually
+    /// holding that episode are invalidated instead and the
+    /// next detail open refetches the truth (one deferred
+    /// episodes request, plus the item detail if it was
+    /// cached; failure path only). Invalidation is targeted
+    /// at those files, never the whole server cache, and
+    /// confirmed marks in the same group still scrub
+    /// normally. Entries below the threshold are left
+    /// alone; partial positions are not mirrored. Playback
+    /// that cannot be tied to a locally saved server+user
+    /// (userscript route, Plex, another user) is skipped
+    /// silently.
+    ///
+    /// `played_version` bumps once per call that carried a
+    /// mark/invalidate intent for a resolved server+user,
+    /// whether or not any file changed, so a detail page
+    /// left open during playback re-reads its list even
+    /// when there was no cache file to patch (caching
+    /// disabled, cache cleared mid-playback, manual-mark
+    /// delete racing the scrub, cache already played but
+    /// the DOM row rendered before the mark).
+    pub fn apply_played_marks(&self, entries: &[SyncEntry<'_>]) {
+        let mut groups: Vec<PlayedGroup> = Vec::new();
+        for e in entries {
+            if !e.data.server.is_emby_like()
+                || (!e.played_marked && !e.completed)
+            {
+                continue;
+            }
+            let Some((server, entry)) = self.resolve_playback_server(e.data)
+            else {
+                continue;
+            };
+            // Group by server+user: cache prefixes are per
+            // user, so one user's marks must never scrub
+            // another user's files on the same server.
+            let group = match groups.iter_mut().find(|g| {
+                g.server == server
+                    && str_field(&g.entry, "user_id")
+                        == str_field(&entry, "user_id")
+            }) {
+                Some(g) => g,
+                None => {
+                    groups.push(PlayedGroup {
+                        server,
+                        entry,
+                        ..PlayedGroup::default()
+                    });
+                    match groups.last_mut() {
+                        Some(g) => g,
+                        None => continue,
+                    }
+                }
+            };
+            let key = id_key(&Value::String(e.data.item_id.clone()));
+            let series = id_key(&Value::String(e.data.series_id.clone()));
+            let slot = (!series.is_empty()).then(|| {
+                (key.clone(), series, e.data.season_number, e.data.index)
+            });
+            if e.played_marked {
+                if !key.is_empty() {
+                    group.marked.insert(key);
+                    if !group.marked_raw.contains(&e.data.item_id) {
+                        group.marked_raw.push(e.data.item_id.clone());
+                    }
+                    if let Some(slot) = slot {
+                        group.marked_episodes.push(slot);
+                    }
+                }
+            } else {
+                group.unconfirmed_intent = true;
+                if !key.is_empty() {
+                    group.unconfirmed.insert(key);
+                    if !group.unconfirmed_raw.contains(&e.data.item_id) {
+                        group.unconfirmed_raw.push(e.data.item_id.clone());
+                    }
+                }
+                if let Some(slot) = slot {
+                    group.unconfirmed_episodes.push(slot);
+                }
+            }
+        }
+        let mut signal = false;
+        for mut group in groups {
+            // A confirmed mark for the same episode supersedes
+            // an unconfirmed completion (two sessions, one
+            // mark landed): scrub it, do not invalidate.
+            group.unconfirmed.retain(|key| !group.marked.contains(key));
+            // Slot supersede must drop the unconfirmed
+            // identity too, not just the slot: when one
+            // session completed the canonical item without a
+            // confirmed mark and another marked its alternate
+            // version (or vice versa), the identities differ
+            // but the episode is the same, so keeping the
+            // unconfirmed key would delete the very files
+            // the confirmed mark is about to scrub. Only an
+            // exact series/season/index slot match counts;
+            // same index in another season is a different
+            // episode and supersedes nothing.
+            let superseded: HashSet<String> = group
+                .unconfirmed_episodes
+                .iter()
+                .filter(|slot| {
+                    slot.2.is_some()
+                        && slot.3.is_some()
+                        && group.marked_episodes.iter().any(|m| {
+                            m.1 == slot.1 && m.2 == slot.2 && m.3 == slot.3
+                        })
+                })
+                .map(|slot| slot.0.clone())
+                .collect();
+            if !superseded.is_empty() {
+                group.unconfirmed.retain(|key| !superseded.contains(key));
+                group.unconfirmed_raw.retain(|raw| {
+                    !superseded.contains(&id_key(&Value::String(raw.clone())))
+                });
+            }
+            group.unconfirmed_episodes.retain(|slot| {
+                !group.marked.contains(&slot.0)
+                    && !group.marked_episodes.iter().any(|m| {
+                        m.1 == slot.1
+                            && m.2 == slot.2
+                            && m.3 == slot.3
+                            && slot.2.is_some()
+                            && slot.3.is_some()
+                    })
+            });
+            if group.unconfirmed.is_empty()
+                && group.unconfirmed_episodes.is_empty()
+            {
+                group.unconfirmed_intent = false;
+            }
+            if !group.has_intent() {
+                continue;
+            }
+            signal = true;
+            self.process_played_group_with(
+                &group,
+                write_cache_payload,
+                |file| std::fs::remove_file(file),
+            );
+        }
+        if signal {
+            self.played_version.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Tie a playback entry back to a locally saved
+    /// server+user so its caches — and only its caches —
+    /// are patched. The playback address is reconstructed
+    /// from scheme+netloc (the local page passes its
+    /// normalized server URL as the address, so this
+    /// round-trips; a userscript address is normalized the
+    /// same way login input is). The user must match too:
+    /// cache prefixes are per server+user, and another
+    /// user's mark must not tick this user's list. An
+    /// entry without a user id cannot be attributed and
+    /// is skipped.
+    fn resolve_playback_server(
+        &self,
+        data: &PlaybackData,
+    ) -> Option<(String, Value)> {
+        if data.user_id.is_empty() || data.netloc.is_empty() {
+            return None;
+        }
+        let candidate = format!("{}://{}", data.scheme, data.netloc);
+        let normalized = normalize_server_url(&candidate).ok()?;
+        let candidate_key = strip_default_port(&normalized);
+        let uid = id_key(&Value::String(data.user_id.clone()));
+        // Scan the saved servers rather than keying on the
+        // candidate string alone: the same server saved
+        // without its default port (https://host) and played
+        // through an address carrying it (https://host:443,
+        // common from the userscript route) is one server,
+        // and the returned key must be the saved spelling —
+        // cache prefixes derive from it. An exact-spelling
+        // match wins over a default-port variant. A saved
+        // path prefix (/jellyfin) still cannot match: the
+        // playback address carries only scheme+netloc, so
+        // same-authority path servers are indistinguishable
+        // and guessing could scrub the wrong server's cache.
+        let mut variant: Option<(String, Value)> = None;
+        let servers = self.store.with(|d| SessionStore::servers_map(d));
+        for (saved, entry) in servers {
+            if !entry.is_object() {
+                continue;
+            }
+            let entry_uid =
+                id_key(&Value::String(str_field(&entry, "user_id").to_owned()));
+            if entry_uid.is_empty() || entry_uid != uid {
+                continue;
+            }
+            if saved == normalized || saved == candidate {
+                return Some((saved, entry));
+            }
+            let saved_key = normalize_server_url(&saved)
+                .map(|n| strip_default_port(&n))
+                .unwrap_or_else(|_| strip_default_port(&saved));
+            if saved_key == candidate_key && variant.is_none() {
+                variant = Some((saved, entry));
+            }
+        }
+        variant
+    }
+
+    /// Bump the invalidation generation and drop recorded
+    /// fetch attempts for this server's episodes/item
+    /// files, so neither an in-flight fetch nor a coalesced
+    /// pre-mark payload can undo the scrub/invalidation
+    /// that follows. See apply_played_marks.
+    ///
+    /// The generation bump is unconditional (not gated on
+    /// a relevant file or recorded attempt existing):
+    /// attempts are recorded only after a fetch completes,
+    /// so there is no in-flight registry to consult, and a
+    /// cache-miss detail fetch that started before the mark
+    /// landed could otherwise write its pre-mark payload
+    /// after the scrub — including when no cache file
+    /// existed at scrub time, which is exactly the case a
+    /// file-existence gate would skip. The collateral is
+    /// bounded: unrelated in-flight fetches lose only their
+    /// cache write-back (callers still get the payload),
+    /// and recorded attempts for other kinds are kept.
+    fn guard_played_cache_writes(&self, server: &str, entry: &Value) {
+        let key = Self::prefix(server, entry);
+        let episodes_prefix = format!("{key}_episodes_");
+        let item_prefix = format!("{key}_item_");
+        let mut attempts = self
+            .fetch_attempts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        attempts.generation = attempts.generation.wrapping_add(1);
+        attempts.shared.retain(|file, _| {
+            let name = file
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            !name.starts_with(&episodes_prefix)
+                && !name.starts_with(&item_prefix)
+        });
+    }
+
+    /// Patch confirmed marks and drop targeted stale files
+    /// for one server+user group, preserving
+    /// fetched_at/started_at so TTL and write-guard ordering
+    /// are unchanged. Runs under cache_lock like
+    /// scrub_resume_cache; the writer and deleter are
+    /// injectable for failure-path tests. A file that
+    /// cannot be rewritten is deleted instead (next detail
+    /// open refetches, one deferred request); if the delete
+    /// also fails the stale file stays and the tick waits
+    /// for TTL/refresh, no worse than before this scrub
+    /// existed.
+    ///
+    /// Scan cost: episodes files cannot be named exactly
+    /// (the cache key embeds the season item id, which
+    /// playback data does not carry), so they are listed
+    /// and text-prefiltered on the marked/unconfirmed/
+    /// series id keys — only files mentioning one of those
+    /// ids are JSON-parsed, which in practice is the played
+    /// series' season files, not every cached series. Item
+    /// details are read by exact cache filename (the detail
+    /// fetch's path+Fields are fixed), for the marked/
+    /// unconfirmed ids plus the canonical episode ids the
+    /// episodes scan matched them to, so the accumulated
+    /// item files of unrelated details are never parsed.
+    /// Residual: with no episodes cache to learn the
+    /// canonical id from, an alternate-version mark cannot
+    /// name the canonical item file, so that header can stay
+    /// stale until TTL/refresh; the episode row itself
+    /// refetches fresh in that state.
+    ///
+    /// An episodes file holding a marked episode's exact
+    /// slot (same series/season/index) under an identity
+    /// none of the match keys recognize is deleted rather
+    /// than left stale: the identity mismatch means the
+    /// patch cannot reach that row, and only a refetch
+    /// shows the server's played state for it. The same
+    /// slot/identity test, applied to unconfirmed
+    /// completions, is what targets invalidation at only
+    /// the files holding those episodes.
+    fn process_played_group_with(
+        &self,
+        group: &PlayedGroup,
+        write: impl Fn(&Path, &Value) -> std::io::Result<()>,
+        remove: impl Fn(&Path) -> std::io::Result<()>,
+    ) {
+        // Bump the invalidation generation before touching
+        // files, like drop_nextup_cache: a detail fetch
+        // already in flight across the write-back must not
+        // land its pre-mark payload over the scrubbed (or
+        // deleted) cache afterwards. Fetches starting after
+        // the bump read post-mark server state, so their
+        // writes stay authoritative.
+        self.guard_played_cache_writes(&group.server, &group.entry);
+        let _guard = self
+            .cache_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = Self::prefix(&group.server, &group.entry);
+        let episodes_prefix = format!("{key}_episodes_");
+        // Text-prefilter needles: normalized id keys, matched
+        // against the file text lowercased with hyphens
+        // stripped, mirroring id_key. A numeric needle is a
+        // substring of its zero-padded payload form, so
+        // padding cannot false-negative; series keys catch
+        // slot-only matches whose episode id is unrecognized.
+        let mut needles: Vec<String> = group
+            .marked
+            .iter()
+            .chain(group.unconfirmed.iter())
+            .cloned()
+            .collect();
+        for slot in group
+            .marked_episodes
+            .iter()
+            .chain(group.unconfirmed_episodes.iter())
+        {
+            if !needles.contains(&slot.1) {
+                needles.push(slot.1.clone());
+            }
+        }
+        needles.retain(|n| !n.is_empty());
+        let mut canonical_raw: Vec<String> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(self.api_dir()) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if !name.starts_with(&episodes_prefix) {
+                    continue;
+                }
+                let file = e.path();
+                let Ok(text) = std::fs::read_to_string(&file) else {
+                    continue;
+                };
+                if !cache_text_may_match(&text, &needles) {
+                    continue;
+                }
+                let Some((fetched, started, mut data)) =
+                    parse_cache_text(&text)
+                else {
+                    continue;
+                };
+                // Canonical ids of rows this group touches, so
+                // their item detail files can be named exactly
+                // below even when playback used an alternate
+                // version id.
+                if let Some(items) = data.get("Items").and_then(Value::as_array)
+                {
+                    for item in items {
+                        let touches = played_item_match(item, &group.marked)
+                            .is_some()
+                            || played_item_match(item, &group.unconfirmed)
+                                .is_some()
+                            || slot_row_matches(item, &group.marked_episodes)
+                            || slot_row_matches(
+                                item,
+                                &group.unconfirmed_episodes,
+                            );
+                        if touches
+                            && let Some(raw) = raw_id(item.get("Id"))
+                            && !canonical_raw.contains(&raw)
+                        {
+                            canonical_raw.push(raw);
+                        }
+                    }
+                }
+                let unconfirmed_matched: HashSet<String> = data
+                    .get("Items")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| {
+                                played_item_match(item, &group.unconfirmed)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let holds_unconfirmed = !unconfirmed_matched.is_empty()
+                    || episodes_file_is_stale(
+                        &data,
+                        &group.unconfirmed_episodes,
+                        &unconfirmed_matched,
+                    );
+                let (matched, changed) =
+                    patch_played_payload(&mut data, true, &group.marked);
+                let stale_slot = episodes_file_is_stale(
+                    &data,
+                    &group.marked_episodes,
+                    &matched,
+                );
+                if holds_unconfirmed || stale_slot {
+                    if let Err(err) = remove(&file) {
+                        tracing::warn!(
+                            "local episodes cache delete failed {}: {err}",
+                            file.display()
+                        );
+                    }
+                    continue;
+                }
+                if changed {
+                    rewrite_cache_file(
+                        &file, fetched, started, &data, &write, &remove,
+                    );
+                }
+            }
+        }
+        // Item details by exact filename only: the detail
+        // fetch always uses Users/{uid}/Items/{id} with
+        // DETAIL_FIELDS, so every candidate id names at most
+        // one file.
+        let uid = str_field(&group.entry, "user_id");
+        let params = p(&[("Fields", DETAIL_FIELDS)]);
+        let mut candidates: Vec<String> = Vec::new();
+        for raw in group
+            .marked_raw
+            .iter()
+            .chain(group.unconfirmed_raw.iter())
+            .chain(canonical_raw.iter())
+        {
+            if !candidates.contains(raw) {
+                candidates.push(raw.clone());
+            }
+        }
+        for raw in candidates {
+            let file = self.cache_file(
+                &group.server,
+                &group.entry,
+                "item",
+                &format!("Users/{uid}/Items/{raw}"),
+                &params,
+            );
+            let Ok(text) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            let Some((fetched, started, mut data)) = parse_cache_text(&text)
+            else {
+                continue;
+            };
+            if played_item_match(&data, &group.unconfirmed).is_some() {
+                if let Err(err) = remove(&file) {
+                    tracing::warn!(
+                        "local item cache delete failed {}: {err}",
+                        file.display()
+                    );
+                }
+                continue;
+            }
+            if let Some((_, true)) = patch_played_item(&mut data, &group.marked)
+            {
+                rewrite_cache_file(
+                    &file, fetched, started, &data, &write, &remove,
+                );
+            }
+        }
+    }
+}
+
+/// One marked or unconfirmed episode's identity for
+/// stale-slot detection: (item id key, series id key,
+/// season number, episode index), ids normalized by id_key.
+type MarkedEpisode = (String, String, Option<i64>, Option<i64>);
+
+/// One server+user's played-mark work: confirmed marks to
+/// scrub into the caches, unconfirmed completions whose
+/// files must be invalidated, and the raw id spellings the
+/// exact item filenames are keyed by.
+#[derive(Default)]
+struct PlayedGroup {
+    server: String,
+    entry: Value,
+    marked: HashSet<String>,
+    marked_episodes: Vec<MarkedEpisode>,
+    marked_raw: Vec<String>,
+    unconfirmed: HashSet<String>,
+    unconfirmed_episodes: Vec<MarkedEpisode>,
+    unconfirmed_raw: Vec<String>,
+    /// A completed-but-unconfirmed entry was seen, even one
+    /// without a usable id/slot to target: the intent alone
+    /// signals open detail pages to re-read.
+    unconfirmed_intent: bool,
+}
+
+impl PlayedGroup {
+    fn has_intent(&self) -> bool {
+        !self.marked.is_empty() || self.unconfirmed_intent
+    }
+}
+
+/// Strip an explicit default port (https:443, http:80) from
+/// a server URL so spelling variants compare equal. Other
+/// ports, paths and IPv6 authorities are preserved.
+fn strip_default_port(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let default = match scheme.to_lowercase().as_str() {
+        "https" => Some(":443"),
+        "http" => Some(":80"),
+        _ => None,
+    };
+    match default.and_then(|suffix| authority.strip_suffix(suffix)) {
+        // The suffix must be the whole port: a host ending in
+        // digits before it (host443) has no colon to strip,
+        // and [::1]:443 strips to [::1] as intended.
+        Some(host) if !host.is_empty() => {
+            format!("{}://{}{}", scheme.to_lowercase(), host, path)
+        }
+        _ => url.to_owned(),
+    }
+}
+
+/// Cheap text prefilter for the episodes scan: does this
+/// cache file mention any needle id key, under id_key's
+/// normalization (lowercase, hyphens stripped)? False
+/// positives only cost a parse; the needle forms are
+/// substrings of their payload spellings, so a file holding
+/// a marked/unconfirmed row or its series cannot miss.
+fn cache_text_may_match(text: &str, needles: &[String]) -> bool {
+    if needles.is_empty() {
+        return false;
+    }
+    let normalized = text.to_lowercase().replace('-', "");
+    needles.iter().any(|n| normalized.contains(n.as_str()))
+}
+
+/// Parse one cache envelope from its file text:
+/// (fetched_at, started_at, data), started_at falling back
+/// to fetched_at for pre-stamp files like read_cache_stamps.
+fn parse_cache_text(text: &str) -> Option<(f64, f64, Value)> {
+    let envelope: Value = serde_json::from_str(text).ok()?;
+    let fetched = envelope.get("fetched_at")?.as_f64()?;
+    let started = envelope
+        .get("started_at")
+        .and_then(Value::as_f64)
+        .unwrap_or(fetched);
+    Some((fetched, started, envelope.get("data")?.clone()))
+}
+
+/// The raw id spelling of a payload Id (string as-is,
+/// number decimal), for naming its exact item cache file.
+fn raw_id(id: Option<&Value>) -> Option<String> {
+    match id {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Rewrite one scrubbed cache file preserving its stamps;
+/// a failed write deletes the file instead so the next
+/// detail open refetches server truth.
+fn rewrite_cache_file(
+    file: &Path,
+    fetched: f64,
+    started: f64,
+    data: &Value,
+    write: &impl Fn(&Path, &Value) -> std::io::Result<()>,
+    remove: &impl Fn(&Path) -> std::io::Result<()>,
+) {
+    let payload = json!({"fetched_at": fetched,
+                         "started_at": started,
+                         "data": data});
+    if let Err(err) = write(file, &payload) {
+        tracing::warn!(
+            "local played cache scrub write failed {}: {err}",
+            file.display()
+        );
+        if let Err(err) = remove(file) {
+            tracing::warn!(
+                "local played cache delete failed {}: {err}",
+                file.display()
+            );
+        }
+    }
+}
+
+/// Whether one episodes row sits in any of these episodes'
+/// exact slots (series/season/index all known and equal),
+/// whatever identity the row carries.
+fn slot_row_matches(item: &Value, episodes: &[MarkedEpisode]) -> bool {
+    episodes.iter().any(|(_, series, season, index)| {
+        let (Some(season), Some(index)) = (season, index) else {
+            return false;
+        };
+        item.get("SeriesId").map(id_key).as_deref() == Some(series.as_str())
+            && item.get("ParentIndexNumber").and_then(Value::as_i64)
+                == Some(*season)
+            && item.get("IndexNumber").and_then(Value::as_i64) == Some(*index)
+    })
+}
+
+/// The marked id key this cached item represents, if any:
+/// its own Id, or a media source's ItemId — multi-version
+/// playback retargets the played item id to the chosen
+/// version's ItemId, which the canonical episode row only
+/// carries inside MediaSources/AlternateMediaSources.
+fn played_item_match(item: &Value, marked: &HashSet<String>) -> Option<String> {
+    let mut candidates = vec![item.get("Id")];
+    for field in ["MediaSources", "AlternateMediaSources"] {
+        if let Some(sources) = item.get(field).and_then(Value::as_array) {
+            candidates.extend(sources.iter().map(|src| src.get("ItemId")));
+        }
+    }
+    candidates.into_iter().flatten().find_map(|id| {
+        let key = id_key(id);
+        marked.contains(&key).then_some(key)
+    })
+}
+
+/// Set played state on one cached item when it represents
+/// a marked id. Returns the matched key and whether the
+/// payload actually changed (an already-played row with a
+/// cleared position needs no rewrite).
+fn patch_played_item(
+    item: &mut Value,
+    marked: &HashSet<String>,
+) -> Option<(String, bool)> {
+    let key = played_item_match(item, marked)?;
+    let obj = item.as_object_mut()?;
+    let ud = obj
+        .entry("UserData".to_owned())
+        .or_insert_with(|| json!({}));
+    if !ud.is_object() {
+        *ud = json!({});
+    }
+    let ud = ud.as_object_mut()?;
+    let changed = ud.get("Played") != Some(&Value::Bool(true))
+        || ud.get("PlaybackPositionTicks").and_then(Value::as_i64) != Some(0);
+    if changed {
+        ud.insert("Played".into(), Value::Bool(true));
+        ud.insert("PlaybackPositionTicks".into(), json!(0));
+    }
+    Some((key, changed))
+}
+
+/// Patch every marked row in one cached payload: an
+/// episodes list (`{"Items": [...]}`) or a single item
+/// detail (the raw item object). Returns the matched id
+/// keys and whether anything changed.
+fn patch_played_payload(
+    data: &mut Value,
+    is_episodes: bool,
+    marked: &HashSet<String>,
+) -> (HashSet<String>, bool) {
+    let mut matched = HashSet::new();
+    let mut changed = false;
+    if is_episodes {
+        if let Some(items) = data
+            .as_object_mut()
+            .and_then(|o| o.get_mut("Items"))
+            .and_then(Value::as_array_mut)
+        {
+            for item in items {
+                if let Some((key, item_changed)) =
+                    patch_played_item(item, marked)
+                {
+                    matched.insert(key);
+                    changed |= item_changed;
+                }
+            }
+        }
+    } else if let Some((key, item_changed)) = patch_played_item(data, marked) {
+        matched.insert(key);
+        changed = item_changed;
+    }
+    (matched, changed)
+}
+
+/// Whether this episodes payload holds a marked episode's
+/// exact slot (series/season/index) under an identity the
+/// match keys did not recognize — the row the patch
+/// cannot reach, leaving a stale unplayed tick until TTL
+/// unless the file is dropped for a refetch. Slots are
+/// only judged when both numbers are known; a payload
+/// without SeriesId/season/index fields cannot be proven
+/// stale and is left alone.
+fn episodes_file_is_stale(
+    data: &Value,
+    marked_episodes: &[MarkedEpisode],
+    matched: &HashSet<String>,
+) -> bool {
+    let Some(items) = data.get("Items").and_then(Value::as_array) else {
+        return false;
+    };
+    marked_episodes.iter().any(|(id, series, season, index)| {
+        let (Some(season), Some(index)) = (season, index) else {
+            return false;
+        };
+        !matched.contains(id)
+            && items.iter().any(|item| {
+                item.get("SeriesId").map(id_key).as_deref()
+                    == Some(series.as_str())
+                    && item.get("ParentIndexNumber").and_then(Value::as_i64)
+                        == Some(*season)
+                    && item.get("IndexNumber").and_then(Value::as_i64)
+                        == Some(*index)
+            })
+    })
 }
 
 /// Tsukimi's hide_from_resume request shape, kept pure for tests.
@@ -4981,6 +5713,10 @@ fn state_with_cache(client: &LocalClient, state: Option<Value>) -> Value {
             "resume_version".into(),
             json!(client.resume_version.load(Ordering::Acquire)),
         );
+        obj.insert(
+            "played_version".into(),
+            json!(client.played_version.load(Ordering::Acquire)),
+        );
     }
     state
 }
@@ -5072,6 +5808,8 @@ pub async fn local_api(
                 let (history, rev) = client.store.search_history();
                 Ok(json!({"resume_version":
                     client.resume_version.load(Ordering::Acquire),
+                    "played_version":
+                    client.played_version.load(Ordering::Acquire),
                     "search_history": history,
                     "search_history_rev": rev,
                     "search_history_epoch": client.store.epoch}))
@@ -5412,6 +6150,15 @@ pub fn notify_playback_finished(state: &SharedState) {
     state
         .local
         .schedule_resume_refresh(state.clone(), RESUME_REFRESH_DELAY_SECS);
+}
+
+/// Called after playback write-back with the settlement
+/// entries: mirror confirmed played marks into the local
+/// selector's cached detail payloads (see
+/// LocalClient::apply_played_marks). Local file work only;
+/// no server requests.
+pub fn apply_played_marks(state: &SharedState, entries: &[SyncEntry<'_>]) {
+    state.local.apply_played_marks(entries);
 }
 
 #[cfg(test)]
@@ -9056,6 +9803,686 @@ mod tests {
         let map = client.hidden_resume.lock().unwrap();
         assert!(map.get(&prefix).unwrap().is_empty());
         drop(map);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_played_cache(
+        client: &LocalClient,
+        server: &str,
+        entry: &Value,
+        kind: &str,
+        path: &str,
+        data: Value,
+    ) -> PathBuf {
+        // Item files must land at the exact filename the
+        // detail fetch writes (path + DETAIL_FIELDS), since
+        // the scrub names them exactly instead of scanning.
+        let params = if kind == "item" {
+            p(&[("Fields", DETAIL_FIELDS)])
+        } else {
+            p(&[])
+        };
+        let file = client.cache_file(server, entry, kind, path, &params);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let payload = json!({
+            "fetched_at": 1000.0,
+            "started_at": 900.0,
+            "data": data,
+        });
+        std::fs::write(&file, payload.to_string()).unwrap();
+        file
+    }
+
+    fn played_playback(
+        netloc: &str,
+        user_id: &str,
+        item_id: &str,
+        index: i64,
+    ) -> PlaybackData {
+        PlaybackData {
+            scheme: "https".into(),
+            netloc: netloc.into(),
+            user_id: user_id.into(),
+            item_id: item_id.into(),
+            item_type: "Episode".into(),
+            series_id: "s1".into(),
+            season_number: Some(1),
+            index: Some(index),
+            ..Default::default()
+        }
+    }
+
+    fn played_entry<'a>(
+        data: &'a PlaybackData,
+        completed: bool,
+        played_marked: bool,
+    ) -> SyncEntry<'a> {
+        SyncEntry {
+            stop_sec: 1400,
+            progress: 97.0,
+            completed,
+            played_marked,
+            data,
+        }
+    }
+
+    #[test]
+    fn played_marks_patch_episodes_and_item_caches() {
+        let (client, dir) = test_client("played-patch");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        client.store.put("https://a", entry.clone(), true);
+        let episodes = write_played_cache(
+            &client,
+            "https://a",
+            &entry,
+            "episodes",
+            "Shows/s1/Episodes",
+            json!({"Items": [
+                {"Id": "ep7", "SeriesId": "s1",
+                 "ParentIndexNumber": 1, "IndexNumber": 7,
+                 "UserData": {"Played": false,
+                              "PlaybackPositionTicks": 123}},
+                {"Id": "ep8canon", "SeriesId": "s1",
+                 "ParentIndexNumber": 1, "IndexNumber": 8,
+                 "MediaSources": [{"Id": "src8", "ItemId": "ep8alt"}],
+                 "UserData": {"Played": false,
+                              "PlaybackPositionTicks": 5}},
+                {"Id": "ep9", "SeriesId": "s1",
+                 "ParentIndexNumber": 1, "IndexNumber": 9,
+                 "UserData": {"Played": false,
+                              "PlaybackPositionTicks": 9}},
+            ], "TotalRecordCount": 3}),
+        );
+        let item = write_played_cache(
+            &client,
+            "https://a",
+            &entry,
+            "item",
+            "Users/ua/Items/ep7",
+            json!({"Id": "ep7",
+                   "UserData": {"Played": false,
+                                "PlaybackPositionTicks": 123}}),
+        );
+        // Ep7 played as itself; ep8 played as its alternate
+        // version item, which the canonical row only carries
+        // inside MediaSources.
+        let ep7 = played_playback("a", "ua", "ep7", 7);
+        let ep8 = played_playback("a", "ua", "ep8alt", 8);
+        client.apply_played_marks(&[
+            played_entry(&ep7, true, true),
+            played_entry(&ep8, true, true),
+        ]);
+        let (fetched, data) = client.read_cache(&episodes).unwrap();
+        assert_eq!(fetched, 1000.0);
+        assert_eq!(client.read_cache_stamps(&episodes), Some((1000.0, 900.0)));
+        let items = data.get("Items").unwrap().as_array().unwrap();
+        let ud =
+            |i: usize| items.get(i).unwrap().get("UserData").unwrap().clone();
+        assert_eq!(ud(0), json!({"Played": true, "PlaybackPositionTicks": 0}));
+        assert_eq!(ud(1), json!({"Played": true, "PlaybackPositionTicks": 0}));
+        // The unwatched next episode is untouched.
+        assert_eq!(ud(2), json!({"Played": false, "PlaybackPositionTicks": 9}));
+        let (_, item_data) = client.read_cache(&item).unwrap();
+        assert_eq!(
+            item_data.get("UserData").unwrap(),
+            &json!({"Played": true, "PlaybackPositionTicks": 0})
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn played_scrub_write_failure_deletes_cache_file() {
+        let (client, dir) = test_client("played-write-fail");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        let file = write_played_cache(
+            &client,
+            "https://a",
+            &entry,
+            "episodes",
+            "Shows/s1/Episodes",
+            json!({"Items": [
+                {"Id": "ep7", "SeriesId": "s1",
+                 "ParentIndexNumber": 1, "IndexNumber": 7,
+                 "UserData": {"Played": false,
+                              "PlaybackPositionTicks": 123}},
+            ]}),
+        );
+        let group = PlayedGroup {
+            server: "https://a".into(),
+            entry: entry.clone(),
+            marked: [id_key(&Value::String("ep7".into()))].into(),
+            marked_raw: vec!["ep7".into()],
+            ..PlayedGroup::default()
+        };
+        client.process_played_group_with(&group, failing_write, |file| {
+            std::fs::remove_file(file)
+        });
+        // Deleted, so the next detail open refetches server
+        // truth instead of serving the stale unplayed row.
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn completed_unmarked_targeted_invalidation() {
+        let (client, dir) = test_client("played-invalidate");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        client.store.put("https://a", entry.clone(), true);
+        let ep_row = |id: &str, series: &str, index: i64| {
+            json!({"Id": id, "SeriesId": series,
+                   "ParentIndexNumber": 1, "IndexNumber": index,
+                   "UserData": {"Played": false,
+                                "PlaybackPositionTicks": 7}})
+        };
+        // s1 holds ep7 (will be confirmed-marked) and ep8
+        // (completed, mark unconfirmed); s2 and the ep9 item
+        // detail are unrelated collateral candidates.
+        let episodes_s1 = write_played_cache(
+            &client,
+            "https://a",
+            &entry,
+            "episodes",
+            "Shows/s1/Episodes",
+            json!({"Items": [ep_row("ep7", "s1", 7),
+                             ep_row("ep8", "s1", 8)]}),
+        );
+        let episodes_s2 = write_played_cache(
+            &client,
+            "https://a",
+            &entry,
+            "episodes",
+            "Shows/s2/Episodes",
+            json!({"Items": [ep_row("other7", "s2", 7)]}),
+        );
+        // Same series, other season: this file mentions the
+        // series id, so it passes the text prefilter and is
+        // parsed, but it holds no unconfirmed slot or id —
+        // targeted invalidation must retain it. (The s2 file
+        // above never passes the prefilter, so it cannot
+        // guard against delete-on-prefilter-hit widening.)
+        let episodes_s1_season2 = write_played_cache(
+            &client,
+            "https://a",
+            &entry,
+            "episodes",
+            "Shows/s1/Episodes-season2",
+            json!({"Items": [
+                {"Id": "ep207", "SeriesId": "s1",
+                 "ParentIndexNumber": 2, "IndexNumber": 7,
+                 "UserData": {"Played": false,
+                              "PlaybackPositionTicks": 7}},
+            ]}),
+        );
+        let item_ep7 = write_played_cache(
+            &client,
+            "https://a",
+            &entry,
+            "item",
+            "Users/ua/Items/ep7",
+            json!({"Id": "ep7",
+                   "UserData": {"Played": false,
+                                "PlaybackPositionTicks": 7}}),
+        );
+        let item_ep8 = write_played_cache(
+            &client,
+            "https://a",
+            &entry,
+            "item",
+            "Users/ua/Items/ep8",
+            json!({"Id": "ep8",
+                   "UserData": {"Played": false,
+                                "PlaybackPositionTicks": 7}}),
+        );
+        let item_ep9 = write_played_cache(
+            &client,
+            "https://a",
+            &entry,
+            "item",
+            "Users/ua/Items/ep9",
+            json!({"Id": "ep9",
+                   "UserData": {"Played": false,
+                                "PlaybackPositionTicks": 7}}),
+        );
+        let seasons = write_played_cache(
+            &client,
+            "https://a",
+            &entry,
+            "seasons",
+            "Shows/s1/Seasons",
+            json!({"Items": []}),
+        );
+        // Below threshold: nothing happens.
+        let partial = played_playback("a", "ua", "ep7", 7);
+        client.apply_played_marks(&[played_entry(&partial, false, false)]);
+        assert!(episodes_s1.exists() && item_ep7.exists());
+        // Unknown server, Plex, and another user on the same
+        // server are all skipped even when completed.
+        let unknown = played_playback("unknown", "ua", "ep8", 8);
+        let mut plex = played_playback("a", "ua", "ep8", 8);
+        plex.server = etlp_core::Server::Plex;
+        let other_user = played_playback("a", "ub", "ep8", 8);
+        client.apply_played_marks(&[
+            played_entry(&unknown, true, false),
+            played_entry(&plex, true, false),
+            played_entry(&other_user, true, false),
+        ]);
+        assert!(episodes_s1.exists() && item_ep8.exists());
+        // One confirmed mark + one unconfirmed completion in
+        // the same group: the marked episode's item detail
+        // still scrubs, only files holding the unconfirmed
+        // episode (s1 list, ep8 item) are invalidated, and
+        // unrelated files survive untouched.
+        let ep7 = played_playback("a", "ua", "ep7", 7);
+        let ep8 = played_playback("a", "ua", "ep8", 8);
+        client.apply_played_marks(&[
+            played_entry(&ep7, true, true),
+            played_entry(&ep8, true, false),
+        ]);
+        assert!(!episodes_s1.exists(), "holds unconfirmed ep8");
+        assert!(!item_ep8.exists(), "unconfirmed item detail");
+        assert!(episodes_s2.exists(), "unrelated series untouched");
+        assert!(
+            episodes_s1_season2.exists(),
+            "same series other season retained despite prefilter hit"
+        );
+        let (_, season2_data) =
+            client.read_cache(&episodes_s1_season2).unwrap();
+        assert_eq!(
+            season2_data
+                .get("Items")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .first()
+                .unwrap()
+                .get("UserData")
+                .unwrap(),
+            &json!({"Played": false, "PlaybackPositionTicks": 7}),
+            "other season row untouched"
+        );
+        assert!(item_ep9.exists(), "unrelated item untouched");
+        assert!(seasons.exists(), "other kinds untouched");
+        let (_, item_data) = client.read_cache(&item_ep7).unwrap();
+        assert_eq!(
+            item_data.get("UserData").unwrap(),
+            &json!({"Played": true, "PlaybackPositionTicks": 0}),
+            "marked sibling still scrubbed in a mixed group"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn played_supersede_alternate_identity_scrubs_not_deletes() {
+        // Same episode, two identities: one session completed
+        // it without a confirmed mark, another marked it.
+        // The slot supersede must drop the unconfirmed
+        // identity as well, or the episodes/item files are
+        // deleted for holding the unconfirmed id instead of
+        // scrubbed by the confirmed mark. Both directions:
+        // unconfirmed canonical + marked alternate, and
+        // unconfirmed alternate + marked canonical.
+        for (name, unconfirmed_id, marked_id) in [
+            ("played-supersede-a", "ep8canon", "ep8alt"),
+            ("played-supersede-b", "ep8alt", "ep8canon"),
+        ] {
+            let (client, dir) = test_client(name);
+            let entry = json!({"user_id": "ua", "token": "ta"});
+            client.store.put("https://a", entry.clone(), true);
+            let episodes = write_played_cache(
+                &client,
+                "https://a",
+                &entry,
+                "episodes",
+                "Shows/s1/Episodes",
+                json!({"Items": [
+                    {"Id": "ep8canon", "SeriesId": "s1",
+                     "ParentIndexNumber": 1, "IndexNumber": 8,
+                     "MediaSources": [{"Id": "src8",
+                                       "ItemId": "ep8alt"}],
+                     "UserData": {"Played": false,
+                                  "PlaybackPositionTicks": 5}},
+                ]}),
+            );
+            let item = write_played_cache(
+                &client,
+                "https://a",
+                &entry,
+                "item",
+                "Users/ua/Items/ep8canon",
+                json!({"Id": "ep8canon",
+                       "MediaSources": [{"Id": "src8",
+                                         "ItemId": "ep8alt"}],
+                       "UserData": {"Played": false,
+                                    "PlaybackPositionTicks": 5}}),
+            );
+            let unconfirmed = played_playback("a", "ua", unconfirmed_id, 8);
+            let marked = played_playback("a", "ua", marked_id, 8);
+            client.apply_played_marks(&[
+                played_entry(&unconfirmed, true, false),
+                played_entry(&marked, true, true),
+            ]);
+            assert!(
+                episodes.exists(),
+                "{name}: episodes scrubbed, not deleted"
+            );
+            let (_, data) = client.read_cache(&episodes).unwrap();
+            assert_eq!(
+                data.get("Items")
+                    .unwrap()
+                    .as_array()
+                    .unwrap()
+                    .first()
+                    .unwrap()
+                    .get("UserData")
+                    .unwrap(),
+                &json!({"Played": true, "PlaybackPositionTicks": 0}),
+                "{name}: row ticked by the confirmed mark"
+            );
+            assert!(item.exists(), "{name}: item scrubbed, not deleted");
+            let (_, item_data) = client.read_cache(&item).unwrap();
+            assert_eq!(
+                item_data.get("UserData").unwrap(),
+                &json!({"Played": true, "PlaybackPositionTicks": 0}),
+                "{name}: header ticked by the confirmed mark"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // Same index in another season is a different
+        // episode: its confirmed mark supersedes nothing,
+        // so the unconfirmed season-1 completion still
+        // invalidates the file holding it.
+        let (client, dir) = test_client("played-supersede-season");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        client.store.put("https://a", entry.clone(), true);
+        let episodes = write_played_cache(
+            &client,
+            "https://a",
+            &entry,
+            "episodes",
+            "Shows/s1/Episodes",
+            json!({"Items": [
+                {"Id": "ep8canon", "SeriesId": "s1",
+                 "ParentIndexNumber": 1, "IndexNumber": 8,
+                 "MediaSources": [{"Id": "src8",
+                                   "ItemId": "ep8alt"}],
+                 "UserData": {"Played": false,
+                              "PlaybackPositionTicks": 5}},
+            ]}),
+        );
+        let unconfirmed = played_playback("a", "ua", "ep8canon", 8);
+        let mut marked_other_season = played_playback("a", "ua", "ep8alt", 8);
+        marked_other_season.season_number = Some(2);
+        client.apply_played_marks(&[
+            played_entry(&unconfirmed, true, false),
+            played_entry(&marked_other_season, true, true),
+        ]);
+        assert!(
+            !episodes.exists(),
+            "other-season mark does not supersede; file invalidated"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn played_version_bumps_on_mark_intent() {
+        let (client, dir) = test_client("played-version");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        client.store.put("https://a", entry.clone(), true);
+        let version = || client.played_version.load(Ordering::Acquire);
+        let v0 = version();
+        // Below threshold and unknown-server entries carry no
+        // intent for a resolved server: no signal.
+        let partial = played_playback("a", "ua", "ep7", 7);
+        let unknown = played_playback("unknown", "ua", "ep7", 7);
+        client.apply_played_marks(&[
+            played_entry(&partial, false, false),
+            played_entry(&unknown, true, false),
+        ]);
+        assert_eq!(version(), v0);
+        // A confirmed mark with no cache files at all — the
+        // api_days=0 / cache-cleared state — still bumps, so
+        // an open detail page re-reads (and refetches server
+        // truth) instead of keeping its pre-mark rows.
+        let ep7 = played_playback("a", "ua", "ep7", 7);
+        client.apply_played_marks(&[played_entry(&ep7, true, true)]);
+        assert_eq!(version(), v0 + 1);
+        // Re-applying the same mark is a new mark event for
+        // any page rendered since: bump again. The cost is
+        // one local re-read per open detail tab.
+        write_played_cache(
+            &client,
+            "https://a",
+            &entry,
+            "episodes",
+            "Shows/s1/Episodes",
+            json!({"Items": [
+                {"Id": "ep7", "SeriesId": "s1",
+                 "ParentIndexNumber": 1, "IndexNumber": 7,
+                 "UserData": {"Played": true,
+                              "PlaybackPositionTicks": 0}},
+            ]}),
+        );
+        client.apply_played_marks(&[played_entry(&ep7, true, true)]);
+        assert_eq!(version(), v0 + 2);
+        // Completed-but-unconfirmed also signals, with or
+        // without files to invalidate.
+        client.apply_played_marks(&[played_entry(&ep7, true, false)]);
+        assert_eq!(version(), v0 + 3);
+        client.apply_played_marks(&[played_entry(&ep7, true, false)]);
+        assert_eq!(version(), v0 + 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn played_scrub_payload_shapes() {
+        let (client, dir) = test_client("played-shapes");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        client.store.put("https://a", entry.clone(), true);
+        // Numeric episode Id with no UserData, UserData null,
+        // and a match only via AlternateMediaSources: all
+        // three rows must end up with a played UserData.
+        let episodes = write_played_cache(
+            &client,
+            "https://a",
+            &entry,
+            "episodes",
+            "Shows/s1/Episodes",
+            json!({"Items": [
+                {"Id": 7, "SeriesId": "s1",
+                 "ParentIndexNumber": 1, "IndexNumber": 7},
+                {"Id": "ep8", "SeriesId": "s1",
+                 "ParentIndexNumber": 1, "IndexNumber": 8,
+                 "UserData": null},
+                {"Id": "ep9canon", "SeriesId": "s1",
+                 "ParentIndexNumber": 1, "IndexNumber": 9,
+                 "AlternateMediaSources": [{"ItemId": "ep9alt"}]},
+            ]}),
+        );
+        // The numeric episode's item detail, also without
+        // UserData, named by its exact filename.
+        let item = write_played_cache(
+            &client,
+            "https://a",
+            &entry,
+            "item",
+            "Users/ua/Items/7",
+            json!({"Id": 7}),
+        );
+        let ep7 = played_playback("a", "ua", "7", 7);
+        let ep8 = played_playback("a", "ua", "ep8", 8);
+        let ep9 = played_playback("a", "ua", "ep9alt", 9);
+        client.apply_played_marks(&[
+            played_entry(&ep7, true, true),
+            played_entry(&ep8, true, true),
+            played_entry(&ep9, true, true),
+        ]);
+        let (_, data) = client.read_cache(&episodes).unwrap();
+        let items = data.get("Items").unwrap().as_array().unwrap();
+        for (i, row) in items.iter().enumerate() {
+            assert_eq!(
+                row.get("UserData").unwrap(),
+                &json!({"Played": true, "PlaybackPositionTicks": 0}),
+                "row {i} patched"
+            );
+        }
+        let (_, item_data) = client.read_cache(&item).unwrap();
+        assert_eq!(
+            item_data.get("UserData").unwrap(),
+            &json!({"Played": true, "PlaybackPositionTicks": 0})
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn played_resolve_default_port_variants() {
+        let (client, dir) = test_client("played-ports");
+        // (saved spelling, playback scheme, playback netloc,
+        // should resolve)
+        let cases: [(&str, &str, &str, bool); 5] = [
+            ("https://a", "https", "a:443", true),
+            ("https://b:443", "https", "b", true),
+            ("http://c", "http", "c:80", true),
+            ("http://d:80", "http", "d", true),
+            ("https://e:8443", "https", "e", false),
+        ];
+        for (saved, scheme, netloc, resolves) in cases {
+            let entry = json!({"user_id": "ua", "token": "ta"});
+            client.store.put(saved, entry.clone(), true);
+            let file = write_played_cache(
+                &client,
+                saved,
+                &entry,
+                "episodes",
+                "Shows/s1/Episodes",
+                json!({"Items": [
+                    {"Id": "ep7", "SeriesId": "s1",
+                     "ParentIndexNumber": 1, "IndexNumber": 7,
+                     "UserData": {"Played": false,
+                                  "PlaybackPositionTicks": 3}},
+                ]}),
+            );
+            let mut ep = played_playback(netloc, "ua", "ep7", 7);
+            ep.scheme = scheme.into();
+            let v0 = client.played_version.load(Ordering::Acquire);
+            client.apply_played_marks(&[played_entry(&ep, true, true)]);
+            let (_, data) = client.read_cache(&file).unwrap();
+            let played = data
+                .get("Items")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .first()
+                .unwrap()
+                .get("UserData")
+                .unwrap()
+                .get("Played")
+                .unwrap()
+                .clone();
+            assert_eq!(played, json!(resolves), "{saved} via {netloc}");
+            assert_eq!(
+                client.played_version.load(Ordering::Acquire),
+                if resolves { v0 + 1 } else { v0 },
+                "bump only when resolved: {saved} via {netloc}"
+            );
+            let _ = std::fs::remove_file(&file);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn played_marks_scrub_non_active_server_only() {
+        let (client, dir) = test_client("played-nonactive");
+        let entry_a = json!({"user_id": "ua", "token": "ta"});
+        let entry_b = json!({"user_id": "ub", "token": "tb"});
+        client.store.put("https://a", entry_a.clone(), true);
+        client.store.put("https://b", entry_b.clone(), false);
+        let payload = json!({"Items": [
+            {"Id": "ep7", "SeriesId": "s1",
+             "ParentIndexNumber": 1, "IndexNumber": 7,
+             "UserData": {"Played": false,
+                          "PlaybackPositionTicks": 123}},
+        ]});
+        let file_a = write_played_cache(
+            &client,
+            "https://a",
+            &entry_a,
+            "episodes",
+            "Shows/s1/Episodes",
+            payload.clone(),
+        );
+        let file_b = write_played_cache(
+            &client,
+            "https://b",
+            &entry_b,
+            "episodes",
+            "Shows/s1/Episodes",
+            payload,
+        );
+        // Playback came from B while A is the active server:
+        // only B's cache is patched.
+        let ep7 = played_playback("b", "ub", "ep7", 7);
+        client.apply_played_marks(&[played_entry(&ep7, true, true)]);
+        let played_of = |file: &Path| {
+            client
+                .read_cache(file)
+                .unwrap()
+                .1
+                .get("Items")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .first()
+                .unwrap()
+                .get("UserData")
+                .unwrap()
+                .get("Played")
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(played_of(&file_b), json!(true));
+        assert_eq!(played_of(&file_a), json!(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marked_episode_unmatched_slot_drops_episodes_file() {
+        let (client, dir) = test_client("played-stale-slot");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        client.store.put("https://a", entry.clone(), true);
+        // Same series/season/index slot under an identity no
+        // match key recognizes: the patch cannot reach this
+        // row, so the file is dropped for a refetch. Another
+        // series' list is not collateral.
+        let stale = write_played_cache(
+            &client,
+            "https://a",
+            &entry,
+            "episodes",
+            "Shows/s1/Episodes",
+            json!({"Items": [
+                {"Id": "unrecognized", "SeriesId": "s1",
+                 "ParentIndexNumber": 1, "IndexNumber": 7,
+                 "UserData": {"Played": false,
+                              "PlaybackPositionTicks": 123}},
+            ]}),
+        );
+        let other = write_played_cache(
+            &client,
+            "https://a",
+            &entry,
+            "episodes",
+            "Shows/s2/Episodes",
+            json!({"Items": [
+                {"Id": "other7", "SeriesId": "s2",
+                 "ParentIndexNumber": 1, "IndexNumber": 7,
+                 "UserData": {"Played": false,
+                              "PlaybackPositionTicks": 1}},
+            ]}),
+        );
+        let ep7 = played_playback("a", "ua", "ep7", 7);
+        client.apply_played_marks(&[played_entry(&ep7, true, true)]);
+        assert!(!stale.exists());
+        assert!(other.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

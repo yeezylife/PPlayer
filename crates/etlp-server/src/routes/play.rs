@@ -936,6 +936,10 @@ async fn run_player_chain(
     }
 
     let entries = mgr.completed_entries();
+    // Mirror confirmed played marks into the local selector's
+    // cached detail payloads so the episode list shows the
+    // played check without refetching; zero server requests.
+    crate::routes::local::apply_played_marks(&state, &entries);
     sync_trakt(&state, &entries).await;
     sync_bangumi(&state, &entries).await;
     state.remove_active_session(session_id);
@@ -1060,6 +1064,7 @@ pub async fn recover_active_sessions(state: SharedState) {
             }
 
             let entries = mgr.completed_entries();
+            crate::routes::local::apply_played_marks(&state_clone, &entries);
             sync_trakt(&state_clone, &entries).await;
             sync_bangumi(&state_clone, &entries).await;
 

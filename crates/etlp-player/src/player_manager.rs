@@ -1324,6 +1324,18 @@ impl PlayerManager {
     /// sync layer can distinguish "watched" from merely "in-progress".
     #[must_use]
     pub fn completed_entries(&self) -> Vec<SyncEntry<'_>> {
+        // Snapshot the confirmed played marks once: realtime-loop
+        // marks land in the session state directly, and
+        // write_progress merges its own marks there before
+        // returning, so by the time callers ask (after
+        // write_progress) this set holds every mark the server
+        // acknowledged. A mark still retrying in the realtime
+        // loop is absent here, which reads as unmarked — the
+        // safe direction for consumers patching local state.
+        let played_marks = match self.realtime_session.lock() {
+            Ok(state) => state.played_marks.clone(),
+            Err(poisoned) => poisoned.into_inner().played_marks.clone(),
+        };
         self.stop_times
             .iter()
             .map(|(key, &stop_sec)| {
@@ -1346,6 +1358,7 @@ impl PlayerManager {
                     progress,
                     completed: ep.is_complete_percent(progress)
                         || is_historical_completed,
+                    played_marked: played_marks.contains(&session_key(ep)),
                     data: ep,
                 }
             })
@@ -1367,6 +1380,14 @@ pub struct SyncEntry<'a> {
     pub progress: f64,
     /// Whether `progress` reached the completion threshold.
     pub completed: bool,
+    /// Whether a `mark_as_played` request for this item
+    /// actually succeeded on the server. Stricter than
+    /// `completed`: reaching the threshold only means a mark
+    /// was attempted (or will be retried), and the server's
+    /// own auto-mark threshold is unknown, so consumers that
+    /// mirror played state locally must key on this, never
+    /// on `completed` alone.
+    pub played_marked: bool,
     /// The episode/movie metadata.
     pub data: &'a PlaybackData,
 }
@@ -5875,6 +5896,44 @@ mod tests {
             (e2.progress - etlp_core::PLAYBACK_COMPLETION_PERCENT).abs()
                 < 0.001
         );
+    }
+
+    #[test]
+    fn completed_entries_played_marked_only_on_confirmed_mark() {
+        let completion_sec =
+            (3600.0 * etlp_core::PLAYBACK_COMPLETION_RATIO).round() as i64;
+        let mut mgr = make_mgr(dummy_data("Anime S01E01", 0));
+        mgr.register_playlist(
+            "Anime S01E01".into(),
+            dummy_data("Anime S01E01", 0),
+        );
+        mgr.register_playlist(
+            "Anime S01E02".into(),
+            dummy_data("Anime S01E02", 0),
+        );
+        // Both episodes reached the completion threshold, but
+        // only E01's mark_as_played request succeeded (E02's
+        // failed or is still retrying): completed must not be
+        // read as marked.
+        mgr.stop_times.insert("Anime S01E01".into(), completion_sec);
+        mgr.stop_times.insert("Anime S01E02".into(), completion_sec);
+        mgr.realtime_session
+            .lock()
+            .unwrap()
+            .record_played_mark(&dummy_data("Anime S01E01", 0));
+
+        let entries = mgr.completed_entries();
+        let by_title = |title: &str| {
+            entries
+                .iter()
+                .find(|e| e.data.media_title == title)
+                .copied()
+                .unwrap()
+        };
+        let e1 = by_title("Anime S01E01");
+        assert!(e1.completed && e1.played_marked);
+        let e2 = by_title("Anime S01E02");
+        assert!(e2.completed && !e2.played_marked);
     }
 
     #[test]

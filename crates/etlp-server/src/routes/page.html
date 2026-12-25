@@ -826,6 +826,123 @@ function applyPlayedToggles(rows, seriesId, toggleMark, server) {
     });
   }
 }
+// Backend played_version baseline for the version poll: it
+// bumps when playback write-back patches (or invalidates)
+// the detail caches, so a detail page left open during
+// playback ticks the episodes just watched without being
+// reopened. Baselined from the state payload at
+// init/login/switch like resumeVersion, so a bump between
+// page load and the first poll is not swallowed; a null
+// baseline (payload without the field) adopts the first
+// polled value without triggering.
+let playedVersion = null;
+// The open detail page's episode list identity, recorded by
+// renderSeasons on every season load: {seriesId, seasonId,
+// server, seq} with seq the renderSeq that load belongs to,
+// so a poll refresh can refetch exactly the list on screen
+// and drop its result if navigation superseded it.
+let detailEpisodesCtx = null;
+// Monotonic refresh token: two playback sessions ending in
+// quick succession can race their re-reads (the first may
+// take the network refetch path while the second hits the
+// patched cache), and only the latest refresh may land —
+// an earlier slow payload must not flip rows back.
+let detailPlayedRefreshSeq = 0;
+function notePlayedVersion(version) {
+  if (version == null) return false;
+  if (playedVersion === null) {
+    playedVersion = version;
+    return false;
+  }
+  if (version === playedVersion) return false;
+  playedVersion = version;
+  return true;
+}
+// One episode row's .sub content, shared by the list render
+// and the poll refresh so both produce identical markup
+// (the watched label is CSS-gated on data-played).
+function episodeSubHtml(ep) {
+  const ud = ep.UserData || {};
+  const resume = ud.PlaybackPositionTicks
+    ? " · 看到 " + Math.floor(ud.PlaybackPositionTicks / 600000000) +
+      " 分钟" : "";
+  return `${esc(subText(ep))}<span class="watched-label"> · 已看</span>${resume}`;
+}
+// Apply a freshly read episode list onto the visible rows
+// in place: data-played (green check + watched label) and
+// the .sub line, nothing else, so scroll, focus and menu
+// state survive. Rows whose episode is absent from the
+// list keep their current state.
+function applyEpisodePlayedRows(rows, eps) {
+  const byId = new Map((eps || []).map(ep => [String(ep.Id), ep]));
+  rows.forEach(el => {
+    const ep = byId.get(el.dataset.id);
+    if (!ep) return;
+    el.dataset.played = (ep.UserData || {}).Played ? "1" : "";
+    const sub = el.querySelector ? el.querySelector(".sub") : null;
+    if (sub) sub.innerHTML = episodeSubHtml(ep);
+  });
+}
+// played_version moved: if a detail page with an episode
+// list is on screen, re-read that list (the backend cache
+// was just patched, so this is a local cache hit, no Emby
+// request; only the mark-failure invalidation path makes
+// it a real refetch, which then carries server truth and
+// cannot revert a manual tick) and tick the rows in place.
+// The result drops if the user switched season/detail/page
+// while the read was in flight, and manual toggles landing
+// during the read replay over it like a list render.
+async function refreshDetailPlayed() {
+  const ctx = detailEpisodesCtx;
+  if (currentPage !== "detail" || !ctx || ctx.seq !== renderSeq)
+    return false;
+  const refreshSeq = ++detailPlayedRefreshSeq;
+  const toggleMark = playedToggleSeq;
+  let eps;
+  try {
+    const data = await api("episodes?series_id=" +
+      encodeURIComponent(ctx.seriesId) + "&season_id=" +
+      encodeURIComponent(ctx.seasonId) + serverQuery(ctx.server));
+    eps = data.items || [];
+  } catch (e) {
+    // No retry: in the cache-absent state this read is a
+    // real server request, and retrying it on poll ticks
+    // would hit a struggling server repeatedly for a
+    // cosmetic tick. The bump is consumed; reopening the
+    // detail page or the next playback bump re-reads and
+    // ticks then.
+    return false;
+  }
+  if (refreshSeq !== detailPlayedRefreshSeq)
+    return false;  // a newer refresh owns the rows
+  if (ctx !== detailEpisodesCtx || ctx.seq !== renderSeq ||
+      currentPage !== "detail")
+    return false;
+  const list = document.getElementById("episodeList");
+  if (!list || list.dataset.seriesId !== ctx.seriesId ||
+      (list.dataset.server || null) !== (ctx.server || null))
+    return false;
+  const rows = list.querySelectorAll(".episode");
+  applyEpisodePlayedRows(rows, eps);
+  // Episode detail header: sync the mark button when this
+  // episode now reads played. Series headers stay untouched
+  // (one episode does not settle the whole series), and an
+  // unplayed read never unmarks here — manual unmark sync
+  // already covers that direction live. This runs before
+  // the toggle replay below, so a manual unmark that landed
+  // during the re-read overrides the payload's played state
+  // on the button just as it does on the rows.
+  if (detailPlayedSync && !detailPlayedSync.series &&
+      (detailPlayedSync.server || null) === (ctx.server || null)) {
+    const ep = eps.find(e => String(e.Id) === detailPlayedSync.id);
+    if (ep && (ep.UserData || {}).Played)
+      detailPlayedSync.apply(true);
+  }
+  applyPlayedToggles(rows, ctx.seriesId, toggleMark, ctx.server);
+  replayDetailPlayedToggles(toggleMark);
+  return true;
+}
+
 let currentPage = "home";  // home|list|detail|favorites|aggregate|aggregate-favorites|panel
 function pushHistory(navState) {
   // Tag with the current server: after switching/removing/editing a
@@ -1834,6 +1951,7 @@ async function renderSeasons(seriesId, currentEpisodeId,
     const load = async seasonId => {
       const mySeq = ++loadSeq;
       const toggleMark = playedToggleSeq;
+      const loadPlayedVersion = playedVersion;
       const {items: eps} = await api("episodes?series_id=" +
         encodeURIComponent(seriesId) + "&season_id=" +
         encodeURIComponent(seasonId) + serverQuery(seasonsServer));
@@ -1842,17 +1960,20 @@ async function renderSeasons(seriesId, currentEpisodeId,
         const url = imgUrl(ep, "Primary", seasonsServer) ||
           imgUrl(ep, "Thumb", seasonsServer);
         const ud = ep.UserData || {};
-        const resume = ud.PlaybackPositionTicks
-          ? " · 看到 " + Math.floor(ud.PlaybackPositionTicks / 600000000) + " 分钟" : "";
         const current = ep.Id === currentEpisodeId;
         return `<div class="episode" data-id="${esc(ep.Id)}" data-type="Episode" data-series="${esc(seriesId)}" data-server="${esc(seasonsServer || "")}" data-played="${ud.Played ? "1" : ""}"
           ${current ? 'style="border-color:var(--accent)"' : ""}>
           ${url ? `<img loading="lazy" src="${esc(url)}" alt="">` : ""}
           <div style="flex:1"><div>${esc(ep.IndexNumber != null ? ep.IndexNumber + ". " : "")}${
             esc(ep.Name || "")}${current ? "（当前）" : ""}</div>
-          <div class="sub">${esc(subText(ep))}<span class="watched-label"> · 已看</span>${resume}</div></div>
+          <div class="sub">${episodeSubHtml(ep)}</div></div>
           <span class="played-check" aria-hidden="true"><svg viewBox="0 0 12 12"><path d="M2.4 6.4 4.9 8.9 9.6 3.2" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span></div>`;
       }).join("") || '<p class="muted">这一季没有集</p>';
+      // Record the on-screen list identity for the version
+      // poll only once its rows actually rendered; a bump
+      // during the load is caught by the check below.
+      detailEpisodesCtx = {seriesId: String(seriesId),
+        seasonId: String(seasonId), server: seasonsServer, seq};
       const rows = $("episodeList").querySelectorAll(".episode");
       rows.forEach(el =>
         el.addEventListener("click",
@@ -1866,6 +1987,11 @@ async function renderSeasons(seriesId, currentEpisodeId,
       // is idempotent (results apply in seq order, latest
       // definite one wins), including on season switches.
       replayDetailPlayedToggles(detailToggleMark);
+      // Playback write-back patched the cache while this
+      // list was loading: the rows above may predate it,
+      // so re-read once through the poll path.
+      if (playedVersion !== loadPlayedVersion)
+        refreshDetailPlayed();
     };
     area.querySelectorAll("#seasonTabs button").forEach(btn =>
       btn.addEventListener("click", () => {
@@ -2412,6 +2538,7 @@ async function switchServer(server) {
     // a pending bump from the previous server must not redraw
     // this one, and the render below reads post-change cache.
     resumeVersion = state.resume_version ?? null;
+    playedVersion = state.played_version ?? null;
     renderState();
     await refreshTabs();
     // No forced resume fetch here: the switch handler already
@@ -2486,6 +2613,7 @@ async function init() {
     // swallows a hide/mark that landed before it, leaving a
     // stale poster until the next bump or manual refresh.
     resumeVersion = state.resume_version ?? null;
+    playedVersion = state.played_version ?? null;
     renderState();
     history.replaceState(
       {kind: state.logged_in ? "home" : "login"}, "");
@@ -2517,6 +2645,7 @@ $("loginBtn").addEventListener("click", async () => {
     // Same baseline as init: home renders right after, and a
     // hide in another tab before the first poll must redraw.
     resumeVersion = state.resume_version ?? null;
+    playedVersion = state.played_version ?? null;
     renderState();
     await refreshTabs();
     await showView(null, false);
@@ -3134,6 +3263,12 @@ setInterval(async () => {
     adoptSearchHistory(fresh.search_history,
       {rev: fresh.search_history_rev,
        epoch: fresh.search_history_epoch});
+    // Playback write-back patched the detail caches: tick
+    // the open detail page's rows from the local cache.
+    // Checked before the resume baseline return so the
+    // first poll cannot swallow it.
+    if (notePlayedVersion(fresh.played_version))
+      await refreshDetailPlayed();
     if (resumeVersion === null) {
       resumeVersion = fresh.resume_version;
       return;

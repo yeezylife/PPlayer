@@ -3870,6 +3870,14 @@ impl LocalClient {
                             && slot.3.is_some()
                     })
             });
+            // Intent survives only while a locatable
+            // unconfirmed target (id or slot) remains.
+            // Untargetable completions — no item id and no
+            // series slot — deliberately neither bump nor
+            // scan: with nothing to scrub or invalidate, a
+            // bump would only re-read the same stale cache,
+            // and scanning on empty needles is waste. They
+            // recover on detail re-entry like any stale row.
             if group.unconfirmed.is_empty()
                 && group.unconfirmed_episodes.is_empty()
             {
@@ -3893,10 +3901,14 @@ impl LocalClient {
     /// Tie a playback entry back to a locally saved
     /// server+user so its caches — and only its caches —
     /// are patched. The playback address is reconstructed
-    /// from scheme+netloc (the local page passes its
-    /// normalized server URL as the address, so this
-    /// round-trips; a userscript address is normalized the
-    /// same way login input is). The user must match too:
+    /// from scheme+netloc, where netloc is not just the
+    /// authority: parse splits _serverAddress at the first
+    /// "://", so a path prefix (/jellyfin) rides along in
+    /// it. The local page passes the full saved server key
+    /// as _serverAddress, so the prefix round-trips and
+    /// path-prefix servers match and scrub like root-path
+    /// ones; a userscript address is normalized the same
+    /// way login input is. The user must match too:
     /// cache prefixes are per server+user, and another
     /// user's mark must not tick this user's list. An
     /// entry without a user id cannot be attributed and
@@ -3920,10 +3932,17 @@ impl LocalClient {
         // and the returned key must be the saved spelling —
         // cache prefixes derive from it. An exact-spelling
         // match wins over a default-port variant. A saved
-        // path prefix (/jellyfin) still cannot match: the
-        // playback address carries only scheme+netloc, so
-        // same-authority path servers are indistinguishable
-        // and guessing could scrub the wrong server's cache.
+        // path prefix (/jellyfin) matches the same way: it
+        // rides along in netloc (see above) and
+        // strip_default_port preserves the path, so
+        // https://host:443/jellyfin resolves to a saved
+        // https://host/jellyfin. What still cannot match is
+        // a playback address lacking the prefix the saved
+        // key has (root-path web client, API via rewrite)
+        // or a path differing in case — those are
+        // indistinguishable from a different server, and
+        // guessing could scrub the wrong server's cache, so
+        // they skip.
         let mut variant: Option<(String, Value)> = None;
         let servers = self.store.with(|d| SessionStore::servers_map(d));
         for (saved, entry) in servers {
@@ -4024,6 +4043,16 @@ impl LocalClient {
     /// slot/identity test, applied to unconfirmed
     /// completions, is what targets invalidation at only
     /// the files holding those episodes.
+    ///
+    /// The same slot match also names the canonical item
+    /// detail: when that payload does not carry the played
+    /// identity (MediaSources not aggregated across
+    /// versions), it cannot be scrubbed by identity, so it
+    /// is deleted for a refetch rather than left with a
+    /// stale header — never slot-scrubbed, since in the
+    /// un-grouped shape the canonical item may genuinely
+    /// be unplayed. An identity match against the marked
+    /// set always wins and scrubs/keeps the file.
     fn process_played_group_with(
         &self,
         group: &PlayedGroup,
@@ -4067,14 +4096,42 @@ impl LocalClient {
         }
         needles.retain(|n| !n.is_empty());
         let mut canonical_raw: Vec<String> = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(self.api_dir()) {
-            for e in entries.flatten() {
+        // Canonical ids (normalized keys) whose episodes row
+        // matched by exact slot, for the item-loop delete
+        // below when identity matching cannot reach them.
+        let mut slot_canonical_keys: HashSet<String> = HashSet::new();
+        // Scan failures are counted and warned once below,
+        // like the delete failures in this function: a file
+        // that cannot be read or parsed keeps its stale
+        // played state, and without a log line that is
+        // undiagnosable. A missing cache dir is not a
+        // failure — there is simply nothing cached yet.
+        let api_dir = self.api_dir();
+        let mut scan_failures = 0usize;
+        let entries = match std::fs::read_dir(&api_dir) {
+            Ok(entries) => Some(entries),
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                tracing::warn!(
+                    "local episodes cache scan failed {}: {err}",
+                    api_dir.display()
+                );
+                None
+            }
+            Err(_) => None,
+        };
+        if let Some(entries) = entries {
+            for e in entries {
+                let Ok(e) = e else {
+                    scan_failures += 1;
+                    continue;
+                };
                 let name = e.file_name().to_string_lossy().into_owned();
                 if !name.starts_with(&episodes_prefix) {
                     continue;
                 }
                 let file = e.path();
                 let Ok(text) = std::fs::read_to_string(&file) else {
+                    scan_failures += 1;
                     continue;
                 };
                 if !cache_text_may_match(&text, &needles) {
@@ -4083,6 +4140,7 @@ impl LocalClient {
                 let Some((fetched, started, mut data)) =
                     parse_cache_text(&text)
                 else {
+                    scan_failures += 1;
                     continue;
                 };
                 // Canonical ids of rows this group touches, so
@@ -4092,20 +4150,26 @@ impl LocalClient {
                 if let Some(items) = data.get("Items").and_then(Value::as_array)
                 {
                     for item in items {
-                        let touches = played_item_match(item, &group.marked)
-                            .is_some()
-                            || played_item_match(item, &group.unconfirmed)
-                                .is_some()
-                            || slot_row_matches(item, &group.marked_episodes)
-                            || slot_row_matches(
-                                item,
-                                &group.unconfirmed_episodes,
-                            );
-                        if touches
-                            && let Some(raw) = raw_id(item.get("Id"))
-                            && !canonical_raw.contains(&raw)
-                        {
-                            canonical_raw.push(raw);
+                        let slot_matched =
+                            slot_row_matches(item, &group.marked_episodes)
+                                || slot_row_matches(
+                                    item,
+                                    &group.unconfirmed_episodes,
+                                );
+                        let touches = !played_item_matches(item, &group.marked)
+                            .is_empty()
+                            || !played_item_matches(item, &group.unconfirmed)
+                                .is_empty()
+                            || slot_matched;
+                        if touches && let Some(raw) = raw_id(item.get("Id")) {
+                            if slot_matched {
+                                slot_canonical_keys.insert(id_key(
+                                    &Value::String(raw.clone()),
+                                ));
+                            }
+                            if !canonical_raw.contains(&raw) {
+                                canonical_raw.push(raw);
+                            }
                         }
                     }
                 }
@@ -4115,8 +4179,8 @@ impl LocalClient {
                     .map(|items| {
                         items
                             .iter()
-                            .filter_map(|item| {
-                                played_item_match(item, &group.unconfirmed)
+                            .flat_map(|item| {
+                                played_item_matches(item, &group.unconfirmed)
                             })
                             .collect()
                     })
@@ -4150,6 +4214,13 @@ impl LocalClient {
                 }
             }
         }
+        if scan_failures > 0 {
+            tracing::warn!(
+                "local episodes cache scan skipped {scan_failures} \
+                 unreadable file(s) in {}",
+                api_dir.display()
+            );
+        }
         // Item details by exact filename only: the detail
         // fetch always uses Users/{uid}/Items/{id} with
         // DETAIL_FIELDS, so every candidate id names at most
@@ -4182,7 +4253,36 @@ impl LocalClient {
             else {
                 continue;
             };
-            if played_item_match(&data, &group.unconfirmed).is_some() {
+            // Delete when the payload itself holds an
+            // unconfirmed identity (existing precedence), or
+            // when the episodes scan slot-matched this
+            // canonical item but its payload carries no
+            // marked identity to scrub by — leaving it would
+            // serve a stale header until TTL. A marked
+            // identity match scrubs and keeps the file, so a
+            // superseded unconfirmed alternate never deletes
+            // the canonical file the confirmed mark scrubbed.
+            // The slot delete also spares an already-terminal
+            // header (Played, no resume position): the target
+            // state is already cached, so deleting it would
+            // only buy an unnecessary refetch. A server-side
+            // unmark after that fetch is generic cache-TTL
+            // staleness, not something this guard introduces.
+            let unconfirmed_hit =
+                !played_item_matches(&data, &group.unconfirmed).is_empty();
+            let marked_hit =
+                !played_item_matches(&data, &group.marked).is_empty();
+            let slot_canonical = slot_canonical_keys
+                .contains(&id_key(&Value::String(raw.clone())));
+            let already_terminal = data.get("UserData").is_some_and(|ud| {
+                ud.get("Played").and_then(Value::as_bool) == Some(true)
+                    && ud
+                        .get("PlaybackPositionTicks")
+                        .is_none_or(|t| t.as_i64() == Some(0))
+            });
+            if unconfirmed_hit
+                || (!marked_hit && slot_canonical && !already_terminal)
+            {
                 if let Err(err) = remove(&file) {
                     tracing::warn!(
                         "local item cache delete failed {}: {err}",
@@ -4220,9 +4320,12 @@ struct PlayedGroup {
     unconfirmed: HashSet<String>,
     unconfirmed_episodes: Vec<MarkedEpisode>,
     unconfirmed_raw: Vec<String>,
-    /// A completed-but-unconfirmed entry was seen, even one
-    /// without a usable id/slot to target: the intent alone
-    /// signals open detail pages to re-read.
+    /// A completed-but-unconfirmed entry with a locatable
+    /// target (item id or series slot) was seen: the intent
+    /// signals open detail pages to re-read even when no
+    /// cache file held the episode. Entries with neither
+    /// id nor slot are untargetable and clear this again
+    /// in apply_played_marks — they neither bump nor scan.
     unconfirmed_intent: bool,
 }
 
@@ -4339,33 +4442,45 @@ fn slot_row_matches(item: &Value, episodes: &[MarkedEpisode]) -> bool {
     })
 }
 
-/// The marked id key this cached item represents, if any:
-/// its own Id, or a media source's ItemId — multi-version
+/// Every marked id key this cached item represents: its
+/// own Id plus any media source's ItemId — multi-version
 /// playback retargets the played item id to the chosen
 /// version's ItemId, which the canonical episode row only
 /// carries inside MediaSources/AlternateMediaSources.
-fn played_item_match(item: &Value, marked: &HashSet<String>) -> Option<String> {
+/// All keys, not just the first: one settlement can mark
+/// the same episode under both its canonical and alternate
+/// identities, and stale-slot detection must see both as
+/// recognized or it deletes the file it just patched.
+fn played_item_matches(
+    item: &Value,
+    marked: &HashSet<String>,
+) -> HashSet<String> {
     let mut candidates = vec![item.get("Id")];
     for field in ["MediaSources", "AlternateMediaSources"] {
         if let Some(sources) = item.get(field).and_then(Value::as_array) {
             candidates.extend(sources.iter().map(|src| src.get("ItemId")));
         }
     }
-    candidates.into_iter().flatten().find_map(|id| {
-        let key = id_key(id);
-        marked.contains(&key).then_some(key)
-    })
+    candidates
+        .into_iter()
+        .flatten()
+        .map(id_key)
+        .filter(|key| marked.contains(key))
+        .collect()
 }
 
 /// Set played state on one cached item when it represents
-/// a marked id. Returns the matched key and whether the
+/// a marked id. Returns every matched key and whether the
 /// payload actually changed (an already-played row with a
 /// cleared position needs no rewrite).
 fn patch_played_item(
     item: &mut Value,
     marked: &HashSet<String>,
-) -> Option<(String, bool)> {
-    let key = played_item_match(item, marked)?;
+) -> Option<(HashSet<String>, bool)> {
+    let keys = played_item_matches(item, marked);
+    if keys.is_empty() {
+        return None;
+    }
     let obj = item.as_object_mut()?;
     let ud = obj
         .entry("UserData".to_owned())
@@ -4380,7 +4495,7 @@ fn patch_played_item(
         ud.insert("Played".into(), Value::Bool(true));
         ud.insert("PlaybackPositionTicks".into(), json!(0));
     }
-    Some((key, changed))
+    Some((keys, changed))
 }
 
 /// Patch every marked row in one cached payload: an
@@ -4401,16 +4516,16 @@ fn patch_played_payload(
             .and_then(Value::as_array_mut)
         {
             for item in items {
-                if let Some((key, item_changed)) =
+                if let Some((keys, item_changed)) =
                     patch_played_item(item, marked)
                 {
-                    matched.insert(key);
+                    matched.extend(keys);
                     changed |= item_changed;
                 }
             }
         }
-    } else if let Some((key, item_changed)) = patch_played_item(data, marked) {
-        matched.insert(key);
+    } else if let Some((keys, item_changed)) = patch_played_item(data, marked) {
+        matched.extend(keys);
         changed = item_changed;
     }
     (matched, changed)
@@ -10224,6 +10339,300 @@ mod tests {
     }
 
     #[test]
+    fn played_dual_identity_same_batch_keeps_episodes_file() {
+        // One settlement marks the same episode under both
+        // its canonical and alternate identities. The row
+        // carries both (Id + MediaSources ItemId), so both
+        // keys must count as recognized: recording only the
+        // first match leaves the alternate slot looking
+        // stale and deletes the file just patched.
+        let (client, dir) = test_client("played-dual-identity");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        client.store.put("https://a", entry.clone(), true);
+        let episodes = write_played_cache(
+            &client,
+            "https://a",
+            &entry,
+            "episodes",
+            "Shows/s1/Episodes",
+            json!({"Items": [
+                {"Id": "ep7canon", "SeriesId": "s1",
+                 "ParentIndexNumber": 1, "IndexNumber": 7,
+                 "MediaSources": [{"Id": "src7",
+                                   "ItemId": "ep7alt"}],
+                 "UserData": {"Played": false,
+                              "PlaybackPositionTicks": 5}},
+            ]}),
+        );
+        let canon = played_playback("a", "ua", "ep7canon", 7);
+        let alt = played_playback("a", "ua", "ep7alt", 7);
+        client.apply_played_marks(&[
+            played_entry(&canon, true, true),
+            played_entry(&alt, true, true),
+        ]);
+        assert!(
+            episodes.exists(),
+            "dual-identity mark keeps the patched episodes file"
+        );
+        let (_, data) = client.read_cache(&episodes).unwrap();
+        assert_eq!(
+            data.get("Items")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .first()
+                .unwrap()
+                .get("UserData")
+                .unwrap(),
+            &json!({"Played": true, "PlaybackPositionTicks": 0}),
+            "row ticked"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Genuine stale detection is preserved: a marked
+        // slot whose identity appears nowhere on the row
+        // still deletes the file for a refetch.
+        let (client, dir) = test_client("played-stale-identity");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        client.store.put("https://a", entry.clone(), true);
+        let episodes = write_played_cache(
+            &client,
+            "https://a",
+            &entry,
+            "episodes",
+            "Shows/s1/Episodes",
+            json!({"Items": [
+                {"Id": "ep7canon", "SeriesId": "s1",
+                 "ParentIndexNumber": 1, "IndexNumber": 7,
+                 "UserData": {"Played": false,
+                              "PlaybackPositionTicks": 5}},
+            ]}),
+        );
+        let unknown = played_playback("a", "ua", "ep7unknown", 7);
+        client.apply_played_marks(&[played_entry(&unknown, true, true)]);
+        assert!(
+            !episodes.exists(),
+            "unrecognized identity at the marked slot still deletes"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn played_slot_canonical_item_deleted_when_identity_unlisted() {
+        // The episodes row slot-matches the played alternate
+        // version and names the canonical item file, but the
+        // canonical detail payload may not list the alternate
+        // ItemId (MediaSources not aggregated). Identity
+        // matching then cannot scrub that header: delete it
+        // for a refetch instead of leaving it stale to TTL,
+        // for both unconfirmed and confirmed alternate marks.
+        // Aggregated payloads scrub and keep, and a marked
+        // canonical identity wins over the slot delete even
+        // when an unconfirmed alternate was superseded. An
+        // already-terminal header (Played, no resume
+        // position) is spared the slot delete — the target
+        // state is already cached — but a nonzero position
+        // is not terminal, and an unconfirmed identity
+        // listed in the payload still deletes outright.
+        // (name, item lists alt id, entries, episodes kept,
+        //  item kept, header UserData, expected header)
+        type Case<'a> = (
+            &'a str,
+            bool,
+            &'a [(&'a str, bool)],
+            bool,
+            bool,
+            Value,
+            Option<Value>,
+        );
+        let unplayed = json!({"Played": false,
+                              "PlaybackPositionTicks": 5});
+        let ticked = json!({"Played": true,
+                            "PlaybackPositionTicks": 0});
+        let cases: [Case<'_>; 8] = [
+            // (a) unconfirmed alt, unlisted: both deleted.
+            (
+                "played-slot-canon-a",
+                false,
+                &[("ep8alt", false)],
+                false,
+                false,
+                unplayed.clone(),
+                None,
+            ),
+            // (b) marked alt, unlisted: row ticked+kept,
+            // canonical item deleted.
+            (
+                "played-slot-canon-b",
+                false,
+                &[("ep8alt", true)],
+                true,
+                false,
+                unplayed.clone(),
+                None,
+            ),
+            // (c) marked alt, aggregated: item scrubbed+kept.
+            (
+                "played-slot-canon-c",
+                true,
+                &[("ep8alt", true)],
+                true,
+                true,
+                unplayed.clone(),
+                Some(ticked.clone()),
+            ),
+            // (d) supersede: unconfirmed alt + marked canon,
+            // unlisted alt: item scrubbed by canon identity.
+            (
+                "played-slot-canon-d",
+                false,
+                &[("ep8alt", false), ("ep8canon", true)],
+                true,
+                true,
+                unplayed,
+                Some(ticked.clone()),
+            ),
+            // (e) marked alt, unlisted, header already
+            // terminal (position absent): item kept as-is.
+            (
+                "played-slot-canon-e",
+                false,
+                &[("ep8alt", true)],
+                true,
+                true,
+                json!({"Played": true}),
+                Some(json!({"Played": true})),
+            ),
+            // (f) unconfirmed alt, unlisted, header already
+            // terminal (position 0): episodes deleted for
+            // the unconfirmed row, item kept as-is.
+            (
+                "played-slot-canon-f",
+                false,
+                &[("ep8alt", false)],
+                false,
+                true,
+                ticked.clone(),
+                Some(ticked),
+            ),
+            // (g) marked alt, unlisted, header Played but
+            // with a resume position: not terminal, deleted.
+            (
+                "played-slot-canon-g",
+                false,
+                &[("ep8alt", true)],
+                true,
+                false,
+                json!({"Played": true,
+                       "PlaybackPositionTicks": 5}),
+                None,
+            ),
+            // (h) unconfirmed alt listed in the payload:
+            // identity deletion wins even over a terminal
+            // header (guard covers the slot branch only).
+            (
+                "played-slot-canon-h",
+                true,
+                &[("ep8alt", false)],
+                false,
+                false,
+                json!({"Played": true,
+                       "PlaybackPositionTicks": 0}),
+                None,
+            ),
+        ];
+        for (
+            name,
+            aggregated,
+            marks,
+            episodes_kept,
+            item_kept,
+            header,
+            expected_header,
+        ) in cases
+        {
+            let (client, dir) = test_client(name);
+            let entry = json!({"user_id": "ua", "token": "ta"});
+            client.store.put("https://a", entry.clone(), true);
+            let episodes = write_played_cache(
+                &client,
+                "https://a",
+                &entry,
+                "episodes",
+                "Shows/s1/Episodes",
+                json!({"Items": [
+                    {"Id": "ep8canon", "SeriesId": "s1",
+                     "ParentIndexNumber": 1, "IndexNumber": 8,
+                     "MediaSources": [{"Id": "src8",
+                                       "ItemId": "ep8alt"}],
+                     "UserData": {"Played": false,
+                                  "PlaybackPositionTicks": 5}},
+                ]}),
+            );
+            let item_sources = if aggregated {
+                json!([{"Id": "src8", "ItemId": "ep8alt"}])
+            } else {
+                json!([{"Id": "src8", "ItemId": "ep8other"}])
+            };
+            let item = write_played_cache(
+                &client,
+                "https://a",
+                &entry,
+                "item",
+                "Users/ua/Items/ep8canon",
+                json!({"Id": "ep8canon",
+                       "MediaSources": item_sources,
+                       "UserData": header}),
+            );
+            let playbacks: Vec<PlaybackData> = marks
+                .iter()
+                .map(|(id, _)| played_playback("a", "ua", id, 8))
+                .collect();
+            let entries: Vec<SyncEntry<'_>> = playbacks
+                .iter()
+                .zip(marks.iter())
+                .map(|(data, (_, marked))| played_entry(data, true, *marked))
+                .collect();
+            client.apply_played_marks(&entries);
+            assert_eq!(
+                episodes.exists(),
+                episodes_kept,
+                "{name}: episodes kept={episodes_kept}"
+            );
+            assert_eq!(
+                item.exists(),
+                item_kept,
+                "{name}: canonical item kept={item_kept}"
+            );
+            if episodes_kept {
+                let (_, data) = client.read_cache(&episodes).unwrap();
+                assert_eq!(
+                    data.get("Items")
+                        .unwrap()
+                        .as_array()
+                        .unwrap()
+                        .first()
+                        .unwrap()
+                        .get("UserData")
+                        .unwrap(),
+                    &json!({"Played": true,
+                            "PlaybackPositionTicks": 0}),
+                    "{name}: row ticked"
+                );
+            }
+            if let Some(expected) = &expected_header {
+                let (_, item_data) = client.read_cache(&item).unwrap();
+                assert_eq!(
+                    item_data.get("UserData").unwrap(),
+                    expected,
+                    "{name}: header as expected, not merely kept"
+                );
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
     fn played_version_bumps_on_mark_intent() {
         let (client, dir) = test_client("played-version");
         let entry = json!({"user_id": "ua", "token": "ta"});
@@ -10334,16 +10743,24 @@ mod tests {
     }
 
     #[test]
-    fn played_resolve_default_port_variants() {
+    fn played_resolve_port_and_path_variants() {
         let (client, dir) = test_client("played-ports");
         // (saved spelling, playback scheme, playback netloc,
-        // should resolve)
-        let cases: [(&str, &str, &str, bool); 5] = [
+        // should resolve). The netloc carries any path
+        // prefix (parse splits _serverAddress at the first
+        // "://"), so a saved /jellyfin prefix resolves when
+        // the playback address carries it too — exactly, or
+        // with an explicit default port — and skips when
+        // the playback address lacks it.
+        let cases: [(&str, &str, &str, bool); 8] = [
             ("https://a", "https", "a:443", true),
             ("https://b:443", "https", "b", true),
             ("http://c", "http", "c:80", true),
             ("http://d:80", "http", "d", true),
             ("https://e:8443", "https", "e", false),
+            ("https://f/jellyfin", "https", "f/jellyfin", true),
+            ("https://g/jellyfin", "https", "g:443/jellyfin", true),
+            ("https://h/jellyfin", "https", "h", false),
         ];
         for (saved, scheme, netloc, resolves) in cases {
             let entry = json!({"user_id": "ua", "token": "ta"});

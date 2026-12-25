@@ -892,6 +892,13 @@ function applyEpisodePlayedRows(rows, eps) {
 // The result drops if the user switched season/detail/page
 // while the read was in flight, and manual toggles landing
 // during the read replay over it like a list render.
+// Scope: only a detail page with an episode list ticks
+// live. A movie (or other no-episode) detail is not
+// live-synced — reopening it reads the patched item cache
+// — and on an episode detail only the mark button syncs;
+// the resume-position button text refreshes on re-entry
+// (its click reads the server position fresh, so the
+// action is never stale, only the label).
 async function refreshDetailPlayed() {
   const ctx = detailEpisodesCtx;
   if (currentPage !== "detail" || !ctx || ctx.seq !== renderSeq)

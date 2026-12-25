@@ -186,8 +186,10 @@ fn build_tray_menu(
 
 /// On Windows portable builds, lazily ensure `HKCU\Software\Classes\AppUserModelId\{identifier}`
 /// exists with `DisplayName` and optional `IconUri` once per process before the
-/// first desktop notification is sent. Registration failure is logged and
-/// never blocks startup or the notification itself.
+/// first desktop notification is sent. `notify()` skips this helper when
+/// `sync_notify_mode` is `off`, so `off` mode performs zero registry
+/// operations. Registration failure is logged and never blocks startup or
+/// the notification itself.
 #[cfg(target_os = "windows")]
 fn ensure_portable_aumid(app: &tauri::AppHandle) {
     static INIT: std::sync::Once = std::sync::Once::new();
@@ -359,12 +361,50 @@ fn register_hkcu_aumid(
 #[cfg(not(target_os = "windows"))]
 fn ensure_portable_aumid(_app: &tauri::AppHandle) {}
 
+/// Read the active sync notification mode from the running server config,
+/// falling back to the config file on disk or the default (`failure_only`).
+fn current_sync_notify_mode(
+    app: &tauri::AppHandle,
+) -> etlp_config::SyncNotifyMode {
+    let state = app.state::<GuiState>();
+    let running_cfg = state
+        .app_state
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().cloned());
+    if let Some(app_state) = running_cfg
+        && let Ok(cfg) = app_state.config.read()
+    {
+        return cfg.gui.sync_notify_mode;
+    }
+    etlp_server::platform::config_dir()
+        .and_then(|d| etlp_config::Config::load_from_dir(&d).ok())
+        .map(|c| c.gui.sync_notify_mode)
+        .unwrap_or_default()
+}
+
+/// Show a best-effort system notification using an already-read mode, so the
+/// AUMID-registration decision and the sync-body formatting observe the same
+/// mode snapshot. Failures are ignored so notification problems never affect
+/// the app.
+fn notify_with_mode(
+    app: &tauri::AppHandle,
+    title: &str,
+    body: &str,
+    mode: etlp_config::SyncNotifyMode,
+) {
+    if mode != etlp_config::SyncNotifyMode::Off {
+        ensure_portable_aumid(app);
+    }
+    use tauri_plugin_notification::NotificationExt as _;
+    let _ = app.notification().builder().title(title).body(body).show();
+}
+
 /// Show a best-effort system notification. Failures (e.g. permissions denied)
 /// are ignored so notification problems never affect the app.
 fn notify(app: &tauri::AppHandle, title: &str, body: &str) {
-    ensure_portable_aumid(app);
-    use tauri_plugin_notification::NotificationExt as _;
-    let _ = app.notification().builder().title(title).body(body).show();
+    let mode = current_sync_notify_mode(app);
+    notify_with_mode(app, title, body, mode);
 }
 
 /// On Windows, re-register the autostart entry to keep the exe path and
@@ -1154,6 +1194,46 @@ pub fn run() {
             // current exe location (no-op on non-Windows / non-portable).
             refresh_portable_autostart(app.handle());
 
+            // ── Sync result notification & in-memory history consumer ─────────
+            let (sync_tx, mut sync_rx) = tokio::sync::mpsc::unbounded_channel::<
+                etlp_server::SyncBatchSummary,
+            >();
+            let sync_history = {
+                let state = app.state::<GuiState>();
+                if let Ok(mut slot) = state.sync_notify_tx.lock() {
+                    *slot = Some(sync_tx);
+                }
+                state.sync_history.clone()
+            };
+            let notify_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                while let Some(batch) = sync_rx.recv().await {
+                    let actionable = batch.retain_actionable();
+                    if actionable.is_empty() {
+                        continue;
+                    }
+                    commands::push_recent_syncs(&sync_history, &actionable);
+                    let mode = current_sync_notify_mode(&notify_app);
+                    if let Some(formatted) =
+                        etlp_server::sync_notify::format_notification(
+                            &actionable,
+                            mode,
+                            sys_is_chinese(),
+                        )
+                    {
+                        let app_handle = notify_app.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            notify_with_mode(
+                                &app_handle,
+                                &formatted.title,
+                                &formatted.body,
+                                mode,
+                            );
+                        });
+                    }
+                }
+            });
+
             // ── Tray icon ──────────────────────────────────────────────────────
             create_tray(app.handle())?;
 
@@ -1249,6 +1329,8 @@ pub fn run() {
             commands::import_bangumi_map_url,
             commands::validate_regex,
             commands::take_pending_about,
+            commands::get_recent_syncs,
+            commands::clear_recent_syncs,
             set_window_visual_style,
         ])
         .on_window_event(|window, event| {

@@ -2,6 +2,24 @@ import { zhCN } from "./zh-CN";
 
 export const zhTW: typeof zhCN = {
     ...zhCN,
+    ov_recent_sync: "最近同步",
+    ov_recent_sync_clear: "清空",
+    ov_recent_sync_empty: "暫無同步記錄",
+    ov_recent_sync_hint: "點擊徽章直達網頁",
+    ov_recent_sync_errors: "{count} 項異常",
+    ov_recent_sync_completed: "完播同步",
+    ov_recent_sync_backfill: "歷史回填",
+    ov_recent_sync_already: "已看過",
+    ov_recent_sync_multi_bgm: "命中 {count} 個 Bangumi 條目",
+    ov_recent_sync_movie: "電影",
+    ov_recent_sync_plus_eps: "+{count} 集",
+    sys_notifications: "通知",
+    sys_sync_notify_mode: "同步結果通知",
+    sys_sync_notify_mode_desc:
+        "控制 Bangumi / Trakt 同步結束後是否傳送系統桌面通知（同一結算批次聚合為最多 1 則）",
+    sys_sync_notify_off: "關閉",
+    sys_sync_notify_failure_only: "僅失敗時",
+    sys_sync_notify_all: "全部結果",
 
     // App
     app_name: "原神",

@@ -2,6 +2,24 @@ import { zhCN } from "./zh-CN";
 
 export const de: typeof zhCN = {
     ...zhCN,
+    ov_recent_sync: "Letzte Synchronisierungen",
+    ov_recent_sync_clear: "Leeren",
+    ov_recent_sync_empty: "Keine letzten Synchronisierungen",
+    ov_recent_sync_hint: "Abzeichen zum Öffnen anklicken",
+    ov_recent_sync_errors: "{count} Fehler",
+    ov_recent_sync_completed: "Gesehen synchronisiert",
+    ov_recent_sync_backfill: "Verlaufs-Nachholung",
+    ov_recent_sync_already: "Bereits gesehen",
+    ov_recent_sync_multi_bgm: "{count} Bangumi-Einträge",
+    ov_recent_sync_movie: "Film",
+    ov_recent_sync_plus_eps: "+{count} Ep.",
+    sys_notifications: "Benachrichtigungen",
+    sys_sync_notify_mode: "Sync-Ergebnisbenachrichtigungen",
+    sys_sync_notify_mode_desc:
+        "Legt fest, ob Desktop-Benachrichtigungen für Bangumi-/Trakt-Sync-Ergebnisse angezeigt werden (pro Sitzung zu höchstens einem Popup zusammengefasst)",
+    sys_sync_notify_off: "Aus",
+    sys_sync_notify_failure_only: "Nur Fehler",
+    sys_sync_notify_all: "Alle Ergebnisse",
 
     // App
     app_name: "Genshin",

@@ -2,6 +2,24 @@ import { zhCN } from "./zh-CN";
 
 export const tr: typeof zhCN = {
     ...zhCN,
+    ov_recent_sync: "Son Eşitleme",
+    ov_recent_sync_clear: "Temizle",
+    ov_recent_sync_empty: "Son eşitleme etkinliği yok",
+    ov_recent_sync_hint: "Sayfayı açmak için rozete tıklayın",
+    ov_recent_sync_errors: "{count} hata",
+    ov_recent_sync_completed: "İzleme eşitlemesi",
+    ov_recent_sync_backfill: "Geçmiş tamamlama",
+    ov_recent_sync_already: "Zaten izlendi",
+    ov_recent_sync_multi_bgm: "{count} Bangumi kaydı",
+    ov_recent_sync_movie: "Film",
+    ov_recent_sync_plus_eps: "+{count} böl.",
+    sys_notifications: "Bildirimler",
+    sys_sync_notify_mode: "Eşitleme Sonucu Bildirimleri",
+    sys_sync_notify_mode_desc:
+        "Bangumi / Trakt eşitleme sonuçları için masaüstü bildirimlerinin gösterilip gösterilmeyeceğini kontrol eder (oturum başına en fazla bir açılır pencereye toplanır)",
+    sys_sync_notify_off: "Kapalı",
+    sys_sync_notify_failure_only: "Yalnızca Hatalar",
+    sys_sync_notify_all: "Tüm Sonuçlar",
 
     // App
     app_name: "Genshin",

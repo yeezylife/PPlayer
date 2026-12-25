@@ -50,6 +50,17 @@ export const en: typeof zhCN = {
     ov_view: "View",
     ov_start: "Start",
     ov_stop: "Stop",
+    ov_recent_sync: "Recent Sync",
+    ov_recent_sync_clear: "Clear",
+    ov_recent_sync_empty: "No recent sync activity",
+    ov_recent_sync_hint: "Click badge to open page",
+    ov_recent_sync_errors: "{count} error(s)",
+    ov_recent_sync_completed: "Watched sync",
+    ov_recent_sync_backfill: "History backfill",
+    ov_recent_sync_already: "Already watched",
+    ov_recent_sync_multi_bgm: "{count} Bangumi subjects",
+    ov_recent_sync_movie: "Movie",
+    ov_recent_sync_plus_eps: "+{count} eps",
 
     // Toasts
     toast_started: "Service started on port {port}",
@@ -174,6 +185,13 @@ export const en: typeof zhCN = {
     sys_silent_start: "Silent Start",
     sys_silent_start_desc:
         "Start hidden in the tray without showing the main window (quieter with launch-at-login)",
+    sys_notifications: "Notifications",
+    sys_sync_notify_mode: "Sync Result Notifications",
+    sys_sync_notify_mode_desc:
+        "Control whether desktop notifications are shown for Bangumi / Trakt sync outcomes (aggregated to at most one popup per session)",
+    sys_sync_notify_off: "Off",
+    sys_sync_notify_failure_only: "Failures Only",
+    sys_sync_notify_all: "All Results",
     sys_service: "Local Service",
     sys_listen_port: "Listen Port",
     sys_listen_port_desc:

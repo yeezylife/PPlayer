@@ -46,6 +46,17 @@ export const zhCN = {
     ov_view: "查看",
     ov_start: "启动",
     ov_stop: "停止",
+    ov_recent_sync: "最近同步",
+    ov_recent_sync_clear: "清空",
+    ov_recent_sync_empty: "暂无同步记录",
+    ov_recent_sync_hint: "点击徽章直达网页",
+    ov_recent_sync_errors: "{count} 项异常",
+    ov_recent_sync_completed: "完播同步",
+    ov_recent_sync_backfill: "历史回填",
+    ov_recent_sync_already: "已看过",
+    ov_recent_sync_multi_bgm: "命中 {count} 个 Bangumi 条目",
+    ov_recent_sync_movie: "电影",
+    ov_recent_sync_plus_eps: "+{count} 集",
 
     // Toasts
     toast_started: "服务已在端口 {port} 启动",
@@ -166,6 +177,13 @@ export const zhCN = {
     sys_autostart_desc: "登录后自动启动应用",
     sys_silent_start: "静默启动",
     sys_silent_start_desc: "启动时不弹出主窗口，仅在托盘运行（配合开机自启更安静）",
+    sys_notifications: "通知",
+    sys_sync_notify_mode: "同步结果通知",
+    sys_sync_notify_mode_desc:
+        "控制 Bangumi / Trakt 同步结束后是否发送系统桌面通知（同一结算批次聚合为最多 1 条）",
+    sys_sync_notify_off: "关闭",
+    sys_sync_notify_failure_only: "仅失败时",
+    sys_sync_notify_all: "全部结果",
     sys_service: "本地服务",
     sys_listen_port: "监听端口",
     sys_listen_port_desc:

@@ -2,6 +2,24 @@ import { zhCN } from "./zh-CN";
 
 export const id: typeof zhCN = {
     ...zhCN,
+    ov_recent_sync: "Sinkronisasi Terbaru",
+    ov_recent_sync_clear: "Hapus",
+    ov_recent_sync_empty: "Tidak ada aktivitas sinkronisasi terbaru",
+    ov_recent_sync_hint: "Klik lencana untuk membuka halaman",
+    ov_recent_sync_errors: "{count} galat",
+    ov_recent_sync_completed: "Sinkronisasi selesai",
+    ov_recent_sync_backfill: "Pengisian riwayat",
+    ov_recent_sync_already: "Sudah ditonton",
+    ov_recent_sync_multi_bgm: "{count} entri Bangumi",
+    ov_recent_sync_movie: "Film",
+    ov_recent_sync_plus_eps: "+{count} ep.",
+    sys_notifications: "Notifikasi",
+    sys_sync_notify_mode: "Notifikasi Hasil Sinkronisasi",
+    sys_sync_notify_mode_desc:
+        "Atur apakah notifikasi desktop ditampilkan untuk hasil sinkronisasi Bangumi / Trakt (digabung menjadi paling banyak satu popup per sesi)",
+    sys_sync_notify_off: "Mati",
+    sys_sync_notify_failure_only: "Hanya Kegagalan",
+    sys_sync_notify_all: "Semua Hasil",
 
     // App
     app_name: "Genshin",

@@ -2,6 +2,24 @@ import { zhCN } from "./zh-CN";
 
 export const sr: typeof zhCN = {
     ...zhCN,
+    ov_recent_sync: "Nedavna sinhronizacija",
+    ov_recent_sync_clear: "Očisti",
+    ov_recent_sync_empty: "Nema nedavne aktivnosti sinhronizacije",
+    ov_recent_sync_hint: "Kliknite na oznaku da otvorite stranicu",
+    ov_recent_sync_errors: "{count} grešaka",
+    ov_recent_sync_completed: "Sinhronizacija gledanja",
+    ov_recent_sync_backfill: "Dopuna istorije",
+    ov_recent_sync_already: "Već odgledano",
+    ov_recent_sync_multi_bgm: "{count} Bangumi stavki",
+    ov_recent_sync_movie: "Film",
+    ov_recent_sync_plus_eps: "+{count} ep.",
+    sys_notifications: "Obaveštenja",
+    sys_sync_notify_mode: "Obaveštenja o rezultatu sinhronizacije",
+    sys_sync_notify_mode_desc:
+        "Kontroliše da li se prikazuju desktop obaveštenja za rezultate sinhronizacije Bangumi / Trakt (agregirano u najviše jedan iskačući prozor po sesiji)",
+    sys_sync_notify_off: "Isključeno",
+    sys_sync_notify_failure_only: "Samo greške",
+    sys_sync_notify_all: "Svi rezultati",
 
     // App
     app_name: "Genshin",

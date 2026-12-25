@@ -2,6 +2,24 @@ import { zhCN } from "./zh-CN";
 
 export const th: typeof zhCN = {
     ...zhCN,
+    ov_recent_sync: "การซิงค์ล่าสุด",
+    ov_recent_sync_clear: "ล้าง",
+    ov_recent_sync_empty: "ไม่มีการซิงค์ล่าสุด",
+    ov_recent_sync_hint: "คลิกป้ายเพื่อเปิดหน้าเว็บ",
+    ov_recent_sync_errors: "{count} ข้อผิดพลาด",
+    ov_recent_sync_completed: "ซิงค์การรับชมแล้ว",
+    ov_recent_sync_backfill: "ซิงค์ประวัติย้อนหลัง",
+    ov_recent_sync_already: "ดูแล้ว",
+    ov_recent_sync_multi_bgm: "{count} รายการ Bangumi",
+    ov_recent_sync_movie: "ภาพยนตร์",
+    ov_recent_sync_plus_eps: "+{count} ตอน",
+    sys_notifications: "การแจ้งเตือน",
+    sys_sync_notify_mode: "การแจ้งเตือนผลการซิงค์",
+    sys_sync_notify_mode_desc:
+        "ควบคุมว่าจะแสดงการแจ้งเตือนบนเดสก์ท็อปสำหรับผลการซิงค์ Bangumi / Trakt หรือไม่ (รวมเป็นป๊อปอัปสูงสุด 1 รายการต่อเซสชัน)",
+    sys_sync_notify_off: "ปิด",
+    sys_sync_notify_failure_only: "เฉพาะที่ล้มเหลว",
+    sys_sync_notify_all: "ผลลัพธ์ทั้งหมด",
 
     // App
     app_name: "Genshin",

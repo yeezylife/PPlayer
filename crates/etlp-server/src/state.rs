@@ -145,6 +145,9 @@ pub struct AppState {
     pub alt_media_sources_support: RwLock<HashMap<String, (bool, Instant)>>,
     /// Local selection page client (sessions + disk cache).
     pub local: std::sync::Arc<crate::routes::local::LocalClient>,
+    /// Optional host channel receiving aggregated Bangumi / Trakt sync batch
+    /// outcomes. `None` in headless CLI mode.
+    pub sync_notify_tx: RwLock<Option<crate::sync_notify::SyncNotifySender>>,
 }
 
 /// The shared handle used by every route handler.
@@ -177,6 +180,32 @@ impl AppState {
             trakt_show_ids: RwLock::new(HashMap::new()),
             active_sessions: std::sync::Mutex::new(initial_sessions),
             alt_media_sources_support: RwLock::new(HashMap::new()),
+            sync_notify_tx: RwLock::new(None),
+        }
+    }
+
+    /// Install or clear the optional host channel for sync result events.
+    pub fn set_sync_notify_sender(
+        &self,
+        tx: Option<crate::sync_notify::SyncNotifySender>,
+    ) {
+        if let Ok(mut slot) = self.sync_notify_tx.write() {
+            *slot = tx;
+        }
+    }
+
+    /// Emit an actionable aggregated sync batch to the host if subscribed.
+    /// Non-blocking and best-effort: failures are silently dropped.
+    pub fn emit_sync_batch(&self, batch: crate::sync_notify::SyncBatchSummary) {
+        let batch = batch.retain_actionable();
+        if batch.is_empty() {
+            return;
+        }
+        let Ok(slot) = self.sync_notify_tx.read() else {
+            return;
+        };
+        if let Some(tx) = slot.as_ref() {
+            let _ = tx.send(batch);
         }
     }
 

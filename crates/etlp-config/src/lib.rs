@@ -290,6 +290,32 @@ pub enum UpdateChannel {
     Nightly,
 }
 
+/// Controls when desktop notifications are emitted for Bangumi / Trakt sync
+/// outcomes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncNotifyMode {
+    /// Never emit desktop notifications for sync outcomes.
+    Off,
+    /// Emit desktop notifications only on failures or partial failures.
+    #[default]
+    FailureOnly,
+    /// Emit desktop notifications on both successful progress updates and failures.
+    All,
+}
+
+impl SyncNotifyMode {
+    /// Stable TOML/DTO string representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::FailureOnly => "failure_only",
+            Self::All => "all",
+        }
+    }
+}
+
 /// `[gui]` section — download and cache options.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -318,6 +344,8 @@ pub struct GuiSection {
     /// source of truth; this field is read only once, to carry an old AppleScript
     /// preference forward, after which the migration strips it from the config.
     pub autostart: bool,
+    /// Controls desktop notification emission for Bangumi / Trakt sync results.
+    pub sync_notify_mode: SyncNotifyMode,
 }
 
 fn default_redirect_uri() -> String {
@@ -1345,6 +1373,32 @@ dst = 'F:\media'
         );
         let cfg = Config::load_from_dir(dir.path())?;
         assert_eq!(cfg.dev.chapters_priority, ChaptersPriority::Off);
+
+        Ok(())
+    }
+
+    #[test]
+    fn gui_sync_notify_mode_defaults_and_parses_all_variants()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        write_config(dir.path(), "config.toml", "[gui]\ncheck_update = true\n");
+        let cfg = Config::load_from_dir(dir.path())?;
+        assert_eq!(cfg.gui.sync_notify_mode, SyncNotifyMode::FailureOnly);
+
+        for (raw, expected) in [
+            ("off", SyncNotifyMode::Off),
+            ("failure_only", SyncNotifyMode::FailureOnly),
+            ("all", SyncNotifyMode::All),
+        ] {
+            write_config(
+                dir.path(),
+                "config.toml",
+                &format!("[gui]\nsync_notify_mode = \"{raw}\"\n"),
+            );
+            let cfg = Config::load_from_dir(dir.path())?;
+            assert_eq!(cfg.gui.sync_notify_mode, expected);
+            assert_eq!(cfg.gui.sync_notify_mode.as_str(), raw);
+        }
 
         Ok(())
     }

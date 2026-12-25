@@ -12,7 +12,12 @@ pub mod platform;
 pub mod router;
 pub mod routes;
 pub mod state;
+pub mod sync_notify;
 
 pub use error::{Result, ServerError};
 pub use router::build_router;
 pub use state::{AppState, SharedState};
+pub use sync_notify::{
+    FormattedNotification, SyncBatchSummary, SyncNotifySender, SyncOutcome,
+    SyncPlatform, SyncPlatformResult, SyncRecord,
+};

@@ -22,10 +22,11 @@ pub mod trakt;
 
 pub use bangumi::{
     BackfillCache, BackfillEpisode, BackfillMarkOutcome, BangumiApi,
-    BgmReadCache, CollectionState, SubjectCache, WebScrapeReq,
-    mark_backfill_in_subject, new_bgm_read_cache, normalize_title,
-    resolve_by_web_scrape_with_chain, resolve_by_web_scrape_with_chain_result,
-    sync_episode_by_bangumi_id, sync_episodes, sync_movie_subject,
+    BgmReadCache, CollectionState, MovieSyncOutcome, SubjectCache,
+    WebScrapeReq, mark_backfill_in_subject, new_bgm_read_cache,
+    normalize_title, resolve_by_web_scrape_with_chain,
+    resolve_by_web_scrape_with_chain_result, sync_episode_by_bangumi_id,
+    sync_episodes, sync_movie_subject, sync_movie_subject_outcome,
 };
 pub use bangumi_map::{
     EpRange, MapError, MapProvider, SubjectMapping, match_mapping,
@@ -35,8 +36,8 @@ pub use error::{Result, SyncError};
 pub use tmdb::TmdbClient;
 pub use trakt::{
     DeviceCodeResponse, ScrobbleAction, TraktApi, TraktEpisode,
-    TraktHistoryItem, TraktIds, TraktItemKind, TraktShowHistory, TraktToken,
-    sync_history, trakt_authorize_url,
+    TraktHistoryItem, TraktIds, TraktItemKind, TraktResolvedIds,
+    TraktShowHistory, TraktToken, sync_history, trakt_authorize_url,
 };
 
 /// Proxy configuration forwarded from the app config to sync HTTP clients.

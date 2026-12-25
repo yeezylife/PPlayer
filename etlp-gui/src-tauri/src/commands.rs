@@ -206,6 +206,27 @@ fn truncate_log_file_with_diagnostics(
 
 // ── Managed state ─────────────────────────────────────────────────────────────
 
+/// Maximum number of recent sync records kept in memory.
+pub const SYNC_HISTORY_MAX: usize = 20;
+
+/// Append actionable records from `batch` into the bounded front-ordered ring
+/// buffer `history`.
+pub(crate) fn push_recent_syncs(
+    history: &std::sync::Mutex<
+        std::collections::VecDeque<etlp_server::SyncRecord>,
+    >,
+    batch: &etlp_server::SyncBatchSummary,
+) {
+    if let Ok(mut buf) = history.lock() {
+        for item in batch.items.iter().rev() {
+            buf.push_front(item.clone());
+        }
+        while buf.len() > SYNC_HISTORY_MAX {
+            let _ = buf.pop_back();
+        }
+    }
+}
+
 pub struct GuiState {
     pub running: AtomicBool,
     pub app_state: Mutex<Option<SharedState>>,
@@ -232,6 +253,13 @@ pub struct GuiState {
     /// listener is ready (window not yet created, or created but not yet
     /// mounted); consumed once by the frontend.
     pub pending_about: AtomicBool,
+    /// In-memory ring buffer of recent actionable sync outcomes (newest first).
+    /// Lives on `GuiState` so restarting/reloading the embedded server does not
+    /// wipe history.
+    pub sync_history:
+        Arc<Mutex<std::collections::VecDeque<etlp_server::SyncRecord>>>,
+    /// Reusable channel sender attached to each newly created `AppState`.
+    pub sync_notify_tx: Mutex<Option<etlp_server::SyncNotifySender>>,
 }
 
 /// RAII guard that resets [`GuiState::update_in_progress`] when dropped.
@@ -265,6 +293,10 @@ impl Default for GuiState {
             log_handle: Mutex::new(None),
             update_in_progress: AtomicBool::new(false),
             pending_about: AtomicBool::new(false),
+            sync_history: Arc::new(Mutex::new(
+                std::collections::VecDeque::new(),
+            )),
+            sync_notify_tx: Mutex::new(None),
         }
     }
 }
@@ -305,6 +337,26 @@ impl GuiState {
     /// Atomically consume and clear the pending About modal flag.
     pub fn take_pending_about_flag(&self) -> bool {
         self.pending_about.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// Return recent actionable sync records (newest first) from in-memory state.
+#[tauri::command]
+pub fn get_recent_syncs(
+    state: State<'_, GuiState>,
+) -> Vec<etlp_server::SyncRecord> {
+    state
+        .sync_history
+        .lock()
+        .map(|buf| buf.iter().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Clear all in-memory recent sync records.
+#[tauri::command]
+pub fn clear_recent_syncs(state: State<'_, GuiState>) {
+    if let Ok(mut buf) = state.sync_history.lock() {
+        buf.clear();
     }
 }
 
@@ -362,6 +414,7 @@ pub struct ConfigDto {
     pub silent_start: bool,
     pub check_update: bool,
     pub update_channel: String,
+    pub sync_notify_mode: String,
     // [trakt]
     pub trakt_client_id: String,
     pub trakt_client_secret: String,
@@ -445,6 +498,7 @@ impl From<&Config> for ConfigDto {
                 etlp_config::UpdateChannel::Stable => "stable".to_string(),
                 etlp_config::UpdateChannel::Nightly => "nightly".to_string(),
             },
+            sync_notify_mode: c.gui.sync_notify_mode.as_str().to_string(),
             trakt_client_id: c.trakt.client_id.clone(),
             trakt_client_secret: c.trakt.client_secret.clone(),
             trakt_user_name: c.trakt.user_name.clone(),
@@ -568,6 +622,9 @@ async fn start_server_locked(state: &GuiState) -> Result<u16, String> {
         .map_err(|e| format!("invalid listen port: {e}"))?;
     let app_state =
         Arc::new(AppState::new(config, dl_manager, http_client, data_dir));
+    if let Ok(tx_guard) = state.sync_notify_tx.lock() {
+        app_state.set_sync_notify_sender(tx_guard.clone());
+    }
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -4105,5 +4162,115 @@ mod tests {
         state.set_pending_about();
         assert!(state.take_pending_about_flag());
         assert!(!state.take_pending_about_flag());
+    }
+
+    #[test]
+    fn push_recent_syncs_caps_buffer_at_max_newest_first() {
+        let history = std::sync::Mutex::new(std::collections::VecDeque::new());
+        for i in 1..=(super::SYNC_HISTORY_MAX as u64 + 5) {
+            let batch = etlp_server::SyncBatchSummary {
+                timestamp_ms: i,
+                items: vec![etlp_server::SyncRecord {
+                    id: i,
+                    timestamp_ms: i,
+                    title: format!("Show {i}"),
+                    series_title: format!("Show {i}"),
+                    season_label: Some("S1".to_owned()),
+                    watched_summary: "E1".to_owned(),
+                    backfill_count: 0,
+                    is_movie: false,
+                    results: vec![etlp_server::SyncPlatformResult {
+                        platform: etlp_server::SyncPlatform::Bangumi,
+                        outcome: etlp_server::SyncOutcome::Succeeded {
+                            target_title: format!("Show {i}"),
+                            current_summary: "E1".to_owned(),
+                            backfill_summary: String::new(),
+                            backfill_count: 0,
+                            backfill_single_segment: false,
+                            episodes_summary: "E1".to_owned(),
+                            url: None,
+                        },
+                    }],
+                }],
+            };
+            super::push_recent_syncs(&history, &batch);
+        }
+        let buf = history.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(buf.len(), super::SYNC_HISTORY_MAX);
+        assert_eq!(
+            buf.front().map(|r| r.id),
+            Some(super::SYNC_HISTORY_MAX as u64 + 5)
+        );
+        assert_eq!(buf.back().map(|r| r.id), Some(6));
+    }
+
+    #[test]
+    fn push_recent_syncs_preserves_intra_batch_order_and_keeps_primary_first() {
+        let make_record = |id: u64| etlp_server::SyncRecord {
+            id,
+            timestamp_ms: id,
+            title: format!("Show {id}"),
+            series_title: format!("Show {id}"),
+            season_label: Some("S1".to_owned()),
+            watched_summary: "E1".to_owned(),
+            backfill_count: 0,
+            is_movie: false,
+            results: vec![etlp_server::SyncPlatformResult {
+                platform: etlp_server::SyncPlatform::Bangumi,
+                outcome: etlp_server::SyncOutcome::Succeeded {
+                    target_title: format!("Show {id}"),
+                    current_summary: "E1".to_owned(),
+                    backfill_summary: String::new(),
+                    backfill_count: 0,
+                    backfill_single_segment: false,
+                    episodes_summary: "E1".to_owned(),
+                    url: None,
+                },
+            }],
+        };
+
+        let history = std::sync::Mutex::new(std::collections::VecDeque::new());
+
+        // First batch with 3 items: order within the batch must be preserved.
+        super::push_recent_syncs(
+            &history,
+            &etlp_server::SyncBatchSummary {
+                timestamp_ms: 100,
+                items: vec![make_record(10), make_record(11), make_record(12)],
+            },
+        );
+        // Second batch: newer batch precedes older batch, each keeping its own order.
+        super::push_recent_syncs(
+            &history,
+            &etlp_server::SyncBatchSummary {
+                timestamp_ms: 200,
+                items: vec![make_record(20), make_record(21)],
+            },
+        );
+        {
+            let buf = history.lock().unwrap_or_else(|e| e.into_inner());
+            let ids: Vec<u64> = buf.iter().map(|r| r.id).collect();
+            assert_eq!(ids, vec![20, 21, 10, 11, 12]);
+        }
+
+        // Oversized single batch: primary item (first in batch) stays at front
+        // and trailing items beyond SYNC_HISTORY_MAX are dropped instead.
+        let large_items: Vec<_> = (1..=(super::SYNC_HISTORY_MAX as u64 + 5))
+            .map(make_record)
+            .collect();
+        super::push_recent_syncs(
+            &history,
+            &etlp_server::SyncBatchSummary {
+                timestamp_ms: 300,
+                items: large_items,
+            },
+        );
+        let buf = history.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(buf.len(), super::SYNC_HISTORY_MAX);
+        assert_eq!(buf.front().map(|r| r.id), Some(1));
+        assert_eq!(
+            buf.back().map(|r| r.id),
+            Some(super::SYNC_HISTORY_MAX as u64)
+        );
     }
 }

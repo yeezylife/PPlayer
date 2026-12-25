@@ -91,6 +91,14 @@ pub struct TraktIds {
     pub tvdb: Option<u64>,
 }
 
+/// Canonical Trakt identifiers returned by ID lookup (`trakt` numeric ID and
+/// optional URL `slug`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraktResolvedIds {
+    pub trakt: u64,
+    pub slug: Option<String>,
+}
+
 /// Locates an episode within a show by season and episode number.
 ///
 /// Paired with the show's [`TraktIds`] this is the match Trakt resolves most
@@ -813,7 +821,23 @@ impl TraktApi {
     /// ([`Self::show_watched_episodes`]); episodes are then matched by season and
     /// number rather than per-episode ids the media server often omits.
     pub async fn resolve_show_trakt_id(&self, ids: &TraktIds) -> Option<u64> {
-        self.resolve_id_for_type("show", ids).await
+        self.resolve_show_target(ids).await.map(|r| r.trakt)
+    }
+
+    /// Resolve both the numeric Trakt id and web `slug` for a **show**.
+    pub async fn resolve_show_target(
+        &self,
+        ids: &TraktIds,
+    ) -> Option<TraktResolvedIds> {
+        self.resolve_target_for_type("show", ids).await
+    }
+
+    /// Resolve both the numeric Trakt id and web `slug` for a **movie**.
+    pub async fn resolve_movie_target(
+        &self,
+        ids: &TraktIds,
+    ) -> Option<TraktResolvedIds> {
+        self.resolve_target_for_type("movie", ids).await
     }
 
     /// Shared lookup: search `tvdb` → `tmdb` → `imdb` and return the first
@@ -823,6 +847,26 @@ impl TraktApi {
         type_str: &str,
         ids: &TraktIds,
     ) -> Option<u64> {
+        self.resolve_target_for_type(type_str, ids)
+            .await
+            .map(|r| r.trakt)
+    }
+
+    /// Shared lookup returning both `{type}.ids.trakt` and `{type}.ids.slug`.
+    async fn resolve_target_for_type(
+        &self,
+        type_str: &str,
+        ids: &TraktIds,
+    ) -> Option<TraktResolvedIds> {
+        if let (Some(trakt), Some(slug)) = (
+            ids.trakt,
+            ids.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            return Some(TraktResolvedIds {
+                trakt,
+                slug: Some(slug.to_owned()),
+            });
+        }
         let lookups = [
             ("tvdb", ids.tvdb.map(|v| v.to_string())),
             ("tmdb", ids.tmdb.map(|v| v.to_string())),
@@ -838,17 +882,32 @@ impl TraktApi {
                 continue;
             };
             for r in &results {
-                if let Some(t) = r
-                    .get(type_str)
-                    .and_then(|o| o.get("ids"))
-                    .and_then(|i| i.get("trakt"))
-                    .and_then(serde_json::Value::as_u64)
+                let Some(obj_ids) = r.get(type_str).and_then(|o| o.get("ids"))
+                else {
+                    continue;
+                };
+                if let Some(trakt) =
+                    obj_ids.get("trakt").and_then(serde_json::Value::as_u64)
                 {
-                    return Some(t);
+                    let slug = obj_ids
+                        .get("slug")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    return Some(TraktResolvedIds { trakt, slug });
                 }
             }
         }
-        None
+        ids.trakt.map(|trakt| TraktResolvedIds {
+            trakt,
+            slug: ids
+                .slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        })
     }
 
     /// Fetch the authenticated user's watch history for a show.
@@ -1654,6 +1713,46 @@ mod tests {
             .resolve_trakt_id(TraktItemKind::Episode, &TraktIds::default())
             .await;
         assert_eq!(resolved, None);
+    }
+
+    #[tokio::test]
+    async fn resolve_show_target_returns_trakt_id_and_slug() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search/tmdb/211089"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!([
+                    {
+                        "type": "show",
+                        "show": {
+                            "title": "The Apothecary Diaries",
+                            "ids": {
+                                "trakt": 202569,
+                                "slug": "the-apothecary-diaries",
+                                "tmdb": 211089
+                            }
+                        }
+                    }
+                ]),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut api = make_api(&server).await;
+        api.token = Some(test_token());
+        let ids = TraktIds {
+            tmdb: Some(211089),
+            ..Default::default()
+        };
+        let resolved = api.resolve_show_target(&ids).await;
+        assert_eq!(
+            resolved,
+            Some(TraktResolvedIds {
+                trakt: 202569,
+                slug: Some("the-apothecary-diaries".to_owned()),
+            })
+        );
     }
 
     // ── sync_history ──────────────────────────────────────────────────────────

@@ -2,6 +2,24 @@ import { zhCN } from "./zh-CN";
 
 export const he: typeof zhCN = {
     ...zhCN,
+    ov_recent_sync: "סנכרון אחרון",
+    ov_recent_sync_clear: "נקה",
+    ov_recent_sync_empty: "אין פעילות סנכרון אחרונה",
+    ov_recent_sync_hint: "לחץ על תגית לפתיחת הדף",
+    ov_recent_sync_errors: "{count} שגיאות",
+    ov_recent_sync_completed: "סנכרון צפייה",
+    ov_recent_sync_backfill: "השלמת היסטוריה",
+    ov_recent_sync_already: "נצפה כבר",
+    ov_recent_sync_multi_bgm: "{count} רשומות Bangumi",
+    ov_recent_sync_movie: "סרט",
+    ov_recent_sync_plus_eps: "+{count} פרקים",
+    sys_notifications: "התראות",
+    sys_sync_notify_mode: "התראות תוצאת סנכרון",
+    sys_sync_notify_mode_desc:
+        "קובע אם יוצגו התראות שולחן עבודה עבור תוצאות הסנכרון של Bangumi / Trakt (מרוכזות לחלון קופץ אחד לכל היותר בכל הפעלה)",
+    sys_sync_notify_off: "כבוי",
+    sys_sync_notify_failure_only: "כשלים בלבד",
+    sys_sync_notify_all: "כל התוצאות",
 
     // App
     app_name: "Genshin",

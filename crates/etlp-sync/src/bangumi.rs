@@ -555,6 +555,29 @@ impl BangumiApi {
         Ok(parsed)
     }
 
+    /// Look up a cached subject title from the in-memory read cache without
+    /// issuing any network requests.
+    ///
+    /// Prefers non-empty `name_cn`, falling back to non-empty `name`.
+    pub async fn cached_subject_title(
+        &self,
+        subject_id: u64,
+    ) -> Option<String> {
+        let cache_key: Arc<str> = format!("subject:{subject_id}").into();
+        let cached = self.cache.get(&cache_key).await?;
+        let subject: BangumiSubject = serde_json::from_value(cached).ok()?;
+        let name_cn = subject.name_cn.trim();
+        if !name_cn.is_empty() {
+            return Some(name_cn.to_owned());
+        }
+        let name = subject.name.trim();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name.to_owned())
+        }
+    }
+
     /// Fetch all main episodes (type=0) for a subject (Moka-cached).
     ///
     /// Paginates automatically when `total > 100` so long-running series like
@@ -2689,6 +2712,17 @@ pub async fn sync_episode_by_bangumi_id(
     sync_episodes(api, subject_id, &eps).await
 }
 
+/// Detailed outcome of [`sync_movie_subject_outcome`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MovieSyncOutcome {
+    /// Freshly marked these Bangumi main episode IDs as watched.
+    Marked(Vec<u64>),
+    /// The movie subject was already marked Watched (`type == 2`).
+    AlreadyWatched,
+    /// The subject had no main episodes to mark.
+    NoMainEpisodes,
+}
+
 /// Sync a movie subject to Bangumi by marking all its main episodes as watched.
 ///
 /// Implements the Stage 2.5 movie short-circuit path:
@@ -2706,13 +2740,27 @@ pub async fn sync_movie_subject(
     api: &BangumiApi,
     subject_id: u64,
 ) -> Result<Vec<u64>> {
+    match sync_movie_subject_outcome(api, subject_id).await? {
+        MovieSyncOutcome::Marked(ids) => Ok(ids),
+        MovieSyncOutcome::AlreadyWatched | MovieSyncOutcome::NoMainEpisodes => {
+            Ok(Vec::new())
+        }
+    }
+}
+
+/// Like [`sync_movie_subject`], while distinguishing an already-watched movie
+/// from a subject that has no main episodes.
+pub async fn sync_movie_subject_outcome(
+    api: &BangumiApi,
+    subject_id: u64,
+) -> Result<MovieSyncOutcome> {
     debug!(subject_id, "bangumi: sync_movie_subject start");
 
     // Stage 5.1: if already Watched (2), skip to avoid redundant marking.
     match api.get_subject_collection(subject_id).await? {
         Some(ref c) if c.get("type").and_then(|t| t.as_u64()) == Some(2) => {
             info!(subject_id, "bangumi: movie subject already Watched, skip");
-            return Ok(Vec::new());
+            return Ok(MovieSyncOutcome::AlreadyWatched);
         }
         _ => {}
     }
@@ -2732,7 +2780,7 @@ pub async fn sync_movie_subject(
     let ep_ids: Vec<u64> = ep_list.data.iter().map(|e| e.id).collect();
     if ep_ids.is_empty() {
         info!(subject_id, "bangumi: movie subject has no main episodes");
-        return Ok(Vec::new());
+        return Ok(MovieSyncOutcome::NoMainEpisodes);
     }
 
     api.mark_episodes_watched(subject_id, &ep_ids).await?;
@@ -2741,7 +2789,7 @@ pub async fn sync_movie_subject(
         count = ep_ids.len(),
         "bangumi: movie marked all episodes watched"
     );
-    Ok(ep_ids)
+    Ok(MovieSyncOutcome::Marked(ep_ids))
 }
 
 /// Mark episodes of a known subject as watched.
@@ -2991,6 +3039,9 @@ pub struct BackfillMarkOutcome {
     /// Bangumi episode IDs freshly marked watched in this call (excludes
     /// episodes that were already watched).
     pub marked: Vec<u64>,
+    /// Media-server episode indices freshly marked watched in this call
+    /// (excludes episodes that were already watched on Bangumi).
+    pub marked_indices: Vec<i64>,
 }
 
 /// Mark a batch of history episodes that belong to one already-resolved subject.
@@ -3134,6 +3185,7 @@ pub async fn mark_backfill_in_subject(
         .unwrap_or_default();
 
     let mut to_mark: Vec<u64> = Vec::new();
+    let mut marked_indices: Vec<i64> = Vec::new();
     for (index, ep_id, ep_sort) in matched {
         outcome.consumed.push(index);
         let already =
@@ -3145,11 +3197,14 @@ pub async fn mark_backfill_in_subject(
             );
         } else {
             to_mark.push(ep_id);
+            marked_indices.push(index);
         }
     }
 
     to_mark.sort_unstable();
     to_mark.dedup();
+    marked_indices.sort_unstable();
+    marked_indices.dedup();
     if !to_mark.is_empty() {
         // Ensure the subject is collected only when we actually have episodes
         // to mark. A subject already marked Watched (2) is left as-is.
@@ -3186,6 +3241,7 @@ pub async fn mark_backfill_in_subject(
             "bangumi: backfill marked episodes watched"
         );
         outcome.marked = to_mark;
+        outcome.marked_indices = marked_indices;
     }
     Ok(outcome)
 }
@@ -3845,6 +3901,8 @@ mod tests {
             .await;
 
         let api = make_api(&server).await;
+        let outcome = sync_movie_subject_outcome(&api, 99).await.unwrap();
+        assert_eq!(outcome, MovieSyncOutcome::AlreadyWatched);
         let ids = sync_movie_subject(&api, 99).await.unwrap();
         assert!(ids.is_empty());
     }
@@ -3874,6 +3932,8 @@ mod tests {
             .await;
 
         let api = make_api(&server).await;
+        let outcome = sync_movie_subject_outcome(&api, 99).await.unwrap();
+        assert_eq!(outcome, MovieSyncOutcome::NoMainEpisodes);
         let ids = sync_movie_subject(&api, 99).await.unwrap();
         assert!(ids.is_empty());
     }
@@ -7136,6 +7196,91 @@ mod tests {
         assert!(matches!(err, SyncError::MissingField { field: "data" }));
         let cache_key: Arc<str> = "episodes:34567".into();
         assert!(api.cache.get(&cache_key).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn cached_subject_title_reads_memory_only_and_prefers_name_cn() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/subjects/45678"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        assert_eq!(api.cached_subject_title(45678).await, None);
+
+        api.cache
+            .insert(
+                Arc::from("subject:45678"),
+                serde_json::json!({
+                    "id": 45678,
+                    "name": "Original",
+                    "name_cn": "中文名"
+                }),
+            )
+            .await;
+        assert_eq!(
+            api.cached_subject_title(45678).await,
+            Some("中文名".to_string())
+        );
+
+        api.cache
+            .insert(
+                Arc::from("subject:45679"),
+                serde_json::json!({
+                    "id": 45679,
+                    "name": "Original Only",
+                    "name_cn": ""
+                }),
+            )
+            .await;
+        assert_eq!(
+            api.cached_subject_title(45679).await,
+            Some("Original Only".to_string())
+        );
+
+        api.cache
+            .insert(
+                Arc::from("subject:45680"),
+                serde_json::json!({
+                    "id": 45680,
+                    "name": "",
+                    "name_cn": ""
+                }),
+            )
+            .await;
+        assert_eq!(api.cached_subject_title(45680).await, None);
+
+        // Whitespace-only names must not mask the other field or produce a
+        // blank title.
+        api.cache
+            .insert(
+                Arc::from("subject:45681"),
+                serde_json::json!({
+                    "id": 45681,
+                    "name": " Original Trimmed ",
+                    "name_cn": "   "
+                }),
+            )
+            .await;
+        assert_eq!(
+            api.cached_subject_title(45681).await,
+            Some("Original Trimmed".to_string())
+        );
+
+        api.cache
+            .insert(
+                Arc::from("subject:45682"),
+                serde_json::json!({
+                    "id": 45682,
+                    "name": "   ",
+                    "name_cn": "  "
+                }),
+            )
+            .await;
+        assert_eq!(api.cached_subject_title(45682).await, None);
     }
 
     #[tokio::test]

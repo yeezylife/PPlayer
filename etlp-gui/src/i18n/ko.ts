@@ -2,6 +2,24 @@ import { zhCN } from "./zh-CN";
 
 export const ko: typeof zhCN = {
     ...zhCN,
+    ov_recent_sync: "최근 동기화",
+    ov_recent_sync_clear: "지우기",
+    ov_recent_sync_empty: "최근 동기화 활동 없음",
+    ov_recent_sync_hint: "배지를 클릭해 페이지 열기",
+    ov_recent_sync_errors: "오류 {count}건",
+    ov_recent_sync_completed: "시청 완료 동기화",
+    ov_recent_sync_backfill: "기록 백필",
+    ov_recent_sync_already: "시청 완료됨",
+    ov_recent_sync_multi_bgm: "Bangumi 항목 {count}개",
+    ov_recent_sync_movie: "영화",
+    ov_recent_sync_plus_eps: "+{count}화",
+    sys_notifications: "알림",
+    sys_sync_notify_mode: "동기화 결과 알림",
+    sys_sync_notify_mode_desc:
+        "Bangumi / Trakt 동기화 결과에 대한 데스크톱 알림 표시 여부를 제어합니다(세션당 최대 1개의 팝업으로 집계)",
+    sys_sync_notify_off: "끔",
+    sys_sync_notify_failure_only: "실패 시에만",
+    sys_sync_notify_all: "모든 결과",
 
     // App
     app_name: "원신",

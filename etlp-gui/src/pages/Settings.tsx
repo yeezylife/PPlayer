@@ -54,6 +54,7 @@ interface ConfigDto {
     silent_start: boolean;
     check_update: boolean;
     update_channel: string;
+    sync_notify_mode: string;
     disable_progress_report: boolean;
     completion_percent: number;
     resume_rewind_sec: number;
@@ -2575,6 +2576,25 @@ function SystemSection({
                     desc={t("sys_silent_start_desc")}
                     checked={cfg.silent_start}
                     onChange={(v) => update("gui", "silent_start", v)}
+                />
+            </div>
+
+            {/* Notifications */}
+            <div className="settings-group-title">{t("sys_notifications")}</div>
+            <div className="settings-group">
+                <SegmentedRow
+                    label={t("sys_sync_notify_mode")}
+                    desc={t("sys_sync_notify_mode_desc")}
+                    value={cfg.sync_notify_mode || "failure_only"}
+                    options={[
+                        { value: "off", label: t("sys_sync_notify_off") },
+                        {
+                            value: "failure_only",
+                            label: t("sys_sync_notify_failure_only"),
+                        },
+                        { value: "all", label: t("sys_sync_notify_all") },
+                    ]}
+                    onChange={(v) => void update("gui", "sync_notify_mode", v)}
                 />
             </div>
 

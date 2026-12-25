@@ -4155,8 +4155,7 @@ fn source_defaults(cfg: &LocalCfg, source: &Value) -> Value {
             .enumerate()
             .filter_map(|(pos, s)| {
                 let orders = subtitle_orders(&rules, s);
-                (!orders.is_empty())
-                    .then_some((orders, pos, stream_index(s)))
+                (!orders.is_empty()).then_some((orders, pos, stream_index(s)))
             })
             // Exact ties keep array position, matching the
             // backend `min_by` first-wins order; stream Index
@@ -4197,18 +4196,12 @@ fn source_defaults(cfg: &LocalCfg, source: &Value) -> Value {
         // it, so labelling it preselected would mislead.
         .or_else(|| {
             subs.iter()
-                .find(|s| {
-                    is_true(s.get("IsForced"))
-                        && stream_index(s) >= 0
-                })
+                .find(|s| is_true(s.get("IsForced")) && stream_index(s) >= 0)
                 .map(|s| stream_index(s))
         })
         .or_else(|| {
             subs.iter()
-                .find(|s| {
-                    is_true(s.get("IsDefault"))
-                        && stream_index(s) >= 0
-                })
+                .find(|s| is_true(s.get("IsDefault")) && stream_index(s) >= 0)
                 .map(|s| stream_index(s))
         })
         .unwrap_or(-1);

@@ -1209,6 +1209,7 @@ dependencies = [
  "tokio-util",
  "tower-http 0.7.0",
  "tracing",
+ "url",
  "uuid",
  "windows 0.62.2",
 ]

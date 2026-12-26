@@ -489,6 +489,7 @@ mod tests {
             static_ipc: None,
             event_handler: None,
             playlist_start: None,
+            ipc_path: None,
             mpv_log_file: None,
         }
     }

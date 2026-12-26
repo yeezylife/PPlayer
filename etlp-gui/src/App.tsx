@@ -20,7 +20,13 @@ import Logs from "./pages/Logs";
 
 export type { ThemeMode, LangMode, AccentColor, DisplaySettings } from "./display";
 
+export interface MappingJumpIntent {
+    seq: number;
+    prefill?: string;
+}
+
 let pendingAboutPromise: Promise<boolean> | null = null;
+let pendingOverviewPromise: Promise<boolean> | null = null;
 
 /**
  * Consume the backend pending-About flag, deduplicating concurrent calls
@@ -40,6 +46,40 @@ function takePendingAbout(): Promise<boolean> {
         });
     }
     return pendingAboutPromise;
+}
+
+/**
+ * Consume the backend pending-Overview flag and mark this frontend ready
+ * for live "navigate-overview" events, deduplicating concurrent calls
+ * across React.StrictMode double-mounts like takePendingAbout. Unlike a
+ * plain cached promise, a failed invoke is retried (the backend stays
+ * not-ready until one succeeds, so a single IPC failure would otherwise
+ * suppress every future notification click), and the module cache
+ * clears once settled so a later remount queries afresh instead of
+ * reusing a stale/failed result forever.
+ */
+function takePendingOverview(): Promise<boolean> {
+    if (!pendingOverviewPromise) {
+        const attempt = async (retriesLeft: number): Promise<boolean> => {
+            try {
+                return await invoke<boolean>("take_pending_overview");
+            } catch {
+                if (retriesLeft <= 0) {
+                    return false;
+                }
+                await new Promise((resolve) => setTimeout(resolve, 500));
+                return attempt(retriesLeft - 1);
+            }
+        };
+        const promise = attempt(4);
+        pendingOverviewPromise = promise;
+        void promise.then(() => {
+            if (pendingOverviewPromise === promise) {
+                pendingOverviewPromise = null;
+            }
+        });
+    }
+    return pendingOverviewPromise;
 }
 
 // ── Icons (clean line-art, no background box) ──────────────────────────────────
@@ -572,6 +612,8 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     });
     const [toasts, setToasts] = useState<Toast[]>([]);
     const [showAbout, setShowAbout] = useState(false);
+    const [mappingJump, setMappingJump] = useState<MappingJumpIntent | null>(null);
+    const mappingJumpSeqRef = useRef(0);
     const [update, setUpdate] = useState<UpdateInfo | null>(null);
     const [downloadingUpdate, setDownloadingUpdate] = useState(false);
     const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(
@@ -821,7 +863,60 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     const handleTabChange = useCallback((id: TabId) => {
         setTab(id);
         localStorage.setItem(LAST_TAB_KEY, id);
+        if (id !== "bangumi") {
+            setMappingJump(null);
+        }
     }, []);
+
+    const handleOpenBangumiMapping = useCallback((prefill?: string) => {
+        setTab("bangumi");
+        localStorage.setItem(LAST_TAB_KEY, "bangumi");
+        const seq = ++mappingJumpSeqRef.current;
+        setMappingJump({ seq, prefill });
+    }, []);
+
+    const handleConsumeMappingJump = useCallback((seq: number) => {
+        setMappingJump((prev) => (prev && prev.seq === seq ? null : prev));
+    }, []);
+
+    useEffect(() => {
+        let cancelled = false;
+        let unlisten: (() => void) | undefined;
+        const goOverview = () => {
+            handleTabChange("overview");
+        };
+
+        // Register the live listener before signaling backend readiness,
+        // retrying registration: without a listener the backend must stay
+        // not-ready (clicks queue as PENDING), and giving up after one
+        // failure would strand that queue until a full page reload.
+        const register = async (retriesLeft: number): Promise<void> => {
+            try {
+                const fn = await listen("navigate-overview", goOverview);
+                if (cancelled) {
+                    fn();
+                    return;
+                }
+                unlisten = fn;
+            } catch {
+                if (cancelled || retriesLeft <= 0) {
+                    return;
+                }
+                await new Promise((resolve) => setTimeout(resolve, 500));
+                return register(retriesLeft - 1);
+            }
+            const pending = await takePendingOverview();
+            if (!cancelled && pending) {
+                goOverview();
+            }
+        };
+        void register(4);
+
+        return () => {
+            cancelled = true;
+            unlisten?.();
+        };
+    }, [handleTabChange]);
 
     const isMac = platform === "macos";
     const isWindows = platform === "windows";
@@ -937,6 +1032,7 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                             update={update}
                             onDismissUpdate={dismissUpdate}
                             updateInstall={updateInstall}
+                            onOpenBangumiMapping={handleOpenBangumiMapping}
                         />
                     )}
                     {SETTINGS_TABS.has(tab) && (
@@ -949,6 +1045,8 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                             onCustomIconChange={setCustomIconUrl}
                             onAbout={() => setShowAbout(true)}
                             updateInstall={updateInstall}
+                            pendingMappingJump={mappingJump}
+                            onConsumeMappingJump={handleConsumeMappingJump}
                         />
                     )}
                     {/* Logs stays mounted so its buffer survives tab switches;

@@ -154,26 +154,31 @@ pub(crate) async fn json_logged<T: DeserializeOwned>(
 }
 
 /// Maximum retry attempts after the first try, on a transient failure.
+///
+/// Local deviation (P1-3): this default budget is for **idempotent**
+/// requests only. Non-idempotent call sites (history/scrobble POSTs,
+/// OAuth refresh) must pass an explicit budget of `0` through
+/// [`send_logged_with_retries`] / [`send_retrying_with_retries`] — a blind
+/// retry after a timeout cannot tell whether the first attempt was
+/// already applied (duplicate history entry, replayed refresh token).
 const MAX_RETRIES: usize = 5;
 
 /// Fixed delay between retry attempts.
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Send `builder`, first logging the equivalent `curl` command at debug level.
+/// Send `builder`, first logging the equivalent `curl` command at debug
+/// level (the line carries credentials, so it stays at the opt-in
+/// diagnostic level; never use for OAuth/token exchanges). Caps transient retry attempts at `max_retries`.
 ///
-/// Kept at `debug`: the line carries the full Bearer token / api key, so it
-/// belongs to the diagnostic level the user opts into, not the default. The
-/// sync *outcome* (`scrobbled`, skip reasons) is logged at info separately.
-///
-/// The request is cloned only for logging; the original is sent unchanged. A
-/// body that cannot be cloned (e.g. a stream) is still sent — just without a
-/// logged line. Use this for data endpoints only, never for OAuth/token
-/// exchanges whose bodies carry the client secret.
-///
-/// `label` (e.g. `"trakt"`/`"bangumi"`) prefixes the retry log lines.
-pub(crate) async fn send_logged(
+/// Pass `0` for read endpoints that have an immediate fallback (e.g. Bangumi
+/// v0 reads switching to legacy endpoints after a single 30s timeout or 5xx),
+/// and for every non-idempotent request (local deviation P1-3: the retry
+/// helper's contract is idempotent-only, enforced by an explicit budget
+/// argument at each such call site rather than the [`MAX_RETRIES`] default).
+pub(crate) async fn send_logged_with_retries(
     label: &str,
     builder: reqwest::RequestBuilder,
+    max_retries: usize,
 ) -> Result<LoggedResponse> {
     // Capture the method now: the response will not carry it, yet read_logged
     // needs it to decide whether to dump the JSON body. Building a clone is the
@@ -189,7 +194,7 @@ pub(crate) async fn send_logged(
     {
         tracing::debug!("{}", curl_command(req));
     }
-    let resp = send_retrying(label, builder).await?;
+    let resp = send_retrying_with_max(label, builder, max_retries).await?;
     Ok(LoggedResponse { method, resp })
 }
 
@@ -202,9 +207,30 @@ pub(crate) async fn send_logged(
 /// transient blip. A non-transient response (any other status) and a body that
 /// cannot be cloned are returned on the first attempt. Use for idempotent
 /// requests only.
+#[allow(dead_code)]
 pub(crate) async fn send_retrying(
     label: &str,
     builder: reqwest::RequestBuilder,
+) -> Result<reqwest::Response> {
+    send_retrying_with_max(label, builder, MAX_RETRIES).await
+}
+
+/// Same as [`send_retrying`], but caps transient retry attempts at
+/// `max_retries`. Pass `0` for non-idempotent requests whose body must not
+/// be logged (e.g. the Trakt OAuth refresh, which carries the client
+/// secret) — local deviation P1-3, see [`MAX_RETRIES`].
+pub(crate) async fn send_retrying_with_retries(
+    label: &str,
+    builder: reqwest::RequestBuilder,
+    max_retries: usize,
+) -> Result<reqwest::Response> {
+    send_retrying_with_max(label, builder, max_retries).await
+}
+
+async fn send_retrying_with_max(
+    label: &str,
+    builder: reqwest::RequestBuilder,
+    max_retries: usize,
 ) -> Result<reqwest::Response> {
     let mut retries = 0usize;
     loop {
@@ -218,14 +244,14 @@ pub(crate) async fn send_retrying(
             Ok(resp) => is_transient_status(resp.status().as_u16()),
             Err(e) => e.is_timeout() || e.is_connect(),
         };
-        if transient && retries < MAX_RETRIES {
+        if transient && retries < max_retries {
             retries += 1;
             let reason = match &result {
                 Ok(resp) => format!("HTTP {}", resp.status().as_u16()),
                 Err(e) => e.to_string(),
             };
             tracing::debug!(
-                "{label}: attempt to retry {retries}/{MAX_RETRIES} \
+                "{label}: attempt to retry {retries}/{max_retries} \
                  after {reason}"
             );
             tokio::time::sleep(RETRY_INTERVAL).await;
@@ -362,5 +388,71 @@ mod tests {
         assert_eq!(status.as_u16(), 200);
         // The body is still available so error paths can include it.
         assert!(body.contains("private@example.com"));
+    }
+
+    #[tokio::test]
+    async fn send_logged_with_zero_retries_sends_once_on_503() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        Mock::given(method("GET"))
+            .and(path("/flaky"))
+            .respond_with(move |_req: &wiremock::Request| {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(503)
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let logged = send_logged_with_retries(
+            "bangumi",
+            client.get(format!("{}/flaky", server.uri())),
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(logged.resp.status().as_u16(), 503);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn send_retrying_with_zero_retries_posts_once_on_503() {
+        // Local deviation (P1-3): the explicit-budget variant used for
+        // non-idempotent POSTs must make exactly one attempt.
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        Mock::given(method("POST"))
+            .and(path("/sync/history"))
+            .respond_with(move |_req: &wiremock::Request| {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(503)
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let resp = send_retrying_with_retries(
+            "trakt",
+            client.post(format!("{}/sync/history", server.uri())),
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status().as_u16(), 503);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

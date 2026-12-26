@@ -18,6 +18,61 @@ use crate::error::{Result, SyncError};
 /// Log label for this provider's HTTP send/retry/response lines.
 const DOMAIN: &str = "trakt";
 
+/// Retry budget for non-idempotent Trakt POSTs (history, scrobble, OAuth
+/// refresh).
+///
+/// Local deviation (P1-3): `0`, not upstream's blind 5 retries. After a
+/// timeout/504 the first attempt may already have been applied, so a
+/// retry can duplicate a history entry or replay a rotated refresh token
+/// (which Trakt then rejects as `invalid_grant`, forcing Device Flow).
+/// The next settlement is the retry; a failed write is reported, not
+/// silently multiplied. New blackhole bound per POST: 1 request, at most
+/// the 30s client timeout (was 6 requests / ~185s).
+const NON_IDEMPOTENT_MAX_RETRIES: usize = 0;
+
+/// Retry budget for idempotent Trakt GET reads.
+///
+/// Local deviation (P1-5): `0`, aligned with the Bangumi v0/legacy read
+/// budgets and TMDB's `READ_MAX_RETRIES`, not upstream's default 5.
+/// Replaying a GET is safe, but a blackholed Trakt multiplied every read
+/// in a settlement (id-lookup chain, show history, watched progress) by
+/// 6 requests / ~185s each; the next settlement is the retry. Passed
+/// explicitly at every call site so the curl helper's idempotent-only
+/// contract is visible where it is relied on. New blackhole bound per
+/// GET: 1 request, at most the 30s client timeout.
+const IDEMPOTENT_READ_MAX_RETRIES: usize = 0;
+
+/// Process-global auth critical section (local deviation P2-5).
+///
+/// Every in-process Trakt auth mutation that can rotate or replace
+/// the persisted token serializes on this lock: a refresh holds it
+/// across the token POST + save, and the device-flow / code-exchange
+/// final saves take it for the save. Without it, a settlement and a
+/// GUI test/refresh-auth call that both loaded the same expired
+/// token POST the same refresh token concurrently; the winner
+/// rotates it and the loser replays a consumed grant, earning a
+/// definitive `invalid_grant` (and, on the GUI path, a spurious
+/// Device Flow) even though a valid token is now on disk. The loser
+/// instead re-reads the token file after acquiring the lock (see
+/// `TraktApi::reconcile_file_token_locked`) and adopts the winner's
+/// token without a second POST. All callers share this lock because
+/// they all funnel through [`TraktApi`] (settlement `ensure_auth`,
+/// GUI `test_trakt_auth`/`refresh_trakt_auth` via `ensure_auth`,
+/// GUI device flow via `poll_device_token`, `/trakt_auth` via
+/// `exchange_code`). A separate process (CLI `trakt-auth`) is not
+/// covered; the atomic save below still prevents torn reads there.
+static TRAKT_AUTH_LOCK: tokio::sync::Mutex<()> =
+    tokio::sync::Mutex::const_new(());
+
+/// Short synchronous lock around the token-file guard check +
+/// rename in `save_token` (local deviation P2-7). `save_token` is
+/// sync and is also called with [`TRAKT_AUTH_LOCK`] already held
+/// (refresh), so it cannot take the async lock itself; this std
+/// lock makes the snapshot guard's check-then-rename atomic with
+/// respect to every in-process writer, including direct
+/// `save_token` callers that hold no async lock.
+static TRAKT_TOKEN_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 // ── OAuth token ───────────────────────────────────────────────────────────────
 
 /// A persisted Trakt OAuth token (both access and refresh).
@@ -41,6 +96,17 @@ impl TraktToken {
     /// refresh ("token expired, attempting refresh" on a token that had just
     /// been refreshed and saved).
     const EXPIRY_MARGIN_SECS: u64 = 300;
+
+    /// Both halves present (local deviation v13/v14): an adopted
+    /// candidate with an empty or whitespace-only access or
+    /// refresh token only earns a 401 / Device Flow, so adoption
+    /// paths and the `ensure_auth` fast path require this in
+    /// addition to expiry validity.
+    #[must_use]
+    pub fn is_usable(&self) -> bool {
+        !self.access_token.trim().is_empty()
+            && !self.refresh_token.trim().is_empty()
+    }
 
     /// Returns `true` while the access token is still usable (i.e. not yet
     /// within the small pre-expiry refresh buffer).
@@ -144,20 +210,55 @@ pub struct TraktShowHistory {
     pub tvdb_ids: std::collections::HashSet<u64>,
     /// Episode TMDB IDs present in the user's history for this show.
     pub tmdb_ids: std::collections::HashSet<u64>,
-    /// Episode IMDb IDs present in the user's history for this show.
+    /// Episode IMDb IDs (lowercased) present in the user's history
+    /// for this show.
     pub imdb_ids: std::collections::HashSet<String>,
     /// (season, episode_number) tuples present in the user's history for this
     /// show.
     pub season_episodes: std::collections::HashSet<(u32, u32)>,
+    /// Local deviation (P2-3): per-(season, episode) bitmask of the
+    /// usable provider-id kinds the history entry carries
+    /// (`ID_KIND_TVDB`/`ID_KIND_TMDB`/`ID_KIND_IMDB`). Lets
+    /// `is_watched` tell an authoritative id mismatch (both sides
+    /// carry the same kind, values differ) from an asymmetric one
+    /// (query has tvdb, history only tmdb/imdb — no overlapping kind
+    /// to compare), where the season/number fallback is the only
+    /// signal and refusing it re-POSTs history every settlement.
+    pub season_episode_id_kinds: std::collections::HashMap<(u32, u32), u8>,
+}
+
+/// Provider-id kind bits for
+/// [`TraktShowHistory::season_episode_id_kinds`] (local deviation P2-3).
+pub const ID_KIND_TVDB: u8 = 1;
+/// See [`ID_KIND_TVDB`].
+pub const ID_KIND_TMDB: u8 = 2;
+/// See [`ID_KIND_TVDB`].
+pub const ID_KIND_IMDB: u8 = 4;
+
+/// Whether an IMDb id is usable for matching: non-empty and not the
+/// `tt0000000` placeholder media servers/Trakt emit for "unknown"
+/// (local deviation P2-3).
+fn usable_imdb(id: &str) -> bool {
+    let t = id.trim();
+    // All-zero variants (tt0, tt000, TT00000000) are the same
+    // "unknown" placeholder at different widths.
+    let lower = t.to_ascii_lowercase();
+    let digits = lower.strip_prefix("tt");
+    !t.is_empty()
+        && !matches!(digits, Some(d) if !d.is_empty() && d.bytes().all(|b| b == b'0'))
 }
 
 impl TraktShowHistory {
     /// Returns `true` when the given episode is recorded as watched on Trakt.
     ///
-    /// Prioritizes matching by episode-level provider IDs (TVDB, TMDB, IMDb)
-    /// to prevent season/number mismatches (e.g. anime split into seasons on
-    /// the media server but continuous on Trakt). Falls back to
-    /// (season, number) when provider IDs are unavailable.
+    /// Matches by episode-level provider IDs (TVDB, TMDB, IMDb) to prevent
+    /// season/number mismatches (e.g. anime split into seasons on the media
+    /// server but continuous on Trakt). Falls back to (season, number) when
+    /// no usable provider ID is present, or when the history entry carries
+    /// no usable ID of any kind the query carries (asymmetric ids — nothing
+    /// to compare); an overlapping-kind mismatch returns `false` rather
+    /// than risking a season/number false positive (local deviations
+    /// P1-6/P2-3).
     #[must_use]
     pub fn is_watched(
         &self,
@@ -165,36 +266,60 @@ impl TraktShowHistory {
         season: Option<u32>,
         number: Option<u32>,
     ) -> bool {
-        let get_id = |name: &str| -> Option<&String> {
+        let get_id = |name: &str| -> Option<&str> {
             provider_ids
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case(name))
-                .map(|(_, v)| v)
-                .filter(|v| !v.trim().is_empty())
+                .map(|(_, v)| v.trim())
+                .filter(|v| !v.is_empty())
         };
+        // A numeric id of 0 is a sentinel for "unknown" on media servers,
+        // not a usable provider id.
+        let tvdb = get_id("tvdb")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v != 0);
+        let tmdb = get_id("tmdb")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v != 0);
+        // Local deviation (P2-3): the tt0000000 placeholder is not a
+        // usable id on either side.
+        let imdb = get_id("imdb").filter(|id| usable_imdb(id));
 
-        if let Some(tvdb) = get_id("tvdb").and_then(|v| v.parse::<u64>().ok())
-            && self.tvdb_ids.contains(&tvdb)
+        if tvdb.is_some_and(|id| self.tvdb_ids.contains(&id))
+            || tmdb.is_some_and(|id| self.tmdb_ids.contains(&id))
+            || imdb.is_some_and(|id| {
+                self.imdb_ids.contains(&id.to_ascii_lowercase())
+            })
         {
             return true;
         }
 
-        if let Some(tmdb) = get_id("tmdb").and_then(|v| v.parse::<u64>().ok())
-            && self.tmdb_ids.contains(&tmdb)
-        {
-            return true;
-        }
-
-        if let Some(imdb) = get_id("imdb")
-            && self.imdb_ids.contains(imdb)
-        {
-            return true;
-        }
+        let query_kinds = (if tvdb.is_some() { ID_KIND_TVDB } else { 0 })
+            | (if tmdb.is_some() { ID_KIND_TMDB } else { 0 })
+            | (if imdb.is_some() { ID_KIND_IMDB } else { 0 });
 
         if let (Some(s), Some(n)) = (season, number)
             && self.season_episodes.contains(&(s, n))
         {
-            return true;
+            // Local deviation (P1-6/P2-3): the season/number hit is
+            // refused only on an authoritative mismatch — the
+            // history entry carries a usable id of a kind the query
+            // also carries, and none matched above (different
+            // episode under a season split). When the kinds are
+            // disjoint (query tvdb-only, history tmdb/imdb-only or
+            // placeholder-only), there is nothing to compare and
+            // refusing the fallback re-POSTs history every
+            // settlement without ever matching. A missing mask
+            // entry (history built without kind indexing) keeps the
+            // P1-6 authoritative reading.
+            let authoritative = query_kinds != 0
+                && match self.season_episode_id_kinds.get(&(s, n)) {
+                    Some(history_kinds) => query_kinds & history_kinds != 0,
+                    None => true,
+                };
+            if !authoritative {
+                return true;
+            }
         }
 
         false
@@ -217,6 +342,24 @@ pub fn trakt_authorize_url(client_id: &str, redirect_uri: &str) -> String {
         percent_encode(client_id),
         percent_encode(redirect_uri),
     )
+}
+
+/// Whether a refresh-token response definitively rejects the grant:
+/// HTTP 400 with a JSON `error` field of exactly `invalid_grant`
+/// (RFC 6749 §5.2). Anything else — transport failure (no status at
+/// all), 5xx/429, a non-JSON body, or another OAuth error — is not
+/// proof the refresh token is dead and must not trigger re-auth
+/// (local deviation P1-3).
+fn is_invalid_grant(status: u16, body: &str) -> bool {
+    status == 400
+        && serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|e| e == "invalid_grant")
+            })
+            .unwrap_or(false)
 }
 
 /// Percent-encode `s` for use in a URL query value (RFC 3986 unreserved set).
@@ -253,6 +396,132 @@ pub struct TraktApi {
     token_path: PathBuf,
     http: reqwest::Client,
     token: Option<TraktToken>,
+    /// Local deviation (settlement snapshot): when set, this client
+    /// was built from an immutable settlement snapshot — the token
+    /// above is authoritative and `load_token` must not re-read a
+    /// possibly account-switched file mid-settlement.
+    token_snapshot: bool,
+    /// Token-file content observed at snapshot capture. A refresh
+    /// only persists when the file still holds exactly this
+    /// content, so a mid-settlement account switch is never
+    /// overwritten by the old account's rotated token.
+    token_file_snapshot: Option<String>,
+}
+
+/// Write `json` to a uniquely named temp sibling of `token_path`
+/// and flush it, ready for an atomic rename over `token_path`
+/// (local deviation P2-7). The temp lives in the same directory so
+/// the rename stays on one filesystem. `create_new` plus a
+/// pid+counter name means concurrent writers (and a stale temp
+/// from a crashed save) never share a path; on Unix the temp is
+/// created `0600` since it carries the refresh token. A crash
+/// between temp write and rename can leave the temp behind — it is
+/// never read, and the next save uses a fresh name.
+fn write_token_temp(token_path: &Path, json: &str) -> Result<PathBuf> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let file_name = token_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| TraktApi::TOKEN_FILE_NAME.to_owned());
+    for _ in 0..16 {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = token_path.with_file_name(format!(
+            ".{file_name}.tmp-{}-{seq}",
+            std::process::id()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        match options.open(&tmp) {
+            Ok(mut file) => {
+                let written = file
+                    .write_all(json.as_bytes())
+                    .and_then(|()| file.sync_all());
+                drop(file);
+                match written {
+                    Ok(()) => return Ok(tmp),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(e.into());
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not allocate a unique trakt token temp file",
+    )
+    .into())
+}
+
+/// Rename the token temp over the token file with a bounded
+/// retry on sharing/access errors (local deviation v13).
+///
+/// On Windows, rename-over-existing fails while the target is
+/// held open by antivirus/indexer or is read-only; the refresh
+/// has already rotated server-side by then, so a failed save
+/// strands the consumed grant and the next refresh earns
+/// `invalid_grant` (Device Flow). Five attempts 100ms apart
+/// ride out the usual transient hold. Non-Windows keeps the
+/// single attempt (rename-over-open is atomic there).
+fn rename_token_file(tmp: &Path, token_path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    const MAX_ATTEMPTS: u32 = 5;
+    #[cfg(not(windows))]
+    const MAX_ATTEMPTS: u32 = 1;
+    rename_with_retry(MAX_ATTEMPTS, || std::fs::rename(tmp, token_path))
+}
+
+fn rename_with_retry<F>(max_attempts: u32, mut op: F) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    let mut attempt = 1;
+    loop {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION
+                // (32), ERROR_LOCK_VIOLATION (33) on Windows;
+                // PermissionDenied covers the read-only target.
+                let retryable = e.kind()
+                    == std::io::ErrorKind::PermissionDenied
+                    || matches!(e.raw_os_error(), Some(5 | 32 | 33));
+                if !retryable || attempt >= max_attempts {
+                    return Err(e);
+                }
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+/// Best-effort fsync of `path`'s parent directory after a rename,
+/// so a crash cannot lose the rename and resurrect the consumed
+/// refresh token (local deviation P2-7). Unix only; errors are
+/// ignored because the rename has already landed — reporting a
+/// failed save then would be wrong.
+fn sync_parent_dir(path: &Path) {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 impl TraktApi {
@@ -290,6 +559,8 @@ impl TraktApi {
             token_path: token_path.as_ref().to_path_buf(),
             http,
             token: None,
+            token_snapshot: false,
+            token_file_snapshot: None,
         })
     }
 
@@ -336,11 +607,124 @@ impl TraktApi {
 
     // ── Token persistence ─────────────────────────────────────────────────────
 
+    /// Pin this client to a settlement snapshot token (local
+    /// deviation). `file_content` is the exact token-file content
+    /// observed at capture (`None` when no file existed); refresh
+    /// persistence is guarded against it (see `save_token`).
+    pub fn set_snapshot_token(
+        &mut self,
+        token: Option<TraktToken>,
+        file_content: Option<String>,
+    ) {
+        self.token = token;
+        self.token_snapshot = true;
+        self.token_file_snapshot = file_content;
+    }
+
     /// Persist `token` to the configured JSON file.
-    pub fn save_token(&self, token: &TraktToken) -> Result<()> {
+    ///
+    /// This is the sole writer of `trakt_token.json` (refresh,
+    /// device flow, code exchange, and the CLI's direct save all
+    /// funnel here), and the write is atomic (local deviation
+    /// P2-7): the JSON goes to a uniquely named sibling temp file,
+    /// is flushed to disk, and is then renamed over the token file,
+    /// so a concurrent reader (settlement snapshot capture, GUI
+    /// `load_token`) only ever sees the complete old or complete
+    /// new token, never a torn half-write. The snapshot guard
+    /// check and the rename run inside [`TRAKT_TOKEN_FILE_LOCK`],
+    /// so no in-process writer can slip between check and rename;
+    /// against another process the window is narrowed to the
+    /// recheck immediately before the rename.
+    ///
+    /// Snapshot clients only write when the file still holds the
+    /// captured content; a mismatch means the account was switched
+    /// mid-settlement and the new account's token must not be
+    /// overwritten — the rotated token stays in memory for this
+    /// settlement and the next one re-reads the file.
+    pub fn save_token(&mut self, token: &TraktToken) -> Result<()> {
         let json = serde_json::to_string_pretty(token)?;
-        std::fs::write(&self.token_path, json)?;
+        // Temp write outside the file lock: it touches only the
+        // unique temp path, so concurrent saves do not serialize
+        // on the flush.
+        let tmp = write_token_temp(&self.token_path, &json)?;
+        let _guard = TRAKT_TOKEN_FILE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.token_snapshot {
+            // Recheck inside the lock, immediately before the
+            // rename (local deviation P2-7).
+            let current = std::fs::read_to_string(&self.token_path).ok();
+            if current != self.token_file_snapshot {
+                let _ = std::fs::remove_file(&tmp);
+                tracing::warn!(
+                    "trakt: token file changed during settlement; \
+                     not overwriting it with the snapshot account's \
+                     refreshed token"
+                );
+                return Ok(());
+            }
+        }
+        if let Err(e) = rename_token_file(&tmp, &self.token_path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        sync_parent_dir(&self.token_path);
+        if self.token_snapshot {
+            // Own rotation: subsequent saves guard against the new
+            // content, so a second refresh in one settlement works.
+            self.token_file_snapshot = Some(json);
+        }
         Ok(())
+    }
+
+    /// Save under the shared auth critical section (local
+    /// deviation P2-5), for the auth mutations that only need the
+    /// lock around the final save (device-flow poll, code
+    /// exchange): a refresh in flight finishes (and persists its
+    /// rotation) before the new token lands, and a refresh that
+    /// starts afterwards re-reads the file and adopts the new
+    /// token instead of replaying the old grant. Refresh itself
+    /// holds the lock across POST + save and calls `save_token`
+    /// directly — taking this helper there would deadlock.
+    async fn save_token_under_auth_lock(
+        &mut self,
+        token: &TraktToken,
+    ) -> Result<()> {
+        let _guard = TRAKT_AUTH_LOCK.lock().await;
+        self.save_token(token)
+    }
+
+    /// Fetch the authenticated account's username (`GET
+    /// users/settings`), binding the token to its actual account
+    /// rather than the configured name. Local deviation: used to
+    /// verify a token that changed between enqueue and execution
+    /// (refresh rotation vs account switch are indistinguishable
+    /// from the file alone).
+    pub async fn fetch_username(&self) -> Result<String> {
+        let resp = crate::curl::send_retrying_with_retries(
+            DOMAIN,
+            self.http
+                .get(self.url("users/settings"))
+                .headers(self.auth_headers()),
+            IDEMPOTENT_READ_MAX_RETRIES,
+        )
+        .await?;
+        if !resp.status().is_success() {
+            let status = resp.status().as_u16();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(SyncError::Api { status, body });
+        }
+        let value: serde_json::Value = resp.json().await?;
+        value
+            .get("user")
+            .and_then(|u| u.get("username"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| SyncError::Api {
+                status: 200,
+                body: "users/settings missing user.username".to_owned(),
+            })
     }
 
     /// Load a previously saved token from disk.
@@ -348,10 +732,17 @@ impl TraktApi {
     /// Returns `Ok(true)` when a token was found and loaded, `Ok(false)` when
     /// no file exists yet.
     pub fn load_token(&mut self) -> Result<bool> {
-        if !self.token_path.exists() {
-            return Ok(false);
-        }
-        let data = std::fs::read_to_string(&self.token_path)?;
+        // Read directly instead of exists-then-read: with atomic
+        // rename saves (P2-7) the read sees a complete old or new
+        // token, and a file deleted in between is simply "no
+        // token", not an IO error.
+        let data = match std::fs::read_to_string(&self.token_path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(false);
+            }
+            Err(e) => return Err(e.into()),
+        };
         let tok: TraktToken = serde_json::from_str(&data)?;
         self.token = Some(tok);
         Ok(true)
@@ -423,7 +814,11 @@ impl TraktApi {
             match resp.status().as_u16() {
                 200 => {
                     let tok: TraktToken = resp.json().await?;
-                    self.save_token(&tok)?;
+                    // Only the final save takes the auth lock
+                    // (P2-5): holding it across the whole poll
+                    // would block a settlement refresh for the
+                    // device flow's full expiry window.
+                    self.save_token_under_auth_lock(&tok).await?;
                     self.token = Some(tok.clone());
                     return Ok(tok);
                 }
@@ -485,14 +880,170 @@ impl TraktApi {
             return Err(SyncError::Api { status, body });
         }
         let token: TraktToken = resp.json().await?;
-        self.save_token(&token)?;
+        self.save_token_under_auth_lock(&token).await?;
         self.token = Some(token.clone());
         info!("trakt: authorization code exchanged for token");
         Ok(token)
     }
 
+    /// Reconcile the in-memory token with the token file after
+    /// acquiring [`TRAKT_AUTH_LOCK`] (local deviation P2-5).
+    /// Returns `Ok(true)` when a valid file token was adopted and
+    /// no refresh POST is needed; `Ok(false)` to proceed with the
+    /// in-memory (or adopted expired file) refresh token.
+    ///
+    /// Non-snapshot clients (GUI test/refresh-auth) simply follow
+    /// the file, exactly as a fresh `load_token` would: a valid
+    /// different token is adopted, an expired different token's
+    /// refresh grant replaces the possibly-consumed in-memory one.
+    ///
+    /// Snapshot clients (settlement) must not silently follow the
+    /// file — a changed file is either the winner's rotation of
+    /// the same account or a mid-settlement account switch, and
+    /// the two are indistinguishable from the file alone. A valid
+    /// changed token is therefore adopted only after
+    /// `fetch_username` proves it belongs to the configured user
+    /// (one extra GET, replacing the refresh POST that would have
+    /// earned `invalid_grant`); a proven switch falls through to
+    /// refreshing the snapshot grant, whose save the snapshot
+    /// guard keeps from overwriting the new account. When identity
+    /// cannot be proven (no configured username, changed token
+    /// already expired, settings lookup failed) the refresh is
+    /// deferred with a generic error rather than replaying a
+    /// possibly-consumed grant or consuming the other account's:
+    /// the next settlement re-snapshots the file and its gate
+    /// verifies or drops there.
+    async fn reconcile_file_token_locked(&mut self) -> Result<bool> {
+        let current = std::fs::read_to_string(&self.token_path).ok();
+        let candidate = current
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<TraktToken>(text).ok());
+        let Some(candidate) = candidate else {
+            // Missing/corrupt file: proceed with the in-memory
+            // grant; the save recreates or (snapshot guard)
+            // refuses to overwrite the file.
+            return Ok(false);
+        };
+        let mem_refresh = self
+            .token
+            .as_ref()
+            .map(|t| t.refresh_token.clone())
+            .unwrap_or_default();
+
+        if !self.token_snapshot {
+            if candidate.is_valid() && candidate.is_usable() {
+                let differs = self.token.as_ref().is_none_or(|t| {
+                    t.access_token != candidate.access_token
+                        || t.refresh_token != candidate.refresh_token
+                });
+                if differs {
+                    debug!(
+                        "trakt: adopting valid token written by a \
+                         concurrent auth flow; skipping refresh"
+                    );
+                    self.token = Some(candidate);
+                    return Ok(true);
+                }
+                // Same valid token already in memory: an explicit
+                // refresh still POSTs, as before.
+                return Ok(false);
+            }
+            if candidate.is_usable() && candidate.refresh_token != mem_refresh {
+                // Newer grant on disk; the in-memory one may
+                // already be consumed by the winner's rotation.
+                self.token = Some(candidate);
+            } else if self.token.is_none() && candidate.is_usable() {
+                self.token = Some(candidate);
+            }
+            return Ok(false);
+        }
+
+        // Snapshot client.
+        if current == self.token_file_snapshot || self.token.is_none() {
+            return Ok(false);
+        }
+        if candidate.refresh_token == mem_refresh {
+            // Same grant, fresher access token (e.g. rewritten by
+            // a concurrent save of the same account): no identity
+            // question to answer.
+            if candidate.is_valid() && candidate.is_usable() {
+                self.token = Some(candidate);
+                self.token_file_snapshot = current;
+                return Ok(true);
+            }
+            // Same grant but expired/unusable (local deviation
+            // v13): still track the file content (and the token
+            // when usable) so the refresh below persists its
+            // rotation instead of being refused by the snapshot
+            // guard as a phantom account switch.
+            if candidate.is_usable() {
+                self.token = Some(candidate);
+            }
+            self.token_file_snapshot = current;
+            return Ok(false);
+        }
+        if !candidate.is_valid()
+            || !candidate.is_usable()
+            || self.user_id.is_empty()
+        {
+            warn!(
+                "trakt: token file changed during settlement and \
+                 the new token cannot be verified as the configured \
+                 account; deferring refresh to the next settlement"
+            );
+            return Err(SyncError::Api {
+                status: 409,
+                body: "trakt token file changed during settlement; \
+                       refresh deferred"
+                    .to_owned(),
+            });
+        }
+        // Prove the changed token is the configured account
+        // (rotation) before adopting it; a switch must not
+        // redirect this settlement.
+        let snapshot_token = self.token.replace(candidate);
+        match self.fetch_username().await {
+            Ok(name) if name.eq_ignore_ascii_case(&self.user_id) => {
+                debug!(
+                    "trakt: adopting concurrently rotated token \
+                     verified for the configured user; skipping \
+                     refresh"
+                );
+                self.token_file_snapshot = current;
+                Ok(true)
+            }
+            Ok(_) => {
+                debug!(
+                    "trakt: token file now holds a different \
+                     account; refreshing the snapshot grant"
+                );
+                self.token = snapshot_token;
+                Ok(false)
+            }
+            Err(e) => {
+                self.token = snapshot_token;
+                Err(e)
+            }
+        }
+    }
+
     /// Refresh the access token using the saved refresh token.
+    ///
+    /// Serialized process-wide on [`TRAKT_AUTH_LOCK`] across the
+    /// POST + save (local deviation P2-5): a concurrent refresh of
+    /// the same grant (settlement vs GUI test/auth) waits, then
+    /// re-reads the token file and adopts the winner's rotated
+    /// token instead of replaying the consumed grant into an
+    /// `invalid_grant` failure. Request delta for the loser:
+    /// refresh POST 1→0 (snapshot clients with a configured
+    /// username pay one `users/settings` GET to prove the rotated
+    /// token is the same account; see
+    /// `reconcile_file_token_locked`).
     pub async fn refresh_token(&mut self) -> Result<()> {
+        let _auth_guard = TRAKT_AUTH_LOCK.lock().await;
+        if self.reconcile_file_token_locked().await? {
+            return Ok(());
+        }
         let refresh = self
             .token
             .as_ref()
@@ -513,15 +1064,19 @@ impl TraktApi {
             "grant_type":    "refresh_token",
         });
 
-        // Routed through the shared retry helper (not `send_logged`: this body
-        // carries the client secret and must never be logged), so a transient
-        // 504 from Trakt's edge does not abandon the refresh.
-        let resp = crate::curl::send_retrying(
+        // Not `send_logged`: this body carries the client secret and must
+        // never be logged. Local deviation (P1-3): explicit zero retry
+        // budget — a blind retry after a timeout could replay an
+        // already-rotated refresh token and turn a transient failure into
+        // a definitive `invalid_grant` / Device Flow. The next settlement
+        // retries the refresh instead.
+        let resp = crate::curl::send_retrying_with_retries(
             DOMAIN,
             self.http
                 .post(self.url("oauth/token"))
                 .headers(self.base_headers())
                 .json(&body),
+            NON_IDEMPOTENT_MAX_RETRIES,
         )
         .await?;
 
@@ -542,7 +1097,7 @@ impl TraktApi {
     /// Returns `Ok(true)` if auth is ready.  Returns `Ok(false)` if the user
     /// must complete the Device Flow interactively.
     pub async fn ensure_auth(&mut self) -> Result<bool> {
-        if self.token.is_none() {
+        if self.token.is_none() && !self.token_snapshot {
             let loaded = self.load_token()?;
             debug!(
                 loaded,
@@ -551,13 +1106,19 @@ impl TraktApi {
             );
         }
         match &self.token {
-            Some(tok) if tok.is_valid() => {
+            // Local deviation (v14): expiry validity alone let a
+            // cold-loaded token with a blank access token (hand-
+            // edited / half-corrupt file, future expiry) skip
+            // refresh and eat a 401 every settlement. Blank access
+            // with a usable refresh token falls into refresh and
+            // self-heals.
+            Some(tok) if tok.is_valid() && tok.is_usable() => {
                 debug!("trakt: token valid");
                 Ok(true)
             }
             Some(_) => {
-                // Expired; try to refresh.
-                debug!("trakt: token expired, attempting refresh");
+                // Expired or unusable; try to refresh.
+                debug!("trakt: token expired or unusable, attempting refresh");
                 match self.refresh_token().await {
                     Ok(()) => {
                         debug!("trakt: token refreshed");
@@ -567,13 +1128,17 @@ impl TraktApi {
                         warn!("trakt: refresh failed: {e}");
                         // Surface the failure (timeout / 5xx / rejected refresh
                         // token) instead of masquerading as "no token", so the
-                        // sync layer can report an actionable failure. Trakt
-                        // returns HTTP 400 {"error":"invalid_grant"} for
-                        // expired/revoked refresh tokens; classify it as an
-                        // auth failure instead of a generic request error.
+                        // sync layer can report an actionable failure.
+                        // Local deviation (P1-3): only a definitive
+                        // HTTP 400 {"error":"invalid_grant"} classifies as
+                        // InvalidRefreshToken (the Device Flow trigger).
+                        // Transport errors and 5xx/429 — even ones whose
+                        // body mentions invalid_grant — stay generic
+                        // failures, so a Trakt outage never sends the user
+                        // through re-auth.
                         let e = match e {
-                            SyncError::Api { status: 400, body }
-                                if body.contains("invalid_grant") =>
+                            SyncError::Api { status, body }
+                                if is_invalid_grant(status, &body) =>
                             {
                                 SyncError::InvalidRefreshToken
                             }
@@ -655,12 +1220,15 @@ impl TraktApi {
             "shows":    shows,
         });
 
-        let resp = crate::curl::send_logged(
+        // Local deviation (P1-3): non-idempotent POST, explicit zero
+        // retry budget — a blind retry could duplicate history entries.
+        let resp = crate::curl::send_logged_with_retries(
             DOMAIN,
             self.http
                 .post(self.url("sync/history"))
                 .headers(self.auth_headers())
                 .json(&payload),
+            NON_IDEMPOTENT_MAX_RETRIES,
         )
         .await?;
         crate::curl::json_logged(DOMAIN, resp).await
@@ -707,12 +1275,15 @@ impl TraktApi {
         };
 
         debug!(path, progress, "trakt: POST /{path}");
-        let resp = crate::curl::send_logged(
+        // Local deviation (P1-3): non-idempotent POST, explicit zero
+        // retry budget (see `NON_IDEMPOTENT_MAX_RETRIES`).
+        let resp = crate::curl::send_logged_with_retries(
             DOMAIN,
             self.http
                 .post(self.url(path))
                 .headers(self.auth_headers())
                 .json(&payload),
+            NON_IDEMPOTENT_MAX_RETRIES,
         )
         .await?;
         let (status, body) = crate::curl::read_logged(DOMAIN, resp).await?;
@@ -742,9 +1313,10 @@ impl TraktApi {
             "users/{}/history/{}s/{}",
             self.user_id, item_type, trakt_id
         );
-        let resp = crate::curl::send_logged(
+        let resp = crate::curl::send_logged_with_retries(
             DOMAIN,
             self.http.get(self.url(&path)).headers(self.auth_headers()),
+            IDEMPOTENT_READ_MAX_RETRIES,
         )
         .await?;
 
@@ -778,9 +1350,10 @@ impl TraktApi {
                 url = format!("{}?type={}", url, t);
             }
         }
-        let resp = crate::curl::send_logged(
+        let resp = crate::curl::send_logged_with_retries(
             DOMAIN,
             self.http.get(&url).headers(self.auth_headers()),
+            IDEMPOTENT_READ_MAX_RETRIES,
         )
         .await?;
 
@@ -798,7 +1371,13 @@ impl TraktApi {
     }
 
     /// Resolve the numeric Trakt id for a movie/episode from its external
-    /// provider ids, returning `None` when none of them resolve.
+    /// provider ids.
+    ///
+    /// Three-state result (local deviation from upstream's `Option`, which
+    /// collapsed the last two): `Ok(Some(id))` resolved, `Ok(None)` no
+    /// provider id matched on Trakt, `Err(..)` every lookup that could have
+    /// matched failed transiently (network/auth/5xx/parse), so callers can
+    /// report a classified failure instead of "unmatched".
     ///
     /// Tries `tvdb` → `tmdb` → `imdb` in turn (tvdb matches episodes most
     /// reliably).
@@ -806,7 +1385,7 @@ impl TraktApi {
         &self,
         kind: TraktItemKind,
         ids: &TraktIds,
-    ) -> Option<u64> {
+    ) -> Result<Option<u64>> {
         let type_str = match kind {
             TraktItemKind::Movie => "movie",
             TraktItemKind::Episode => "episode",
@@ -815,28 +1394,33 @@ impl TraktApi {
     }
 
     /// Resolve the numeric Trakt id for a **show** from its external provider
-    /// ids, returning `None` when none of them resolve.
+    /// ids; see [`Self::resolve_trakt_id`] for the three-state result.
     ///
     /// Used to address the whole-show watched-progress query
     /// ([`Self::show_watched_episodes`]); episodes are then matched by season and
     /// number rather than per-episode ids the media server often omits.
-    pub async fn resolve_show_trakt_id(&self, ids: &TraktIds) -> Option<u64> {
-        self.resolve_show_target(ids).await.map(|r| r.trakt)
+    pub async fn resolve_show_trakt_id(
+        &self,
+        ids: &TraktIds,
+    ) -> Result<Option<u64>> {
+        Ok(self.resolve_show_target(ids).await?.map(|r| r.trakt))
     }
 
-    /// Resolve both the numeric Trakt id and web `slug` for a **show**.
+    /// Resolve both the numeric Trakt id and web `slug` for a **show**;
+    /// see [`Self::resolve_trakt_id`] for the three-state result.
     pub async fn resolve_show_target(
         &self,
         ids: &TraktIds,
-    ) -> Option<TraktResolvedIds> {
+    ) -> Result<Option<TraktResolvedIds>> {
         self.resolve_target_for_type("show", ids).await
     }
 
-    /// Resolve both the numeric Trakt id and web `slug` for a **movie**.
+    /// Resolve both the numeric Trakt id and web `slug` for a **movie**;
+    /// see [`Self::resolve_trakt_id`] for the three-state result.
     pub async fn resolve_movie_target(
         &self,
         ids: &TraktIds,
-    ) -> Option<TraktResolvedIds> {
+    ) -> Result<Option<TraktResolvedIds>> {
         self.resolve_target_for_type("movie", ids).await
     }
 
@@ -846,41 +1430,54 @@ impl TraktApi {
         &self,
         type_str: &str,
         ids: &TraktIds,
-    ) -> Option<u64> {
-        self.resolve_target_for_type(type_str, ids)
-            .await
-            .map(|r| r.trakt)
+    ) -> Result<Option<u64>> {
+        Ok(self
+            .resolve_target_for_type(type_str, ids)
+            .await?
+            .map(|r| r.trakt))
     }
 
     /// Shared lookup returning both `{type}.ids.trakt` and `{type}.ids.slug`.
+    ///
+    /// A transient failure on one provider does not stop the remaining
+    /// providers from resolving; it is only surfaced (the first such error)
+    /// when nothing resolved, because that provider might have matched.
+    /// `Ok(None)` therefore means every attempted lookup completed and none
+    /// matched (including "no usable ids at all").
     async fn resolve_target_for_type(
         &self,
         type_str: &str,
         ids: &TraktIds,
-    ) -> Option<TraktResolvedIds> {
-        if let (Some(trakt), Some(slug)) = (
-            ids.trakt,
-            ids.slug.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-        ) {
-            return Some(TraktResolvedIds {
-                trakt,
-                slug: Some(slug.to_owned()),
-            });
+    ) -> Result<Option<TraktResolvedIds>> {
+        if let Some(trakt) = ids.trakt {
+            let slug = ids
+                .slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            return Ok(Some(TraktResolvedIds { trakt, slug }));
         }
         let lookups = [
             ("tvdb", ids.tvdb.map(|v| v.to_string())),
             ("tmdb", ids.tmdb.map(|v| v.to_string())),
             ("imdb", ids.imdb.clone()),
         ];
+        let mut first_transient: Option<SyncError> = None;
         for (provider, id) in lookups {
             let Some(id) = id else {
                 continue;
             };
-            let Ok(results) =
-                self.id_lookup(provider, &id, Some(type_str)).await
-            else {
-                continue;
-            };
+            let results =
+                match self.id_lookup(provider, &id, Some(type_str)).await {
+                    Ok(results) => results,
+                    Err(e) => {
+                        if first_transient.is_none() {
+                            first_transient = Some(e);
+                        }
+                        continue;
+                    }
+                };
             for r in &results {
                 let Some(obj_ids) = r.get(type_str).and_then(|o| o.get("ids"))
                 else {
@@ -895,91 +1492,177 @@ impl TraktApi {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
-                    return Some(TraktResolvedIds { trakt, slug });
+                    return Ok(Some(TraktResolvedIds { trakt, slug }));
                 }
             }
         }
-        ids.trakt.map(|trakt| TraktResolvedIds {
-            trakt,
-            slug: ids
-                .slug
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned),
-        })
+        match first_transient {
+            Some(e) => Err(e),
+            None => Ok(None),
+        }
     }
 
     /// Fetch the authenticated user's watch history for a show.
     ///
-    /// Calls `GET /sync/history/shows/{show_trakt_id}?limit=250` (one request for
-    /// the whole show) and indexes watched episodes by both provider IDs and
-    /// season/number. Returns an empty history on 404 (show unknown / not watched).
+    /// Calls `GET /sync/history/shows/{show_trakt_id}` with Trakt
+    /// pagination (`page`/`limit`) and indexes watched episodes by both
+    /// provider IDs and season/number. Returns an empty history on a
+    /// first-page 404 (show unknown / not watched).
+    ///
+    /// Local deviation (P1-6): upstream fetched a single `limit=250`
+    /// page, silently truncating long shows (and re-marking episodes
+    /// beyond the first 250 history entries). This pages until a short
+    /// page. The curl abstraction drops response headers, so
+    /// `X-Pagination-*` totals are unavailable and a history whose size
+    /// is an exact multiple of the page limit costs one extra empty-page
+    /// request. Paging is capped (see `SHOW_HISTORY_MAX_PAGES`); hitting
+    /// the cap, a mid-pagination 404/error, a non-array 200 body, or a
+    /// server that ignores `page` (identical full page repeated) is an
+    /// error, never a silently partial history — the caller skips
+    /// backfill and reports the failure instead of re-marking episodes
+    /// the truncated view could not see.
     pub async fn show_watch_history(
         &self,
         show_trakt_id: u64,
     ) -> Result<TraktShowHistory> {
+        /// Entries per page (Trakt's documented maximum page size).
+        const PAGE_LIMIT: usize = 250;
+        /// Full pages accepted before the truncation probe: at most
+        /// 40 * 250 = 10,000 history entries, plus one probe page so a
+        /// history of exactly 10,000 (or up to 10,249) entries still
+        /// succeeds; a full probe page means the history continues past
+        /// the cap and is reported as an error.
+        const MAX_PAGES: usize = 40;
+
         let path = format!("sync/history/shows/{show_trakt_id}");
-        let resp = crate::curl::send_logged(
-            DOMAIN,
-            self.http
-                .get(self.url(&path))
-                .query(&[("limit", "250")])
-                .headers(self.auth_headers()),
-        )
-        .await?;
-
-        let (status, body) = crate::curl::read_logged(DOMAIN, resp).await?;
-        if status.as_u16() == 404 {
-            return Ok(TraktShowHistory::default());
-        }
-        if !status.is_success() {
-            return Err(SyncError::Api {
-                status: status.as_u16(),
-                body,
-            });
-        }
-        let json: serde_json::Value =
-            serde_json::from_str(&body).map_err(SyncError::Json)?;
-
         let mut history = TraktShowHistory::default();
-        let Some(items) = json.as_array() else {
-            return Ok(history);
-        };
+        let mut prev_first_id: Option<u64> = None;
 
-        for item in items {
-            let Some(ep) = item.get("episode") else {
-                continue;
-            };
-            let season = ep.get("season").and_then(serde_json::Value::as_u64);
-            let number = ep.get("number").and_then(serde_json::Value::as_u64);
-            if let (Some(s), Some(n)) = (season, number)
-                && let (Ok(s), Ok(n)) = (u32::try_from(s), u32::try_from(n))
-            {
-                history.season_episodes.insert((s, n));
+        let mut page = 0usize;
+        loop {
+            page += 1;
+            let resp = crate::curl::send_logged_with_retries(
+                DOMAIN,
+                self.http
+                    .get(self.url(&path))
+                    .query(&[
+                        ("page", page.to_string()),
+                        ("limit", PAGE_LIMIT.to_string()),
+                    ])
+                    .headers(self.auth_headers()),
+                IDEMPOTENT_READ_MAX_RETRIES,
+            )
+            .await?;
+
+            let (status, body) = crate::curl::read_logged(DOMAIN, resp).await?;
+            if status.as_u16() == 404 && page == 1 {
+                return Ok(TraktShowHistory::default());
             }
-            if let Some(ids) = ep.get("ids") {
-                if let Some(tvdb) =
-                    ids.get("tvdb").and_then(serde_json::Value::as_u64)
-                {
-                    history.tvdb_ids.insert(tvdb);
+            if !status.is_success() {
+                return Err(SyncError::Api {
+                    status: status.as_u16(),
+                    body,
+                });
+            }
+            let json: serde_json::Value =
+                serde_json::from_str(&body).map_err(SyncError::Json)?;
+            let Some(items) = json.as_array() else {
+                // A 200 that is not a history array must not read as
+                // "nothing watched" (that would re-mark everything).
+                return Err(SyncError::MissingField {
+                    field: "history array",
+                });
+            };
+
+            // A server/proxy ignoring `page` repeats page 1 verbatim;
+            // detect it on the second full page instead of burning the
+            // whole page cap on duplicates.
+            let first_id = items
+                .first()
+                .and_then(|item| item.get("id"))
+                .and_then(serde_json::Value::as_u64);
+            if page > 1 && first_id.is_some() && first_id == prev_first_id {
+                return Err(SyncError::Api {
+                    status: status.as_u16(),
+                    body: format!(
+                        "trakt show history pagination repeated page 1 at page {page}"
+                    ),
+                });
+            }
+            prev_first_id = first_id;
+
+            for item in items {
+                let Some(ep) = item.get("episode") else {
+                    continue;
+                };
+                let season =
+                    ep.get("season").and_then(serde_json::Value::as_u64);
+                let number =
+                    ep.get("number").and_then(serde_json::Value::as_u64);
+                let season_number = match (season, number) {
+                    (Some(s), Some(n)) => {
+                        match (u32::try_from(s), u32::try_from(n)) {
+                            (Ok(s), Ok(n)) => Some((s, n)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(sn) = season_number {
+                    history.season_episodes.insert(sn);
+                    // Local deviation (P2-3): always record the kind
+                    // mask (0 when the entry carries no usable id)
+                    // so is_watched can distinguish asymmetric ids
+                    // from an authoritative mismatch.
+                    history.season_episode_id_kinds.entry(sn).or_insert(0);
                 }
-                if let Some(tmdb) =
-                    ids.get("tmdb").and_then(serde_json::Value::as_u64)
-                {
-                    history.tmdb_ids.insert(tmdb);
-                }
-                if let Some(imdb) =
-                    ids.get("imdb").and_then(serde_json::Value::as_str)
-                {
-                    let trimmed = imdb.trim();
-                    if !trimmed.is_empty() {
-                        history.imdb_ids.insert(trimmed.to_owned());
+                if let Some(ids) = ep.get("ids") {
+                    let mut kinds = 0u8;
+                    if let Some(tvdb) =
+                        ids.get("tvdb").and_then(serde_json::Value::as_u64)
+                        && tvdb != 0
+                    {
+                        history.tvdb_ids.insert(tvdb);
+                        kinds |= ID_KIND_TVDB;
+                    }
+                    if let Some(tmdb) =
+                        ids.get("tmdb").and_then(serde_json::Value::as_u64)
+                        && tmdb != 0
+                    {
+                        history.tmdb_ids.insert(tmdb);
+                        kinds |= ID_KIND_TMDB;
+                    }
+                    if let Some(imdb) =
+                        ids.get("imdb").and_then(serde_json::Value::as_str)
+                        && usable_imdb(imdb)
+                    {
+                        history
+                            .imdb_ids
+                            .insert(imdb.trim().to_ascii_lowercase());
+                        kinds |= ID_KIND_IMDB;
+                    }
+                    if let Some(sn) = season_number {
+                        *history
+                            .season_episode_id_kinds
+                            .entry(sn)
+                            .or_insert(0) |= kinds;
                     }
                 }
             }
+
+            if items.len() < PAGE_LIMIT {
+                return Ok(history);
+            }
+            if page == MAX_PAGES + 1 {
+                return Err(SyncError::Api {
+                    status: status.as_u16(),
+                    body: format!(
+                        "trakt show history exceeds {} entries; refusing partial history",
+                        MAX_PAGES * PAGE_LIMIT
+                    ),
+                });
+            }
         }
-        Ok(history)
     }
 
     /// Fetch the authenticated user's completed-episode progress for a show.
@@ -992,12 +1675,13 @@ impl TraktApi {
         show_trakt_id: u64,
     ) -> Result<Vec<TraktEpisode>> {
         let path = format!("shows/{show_trakt_id}/progress/watched");
-        let resp = crate::curl::send_logged(
+        let resp = crate::curl::send_logged_with_retries(
             DOMAIN,
             self.http
                 .get(self.url(&path))
                 .query(&[("hidden", "false"), ("specials", "false")])
                 .headers(self.auth_headers()),
+            IDEMPOTENT_READ_MAX_RETRIES,
         )
         .await?;
 
@@ -1098,7 +1782,7 @@ pub async fn sync_history(
 mod tests {
     use super::*;
     use tempfile::NamedTempFile;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn test_token() -> TraktToken {
@@ -1395,6 +2079,41 @@ mod tests {
 
         let err = api.ensure_auth().await.unwrap_err();
         assert!(matches!(err, SyncError::InvalidRefreshToken));
+    }
+
+    #[tokio::test]
+    async fn ensure_auth_blank_access_cold_load_falls_into_refresh() {
+        // v14: a hand-edited / half-corrupt token file with a
+        // blank (whitespace) access token but future expiry must
+        // not take the fast path; it refreshes and self-heals.
+        let server = MockServer::start().await;
+        let new_tok = TraktToken {
+            access_token: "new_acc".into(),
+            token_type: "Bearer".into(),
+            expires_in: 7_776_000,
+            refresh_token: "new_ref".into(),
+            created_at: 1_000_000,
+        };
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::to_value(&new_tok).unwrap()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut api = make_api(&server).await;
+        let mut blank = test_token();
+        blank.access_token = "  ".into();
+        assert!(blank.is_valid());
+        assert!(!blank.is_usable());
+        api.save_token(&blank).unwrap();
+        api.token = None;
+
+        assert!(api.ensure_auth().await.unwrap());
+        assert_eq!(api.token.as_ref().unwrap().access_token, "new_acc");
     }
 
     // ── add_to_history ────────────────────────────────────────────────────────
@@ -1701,7 +2420,7 @@ mod tests {
         };
         let resolved = api.resolve_trakt_id(TraktItemKind::Episode, &ids).await;
         // The episode's own Trakt id is returned, not the show's.
-        assert_eq!(resolved, Some(42));
+        assert_eq!(resolved.ok(), Some(Some(42)));
     }
 
     #[tokio::test]
@@ -1712,7 +2431,7 @@ mod tests {
         let resolved = api
             .resolve_trakt_id(TraktItemKind::Episode, &TraktIds::default())
             .await;
-        assert_eq!(resolved, None);
+        assert_eq!(resolved.ok(), Some(None));
     }
 
     #[tokio::test]
@@ -1747,11 +2466,11 @@ mod tests {
         };
         let resolved = api.resolve_show_target(&ids).await;
         assert_eq!(
-            resolved,
-            Some(TraktResolvedIds {
+            resolved.ok(),
+            Some(Some(TraktResolvedIds {
                 trakt: 202569,
                 slug: Some("the-apothecary-diaries".to_owned()),
-            })
+            }))
         );
     }
 
@@ -1809,12 +2528,82 @@ mod tests {
         let mut p3 = std::collections::BTreeMap::new();
         p3.insert("IMDb".into(), "tt9999999".into());
         assert!(history.is_watched(&p3, None, None));
+        // IMDb ids compare case-insensitively (stored lowercased).
+        let mut p3_upper = std::collections::BTreeMap::new();
+        p3_upper.insert("imdb".into(), "TT9999999".into());
+        assert!(history.is_watched(&p3_upper, None, None));
 
         // Fallback to (season, number)
         let empty_map = std::collections::BTreeMap::new();
         assert!(history.is_watched(&empty_map, Some(1), Some(5)));
         assert!(!history.is_watched(&empty_map, Some(1), Some(6)));
         assert!(!history.is_watched(&empty_map, Some(2), Some(5)));
+
+        // Local deviation (P1-6): a present-but-unmatched provider id is
+        // authoritative — the (1, 5) season/number hit must not rescue
+        // an episode whose ids say it is a different episode.
+        for (key, value) in [("tvdb", "99999"), ("tmdb", "99999")] {
+            let mut mismatch = std::collections::BTreeMap::new();
+            mismatch.insert(key.into(), value.into());
+            assert!(
+                !history.is_watched(&mismatch, Some(1), Some(5)),
+                "{key} mismatch must not fall back to season/number"
+            );
+        }
+        // One matching id among mismatches still matches.
+        let mut mixed = std::collections::BTreeMap::new();
+        mixed.insert("tvdb".into(), "99999".into());
+        mixed.insert("tmdb".into(), "67890".into());
+        assert!(history.is_watched(&mixed, Some(9), Some(9)));
+
+        // Local deviation (P2-3): asymmetric id kinds fall back to
+        // season/number instead of re-marking forever. History (1,5)
+        // carries only tmdb; a tvdb-only query has nothing to compare.
+        let mut asym = TraktShowHistory::default();
+        asym.tmdb_ids.insert(67890);
+        asym.season_episodes.insert((1, 5));
+        asym.season_episode_id_kinds.insert((1, 5), ID_KIND_TMDB);
+        let mut tvdb_only = std::collections::BTreeMap::new();
+        tvdb_only.insert("tvdb".into(), "12345".into());
+        assert!(
+            asym.is_watched(&tvdb_only, Some(1), Some(5)),
+            "disjoint id kinds must fall back to season/number"
+        );
+        // Same kind, different value: authoritative mismatch.
+        let mut tmdb_other = std::collections::BTreeMap::new();
+        tmdb_other.insert("tmdb".into(), "11111".into());
+        assert!(!asym.is_watched(&tmdb_other, Some(1), Some(5)));
+        // Placeholder-only history entry (mask 0): fallback applies
+        // even with a usable query id.
+        let mut placeholder = TraktShowHistory::default();
+        placeholder.season_episodes.insert((1, 5));
+        placeholder.season_episode_id_kinds.insert((1, 5), 0);
+        assert!(placeholder.is_watched(&tvdb_only, Some(1), Some(5)));
+        // Placeholder query id is unusable: fallback applies.
+        let mut ph_query = std::collections::BTreeMap::new();
+        for ph in ["tt0000000", "tt0", "TT000", "tt00000000"] {
+            ph_query.insert("imdb".into(), ph.into());
+            assert!(
+                history.is_watched(&ph_query, Some(1), Some(5)),
+                "{ph} placeholder must be unusable"
+            );
+        }
+
+        // No *usable* id (unrelated key, blank, unparseable, sentinel 0)
+        // keeps the season/number fallback.
+        for (key, value) in [
+            ("anidb", "123"),
+            ("tvdb", "  "),
+            ("tvdb", "not-a-number"),
+            ("tmdb", "0"),
+        ] {
+            let mut unusable = std::collections::BTreeMap::new();
+            unusable.insert(key.into(), value.into());
+            assert!(
+                history.is_watched(&unusable, Some(1), Some(5)),
+                "{key}={value:?} is not usable; fallback must apply"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1853,5 +2642,1010 @@ mod tests {
         assert!(hist.tmdb_ids.contains(&7451589));
         assert!(hist.imdb_ids.contains("tt1234567"));
         assert!(hist.season_episodes.contains(&(1, 2)));
+    }
+
+    fn history_page(first_id: u64, count: u64) -> Vec<serde_json::Value> {
+        (0..count)
+            .map(|i| {
+                serde_json::json!({
+                    "id": first_id + i,
+                    "type": "episode",
+                    "episode": {
+                        "season": 1,
+                        "number": first_id + i,
+                        "ids": { "tvdb": 900_000 + first_id + i }
+                    }
+                })
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn show_watch_history_paginates_beyond_first_page() {
+        // Local deviation (P1-6): a full first page (250) must be
+        // followed by page 2; upstream stopped at 250 entries.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sync/history/shows/42"))
+            .and(query_param("page", "1"))
+            .and(query_param("limit", "250"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(history_page(1, 250)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/sync/history/shows/42"))
+            .and(query_param("page", "2"))
+            .and(query_param("limit", "250"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(history_page(251, 2)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut api = make_api(&server).await;
+        api.token = Some(test_token());
+        let hist = api.show_watch_history(42).await.unwrap();
+        assert_eq!(hist.season_episodes.len(), 252);
+        assert!(hist.season_episodes.contains(&(1, 252)));
+        assert!(hist.tvdb_ids.contains(&900_252));
+    }
+
+    #[tokio::test]
+    async fn show_watch_history_exact_page_multiple_probes_empty_page() {
+        // No X-Pagination headers in the curl abstraction: exactly 250
+        // entries costs one extra (empty) page-2 request, then succeeds.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sync/history/shows/42"))
+            .and(query_param("page", "1"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(history_page(1, 250)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/sync/history/shows/42"))
+            .and(query_param("page", "2"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut api = make_api(&server).await;
+        api.token = Some(test_token());
+        let hist = api.show_watch_history(42).await.unwrap();
+        assert_eq!(hist.season_episodes.len(), 250);
+    }
+
+    #[tokio::test]
+    async fn show_watch_history_repeated_page_is_error_not_partial() {
+        // A server ignoring `page` repeats the full first page: error
+        // after page 2 instead of silently indexing duplicates.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sync/history/shows/42"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(history_page(1, 250)),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let mut api = make_api(&server).await;
+        api.token = Some(test_token());
+        let err = api.show_watch_history(42).await.unwrap_err();
+        assert!(
+            matches!(err, SyncError::Api { status: 200, .. }),
+            "repeated page must error, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn show_watch_history_page_cap_is_error_not_partial() {
+        // Every page full with distinct ids: 40 capped pages + 1 probe
+        // page, then an error rather than a truncated history.
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        let server = MockServer::start().await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        Mock::given(method("GET"))
+            .and(path("/sync/history/shows/42"))
+            .respond_with(move |req: &wiremock::Request| {
+                hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let page: u64 = req
+                    .url
+                    .query_pairs()
+                    .find(|(k, _)| k == "page")
+                    .and_then(|(_, v)| v.parse().ok())
+                    .unwrap_or(1);
+                ResponseTemplate::new(200)
+                    .set_body_json(history_page((page - 1) * 250 + 1, 250))
+            })
+            .mount(&server)
+            .await;
+
+        let mut api = make_api(&server).await;
+        api.token = Some(test_token());
+        let err = api.show_watch_history(42).await.unwrap_err();
+        assert!(
+            matches!(err, SyncError::Api { status: 200, .. }),
+            "page cap must error, got {err:?}"
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 41);
+    }
+
+    #[tokio::test]
+    async fn show_watch_history_404_first_page_empty_non_array_errors() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/sync/history/shows/4040"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/sync/history/shows/42"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "error": "not a history" }),
+                ),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut api = make_api(&server).await;
+        api.token = Some(test_token());
+        let hist = api.show_watch_history(4040).await.unwrap();
+        assert!(hist.season_episodes.is_empty());
+        // A non-array 200 must not read as "nothing watched".
+        let err = api.show_watch_history(42).await.unwrap_err();
+        assert!(
+            matches!(err, SyncError::MissingField { .. }),
+            "non-array history must error, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn idempotent_read_single_attempt_on_503() {
+        // Local deviation (P1-5): Trakt GET reads share the Bangumi/TMDB
+        // zero-retry budget — one attempt on a transient 503, the next
+        // settlement is the retry.
+        let server = MockServer::start().await;
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        Mock::given(method("GET"))
+            .and(path("/search/tmdb/424242"))
+            .respond_with(counting_503(hits.clone()))
+            .mount(&server)
+            .await;
+        let mut api = make_api(&server).await;
+        api.token = Some(test_token());
+        assert!(api.id_lookup("tmdb", "424242", Some("show")).await.is_err());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn resolve_show_target_short_circuits_when_trakt_id_known_without_slug()
+     {
+        let server = MockServer::start().await;
+        // Must NOT call /search when numeric `trakt` ID is already present.
+        Mock::given(method("GET"))
+            .and(path("/search/tmdb/211089"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let mut api = make_api(&server).await;
+        api.token = Some(test_token());
+        let ids = TraktIds {
+            trakt: Some(202569),
+            tmdb: Some(211089),
+            ..Default::default()
+        };
+        assert_eq!(
+            api.resolve_show_target(&ids).await.ok(),
+            Some(Some(TraktResolvedIds {
+                trakt: 202569,
+                slug: None,
+            }))
+        );
+    }
+
+    // ── Local deviation: three-state resolve (not-found vs transient) ────
+
+    #[tokio::test]
+    async fn resolve_show_target_not_found_is_ok_none() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search/tmdb/424242"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut api = make_api(&server).await;
+        api.token = Some(test_token());
+        let ids = TraktIds {
+            tmdb: Some(424242),
+            ..Default::default()
+        };
+        assert_eq!(api.resolve_show_target(&ids).await.ok(), Some(None));
+    }
+
+    #[tokio::test]
+    async fn resolve_show_target_transient_failure_is_err_not_unmatched() {
+        let server = MockServer::start().await;
+        // 500 is not in the retryable set (502/503/504/429), so one attempt.
+        Mock::given(method("GET"))
+            .and(path("/search/tmdb/424242"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut api = make_api(&server).await;
+        api.token = Some(test_token());
+        let ids = TraktIds {
+            tmdb: Some(424242),
+            ..Default::default()
+        };
+        let resolved = api.resolve_show_target(&ids).await;
+        assert!(
+            matches!(resolved, Err(SyncError::Api { status: 500, .. })),
+            "transient resolve must surface as Err, got {resolved:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_show_target_transient_provider_falls_through_to_next() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/search/tvdb/111"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/search/tmdb/222"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!([{
+                    "type": "show",
+                    "show": { "ids": { "trakt": 333, "slug": "fallback-show" } }
+                }]),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut api = make_api(&server).await;
+        api.token = Some(test_token());
+        let ids = TraktIds {
+            tvdb: Some(111),
+            tmdb: Some(222),
+            ..Default::default()
+        };
+        assert_eq!(
+            api.resolve_show_target(&ids).await.ok(),
+            Some(Some(TraktResolvedIds {
+                trakt: 333,
+                slug: Some("fallback-show".to_owned()),
+            }))
+        );
+    }
+
+    // ── Local deviation (P1-3): non-idempotent POST retry budget ─────────
+
+    fn counting_503(
+        hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> impl Fn(&wiremock::Request) -> ResponseTemplate {
+        move |_req: &wiremock::Request| {
+            hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ResponseTemplate::new(503)
+        }
+    }
+
+    #[tokio::test]
+    async fn add_to_history_single_attempt_on_503() {
+        let server = MockServer::start().await;
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/sync/history"))
+            .respond_with(counting_503(hits.clone()))
+            .mount(&server)
+            .await;
+        let mut api = make_api(&server).await;
+        api.token = Some(test_token());
+        let items = vec![TraktHistoryItem {
+            kind: TraktItemKind::Movie,
+            ids: TraktIds {
+                imdb: Some("tt1234567".into()),
+                ..Default::default()
+            },
+            episode: None,
+            watched_at: None,
+        }];
+        assert!(api.add_to_history(&items).await.is_err());
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn scrobble_single_attempt_on_503() {
+        let server = MockServer::start().await;
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/scrobble/stop"))
+            .respond_with(counting_503(hits.clone()))
+            .mount(&server)
+            .await;
+        let mut api = make_api(&server).await;
+        api.token = Some(test_token());
+        let item = TraktHistoryItem {
+            kind: TraktItemKind::Movie,
+            ids: TraktIds {
+                imdb: Some("tt1".into()),
+                ..Default::default()
+            },
+            episode: None,
+            watched_at: None,
+        };
+        assert!(
+            api.scrobble(ScrobbleAction::Stop, &item, 100.0)
+                .await
+                .is_err()
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn refresh_single_attempt_on_503_and_not_invalid_grant() {
+        // A 503 whose body even mentions invalid_grant is not a definitive
+        // rejection: one attempt, generic Api error, no Device Flow.
+        let server = MockServer::start().await;
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(move |_req: &wiremock::Request| {
+                hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ResponseTemplate::new(503).set_body_json(
+                    serde_json::json!({ "error": "invalid_grant" }),
+                )
+            })
+            .mount(&server)
+            .await;
+        let mut api = make_api(&server).await;
+        let mut expired = test_token();
+        expired.expires_in = 0;
+        expired.created_at = 0;
+        api.token = Some(expired);
+        let err = api.ensure_auth().await.unwrap_err();
+        assert!(
+            matches!(err, SyncError::Api { status: 503, .. }),
+            "503 must not classify as invalid_grant: {err:?}"
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn refresh_transport_error_is_not_invalid_grant() {
+        // Connection refused (nothing listening): transport error, never
+        // InvalidRefreshToken, so no Device Flow on a network outage.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let tmp = NamedTempFile::new().unwrap();
+        let mut api = TraktApi::new(
+            "cid",
+            "csec",
+            "user1",
+            tmp.path(),
+            format!("http://{addr}"),
+            crate::SyncProxy::default(),
+        )
+        .unwrap();
+        let mut expired = test_token();
+        expired.expires_in = 0;
+        expired.created_at = 0;
+        api.token = Some(expired);
+        let err = api.ensure_auth().await.unwrap_err();
+        assert!(
+            matches!(err, SyncError::Http(_)),
+            "transport error must stay generic: {err:?}"
+        );
+    }
+
+    #[test]
+    fn is_invalid_grant_requires_definitive_400() {
+        assert!(is_invalid_grant(400, r#"{"error":"invalid_grant"}"#));
+        assert!(!is_invalid_grant(503, r#"{"error":"invalid_grant"}"#));
+        assert!(!is_invalid_grant(429, r#"{"error":"invalid_grant"}"#));
+        assert!(!is_invalid_grant(400, r#"{"error":"invalid_client"}"#));
+        assert!(!is_invalid_grant(
+            400,
+            r#"{"error_description":"invalid_grant"}"#
+        ));
+        assert!(!is_invalid_grant(400, "invalid_grant"));
+        assert!(!is_invalid_grant(400, ""));
+    }
+
+    // ── Local deviation (P2-5/P2-7): auth lock + atomic token file ──
+
+    fn token_with(
+        access: &str,
+        refresh: &str,
+        expires_in: u64,
+        created_at: u64,
+    ) -> TraktToken {
+        TraktToken {
+            access_token: access.into(),
+            token_type: "Bearer".into(),
+            expires_in,
+            refresh_token: refresh.into(),
+            created_at,
+        }
+    }
+
+    fn now_secs() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    fn expired_token(refresh: &str) -> TraktToken {
+        token_with("old_acc", refresh, 0, 0)
+    }
+
+    fn valid_token(access: &str, refresh: &str) -> TraktToken {
+        token_with(access, refresh, 86_400, now_secs())
+    }
+
+    fn api_at(server: &MockServer, path: &Path, user: &str) -> TraktApi {
+        TraktApi::new(
+            "cid",
+            "csec",
+            user,
+            path,
+            server.uri(),
+            crate::SyncProxy::default(),
+        )
+        .unwrap()
+    }
+
+    fn dir_entry_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn concurrent_refresh_same_grant_posts_once() {
+        // Settlement (snapshot) vs GUI test/auth (non-snapshot),
+        // both holding the same expired token: exactly one refresh
+        // POST may happen; the loser adopts the rotated token
+        // instead of replaying the consumed grant into
+        // invalid_grant. The snapshot loser additionally verifies
+        // the account via users/settings (at most one GET).
+        let server = MockServer::start().await;
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let rotated = valid_token("rotated_acc", "rotated_ref");
+        let rotated_json = serde_json::to_value(&rotated).unwrap();
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(move |_req: &wiremock::Request| {
+                hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ResponseTemplate::new(200)
+                    .set_body_json(rotated_json.clone())
+                    .set_delay(Duration::from_millis(150))
+            })
+            .mount(&server)
+            .await;
+        let settings_hits =
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let settings_clone = settings_hits.clone();
+        Mock::given(method("GET"))
+            .and(path("/users/settings"))
+            .respond_with(move |_req: &wiremock::Request| {
+                settings_clone
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "user": { "username": "user1" } }),
+                )
+            })
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join(TraktApi::TOKEN_FILE_NAME);
+        let expired = expired_token("shared_ref");
+        let content = serde_json::to_string_pretty(&expired).unwrap();
+        std::fs::write(&token_path, &content).unwrap();
+
+        let mut gui = api_at(&server, &token_path, "user1");
+        assert!(gui.load_token().unwrap());
+        let mut settlement = api_at(&server, &token_path, "user1");
+        settlement.set_snapshot_token(Some(expired), Some(content));
+
+        let gui_task = tokio::spawn(async move {
+            let result = gui.ensure_auth().await;
+            (result, gui.token.map(|t| t.access_token))
+        });
+        let settlement_task = tokio::spawn(async move {
+            let result = settlement.ensure_auth().await;
+            (result, settlement.token.map(|t| t.access_token))
+        });
+        let (gui_result, gui_access) = gui_task.await.unwrap();
+        let (settlement_result, settlement_access) =
+            settlement_task.await.unwrap();
+        assert!(gui_result.unwrap());
+        assert!(settlement_result.unwrap());
+        assert_eq!(gui_access.as_deref(), Some("rotated_acc"));
+        assert_eq!(settlement_access.as_deref(), Some("rotated_acc"));
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "loser must adopt, not replay the consumed grant"
+        );
+        assert!(
+            settings_hits.load(std::sync::atomic::Ordering::SeqCst) <= 1,
+            "only a snapshot loser verifies identity, once"
+        );
+        let on_disk: TraktToken = serde_json::from_str(
+            &std::fs::read_to_string(&token_path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(on_disk.refresh_token, "rotated_ref");
+        assert_eq!(
+            dir_entry_names(dir.path()),
+            [TraktApi::TOKEN_FILE_NAME.to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_refresh_adopts_verified_rotation_without_post() {
+        // File already rotated by the winner before the settlement
+        // refresh starts: verify username, adopt, zero refresh
+        // POSTs, file untouched.
+        let server = MockServer::start().await;
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(counting_503(hits.clone()))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/users/settings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "user": { "username": "User1" } }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join(TraktApi::TOKEN_FILE_NAME);
+        let candidate = valid_token("winner_acc", "winner_ref");
+        let candidate_content =
+            serde_json::to_string_pretty(&candidate).unwrap();
+        std::fs::write(&token_path, &candidate_content).unwrap();
+
+        let expired = expired_token("shared_ref");
+        let snapshot_content = serde_json::to_string_pretty(&expired).unwrap();
+        let mut api = api_at(&server, &token_path, "user1");
+        api.set_snapshot_token(Some(expired), Some(snapshot_content));
+        assert!(api.ensure_auth().await.unwrap());
+        assert_eq!(api.token.as_ref().unwrap().access_token, "winner_acc");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            std::fs::read_to_string(&token_path).unwrap(),
+            candidate_content
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_refresh_ignores_account_switch_and_keeps_file() {
+        // Changed file belongs to a different account: the
+        // settlement refreshes its own snapshot grant and the
+        // guard keeps the switched account's token on disk.
+        let server = MockServer::start().await;
+        let rotated = valid_token("snapshot_acc", "snapshot_ref2");
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({ "refresh_token": "shared_ref" }),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::to_value(&rotated).unwrap()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/users/settings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "user": { "username": "other" } }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join(TraktApi::TOKEN_FILE_NAME);
+        let switched = valid_token("other_acc", "other_ref");
+        let switched_content = serde_json::to_string_pretty(&switched).unwrap();
+        std::fs::write(&token_path, &switched_content).unwrap();
+
+        let expired = expired_token("shared_ref");
+        let snapshot_content = serde_json::to_string_pretty(&expired).unwrap();
+        let mut api = api_at(&server, &token_path, "user1");
+        api.set_snapshot_token(Some(expired), Some(snapshot_content));
+        assert!(api.ensure_auth().await.unwrap());
+        assert_eq!(api.token.as_ref().unwrap().access_token, "snapshot_acc");
+        assert_eq!(
+            std::fs::read_to_string(&token_path).unwrap(),
+            switched_content,
+            "snapshot rotation must not overwrite the switched account"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_refresh_defers_when_changed_token_unverifiable() {
+        // Changed-but-expired candidate, and valid candidate with
+        // no configured username: neither replay the snapshot
+        // grant (may be consumed) nor consume the file grant (may
+        // be another account's). Generic 409, zero POSTs, and
+        // never InvalidRefreshToken (no Device Flow trigger).
+        for (candidate, user) in [
+            (expired_token("winner_ref"), "user1"),
+            (valid_token("winner_acc", "winner_ref"), ""),
+        ] {
+            let server = MockServer::start().await;
+            let hits =
+                std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            Mock::given(method("POST"))
+                .and(path("/oauth/token"))
+                .respond_with(counting_503(hits.clone()))
+                .mount(&server)
+                .await;
+            let dir = tempfile::tempdir().unwrap();
+            let token_path = dir.path().join(TraktApi::TOKEN_FILE_NAME);
+            std::fs::write(
+                &token_path,
+                serde_json::to_string_pretty(&candidate).unwrap(),
+            )
+            .unwrap();
+            let expired = expired_token("shared_ref");
+            let snapshot_content =
+                serde_json::to_string_pretty(&expired).unwrap();
+            let mut api = api_at(&server, &token_path, user);
+            api.set_snapshot_token(Some(expired), Some(snapshot_content));
+            let err = api.ensure_auth().await.unwrap_err();
+            assert!(
+                matches!(err, SyncError::Api { status: 409, .. }),
+                "unverifiable change must defer generically: {err:?}"
+            );
+            assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert_eq!(api.token.as_ref().unwrap().refresh_token, "shared_ref");
+        }
+    }
+
+    #[tokio::test]
+    async fn gui_refresh_adopts_valid_file_token_without_post() {
+        let server = MockServer::start().await;
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(counting_503(hits.clone()))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join(TraktApi::TOKEN_FILE_NAME);
+        let candidate = valid_token("winner_acc", "winner_ref");
+        std::fs::write(
+            &token_path,
+            serde_json::to_string_pretty(&candidate).unwrap(),
+        )
+        .unwrap();
+        let mut api = api_at(&server, &token_path, "user1");
+        api.token = Some(expired_token("shared_ref"));
+        assert!(api.ensure_auth().await.unwrap());
+        assert_eq!(api.token.as_ref().unwrap().access_token, "winner_acc");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn gui_refresh_uses_newer_expired_file_grant() {
+        // File grant is newer but already expired: refresh that
+        // grant, not the possibly-consumed in-memory one.
+        let server = MockServer::start().await;
+        let rotated = valid_token("rotated_acc", "rotated_ref");
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({ "refresh_token": "newer_ref" }),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::to_value(&rotated).unwrap()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join(TraktApi::TOKEN_FILE_NAME);
+        std::fs::write(
+            &token_path,
+            serde_json::to_string_pretty(&expired_token("newer_ref")).unwrap(),
+        )
+        .unwrap();
+        let mut api = api_at(&server, &token_path, "user1");
+        api.token = Some(expired_token("shared_ref"));
+        assert!(api.ensure_auth().await.unwrap());
+        assert_eq!(api.token.as_ref().unwrap().access_token, "rotated_acc");
+        let on_disk: TraktToken = serde_json::from_str(
+            &std::fs::read_to_string(&token_path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(on_disk.refresh_token, "rotated_ref");
+    }
+
+    /// Local deviation (v13): rename retries sharing/access
+    /// errors a bounded number of times, then gives up;
+    /// non-retryable errors fail immediately.
+    #[test]
+    fn rename_with_retry_bounds_attempts() {
+        use std::cell::Cell;
+        let calls = Cell::new(0);
+        let result = super::rename_with_retry(5, || {
+            calls.set(calls.get() + 1);
+            if calls.get() < 3 {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls.get(), 3);
+
+        let calls = Cell::new(0);
+        let result = super::rename_with_retry(5, || {
+            calls.set(calls.get() + 1);
+            Err::<(), _>(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied,
+            ))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 5);
+
+        let calls = Cell::new(0);
+        let result = super::rename_with_retry(5, || {
+            calls.set(calls.get() + 1);
+            Err::<(), _>(std::io::Error::from(std::io::ErrorKind::NotFound))
+        });
+        assert!(result.is_err());
+        assert_eq!(calls.get(), 1);
+    }
+
+    /// Local deviation (v13): a file candidate with an empty
+    /// access token is never adopted, even with a future expiry —
+    /// the in-memory grant refreshes instead.
+    #[tokio::test]
+    async fn gui_refresh_does_not_adopt_empty_access_candidate() {
+        let server = MockServer::start().await;
+        let rotated = valid_token("rotated_acc", "rotated_ref");
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({ "refresh_token": "shared_ref" }),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::to_value(&rotated).unwrap()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join(TraktApi::TOKEN_FILE_NAME);
+        std::fs::write(
+            &token_path,
+            serde_json::to_string_pretty(&valid_token("", "newer_ref"))
+                .unwrap(),
+        )
+        .unwrap();
+        let mut api = api_at(&server, &token_path, "user1");
+        api.token = Some(expired_token("shared_ref"));
+        assert!(api.ensure_auth().await.unwrap());
+        assert_eq!(api.token.as_ref().unwrap().access_token, "rotated_acc");
+    }
+
+    /// Local deviation (v13): same-grant but expired file
+    /// candidate updates the snapshot tracking, so the refresh
+    /// rotation persists instead of being refused by the
+    /// snapshot guard as a phantom account switch.
+    #[tokio::test]
+    async fn snapshot_same_grant_expired_candidate_updates_snapshot() {
+        let server = MockServer::start().await;
+        let rotated = valid_token("rotated_acc", "rotated_ref");
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::to_value(&rotated).unwrap()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join(TraktApi::TOKEN_FILE_NAME);
+        // Same refresh grant, rewritten (expired) after capture.
+        let candidate = token_with("rewritten_acc", "shared_ref", 0, 0);
+        std::fs::write(
+            &token_path,
+            serde_json::to_string_pretty(&candidate).unwrap(),
+        )
+        .unwrap();
+        let expired = expired_token("shared_ref");
+        let snapshot_content = serde_json::to_string_pretty(&expired).unwrap();
+        let mut api = api_at(&server, &token_path, "user1");
+        api.set_snapshot_token(Some(expired), Some(snapshot_content));
+        assert!(api.ensure_auth().await.unwrap());
+        let on_disk: TraktToken = serde_json::from_str(
+            &std::fs::read_to_string(&token_path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            on_disk.refresh_token, "rotated_ref",
+            "rotation must persist past the snapshot guard"
+        );
+    }
+
+    #[test]
+    fn save_token_atomic_overwrite_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join(TraktApi::TOKEN_FILE_NAME);
+        let mut api = TraktApi::new(
+            "c",
+            "s",
+            "u",
+            &token_path,
+            "http://x",
+            crate::SyncProxy::default(),
+        )
+        .unwrap();
+        api.save_token(&valid_token("acc1", "ref1")).unwrap();
+        api.save_token(&valid_token("acc2", "ref2")).unwrap();
+        let on_disk: TraktToken = serde_json::from_str(
+            &std::fs::read_to_string(&token_path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(on_disk.access_token, "acc2");
+        assert_eq!(
+            dir_entry_names(dir.path()),
+            [TraktApi::TOKEN_FILE_NAME.to_owned()]
+        );
+    }
+
+    #[test]
+    fn snapshot_save_guard_blocks_overwrite_and_cleans_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join(TraktApi::TOKEN_FILE_NAME);
+        let switched_content =
+            serde_json::to_string_pretty(&valid_token("other", "other_ref"))
+                .unwrap();
+        std::fs::write(&token_path, &switched_content).unwrap();
+        let mut api = TraktApi::new(
+            "c",
+            "s",
+            "u",
+            &token_path,
+            "http://x",
+            crate::SyncProxy::default(),
+        )
+        .unwrap();
+        api.set_snapshot_token(
+            Some(expired_token("shared_ref")),
+            Some(
+                serde_json::to_string_pretty(&expired_token("shared_ref"))
+                    .unwrap(),
+            ),
+        );
+        api.save_token(&valid_token("snapshot_acc", "snapshot_ref2"))
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&token_path).unwrap(),
+            switched_content
+        );
+        assert_eq!(
+            dir_entry_names(dir.path()),
+            [TraktApi::TOKEN_FILE_NAME.to_owned()],
+            "guarded save must remove its temp file"
+        );
+    }
+
+    #[test]
+    fn concurrent_saves_leave_one_whole_token_and_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join(TraktApi::TOKEN_FILE_NAME);
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let path = token_path.clone();
+                std::thread::spawn(move || {
+                    let mut api = TraktApi::new(
+                        "c",
+                        "s",
+                        "u",
+                        &path,
+                        "http://x",
+                        crate::SyncProxy::default(),
+                    )
+                    .unwrap();
+                    api.save_token(&valid_token(
+                        &format!("acc{i}"),
+                        &format!("ref{i}"),
+                    ))
+                    .unwrap();
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        // Whoever renamed last wins whole; never a torn mix.
+        let on_disk: TraktToken = serde_json::from_str(
+            &std::fs::read_to_string(&token_path).unwrap(),
+        )
+        .unwrap();
+        let suffix = on_disk.access_token.strip_prefix("acc").unwrap();
+        assert_eq!(on_disk.refresh_token, format!("ref{suffix}"));
+        assert_eq!(
+            dir_entry_names(dir.path()),
+            [TraktApi::TOKEN_FILE_NAME.to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn exchange_code_saves_token_atomically() {
+        let server = MockServer::start().await;
+        let tok = valid_token("exchanged_acc", "exchanged_ref");
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::to_value(&tok).unwrap()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join(TraktApi::TOKEN_FILE_NAME);
+        let mut api = api_at(&server, &token_path, "user1");
+        let exchanged = api
+            .exchange_code("code", "http://localhost/trakt_auth")
+            .await
+            .unwrap();
+        assert_eq!(exchanged.access_token, "exchanged_acc");
+        let on_disk: TraktToken = serde_json::from_str(
+            &std::fs::read_to_string(&token_path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(on_disk.refresh_token, "exchanged_ref");
+        assert_eq!(
+            dir_entry_names(dir.path()),
+            [TraktApi::TOKEN_FILE_NAME.to_owned()]
+        );
     }
 }

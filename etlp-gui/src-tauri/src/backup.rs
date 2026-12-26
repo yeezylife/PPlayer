@@ -123,21 +123,41 @@ fn prune(dir: &Path) {
     }
 }
 
+/// Read the config to back up, seeding a default only when the file
+/// is genuinely absent. Any other read failure (permission denied,
+/// invalid UTF-8, is-a-directory, …) is an error and the existing
+/// file is left untouched: backing up must never replace a config it
+/// could not read with the default template and then archive that
+/// (Local deviation: config-writer closure).
+fn read_or_seed_config(
+    cfg: &Path,
+    seed: &dyn Fn(&Path) -> Result<bool, String>,
+) -> Result<String, String> {
+    match std::fs::read_to_string(cfg) {
+        Ok(c) => Ok(c),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            seed(cfg)?;
+            std::fs::read_to_string(cfg)
+                .map_err(|e| format!("read config: {e}"))
+        }
+        Err(e) => Err(format!(
+            "read config {}: {e}; existing config left untouched",
+            cfg.display()
+        )),
+    }
+}
+
 /// Back up the current config, returning the freshly created entry.
 ///
 /// The archive is named after the local time and contains `config.toml`. When
-/// no config exists yet the default template is written first so the backup is
-/// never empty. Old archives beyond [`MAX_BACKUPS`] are pruned afterwards.
+/// no config exists yet the default template is seeded first so the backup is
+/// never empty; an existing but unreadable config is an error, never
+/// overwritten (see [`read_or_seed_config`]). Old archives beyond
+/// [`MAX_BACKUPS`] are pruned afterwards.
 pub fn create_backup() -> Result<BackupEntry, String> {
     let cfg = config_path()?;
-    let content = match std::fs::read_to_string(&cfg) {
-        Ok(c) => c,
-        Err(_) => {
-            crate::commands::write_default_config(&cfg)?;
-            std::fs::read_to_string(&cfg)
-                .map_err(|e| format!("read config: {e}"))?
-        }
-    };
+    let content =
+        read_or_seed_config(&cfg, &crate::commands::seed_default_config)?;
 
     let dir = backup_dir()?;
     let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
@@ -218,16 +238,26 @@ fn read_zip(path: &Path) -> Result<String, String> {
     Ok(content)
 }
 
+/// Validate a backup's config payload as a full Config (not just TOML
+/// syntax), so a type/enum-invalid backup is rejected before it can
+/// overwrite the live config and only fail the subsequent reload.
+fn validate_backup_config(body: &str) -> Result<(), String> {
+    etlp_config::Config::parse_toml(body, Path::new(CONFIG_ENTRY))
+        .map(|_| ())
+        .map_err(|e| format!("backup config is invalid, not restored: {e}"))
+}
+
 /// Restore the config from a backup zip at `path`.
 ///
-/// Validates that the archive holds parseable TOML before overwriting the live
-/// `config.toml`, so a corrupt or wrong archive cannot destroy a good config.
+/// Validates that the archive holds a valid Config before overwriting the
+/// live `config.toml`, so a corrupt or wrong archive cannot destroy a
+/// good config. (Local deviation from upstream: full Config validation,
+/// not TOML syntax only.)
 pub fn restore_backup(path: &str) -> Result<(), String> {
     let content = read_zip(Path::new(path))?;
     // Strip a BOM (Windows backups carry one) before validating.
     let body = content.strip_prefix('\u{feff}').unwrap_or(&content);
-    body.parse::<toml_edit::DocumentMut>()
-        .map_err(|e| format!("backup config is not valid TOML: {e}"))?;
+    validate_backup_config(body)?;
     let cfg = config_path()?;
     match etlp_config::write_config_str(&cfg, body) {
         Ok(()) => Ok(()),
@@ -291,5 +321,69 @@ mod tests {
         zip.finish().expect("finish");
 
         assert!(read_zip(&path).is_err());
+    }
+
+    #[test]
+    fn read_or_seed_config_never_overwrites_unreadable_existing() {
+        // Local deviation (config-writer closure): only NotFound may
+        // seed; every other read failure preserves the existing file
+        // byte-for-byte and never calls the seeder.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = dir.path().join("config.toml");
+        // Invalid UTF-8: read_to_string fails, file exists.
+        let original: &[u8] = b"[emby]\nplayer = \"\xff\"\n";
+        std::fs::write(&cfg, original).expect("write unreadable config");
+        let seeded = std::cell::Cell::new(false);
+        let err = read_or_seed_config(&cfg, &|path| {
+            seeded.set(true);
+            std::fs::write(path, "default")
+                .map(|()| true)
+                .map_err(|e: std::io::Error| e.to_string())
+        })
+        .expect_err("unreadable existing config must error");
+        assert!(err.contains("left untouched"), "unexpected: {err}");
+        assert!(!seeded.get(), "seeder must not run on read failure");
+        assert_eq!(
+            std::fs::read(&cfg).expect("read preserved"),
+            original,
+            "existing config must be byte-identical"
+        );
+    }
+
+    #[test]
+    fn read_or_seed_config_seeds_only_when_absent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = dir.path().join("config.toml");
+        let content = read_or_seed_config(&cfg, &|path| {
+            std::fs::write(path, "[emby]\n")
+                .map(|()| true)
+                .map_err(|e: std::io::Error| e.to_string())
+        })
+        .expect("absent config seeds");
+        assert_eq!(content, "[emby]\n");
+        // Existing readable config is returned as-is, seeder unused.
+        let content = read_or_seed_config(&cfg, &|_| {
+            panic!("seeder must not run for existing config")
+        })
+        .expect("existing config reads");
+        assert_eq!(content, "[emby]\n");
+    }
+
+    #[test]
+    fn validate_backup_config_rejects_invalid_config_not_just_toml() {
+        assert!(
+            validate_backup_config("[server]\nlisten_port = 58000\n").is_ok()
+        );
+        // Valid TOML, invalid Config (wrong type / unknown enum variant):
+        // must be rejected before the live config is overwritten.
+        for body in [
+            "[server]\nlisten_port = \"abc\"\n",
+            "[gui]\nsync_notify_mode = \"loud\"\n",
+            "[server\n",
+        ] {
+            let err = validate_backup_config(body)
+                .expect_err("invalid backup must be rejected");
+            assert!(err.contains("not restored"), "unexpected error: {err}");
+        }
     }
 }

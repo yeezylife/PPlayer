@@ -44,6 +44,10 @@ pub struct EpEntry {
 #[derive(Debug, Clone)]
 pub struct SubjectCandidate {
     pub subject_id: u64,
+    /// Local deviation (P1-4): true when this candidate came from the legacy
+    /// search fallback, so the resolve outcome can be marked degraded and
+    /// kept out of persisted/negative caches.
+    pub from_legacy: bool,
     /// Localised (usually Chinese) name.
     pub name: String,
     /// Japanese original name, if the localised name differs.
@@ -54,6 +58,9 @@ pub struct SubjectCandidate {
 #[derive(Debug, Clone)]
 pub struct SubjectDetail {
     pub subject_id: u64,
+    /// Local deviation (P1-4): true when the subject metadata and/or episode
+    /// list came from the legacy fallback (see `SubjectCandidate::from_legacy`).
+    pub from_legacy: bool,
     /// Localised (usually Chinese) name.
     pub name: String,
     /// Japanese original name.

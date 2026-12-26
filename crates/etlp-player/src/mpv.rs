@@ -299,6 +299,11 @@ pub struct LaunchArgs {
     /// index. `--force-media-title` / `--osd-playing-msg` are suppressed
     /// because titles come from the playlist's `#EXTINF` fields instead.
     pub playlist_start: Option<usize>,
+    /// Pre-claimed IPC socket path (local deviation P2-4): the
+    /// caller generated and claimed this path before spawn so a
+    /// live-session collision is detected before a player exists,
+    /// not after. `None` keeps the static/generate behavior.
+    pub ipc_path: Option<std::path::PathBuf>,
     /// Write mpv's own log to this file.
     /// stdout/stderr → null handles terminal silence; the log file lets us
     /// inspect mpv internals without re-enabling terminal output.
@@ -523,9 +528,10 @@ impl MpvHandle {
     /// `file-loaded` by `PlayerManager`.
     pub async fn spawn(args: LaunchArgs) -> Result<Self, PlayerError> {
         crate::executable::validate_media_path(&args.media_path)?;
-        let ipc = match &args.static_ipc {
-            Some(p) => IpcPath::from_static(p),
-            None => IpcPath::generate(),
+        let ipc = match (&args.ipc_path, &args.static_ipc) {
+            (Some(p), _) => IpcPath::from_static(p.clone()),
+            (None, Some(p)) => IpcPath::from_static(p),
+            (None, None) => IpcPath::generate(),
         };
         let cmd_args = build_args(&args, &ipc);
         let child = std::process::Command::new(&args.exe)
@@ -1055,6 +1061,7 @@ mod tests {
             static_ipc: None,
             event_handler: None,
             playlist_start: None,
+            ipc_path: None,
             mpv_log_file: None,
         }
     }

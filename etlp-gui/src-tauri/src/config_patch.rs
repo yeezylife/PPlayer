@@ -33,11 +33,14 @@ pub fn patch_field(
     key: &str,
     value: &serde_json::Value,
 ) -> Result<(), String> {
-    let content = if path.exists() {
-        std::fs::read_to_string(path)
-            .map_err(|e| format!("read config: {e}"))?
-    } else {
-        String::new()
+    // Local deviation (config-writer closure): only a genuinely
+    // absent file starts from an empty document. `path.exists()` is
+    // also false on permission errors, which would silently discard
+    // every existing key and overwrite the file with just this patch.
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("read config: {e}")),
     };
 
     let mut doc = content
@@ -63,9 +66,17 @@ pub fn patch_field(
         Err(e) => return Err(e),
     }
 
+    // Local deviation from upstream: validate the patched document as a
+    // full Config before persisting, so a type/enum-invalid value is
+    // rejected with the live file (and running state) untouched instead
+    // of being written first and only failing the subsequent reload.
+    let patched = doc.to_string();
+    etlp_config::Config::parse_toml(&patched, path)
+        .map_err(|e| format!("patched config is invalid, not saved: {e}"))?;
+
     // Write with platform-appropriate encoding (UTF-8 BOM on Windows) so the
     // file renders correctly in native editors; creates parent dirs as needed.
-    write_config_str(path, &doc.to_string())
+    write_config_str(path, &patched)
 }
 
 /// Set `key` to `item` while preserving any existing formatting.
@@ -237,6 +248,61 @@ log_level = \"info\"
         let emby_at = content.find("[emby]").expect("emby present");
         let dev_at = content.find("[dev]").expect("dev present");
         assert!(emby_at < dev_at, "section order changed");
+    }
+
+    #[test]
+    fn patch_rejects_invalid_value_without_touching_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let original = "[server]\nlisten_port = 58000\n";
+        std::fs::write(&path, original).expect("write");
+
+        // Wrong type for a numeric field and an unknown enum variant are
+        // both valid TOML but invalid Config; neither may be persisted.
+        for (section, key, value) in [
+            (
+                "server",
+                "listen_port",
+                serde_json::Value::String("abc".to_owned()),
+            ),
+            (
+                "gui",
+                "sync_notify_mode",
+                serde_json::Value::String("loud".to_owned()),
+            ),
+        ] {
+            let err = patch_field(&path, section, key, &value)
+                .expect_err("invalid patch must be rejected");
+            assert!(err.contains("not saved"), "unexpected error: {err}");
+            assert_eq!(
+                std::fs::read_to_string(&path).expect("read"),
+                original,
+                "rejected patch must leave the file untouched"
+            );
+        }
+    }
+
+    #[test]
+    fn patch_errors_instead_of_discarding_unreadable_config() {
+        // A directory at the config path is unreadable as a file but
+        // is not "absent": patching must error, not start empty and
+        // overwrite. (Invalid UTF-8 exercises the same branch.)
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, b"[emby]\nplayer = \"\xff\"\n")
+            .expect("write unreadable");
+        let err = patch_field(
+            &path,
+            "emby",
+            "fullscreen",
+            &serde_json::Value::Bool(true),
+        )
+        .expect_err("unreadable config must not be patched over");
+        assert!(err.contains("read config"), "unexpected: {err}");
+        assert_eq!(
+            std::fs::read(&path).expect("read preserved"),
+            b"[emby]\nplayer = \"\xff\"\n"
+        );
     }
 
     #[test]

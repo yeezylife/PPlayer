@@ -5927,10 +5927,15 @@ pub async fn local_api(
     if headers.get("x-etlp-local").and_then(|v| v.to_str().ok()) != Some("1") {
         return error_response(&LocalError::new("missing local header", 403));
     }
-    // hot-reload config (cache settings) like Python handler
-    if let Ok(mut cfg) = state.config.write() {
-        let _ = cfg.reload();
-    }
+    // Hot-reload config (cache settings) like the Python handler, but
+    // through the shared helper, never a bare `cfg.reload()`: this runs
+    // on every selector request including the 3 s `version` poll, so a
+    // hand-edited Bangumi token/subject_map would otherwise land in
+    // memory here and the play path's snapshot compare would miss the
+    // change (no read-cache swap, no unmatched clear). See
+    // `AppState::reload_config_from_disk`. A bad hand-edit keeps the old
+    // config and does not fail this request.
+    let _ = state.reload_config_from_disk();
     let cfg = LocalCfg::from_state(&state);
     let http = state.http_client();
     let client = &state.local;
@@ -6384,6 +6389,110 @@ mod tests {
         assert!(guard(&h, Some(remote)).is_err());
         assert!(guard(&h, None).is_err());
         assert!(guard(&HeaderMap::new(), Some(local)).is_err());
+    }
+
+    /// One selector `version` poll (the page sends this every 3 s).
+    async fn poll_version(state: &SharedState) -> StatusCode {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", "127.0.0.1:58000".parse().unwrap());
+        headers.insert("x-etlp-local", "1".parse().unwrap());
+        let addr: std::net::SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        local_api(
+            State(state.clone()),
+            ConnectInfo(addr),
+            AxumPath("version".to_owned()),
+            Method::GET,
+            headers,
+            Uri::from_static("/local/api/version"),
+            Bytes::new(),
+        )
+        .await
+        .status()
+    }
+
+    #[tokio::test]
+    async fn local_api_version_poll_applies_hand_edited_bangumi_auth_before_play()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (state, dir) = crate::state::test_helpers::test_state();
+        let config_path = dir.path().join("config.toml");
+        let original = std::fs::read_to_string(&config_path)?;
+        let key = "bangumi:series:h:1";
+        let cache_before = state.bgm_read_cache();
+        cache_before
+            .insert(Arc::from("subject:1"), json!({"id": 1}))
+            .await;
+        state.mark_bangumi_unmatched(key);
+
+        // Hand-edit token + subject_map while the selector is open. The
+        // poll itself must swap the read cache and clear the negative
+        // cache; before the shared-helper fix the bare reload here loaded
+        // the new config silently and the play path then saw no change.
+        std::fs::write(
+            &config_path,
+            format!(
+                "{original}\n[bangumi]\nusername = \"new-user\"\n\
+                 access_token = \"new-token\"\n\
+                 subject_map = [\"tmdb:1|type:tv -> bgm:2\"]\n"
+            ),
+        )?;
+        assert_eq!(poll_version(&state).await, StatusCode::OK);
+
+        {
+            let cfg = state.config.read().expect("config lock");
+            assert_eq!(cfg.bangumi.username, "new-user");
+            assert_eq!(cfg.bangumi.access_token, "new-token");
+            assert_eq!(cfg.bangumi.subject_map.len(), 1);
+        }
+        let cache_after_poll = state.bgm_read_cache();
+        assert!(
+            !Arc::ptr_eq(&cache_before, &cache_after_poll),
+            "selector poll must swap the read cache on auth change"
+        );
+        assert_eq!(
+            cache_after_poll.get(&Arc::<str>::from("subject:1")).await,
+            None,
+            "new credentials must not pair with the old account's cache"
+        );
+        assert!(
+            !state.is_bangumi_unmatched(key),
+            "selector poll must clear the negative cache"
+        );
+
+        // Play-path reload (same helper the play routes call) now sees an
+        // unchanged config: no second swap, no spurious clear.
+        state.mark_bangumi_unmatched(key);
+        cache_after_poll
+            .insert(Arc::from("subject:1"), json!({"id": 1}))
+            .await;
+        let play_outcome = state.reload_config_from_disk();
+        assert!(play_outcome.reloaded);
+        assert!(!play_outcome.bangumi_auth_changed);
+        assert!(!play_outcome.bangumi_or_tmdb_changed);
+        assert!(Arc::ptr_eq(&cache_after_poll, &state.bgm_read_cache()));
+        assert!(state.is_bangumi_unmatched(key));
+
+        // Unchanged polls likewise preserve identity and contents.
+        assert_eq!(poll_version(&state).await, StatusCode::OK);
+        assert!(Arc::ptr_eq(&cache_after_poll, &state.bgm_read_cache()));
+        assert!(state.is_bangumi_unmatched(key));
+        assert!(
+            cache_after_poll
+                .get(&Arc::<str>::from("subject:1"))
+                .await
+                .is_some()
+        );
+
+        // A bad hand-edit must not break the local API or drop the old
+        // config/caches.
+        std::fs::write(&config_path, "[bangumi\naccess_token = ")?;
+        assert_eq!(poll_version(&state).await, StatusCode::OK);
+        {
+            let cfg = state.config.read().expect("config lock");
+            assert_eq!(cfg.bangumi.access_token, "new-token");
+        }
+        assert!(Arc::ptr_eq(&cache_after_poll, &state.bgm_read_cache()));
+        assert!(state.is_bangumi_unmatched(key));
+        Ok(())
     }
 
     #[test]

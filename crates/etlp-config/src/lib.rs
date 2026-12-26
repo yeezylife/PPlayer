@@ -446,7 +446,7 @@ fn default_true() -> bool {
 pub const TMDB_BUILTIN_API_KEY: &str = "f6bd687ffa63cd282b6ff2c6877f2669";
 
 /// `[tmdb]` section — TMDB API key for air-date lookups.
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
 #[serde(default)]
 pub struct TmdbSection {
     /// Personal TMDB API key. When absent or empty, [`TMDB_BUILTIN_API_KEY`]
@@ -495,7 +495,7 @@ pub enum DatePreference {
 }
 
 /// `[bangumi]` section — bgm.tv integration.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct BangumiSection {
     /// Master switch for Bangumi synchronization. Defaults to enabled.
@@ -687,6 +687,69 @@ pub fn write_config_str(path: &Path, content: &str) -> std::io::Result<()> {
     }
 }
 
+/// Like [`write_config_str`], but never overwrites an existing file:
+/// returns `Ok(false)` when `path` already exists (left byte-identical),
+/// `Ok(true)` when this call created it. The existence check and the
+/// creation are one atomic `create_new`, so a seeding writer racing a
+/// concurrent create/patch cannot clobber the winner's file (Local
+/// deviation: config-writer closure — seeding paths must not overwrite).
+/// If the write itself fails after creation, the partial file this
+/// call created is removed again so the next startup can re-seed
+/// instead of tripping over a truncated config forever; a
+/// pre-existing file (the `AlreadyExists` path) is never touched.
+pub fn write_config_str_if_absent(
+    path: &Path,
+    content: &str,
+) -> std::io::Result<bool> {
+    use std::io::Write as _;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let body = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    write_created_config_file(path, file, |file| {
+        #[cfg(target_os = "windows")]
+        file.write_all(&[0xEF, 0xBB, 0xBF])?;
+        file.write_all(body.as_bytes())
+    })
+}
+
+/// Finish writing a config file this call just created with
+/// `create_new`: run `write`, and on failure remove the partial file
+/// (closing it first, which Windows requires before deletion) so a
+/// later seed can recreate it from scratch. Only ever called on a
+/// file the caller itself created — never on a pre-existing path.
+/// Factored out so tests can inject a write failure (a real one,
+/// e.g. a full disk, cannot be staged portably; a symlink to
+/// `/dev/full` never reaches the write because `create_new` on an
+/// existing symlink fails with `AlreadyExists`).
+fn write_created_config_file(
+    path: &Path,
+    mut file: std::fs::File,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    match write(&mut file) {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            drop(file);
+            // Best-effort: the write error is the one to report; if
+            // removal also fails there is nothing more to do here.
+            let _ = std::fs::remove_file(path);
+            Err(e)
+        }
+    }
+}
+
 impl Config {
     /// Load `config.toml` from `dir`.
     pub fn load_from_dir(dir: &Path) -> Result<Self> {
@@ -705,7 +768,14 @@ impl Config {
                 source,
             }
         })?;
-        let content = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+        Self::parse_toml(&raw, path)
+    }
+
+    /// Parse config TOML text (tolerating a UTF-8 BOM) as if loaded from
+    /// `path`, without touching the filesystem. Lets callers validate a
+    /// candidate config before persisting it over the live file.
+    pub fn parse_toml(content: &str, path: &Path) -> Result<Self> {
+        let content = content.strip_prefix('\u{feff}').unwrap_or(content);
         let inner: RawConfig =
             toml::from_str(content).map_err(|source| ConfigError::Parse {
                 path: path.to_path_buf(),
@@ -739,10 +809,24 @@ impl Config {
 
     /// Write a minimal default config to `path`, creating parent dirs.
     ///
-    /// The written file is valid TOML that loads with all defaults; callers
-    /// can pass the same path immediately to [`Config::load_file`].
+    /// The template is validated as a full [`Config`] before persisting,
+    /// and an existing file is never overwritten (`AlreadyExists`): the
+    /// CLI reaches this only when loading failed, which includes an
+    /// existing-but-invalid config that must be preserved for repair, not
+    /// silently replaced with defaults (Local deviation: config-writer
+    /// closure). Callers that intentionally reset use their own
+    /// validated overwrite path.
     pub fn write_default(path: &Path) -> std::io::Result<()> {
-        write_config_str(path, DEFAULT_CONFIG_TOML)
+        Self::parse_toml(DEFAULT_CONFIG_TOML, path).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, e)
+        })?;
+        match write_config_str_if_absent(path, DEFAULT_CONFIG_TOML)? {
+            true => Ok(()),
+            false => Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "config file already exists; not overwritten",
+            )),
+        }
     }
 
     /// Return a `Config` with all fields at their defaults, pointing at `path`.
@@ -851,6 +935,21 @@ speed_dummy = 1.5
         let mut f = std::fs::File::create(&path).expect("create temp config");
         f.write_all(body.as_bytes()).expect("write temp config");
         path
+    }
+
+    #[test]
+    fn parse_toml_validates_without_filesystem() {
+        let path = Path::new("config.toml");
+        let cfg = Config::parse_toml(SAMPLE, path).expect("valid sample");
+        assert_eq!(cfg.emby.player, "mpv");
+        assert_eq!(cfg.path(), path);
+        // BOM tolerated, same as load_file.
+        assert!(Config::parse_toml("\u{feff}[emby]\n", path).is_ok());
+        // Valid TOML but invalid Config must be rejected pre-persist.
+        assert!(
+            Config::parse_toml("[server]\nlisten_port = \"abc\"\n", path)
+                .is_err()
+        );
     }
 
     #[test]
@@ -1112,6 +1211,70 @@ speed_dummy = 1.5
         let raw = std::fs::read(&path).expect("read raw");
         // The body must never contain a double BOM.
         assert!(!raw.starts_with(&[0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF]));
+    }
+
+    #[test]
+    fn write_config_str_if_absent_never_overwrites() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("nested").join("config.toml");
+        assert!(
+            write_config_str_if_absent(&path, "[emby]\nplayer = \"iina\"\n")
+                .expect("seed absent")
+        );
+        // A second seed (or a seed racing a patch) leaves the file alone.
+        assert!(
+            !write_config_str_if_absent(&path, "[emby]\nplayer = \"vlc\"\n")
+                .expect("seed existing")
+        );
+        let cfg = Config::load_file(&path).expect("load seeded");
+        assert_eq!(cfg.emby.player, "iina");
+    }
+
+    #[test]
+    fn write_created_config_file_removes_partial_on_write_failure() {
+        use std::io::Write as _;
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        // Stage the exact state write_config_str_if_absent is in after
+        // a successful create_new, then inject a mid-write failure.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("create_new");
+        let err = write_created_config_file(&path, file, |f| {
+            f.write_all(b"[emby]\nplayer = \"ii")?;
+            Err(std::io::Error::other("injected write failure"))
+        })
+        .expect_err("injected failure must propagate");
+        assert_eq!(err.to_string(), "injected write failure");
+        // The partial file is gone, so the next startup can re-seed
+        // instead of loading (or preserving) a truncated config.
+        assert!(!path.exists(), "partial config must be removed");
+        assert!(
+            write_config_str_if_absent(&path, "[emby]\nplayer = \"iina\"\n")
+                .expect("re-seed after cleanup")
+        );
+        let cfg = Config::load_file(&path).expect("load re-seeded");
+        assert_eq!(cfg.emby.player, "iina");
+    }
+
+    #[test]
+    fn write_default_validates_template_and_preserves_existing() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        Config::write_default(&path).expect("write default");
+        // The bundled template must itself be a valid full Config.
+        Config::load_file(&path).expect("default template parses");
+        // Existing (even invalid) config is preserved, never replaced.
+        std::fs::write(&path, "[server\nbroken").expect("write broken");
+        let err = Config::write_default(&path)
+            .expect_err("must not overwrite existing config");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read preserved"),
+            "[server\nbroken"
+        );
     }
 
     #[test]

@@ -1,12 +1,13 @@
 //! Shared application state threaded through axum route handlers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
+use tracing::{debug, info, warn};
 
 use etlp_config::Config;
 use etlp_download::DownloadManager;
@@ -23,6 +24,13 @@ struct RecentSyncEntry {
 }
 
 type RecentSyncMap = Arc<RwLock<HashMap<String, RecentSyncEntry>>>;
+
+/// How long a deterministic Bangumi `Unmatched` result is negatively cached
+/// per item/episode so permanent misses do not re-run the full resolution chain
+/// or repeat failure notifications on every playback.
+const BANGUMI_UNMATCHED_TTL: Duration = Duration::from_secs(30 * 60);
+/// Upper bound on the in-memory Bangumi unmatched negative cache.
+const BANGUMI_UNMATCHED_CAP: usize = 1024;
 
 /// Cross-settlement Trakt show-ids cache, keyed by
 /// `(server, scheme, netloc, user_id, series_id)` — the account and
@@ -99,14 +107,392 @@ impl Drop for SyncGuard {
     }
 }
 
+/// Local deviation: maximum settlements (running + queued) held as
+/// in-memory tasks at once. One settlement can take minutes when
+/// Trakt/Bangumi blackhole (30 s timeouts, retries), so 32 pending
+/// already represents hours of backlog; beyond that, spawning more
+/// tasks only grows memory. Overflow is not lost: the settlement
+/// intent is persisted to disk before enqueueing (see
+/// `routes::play`), stays there while the queue is full, and is
+/// replayed when the queue drains or on the next startup.
+pub const SETTLEMENT_QUEUE_CAP: usize = 32;
+
+/// Local deviation: bounded, coalescing registry of pending
+/// settlement tasks, shared process-wide (see
+/// [`AppState::settlement_queue`]).
+///
+/// A key identifies one settlement (an intent id, or a session id
+/// for the generic path). Enqueueing a key that is already pending
+/// coalesces into the existing task instead of spawning a duplicate
+/// — this is what makes crash-replay / drain-pump re-enqueues safe.
+/// Depth counts running + queued settlements and is logged on every
+/// enqueue/dequeue so a stuck sync backlog is visible in the log
+/// instead of silently delaying later marks.
+pub struct SettlementQueue {
+    cap: usize,
+    pending: std::sync::Mutex<HashSet<String>>,
+}
+
+/// RAII handle for one pending settlement; dropping it dequeues the
+/// key and logs the new depth. Held by the settlement task for its
+/// whole lifetime (queued behind the settlement lock + running).
+pub struct SettlementTicket {
+    queue: Arc<SettlementQueue>,
+    key: String,
+}
+
+impl SettlementQueue {
+    #[must_use]
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            pending: std::sync::Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Current pending count (running + queued).
+    #[must_use]
+    pub fn depth(&self) -> usize {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Whether `key` is already pending (running or queued).
+    /// Replay must skip such intents entirely: the in-memory task
+    /// owns them, and re-resolving/dropping from the replay path
+    /// would race it.
+    #[must_use]
+    pub fn contains(&self, key: &str) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(key)
+    }
+
+    /// Register `key` as pending, or return `None` when it is
+    /// already pending (coalesced) or the queue is at capacity
+    /// (caller keeps the persisted intent for later replay).
+    #[must_use]
+    pub fn try_enqueue(
+        self: &Arc<Self>,
+        key: &str,
+    ) -> Option<SettlementTicket> {
+        let depth = {
+            let mut pending = self
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if pending.contains(key) {
+                debug!(
+                    settlement_key = %key,
+                    depth = pending.len(),
+                    "settlement enqueue coalesced: already pending"
+                );
+                return None;
+            }
+            if pending.len() >= self.cap {
+                warn!(
+                    settlement_key = %key,
+                    depth = pending.len(),
+                    cap = self.cap,
+                    "settlement queue full; intent stays on disk                      for drain/startup replay"
+                );
+                return None;
+            }
+            pending.insert(key.to_owned());
+            pending.len()
+        };
+        info!(
+            settlement_key = %key,
+            depth,
+            cap = self.cap,
+            "settlement enqueued"
+        );
+        Some(SettlementTicket {
+            queue: Arc::clone(self),
+            key: key.to_owned(),
+        })
+    }
+}
+
+impl Drop for SettlementTicket {
+    fn drop(&mut self) {
+        let depth = {
+            let mut pending = self
+                .queue
+                .pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pending.remove(&self.key);
+            pending.len()
+        };
+        info!(
+            settlement_key = %self.key,
+            depth,
+            "settlement dequeued"
+        );
+    }
+}
+
+/// Local deviation (P1-4): process-global registry of live player
+/// sessions that already have a manager (`run_player_chain` or a
+/// `recover_active_sessions` reconnect) driving progress loops and
+/// settlement for them.
+///
+/// `build_router` spawns session recovery on every router build, so
+/// an in-process server restart (GUI stop/start, config rebuild)
+/// while mpv is still playing used to reconnect to the persisted
+/// session and start a *second* `PlayerManager` on the same player:
+/// two progress loops reporting `Playing` to the media server, and
+/// two settlements/intents/records for one playback. The registry
+/// makes the second manager stand down instead.
+///
+/// A claim is keyed by both halves of the session identity: the
+/// `session_id` and, for mpv-family players, the IPC pipe path.
+/// Either half colliding rejects the claim — same id with a
+/// different pipe is the restart counter race (a fresh play reusing
+/// an orphan's id before recovery bumps the counter), and same pipe
+/// with a different id is a user-configured static IPC pipe shared
+/// by the orphan and a new play. Non-mpv players have no pipe and
+/// claim by id alone (their sessions are never persisted, so
+/// recovery never meets them; the claim only guards id reuse).
+#[derive(Default)]
+struct LiveSessionClaims {
+    session_ids: HashSet<usize>,
+    ipc_paths: HashSet<PathBuf>,
+}
+
+/// RAII handle for one claimed live session; dropping it releases
+/// the claim so the session/pipe can be claimed again (the next
+/// play on a static pipe, or a later recovery after this manager
+/// finished). Held for the manager's whole lifetime — player exit
+/// plus settlement hand-off — not through the background settlement
+/// sync, so a new play is never blocked by a slow sync.
+#[must_use = "dropping the claim immediately releases the session"]
+pub struct LiveSessionClaim {
+    session_id: usize,
+    ipc_path: Option<PathBuf>,
+}
+
+fn live_session_claims() -> &'static std::sync::Mutex<LiveSessionClaims> {
+    static CLAIMS: OnceLock<std::sync::Mutex<LiveSessionClaims>> =
+        OnceLock::new();
+    CLAIMS.get_or_init(|| std::sync::Mutex::new(LiveSessionClaims::default()))
+}
+
+/// Claim `session_id` (and `ipc_path`, when the player has one) for
+/// the calling manager, or return `None` when another live manager
+/// already owns either half of the identity. The caller that gets
+/// `None` must not start progress loops or settle the session; the
+/// existing owner does both exactly once.
+/// Which half of the live-session identity collided (P2-4 surfacing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimCollision {
+    SessionId,
+    IpcPipe,
+}
+
+pub fn try_claim_live_session(
+    session_id: usize,
+    ipc_path: Option<&std::path::Path>,
+) -> Option<LiveSessionClaim> {
+    try_claim_live_session_detailed(session_id, ipc_path).ok()
+}
+
+/// Like [`try_claim_live_session`] but reports which half collided,
+/// so a refused launch can tell the user why.
+pub fn try_claim_live_session_detailed(
+    session_id: usize,
+    ipc_path: Option<&std::path::Path>,
+) -> Result<LiveSessionClaim, ClaimCollision> {
+    let mut claims = live_session_claims()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if claims.session_ids.contains(&session_id) {
+        return Err(ClaimCollision::SessionId);
+    }
+    if ipc_path.is_some_and(|p| claims.ipc_paths.contains(p)) {
+        return Err(ClaimCollision::IpcPipe);
+    }
+    claims.session_ids.insert(session_id);
+    if let Some(p) = ipc_path {
+        claims.ipc_paths.insert(p.to_path_buf());
+    }
+    Ok(LiveSessionClaim {
+        session_id,
+        ipc_path: ipc_path.map(std::path::Path::to_path_buf),
+    })
+}
+
+impl LiveSessionClaim {
+    /// Release only the IPC-pipe half (local deviation P2-4). Called
+    /// once the player has exited: the pipe is free for the next
+    /// play (static pipe) while the session-id half stays claimed
+    /// through progress writeback/settlement hand-off, so recovery
+    /// still cannot double-manage this session. Without this, a
+    /// legitimate next play on a static pipe during writeback
+    /// collided with the previous manager's claim.
+    pub fn release_ipc(&mut self) {
+        if let Some(p) = self.ipc_path.take() {
+            let mut claims = live_session_claims()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            claims.ipc_paths.remove(&p);
+        }
+    }
+}
+
+impl Drop for LiveSessionClaim {
+    fn drop(&mut self) {
+        let mut claims = live_session_claims()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        claims.session_ids.remove(&self.session_id);
+        if let Some(p) = &self.ipc_path {
+            claims.ipc_paths.remove(p);
+        }
+    }
+}
+
+/// Local deviation (P1-4): serializes active-session store writes
+/// across `AppState` instances in this process. Each instance keeps
+/// its own in-memory map, so without this lock two instances (the
+/// pre- and post-restart servers) could persist concurrently —
+/// interleaving/truncating `active_sessions.json` — or persist a
+/// stale map over a newer one, dropping a live session's record or
+/// resurrecting a finished one. Holders merge against the on-disk
+/// map under this lock (see `save_active_session`), making the file
+/// the cross-instance source of truth; lock order is always this
+/// lock, then the instance map lock.
+fn session_store_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+/// Local deviation (P2-5): last intended session-store map per
+/// working dir, process-global. Once a save/remove has run, this —
+/// not a re-read of the file — is the merge base: if persisting
+/// failed (disk full, permissions), the file still holds the stale
+/// map, and merging against it on the next write would resurrect
+/// removed sessions / drop saved ones. The next write retries
+/// persisting the full intended map. Guarded by
+/// `session_store_lock` (always acquired first).
+fn session_store_cache() -> &'static std::sync::Mutex<
+    HashMap<PathBuf, HashMap<usize, etlp_core::ActiveSession>>,
+> {
+    static CACHE: OnceLock<
+        std::sync::Mutex<
+            HashMap<PathBuf, HashMap<usize, etlp_core::ActiveSession>>,
+        >,
+    > = OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Local deviation (P2-5 precision): ops applied while the store
+/// file was unreadable, per working dir. They land in the instance
+/// map immediately but cannot merge/persist; without a replay queue
+/// the next readable write merged against the repaired file and
+/// swallowed the pending save / resurrected the pending remove
+/// (corrupt→repair→second-write). Replayed in order onto the
+/// recovered base before the current op. Guarded by
+/// `session_store_lock`.
+enum PendingSessionOp {
+    Save(Box<etlp_core::ActiveSession>),
+    Remove(usize),
+}
+
+impl PendingSessionOp {
+    fn apply(&self, map: &mut HashMap<usize, etlp_core::ActiveSession>) {
+        match self {
+            Self::Save(session) => {
+                map.insert(session.session_id, (**session).clone());
+            }
+            Self::Remove(id) => {
+                map.remove(id);
+            }
+        }
+    }
+}
+
+fn session_store_pending()
+-> &'static std::sync::Mutex<HashMap<PathBuf, Vec<PendingSessionOp>>> {
+    static PENDING: OnceLock<
+        std::sync::Mutex<HashMap<PathBuf, Vec<PendingSessionOp>>>,
+    > = OnceLock::new();
+    PENDING.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Local deviation: the settlement lock is process-global, not
+/// per-`AppState`. A server restart inside one process (GUI stop /
+/// start, config-driven rebuild) creates a fresh `AppState` while a
+/// settlement from the previous instance may still be running;
+/// per-instance locks would let the new instance's settlements —
+/// including startup replay of persisted intents — overlap the old
+/// one, double-marking history and racing subject-map writes.
+fn global_settlement_lock() -> Arc<Mutex<()>> {
+    static LOCK: OnceLock<Arc<Mutex<()>>> = OnceLock::new();
+    Arc::clone(LOCK.get_or_init(|| Arc::new(Mutex::new(()))))
+}
+
+/// Local deviation: same reasoning as [`global_settlement_lock`] —
+/// the pending-settlement registry (bound + coalescing) must also
+/// survive an in-process `AppState` rebuild, or replay after a
+/// restart could double-enqueue an intent the previous instance is
+/// still settling.
+fn global_settlement_queue() -> Arc<SettlementQueue> {
+    static QUEUE: OnceLock<Arc<SettlementQueue>> = OnceLock::new();
+    Arc::clone(
+        QUEUE.get_or_init(|| {
+            Arc::new(SettlementQueue::new(SETTLEMENT_QUEUE_CAP))
+        }),
+    )
+}
+
+/// What one [`AppState::reload_config_from_disk`] call observed and did.
+///
+/// Returned for tests and diagnostics; production callers may ignore it
+/// because the helper itself applies every side effect (cache swap,
+/// negative-cache clear, logging).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ConfigReloadOutcome {
+    /// The file parsed and replaced the in-memory config. `false` means the
+    /// previous in-memory config was kept (parse/IO failure or poisoned
+    /// config lock).
+    pub reloaded: bool,
+    /// `[bangumi]` or `[tmdb]` differed from the in-memory snapshot, so the
+    /// Bangumi unmatched negative cache was cleared.
+    pub bangumi_or_tmdb_changed: bool,
+    /// `bangumi.username` or `bangumi.access_token` differed, so the shared
+    /// Bangumi read cache was swapped for a fresh instance.
+    pub bangumi_auth_changed: bool,
+}
+
 /// All cross-request shared state.
 ///
 /// Always accessed as `Arc<AppState>` via axum's `State<SharedState>`
 /// extractor. Each field uses the minimal synchronisation primitive
 /// required for its access pattern.
 pub struct AppState {
-    /// Counts currently active player subprocesses; zero means idle.
+    /// Counts player subprocesses that have not exited yet; zero means
+    /// no player is running. Local deviation: decremented at player
+    /// exit, before the Trakt/Bangumi settlement sync, so the local
+    /// selector's play gate releases once playback ends instead of
+    /// waiting out a slow or failing sync.
     pub active_players: AtomicUsize,
+    /// Serializes post-playback settlement syncs (Trakt/Bangumi) with
+    /// each other while playback itself is unblocked: settlements run
+    /// in a background task holding this lock, so toast/Overview
+    /// ordering and subject-map writes stay serial exactly as when
+    /// settlement blocked the play chain. Local deviation: the lock
+    /// itself is process-global (shared across `AppState` instances)
+    /// so an in-process server restart cannot overlap settlements
+    /// from the previous instance.
+    pub settlement_lock: Arc<Mutex<()>>,
+    /// Bounded/coalescing pending-settlement registry, likewise
+    /// process-global. Local deviation; see [`SettlementQueue`].
+    pub settlement_queue: Arc<SettlementQueue>,
     /// Redirect URL cache (internally `Arc<RwLock<…>>`—cheap to clone).
     pub redirect_cache: RedirectCache,
     /// Maps `"{netloc}-{item_id}"` → override start-second.
@@ -145,6 +531,26 @@ pub struct AppState {
     pub alt_media_sources_support: RwLock<HashMap<String, (bool, Instant)>>,
     /// Local selection page client (sessions + disk cache).
     pub local: std::sync::Arc<crate::routes::local::LocalClient>,
+    /// Deterministic Bangumi `Unmatched` results cached with a short TTL so
+    /// permanently unresolvable items do not re-run the full search/chain
+    /// traversal or spam failure notifications on every playback. Cleared when
+    /// Bangumi mapping/matching settings change; transient errors are never
+    /// inserted here.
+    bangumi_unmatched: RwLock<HashMap<String, Instant>>,
+    /// Shared read-only Bangumi API cache (10-minute TTL) swapped atomically
+    /// when `bangumi.username` or `bangumi.access_token` changes so in-flight
+    /// requests from a previous account cannot backfill the new account's
+    /// cache. Holds no `/users/` private collection data, only subject,
+    /// episode, relation, and search responses.
+    bgm_read_cache: RwLock<etlp_sync::BgmReadCache>,
+    /// Last config-reload failure already logged, used to deduplicate the
+    /// warning. The local selector polls `local_api` every 3 s, so a
+    /// persistently broken hand-edit would otherwise emit the same warning
+    /// on every poll. Cleared by the next successful reload, so a later
+    /// failure is logged again. Only ever locked while holding the `config`
+    /// write lock (or when that lock is poisoned), i.e. lock order is
+    /// `config` -> `last_config_reload_error`, never the reverse.
+    last_config_reload_error: RwLock<Option<String>>,
     /// Optional host channel receiving aggregated Bangumi / Trakt sync batch
     /// outcomes. `None` in headless CLI mode.
     pub sync_notify_tx: RwLock<Option<crate::sync_notify::SyncNotifySender>>,
@@ -169,6 +575,8 @@ impl AppState {
         Self {
             local,
             active_players: AtomicUsize::new(0),
+            settlement_lock: global_settlement_lock(),
+            settlement_queue: global_settlement_queue(),
             redirect_cache: RedirectCache::new(),
             miss_runtime: RwLock::new(HashMap::new()),
             dl_manager: Mutex::new(dl_manager),
@@ -180,6 +588,9 @@ impl AppState {
             trakt_show_ids: RwLock::new(HashMap::new()),
             active_sessions: std::sync::Mutex::new(initial_sessions),
             alt_media_sources_support: RwLock::new(HashMap::new()),
+            bangumi_unmatched: RwLock::new(HashMap::new()),
+            bgm_read_cache: RwLock::new(etlp_sync::new_bgm_read_cache()),
+            last_config_reload_error: RwLock::new(None),
             sync_notify_tx: RwLock::new(None),
         }
     }
@@ -205,7 +616,27 @@ impl AppState {
             return;
         };
         if let Some(tx) = slot.as_ref() {
-            let _ = tx.send(batch);
+            let _ = tx.send(crate::sync_notify::HostEvent::SyncBatch(batch));
+        }
+    }
+
+    /// Emit a refused/failed playback launch to the host toast
+    /// channel (local deviation P2-4). Best-effort: headless mode
+    /// has no sender and the warn log remains the record.
+    pub fn emit_playback_launch_failed(
+        &self,
+        media_title: String,
+        outcome: crate::sync_notify::PlaybackLaunchOutcome,
+    ) {
+        let Ok(slot) = self.sync_notify_tx.read() else {
+            return;
+        };
+        if let Some(tx) = slot.as_ref() {
+            let _ =
+                tx.send(crate::sync_notify::HostEvent::PlaybackLaunchFailed {
+                    media_title,
+                    outcome,
+                });
         }
     }
 
@@ -282,40 +713,217 @@ impl AppState {
         })
     }
 
-    /// Whether syncing `key` should be skipped because it was already synced
-    /// within `window`.
-    ///
-    /// - When `window` is zero, throttling is disabled and this always returns
-    ///   `false` without mutating other keys.
-    /// - When `window` is `Duration::MAX`, `key` is deduplicated for the entire
-    ///   lifetime of this process (until restart).
-    /// - On a `false` return (not throttled) the call records `key`'s timestamp,
-    ///   so an immediate repeat for the same item is throttled. A poisoned lock
-    ///   fails open (returns `false`) so a lock error never blocks legitimate
-    ///   syncs.
-    pub fn sync_recently_done(&self, key: &str, window: Duration) -> bool {
-        if window.is_zero() {
-            return false;
-        }
-        let now = Instant::now();
-        let Ok(mut map) = self.recent_syncs.write() else {
+    /// Whether `key` is currently suppressed by the deterministic Bangumi
+    /// `Unmatched` TTL cache.
+    #[must_use]
+    pub fn is_bangumi_unmatched(&self, key: &str) -> bool {
+        self.is_bangumi_unmatched_at(key, Instant::now())
+    }
+
+    fn is_bangumi_unmatched_at(&self, key: &str, now: Instant) -> bool {
+        let Ok(map) = self.bangumi_unmatched.read() else {
             return false;
         };
-        if let Some(entry) = map.get(key)
-            && (entry.pending
-                || now.saturating_duration_since(entry.at) < window)
+        map.get(key).is_some_and(|at| {
+            now.saturating_duration_since(*at) < BANGUMI_UNMATCHED_TTL
+        })
+    }
+
+    /// Record a deterministic Bangumi `Unmatched` result for `key` with TTL
+    /// and bounded capacity.
+    pub fn mark_bangumi_unmatched(&self, key: &str) {
+        self.mark_bangumi_unmatched_at(key, Instant::now());
+    }
+
+    fn mark_bangumi_unmatched_at(&self, key: &str, now: Instant) {
+        let Ok(mut map) = self.bangumi_unmatched.write() else {
+            return;
+        };
+        map.retain(|_, at| {
+            now.saturating_duration_since(*at) < BANGUMI_UNMATCHED_TTL
+        });
+        if map.len() >= BANGUMI_UNMATCHED_CAP
+            && !map.contains_key(key)
+            && let Some(oldest) =
+                map.iter().min_by_key(|(_, at)| *at).map(|(k, _)| k.clone())
         {
-            return true;
+            map.remove(&oldest);
         }
-        map.insert(
-            key.to_owned(),
-            RecentSyncEntry {
-                at: now,
-                window,
-                pending: false,
+        map.insert(key.to_owned(), now);
+    }
+
+    /// Clear all cached Bangumi `Unmatched` entries (e.g. after editing
+    /// `bangumi.subject_map`).
+    pub fn clear_bangumi_unmatched(&self) {
+        if let Ok(mut map) = self.bangumi_unmatched.write() {
+            map.clear();
+        }
+    }
+
+    /// Return a cloned handle to the current shared Bangumi API read cache.
+    #[must_use]
+    pub fn bgm_read_cache(&self) -> etlp_sync::BgmReadCache {
+        self.bgm_read_cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Replace the shared Bangumi API read cache with a fresh instance and
+    /// return the previous handle so callers holding a `config` write lock
+    /// can call `invalidate_all()` after releasing that lock.
+    ///
+    /// Lock order: acquire `config` before `bgm_read_cache` so auth updates
+    /// pair credentials and cache handles atomically.
+    #[must_use]
+    pub fn replace_bgm_read_cache(&self) -> etlp_sync::BgmReadCache {
+        let fresh = etlp_sync::new_bgm_read_cache();
+        let mut guard = self
+            .bgm_read_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::replace(&mut *guard, fresh)
+    }
+
+    /// Replace the shared Bangumi API read cache with a fresh instance and
+    /// invalidate the previous handle immediately.
+    pub fn clear_bgm_read_cache(&self) {
+        self.replace_bgm_read_cache().invalidate_all();
+    }
+
+    /// Reload the config file into memory, applying the cache side effects
+    /// a Bangumi/TMDB change requires.
+    ///
+    /// Local deviation: every config hot-reload entry point must go through
+    /// this helper — the play routes and the local selector's per-request
+    /// reload alike. A bare `Config::reload()` in the selector (which polls
+    /// `version` every 3 s while open) loaded a hand-edited
+    /// `bangumi.username`/`access_token`/`subject_map` into memory first;
+    /// the play path's snapshot compare then saw memory-new vs file-new,
+    /// concluded nothing changed, and never swapped the read cache or
+    /// cleared the unmatched negative cache, pairing new credentials with
+    /// the previous account's cached reads.
+    ///
+    /// Semantics, identical for both callers:
+    /// - The file is loaded and compared against the in-memory snapshot
+    ///   while holding the `config` write lock, so the compare/assign/swap
+    ///   sequence is atomic against concurrent reloads. Lock order is
+    ///   `config` -> `bgm_read_cache` (swap inside the lock, so no reader
+    ///   can pair new credentials with the old account's cache) and
+    ///   `config` -> `last_config_reload_error`; the unmatched clear and
+    ///   old-cache invalidation run after the config lock is released.
+    ///   Callers must not hold the `config` lock when calling this.
+    /// - A parse/IO failure keeps the previous in-memory config untouched
+    ///   and swaps/clears nothing, so a bad hand-edit never breaks the
+    ///   local API or playback; the failure is logged once until the error
+    ///   changes or a reload succeeds (see `last_config_reload_error`).
+    /// - An unchanged file costs only what the previous bare reload
+    ///   already paid on every poll (read + TOML parse + assign) plus two
+    ///   section equality compares and one uncontended read lock: no cache
+    ///   swap, no negative-cache clear, no allocation for logging.
+    #[must_use = "reload side effects are applied internally; bind the outcome or explicitly ignore it"]
+    pub fn reload_config_from_disk(&self) -> ConfigReloadOutcome {
+        let (outcome, old_bgm_cache, failure_to_log) = match self.config.write()
+        {
+            Ok(mut cfg) => match etlp_config::Config::load_file(cfg.path()) {
+                Ok(new_cfg) => {
+                    let bangumi_or_tmdb_changed = cfg.bangumi
+                        != new_cfg.bangumi
+                        || cfg.tmdb != new_cfg.tmdb;
+                    let bangumi_auth_changed = cfg.bangumi.username
+                        != new_cfg.bangumi.username
+                        || cfg.bangumi.access_token
+                            != new_cfg.bangumi.access_token;
+                    *cfg = new_cfg;
+                    let old_cache = if bangumi_auth_changed {
+                        Some(self.replace_bgm_read_cache())
+                    } else {
+                        None
+                    };
+                    if bangumi_or_tmdb_changed {
+                        // Changed-only: the selector polls every 3 s,
+                        // so logging every successful reload would
+                        // flood debug logs with no-ops.
+                        debug!(
+                            "config reloaded from {} \
+                                 (bangumi/tmdb changed)",
+                            cfg.path().display()
+                        );
+                    }
+                    self.note_config_reload_success();
+                    (
+                        ConfigReloadOutcome {
+                            reloaded: true,
+                            bangumi_or_tmdb_changed,
+                            bangumi_auth_changed,
+                        },
+                        old_cache,
+                        None,
+                    )
+                }
+                Err(e) => {
+                    let message = format!(
+                        "config reload failed; keeping existing \
+                             in-memory config: {e}"
+                    );
+                    let to_log = self.note_config_reload_failure(message);
+                    (ConfigReloadOutcome::default(), None, to_log)
+                }
             },
-        );
-        false
+            Err(e) => {
+                let message = format!(
+                    "config write lock poisoned; keeping existing \
+                         in-memory config: {e}"
+                );
+                let to_log = self.note_config_reload_failure(message);
+                (ConfigReloadOutcome::default(), None, to_log)
+            }
+        };
+        // Config lock released: log, clear, and invalidate without holding
+        // it, so a slow log subscriber or cache invalidation cannot block
+        // config readers.
+        if let Some(message) = failure_to_log {
+            warn!("{message}");
+        }
+        if outcome.bangumi_or_tmdb_changed {
+            self.clear_bangumi_unmatched();
+        }
+        if let Some(old) = old_bgm_cache {
+            old.invalidate_all();
+        }
+        outcome
+    }
+
+    /// Record a reload failure; returns the message to log when it differs
+    /// from the last logged failure, `None` for an identical repeat.
+    fn note_config_reload_failure(&self, message: String) -> Option<String> {
+        let mut last = self
+            .last_config_reload_error
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if last.as_deref() == Some(message.as_str()) {
+            return None;
+        }
+        *last = Some(message.clone());
+        Some(message)
+    }
+
+    /// Clear the logged-failure marker after a successful reload so the
+    /// next failure is logged again. Read-lock fast path keeps the
+    /// unchanged 3 s poll off the write lock.
+    fn note_config_reload_success(&self) {
+        if self
+            .last_config_reload_error
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
+        {
+            return;
+        }
+        *self
+            .last_config_reload_error
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Look up whether `netloc` is known to support `AlternateMediaSources`.
@@ -347,33 +955,150 @@ impl AppState {
     }
 
     /// Record a freshly launched player session to memory and disk.
+    ///
+    /// Local deviation (P1-4): the write is serialized process-wide
+    /// and merged against the on-disk map, so a second `AppState`
+    /// instance (in-process restart) persisting from its own stale
+    /// in-memory map cannot drop this session's record — or another
+    /// instance's — from `active_sessions.json`. The instance map is
+    /// then synced to the merged result. Session writes are rare
+    /// (play start / settlement end), so the extra file read is
+    /// negligible; no server requests are involved.
     pub fn save_active_session(&self, session: etlp_core::ActiveSession) {
-        if let Ok(mut map) = self.active_sessions.lock() {
-            map.insert(session.session_id, session);
-            Self::persist_sessions_to_disk(&self.working_dir, &map);
-        }
+        self.update_active_sessions(PendingSessionOp::Save(Box::new(session)));
     }
 
     /// Remove a finished player session from memory and disk.
+    /// Serialized and disk-merged like [`Self::save_active_session`],
+    /// so removing one session never resurrects another instance's
+    /// already-removed session or drops its live one.
     pub fn remove_active_session(&self, session_id: usize) {
-        if let Ok(mut map) = self.active_sessions.lock() {
-            map.remove(&session_id);
-            Self::persist_sessions_to_disk(&self.working_dir, &map);
+        self.update_active_sessions(PendingSessionOp::Remove(session_id));
+    }
+
+    /// Highest persisted/live session id known to this instance, for
+    /// synchronous session-counter initialization (local deviation
+    /// P2-4): a fresh process must not allocate id 0 while a
+    /// persisted orphan session 0 is still recoverable.
+    #[must_use]
+    pub fn max_active_session_id(&self) -> Option<usize> {
+        self.active_sessions
+            .lock()
+            .ok()
+            .and_then(|map| map.keys().max().copied())
+    }
+
+    fn update_active_sessions(&self, op: PendingSessionOp) {
+        self.update_active_sessions_with(op, Self::persist_sessions_to_disk);
+    }
+
+    fn update_active_sessions_with(
+        &self,
+        op: PendingSessionOp,
+        persist: impl FnOnce(
+            &std::path::Path,
+            &HashMap<usize, etlp_core::ActiveSession>,
+        ) -> std::io::Result<()>,
+    ) {
+        let _store_guard = session_store_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cache = session_store_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let base = match cache.get(&self.working_dir) {
+            Some(map) => Some(map.clone()),
+            None => match Self::load_active_sessions_checked(&self.working_dir)
+            {
+                Ok(map) => Some(map),
+                Err(e) => {
+                    // Local deviation (P2-5): a read/parse failure is
+                    // not an empty store. Falling back to an empty
+                    // base and persisting would wipe other
+                    // instances' live records from the file. Apply
+                    // the change to this instance's own map only and
+                    // leave the file untouched; a later write retries
+                    // once the file is readable again.
+                    warn!(
+                        "active session store unreadable ({e}); \
+                         keeping change in memory only"
+                    );
+                    None
+                }
+            },
+        };
+        let Some(mut map) = base else {
+            // Queue for replay once the file is readable again, and
+            // apply to this instance's map now.
+            if let Ok(mut own) = self.active_sessions.lock() {
+                op.apply(&mut own);
+            }
+            session_store_pending()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(self.working_dir.clone())
+                .or_default()
+                .push(op);
+            return;
+        };
+        // Replay unreadable-period ops onto the recovered base
+        // before the current op, in original order.
+        if let Some(pending) = session_store_pending()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.working_dir)
+        {
+            for pending_op in &pending {
+                pending_op.apply(&mut map);
+            }
+        }
+        op.apply(&mut map);
+        if let Err(e) = persist(&self.working_dir, &map) {
+            // Local deviation (P2-5): keep the intended map as the
+            // process-global merge base (below) so the stale file
+            // cannot resurrect/drop records on the next write; that
+            // write retries persisting the full intended map.
+            warn!("active session store persist failed: {e}");
+        }
+        cache.insert(self.working_dir.clone(), map.clone());
+        if let Ok(mut own) = self.active_sessions.lock() {
+            *own = map;
         }
     }
 
     fn persist_sessions_to_disk(
         working_dir: &std::path::Path,
         map: &HashMap<usize, etlp_core::ActiveSession>,
-    ) {
+    ) -> std::io::Result<()> {
         let path = working_dir.join("active_sessions.json");
         if map.is_empty() {
-            let _ = std::fs::remove_file(&path);
-            return;
+            return match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            };
         }
-        if let Ok(json) = serde_json::to_string_pretty(map) {
-            let _ = std::fs::write(&path, json);
-        }
+        let json =
+            serde_json::to_string_pretty(map).map_err(std::io::Error::other)?;
+        std::fs::write(&path, json)
+    }
+
+    /// Load persisted active sessions, distinguishing a missing file
+    /// (empty store) from a read/parse failure (local deviation
+    /// P2-5). Callers that merge-and-persist must not treat the
+    /// latter as empty.
+    fn load_active_sessions_checked(
+        working_dir: &std::path::Path,
+    ) -> Result<HashMap<usize, etlp_core::ActiveSession>, String> {
+        let path = working_dir.join("active_sessions.json");
+        let data = match std::fs::read_to_string(&path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(HashMap::new());
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        serde_json::from_str(&data).map_err(|e| e.to_string())
     }
 
     /// Load persisted active sessions from disk (used on startup).
@@ -381,11 +1106,7 @@ impl AppState {
     pub fn load_active_sessions_from_disk(
         working_dir: &std::path::Path,
     ) -> HashMap<usize, etlp_core::ActiveSession> {
-        let path = working_dir.join("active_sessions.json");
-        let Ok(data) = std::fs::read_to_string(&path) else {
-            return HashMap::new();
-        };
-        serde_json::from_str(&data).unwrap_or_default()
+        Self::load_active_sessions_checked(working_dir).unwrap_or_default()
     }
 }
 
@@ -448,26 +1169,25 @@ mod tests {
     use std::time::Instant;
 
     #[test]
-    fn sync_recently_done_handles_max_zero_and_isolated_windows() {
+    fn bangumi_unmatched_ttl_and_clear() {
         let (state, _dir) = test_state();
+        let t0 = Instant::now();
 
-        // Duration::MAX blocks repeats for the lifetime of the process.
-        assert!(!state.sync_recently_done("trakt:h:1", Duration::MAX));
-        assert!(state.sync_recently_done("trakt:h:1", Duration::MAX));
+        assert!(!state.is_bangumi_unmatched_at("bangumi:movie:h:1", t0));
+        state.mark_bangumi_unmatched_at("bangumi:movie:h:1", t0);
+        assert!(state.is_bangumi_unmatched_at(
+            "bangumi:movie:h:1",
+            t0 + Duration::from_secs(60)
+        ));
+        // Expires after 30 minutes.
+        assert!(!state.is_bangumi_unmatched_at(
+            "bangumi:movie:h:1",
+            t0 + super::BANGUMI_UNMATCHED_TTL
+        ));
 
-        // Duration::ZERO never throttles and must not evict other keys.
-        assert!(!state.sync_recently_done("bangumi:h:1", Duration::ZERO));
-        assert!(!state.sync_recently_done("bangumi:h:1", Duration::ZERO));
-        assert!(state.sync_recently_done("trakt:h:1", Duration::MAX));
-
-        // A finite window throttles its own key without evicting others.
-        assert!(
-            !state.sync_recently_done("bangumi:h:2", Duration::from_secs(60))
-        );
-        assert!(
-            state.sync_recently_done("bangumi:h:2", Duration::from_secs(60))
-        );
-        assert!(state.sync_recently_done("trakt:h:1", Duration::MAX));
+        // Explicit invalidation clears active entries immediately.
+        state.clear_bangumi_unmatched();
+        assert!(!state.is_bangumi_unmatched_at("bangumi:movie:h:1", t0));
     }
 
     #[test]
@@ -550,5 +1270,586 @@ mod tests {
             Some(true)
         );
         assert_eq!(state.alt_media_sources_supported("emby.c:8096"), None);
+    }
+
+    #[tokio::test]
+    async fn bgm_read_cache_shares_entries_across_api_instances()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (state, _dir) = test_state();
+        let (other_state, _other_dir) = test_state();
+        let proxy = etlp_sync::SyncProxy::default();
+        let old_cache = state.bgm_read_cache();
+        let api1 = etlp_sync::BangumiApi::new(
+            "u",
+            "t",
+            false,
+            etlp_sync::BangumiApi::DEFAULT_BASE_URL,
+            old_cache.clone(),
+            proxy.clone(),
+        )?;
+        let api2 = etlp_sync::BangumiApi::new(
+            "u",
+            "t",
+            false,
+            etlp_sync::BangumiApi::DEFAULT_BASE_URL,
+            state.bgm_read_cache(),
+            proxy.clone(),
+        )?;
+        let other_api = etlp_sync::BangumiApi::new(
+            "u",
+            "t",
+            false,
+            etlp_sync::BangumiApi::DEFAULT_BASE_URL,
+            other_state.bgm_read_cache(),
+            proxy.clone(),
+        )?;
+
+        assert_eq!(api1.cached_subject_title(420628).await, None);
+        old_cache
+            .insert(
+                std::sync::Arc::from("subject:420628"),
+                serde_json::json!({
+                    "id": 420628,
+                    "name": "Kusuriya no Hitorigoto",
+                    "name_cn": "药屋少女的呢喃",
+                }),
+            )
+            .await;
+
+        assert_eq!(
+            api1.cached_subject_title(420628).await.as_deref(),
+            Some("药屋少女的呢喃")
+        );
+        assert_eq!(
+            api2.cached_subject_title(420628).await.as_deref(),
+            Some("药屋少女的呢喃")
+        );
+        // Separate AppState instances must not share cache entries.
+        assert_eq!(other_api.cached_subject_title(420628).await, None);
+
+        // Swapping replaces the handle with a fresh cache instance, avoiding
+        // both late backfills from old handles and moka same-tick edge cases.
+        state.clear_bgm_read_cache();
+        let new_cache = state.bgm_read_cache();
+        let api_after = etlp_sync::BangumiApi::new(
+            "u2",
+            "t2",
+            false,
+            etlp_sync::BangumiApi::DEFAULT_BASE_URL,
+            new_cache.clone(),
+            proxy,
+        )?;
+        assert_eq!(api_after.cached_subject_title(420628).await, None);
+
+        // A late insert into the previous handle must not appear in the new one.
+        old_cache
+            .insert(
+                std::sync::Arc::from("subject:999999"),
+                serde_json::json!({
+                    "id": 999999,
+                    "name": "OldAccountOnly",
+                    "name_cn": "旧账号条目",
+                }),
+            )
+            .await;
+        assert_eq!(api_after.cached_subject_title(999999).await, None);
+
+        // New entries inserted into the swapped handle are isolated from old_cache.
+        new_cache
+            .insert(
+                std::sync::Arc::from("subject:888888"),
+                serde_json::json!({
+                    "id": 888888,
+                    "name": "NewAccountEntry",
+                    "name_cn": "新账号条目",
+                }),
+            )
+            .await;
+        assert_eq!(
+            api_after.cached_subject_title(888888).await.as_deref(),
+            Some("新账号条目")
+        );
+        assert_eq!(api1.cached_subject_title(888888).await, None);
+        Ok(())
+    }
+
+    async fn seed_bgm_entry(cache: &etlp_sync::BgmReadCache) {
+        cache
+            .insert(
+                std::sync::Arc::from("subject:1"),
+                serde_json::json!({"id": 1}),
+            )
+            .await;
+    }
+
+    async fn bgm_entry(
+        cache: &etlp_sync::BgmReadCache,
+    ) -> Option<serde_json::Value> {
+        cache.get(&std::sync::Arc::<str>::from("subject:1")).await
+    }
+
+    #[tokio::test]
+    async fn reload_config_from_disk_auth_change_swaps_cache_and_clears_unmatched()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (state, dir) = test_state();
+        let config_path = dir.path().join("config.toml");
+        let original = std::fs::read_to_string(&config_path)?;
+        let key = "bangumi:series:h:1";
+        let cache_before = state.bgm_read_cache();
+        seed_bgm_entry(&cache_before).await;
+        state.mark_bangumi_unmatched(key);
+
+        // Hand-edit credentials + subject_map while the selector polls:
+        // whichever entry point reloads first must apply the side effects.
+        std::fs::write(
+            &config_path,
+            format!(
+                "{original}\n[bangumi]\nusername = \"new-user\"\n\
+                 access_token = \"new-token\"\n\
+                 subject_map = [\"tmdb:1|type:tv -> bgm:2\"]\n"
+            ),
+        )?;
+        let outcome = state.reload_config_from_disk();
+
+        assert_eq!(
+            outcome,
+            super::ConfigReloadOutcome {
+                reloaded: true,
+                bangumi_or_tmdb_changed: true,
+                bangumi_auth_changed: true,
+            }
+        );
+        {
+            let cfg = state.config.read().expect("config lock");
+            assert_eq!(cfg.bangumi.username, "new-user");
+            assert_eq!(cfg.bangumi.access_token, "new-token");
+            assert_eq!(cfg.bangumi.subject_map.len(), 1);
+        }
+        let cache_after = state.bgm_read_cache();
+        assert!(
+            !std::sync::Arc::ptr_eq(&cache_before, &cache_after),
+            "auth change must swap the Bangumi read cache"
+        );
+        assert_eq!(
+            bgm_entry(&cache_after).await,
+            None,
+            "new account must not see the old account's cached reads"
+        );
+        assert!(
+            !state.is_bangumi_unmatched(key),
+            "auth/subject_map change must clear the negative cache"
+        );
+
+        // The play-path reload that follows sees no further change and
+        // must not swap or clear again.
+        state.mark_bangumi_unmatched(key);
+        seed_bgm_entry(&cache_after).await;
+        let play_outcome = state.reload_config_from_disk();
+        assert_eq!(
+            play_outcome,
+            super::ConfigReloadOutcome {
+                reloaded: true,
+                bangumi_or_tmdb_changed: false,
+                bangumi_auth_changed: false,
+            }
+        );
+        assert!(std::sync::Arc::ptr_eq(
+            &cache_after,
+            &state.bgm_read_cache()
+        ));
+        assert!(state.is_bangumi_unmatched(key));
+        assert!(bgm_entry(&cache_after).await.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reload_config_from_disk_unchanged_preserves_cache_and_unmatched()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (state, _dir) = test_state();
+        let key = "bangumi:series:h:1";
+        let cache_before = state.bgm_read_cache();
+        seed_bgm_entry(&cache_before).await;
+        state.mark_bangumi_unmatched(key);
+
+        // The 3 s selector poll with an untouched file: no swap, no clear.
+        for _ in 0..3 {
+            let outcome = state.reload_config_from_disk();
+            assert_eq!(
+                outcome,
+                super::ConfigReloadOutcome {
+                    reloaded: true,
+                    bangumi_or_tmdb_changed: false,
+                    bangumi_auth_changed: false,
+                }
+            );
+        }
+        assert!(
+            std::sync::Arc::ptr_eq(&cache_before, &state.bgm_read_cache()),
+            "unchanged poll must preserve cache identity"
+        );
+        assert!(
+            bgm_entry(&cache_before).await.is_some(),
+            "unchanged poll must preserve cache contents"
+        );
+        assert!(
+            state.is_bangumi_unmatched(key),
+            "unchanged poll must preserve the negative cache"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reload_config_from_disk_subject_map_only_clears_unmatched_without_swap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (state, dir) = test_state();
+        let config_path = dir.path().join("config.toml");
+        let original = std::fs::read_to_string(&config_path)?;
+        let key = "bangumi:series:h:1";
+        let cache_before = state.bgm_read_cache();
+        seed_bgm_entry(&cache_before).await;
+        state.mark_bangumi_unmatched(key);
+
+        std::fs::write(
+            &config_path,
+            format!(
+                "{original}\n[bangumi]\n\
+                 subject_map = [\"tmdb:1|type:tv -> bgm:2\"]\n"
+            ),
+        )?;
+        let outcome = state.reload_config_from_disk();
+
+        assert_eq!(
+            outcome,
+            super::ConfigReloadOutcome {
+                reloaded: true,
+                bangumi_or_tmdb_changed: true,
+                bangumi_auth_changed: false,
+            }
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&cache_before, &state.bgm_read_cache()),
+            "subject_map-only change must not swap the read cache"
+        );
+        assert!(bgm_entry(&cache_before).await.is_some());
+        assert!(
+            !state.is_bangumi_unmatched(key),
+            "subject_map change must clear the negative cache"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reload_config_from_disk_bad_hand_edit_keeps_old_config_and_caches()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (state, dir) = test_state();
+        let config_path = dir.path().join("config.toml");
+        let original = std::fs::read_to_string(&config_path)?;
+        let key = "bangumi:series:h:1";
+
+        std::fs::write(
+            &config_path,
+            format!(
+                "{original}\n[bangumi]\nusername = \"old-user\"\n\
+                 access_token = \"old-token\"\n"
+            ),
+        )?;
+        let _ = state.reload_config_from_disk();
+        let cache_before = state.bgm_read_cache();
+        seed_bgm_entry(&cache_before).await;
+        state.mark_bangumi_unmatched(key);
+
+        // Broken hand-edit: previous config and both caches stay intact,
+        // however often the selector polls.
+        std::fs::write(&config_path, "[bangumi\naccess_token = ")?;
+        for _ in 0..3 {
+            assert_eq!(
+                state.reload_config_from_disk(),
+                super::ConfigReloadOutcome::default()
+            );
+        }
+        {
+            let cfg = state.config.read().expect("config lock");
+            assert_eq!(cfg.bangumi.username, "old-user");
+            assert_eq!(cfg.bangumi.access_token, "old-token");
+        }
+        assert!(std::sync::Arc::ptr_eq(
+            &cache_before,
+            &state.bgm_read_cache()
+        ));
+        assert!(bgm_entry(&cache_before).await.is_some());
+        assert!(state.is_bangumi_unmatched(key));
+
+        // Fixing the file recovers on the next reload, auth swap included.
+        std::fs::write(
+            &config_path,
+            format!(
+                "{original}\n[bangumi]\nusername = \"new-user\"\n\
+                 access_token = \"new-token\"\n"
+            ),
+        )?;
+        let outcome = state.reload_config_from_disk();
+        assert!(outcome.reloaded && outcome.bangumi_auth_changed);
+        assert!(!std::sync::Arc::ptr_eq(
+            &cache_before,
+            &state.bgm_read_cache()
+        ));
+        assert!(!state.is_bangumi_unmatched(key));
+        Ok(())
+    }
+
+    /// Local deviation: the settlement lock (and queue registry) is
+    /// process-global, so two `AppState` instances — e.g. before and
+    /// after an in-process server restart — serialize settlements
+    /// against each other instead of overlapping.
+    #[tokio::test]
+    async fn settlement_lock_shared_across_app_states() {
+        let (state_a, _dir_a) = test_state();
+        let (state_b, _dir_b) = test_state();
+        assert!(std::sync::Arc::ptr_eq(
+            &state_a.settlement_lock,
+            &state_b.settlement_lock
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &state_a.settlement_queue,
+            &state_b.settlement_queue
+        ));
+        // Holding it via one instance blocks acquisition via the other.
+        let guard = state_a.settlement_lock.lock().await;
+        assert!(state_b.settlement_lock.try_lock().is_err());
+        drop(guard);
+        assert!(state_b.settlement_lock.try_lock().is_ok());
+    }
+
+    /// Local deviation: the settlement queue is bounded and
+    /// coalesces duplicate keys; a ticket's drop dequeues.
+    #[test]
+    fn settlement_queue_bound_and_coalesce() {
+        let queue = std::sync::Arc::new(super::SettlementQueue::new(2));
+        let first = queue.try_enqueue("intent:1").expect("first fits");
+        assert!(queue.contains("intent:1"));
+        assert!(!queue.contains("intent:3"));
+        // Same key again coalesces into the pending task.
+        assert!(queue.try_enqueue("intent:1").is_none());
+        let second = queue.try_enqueue("intent:2").expect("second fits");
+        assert_eq!(queue.depth(), 2);
+        // At capacity: a new key is refused (its persisted intent is
+        // replayed on drain/startup instead of spawning a task).
+        assert!(queue.try_enqueue("intent:3").is_none());
+        assert_eq!(queue.depth(), 2);
+        // Dequeue frees a slot and the key can enqueue again.
+        drop(first);
+        assert_eq!(queue.depth(), 1);
+        let third = queue.try_enqueue("intent:3").expect("slot freed");
+        assert_eq!(queue.depth(), 2);
+        drop(second);
+        drop(third);
+        assert_eq!(queue.depth(), 0);
+    }
+
+    /// Local deviation (P1-4): a live session can be claimed by
+    /// exactly one manager — a second claim on the same id, or on
+    /// the same IPC pipe under a different id (static pipe), is
+    /// rejected — and dropping the claim releases both halves so a
+    /// later manager (next play / later recovery) can claim again.
+    /// Ids/paths are unique to this test because the registry is
+    /// process-global and tests run in parallel.
+    #[test]
+    fn live_session_claim_rejects_second_and_releases_on_drop() {
+        use std::path::Path;
+        let pipe = Path::new("/tmp/etlp-claim-test-41a2.sock");
+        let other_pipe = Path::new("/tmp/etlp-claim-test-41a2-other.sock");
+        let claim = super::try_claim_live_session(9_410_201, Some(pipe))
+            .expect("first claim succeeds");
+        // Same session identity again: rejected.
+        assert!(super::try_claim_live_session(9_410_201, Some(pipe)).is_none());
+        // Same id, different pipe (restart counter race): rejected.
+        assert!(
+            super::try_claim_live_session(9_410_201, Some(other_pipe))
+                .is_none()
+        );
+        // Same pipe, different id (static IPC pipe): rejected.
+        assert!(super::try_claim_live_session(9_410_202, Some(pipe)).is_none());
+        // Id-only claim (non-mpv) on the claimed id: rejected; an
+        // unrelated id+pipe pair is unaffected.
+        assert!(super::try_claim_live_session(9_410_201, None).is_none());
+        let unrelated =
+            super::try_claim_live_session(9_410_203, Some(other_pipe))
+                .expect("unrelated session claims fine");
+        drop(unrelated);
+        // Local deviation (P2-4): releasing the pipe half alone
+        // lets the next play claim the static pipe while the
+        // session id stays claimed through writeback.
+        let mut claim = claim;
+        claim.release_ipc();
+        let next_on_pipe = super::try_claim_live_session(9_410_204, Some(pipe))
+            .expect("pipe claimable after release_ipc");
+        assert!(super::try_claim_live_session(9_410_201, None).is_none());
+        drop(next_on_pipe);
+
+        // Release on drop: the same identity can be claimed again.
+        drop(claim);
+        let reclaim = super::try_claim_live_session(9_410_201, Some(pipe))
+            .expect("claim after release succeeds");
+        drop(reclaim);
+        assert!(super::try_claim_live_session(9_410_202, Some(pipe)).is_some());
+    }
+
+    /// Local deviation (P1-4): session-store writes merge against
+    /// disk under the process-global lock, so two `AppState`
+    /// instances sharing one working dir (in-process restart) do
+    /// not drop each other's live records or resurrect removed
+    /// ones when persisting from stale in-memory maps.
+    #[test]
+    fn session_store_writes_merge_across_app_states()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use etlp_download::{
+            DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_PER_DOMAIN, DownloadManager,
+        };
+        use etlp_net::HttpClientBuilder;
+
+        let (state_a, dir) = test_state();
+        let session = |session_id: usize| etlp_core::ActiveSession {
+            session_id,
+            ipc_path: format!("/tmp/etlp-store-test-{session_id}.sock").into(),
+            player_kind: etlp_core::PlayerKind::Mpv,
+            data: etlp_core::PlaybackData::default(),
+            episode_list: Vec::new(),
+            ordered_episodes: Vec::new(),
+            disable_progress_report: false,
+            created_at: None,
+        };
+        state_a.save_active_session(session(1));
+
+        // Second instance over the same dir, as after an in-process
+        // restart; its in-memory map starts from disk ({1}).
+        let config =
+            etlp_config::Config::load_file(&dir.path().join("config.toml"))?;
+        let client = reqwest::Client::builder().build()?;
+        let state_b = std::sync::Arc::new(super::AppState::new(
+            config,
+            DownloadManager::new(
+                dir.path().to_path_buf(),
+                0,
+                DEFAULT_MAX_CONCURRENT,
+                DEFAULT_MAX_PER_DOMAIN,
+                client,
+            ),
+            HttpClientBuilder::new().build()?,
+            dir.path().to_path_buf(),
+        ));
+
+        // A saves another session after B was constructed; B's map
+        // is now stale ({1}). B saving must not drop A's record.
+        state_a.save_active_session(session(2));
+        state_b.save_active_session(session(3));
+        let on_disk =
+            super::AppState::load_active_sessions_from_disk(dir.path());
+        assert_eq!(on_disk.len(), 3, "no live record dropped: {on_disk:?}");
+        assert!(on_disk.contains_key(&2));
+
+        // A removes 2; B (stale map still holding 2) removing 1
+        // must not resurrect 2.
+        state_a.remove_active_session(2);
+        state_b.remove_active_session(1);
+        let on_disk =
+            super::AppState::load_active_sessions_from_disk(dir.path());
+        assert_eq!(on_disk.len(), 1, "removed record resurrected");
+        assert!(on_disk.contains_key(&3));
+        Ok(())
+    }
+
+    fn store_test_session(session_id: usize) -> etlp_core::ActiveSession {
+        etlp_core::ActiveSession {
+            session_id,
+            ipc_path: format!("/tmp/etlp-store-test-{session_id}.sock").into(),
+            player_kind: etlp_core::PlayerKind::Mpv,
+            data: etlp_core::PlaybackData::default(),
+            episode_list: Vec::new(),
+            ordered_episodes: Vec::new(),
+            disable_progress_report: false,
+            created_at: None,
+        }
+    }
+
+    /// Local deviation (P2-5): an unreadable/corrupt store file is
+    /// not an empty store — a save must not persist an own-map-only
+    /// file over other instances' live records.
+    #[test]
+    fn session_store_corrupt_file_is_not_overwritten() {
+        let (state, dir) = test_state();
+        let path = dir.path().join("active_sessions.json");
+        std::fs::write(&path, "{not json").expect("write corrupt store");
+        state.save_active_session(store_test_session(7));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read store"),
+            "{not json",
+            "corrupt store must be left untouched"
+        );
+        // The change still lands in this instance's memory.
+        assert_eq!(state.max_active_session_id(), Some(7));
+    }
+
+    /// Local deviation (P2-5): when persisting fails, the intended
+    /// map stays the merge base — the stale file must not resurrect
+    /// a removed session on the next write.
+    #[test]
+    fn session_store_persist_failure_does_not_resurrect() {
+        let (state, dir) = test_state();
+        state.save_active_session(store_test_session(1));
+        state.save_active_session(store_test_session(2));
+        // Remove 1 with a failing persist: file still holds {1,2}.
+        state.update_active_sessions_with(
+            super::PendingSessionOp::Remove(1),
+            |_, _| Err(std::io::Error::other("disk full")),
+        );
+        // Next write merges against the intended {2}, not the stale
+        // file, and retries persisting the full map.
+        state.save_active_session(store_test_session(3));
+        let on_disk =
+            super::AppState::load_active_sessions_from_disk(dir.path());
+        assert_eq!(on_disk.len(), 2, "removed record resurrected");
+        assert!(!on_disk.contains_key(&1));
+        assert!(on_disk.contains_key(&2) && on_disk.contains_key(&3));
+    }
+
+    /// P2-5 precision: corrupt→repair→second-write must replay
+    /// pending ops, not swallow save / resurrect remove.
+    #[test]
+    fn session_store_pending_ops_replay_after_repair() {
+        let (state, dir) = test_state();
+        state.save_active_session(store_test_session(1));
+        state.save_active_session(store_test_session(2));
+        // Simulate unreadable period: corrupt file, cache cleared
+        // is not possible (intended map is base), so use a fresh
+        // dir state whose cache entry does not exist yet.
+        let (state2, dir2) = test_state();
+        let path2 = dir2.path().join("active_sessions.json");
+        // Seed a valid file with {1,2} via direct write, then corrupt.
+        let seed: std::collections::HashMap<usize, etlp_core::ActiveSession> =
+            [(1, store_test_session(1)), (2, store_test_session(2))]
+                .into_iter()
+                .collect();
+        std::fs::write(&path2, serde_json::to_string(&seed).unwrap()).unwrap();
+        std::fs::write(&path2, "{corrupt").unwrap();
+        state2.save_active_session(store_test_session(3));
+        state2.remove_active_session(1);
+        assert_eq!(std::fs::read_to_string(&path2).unwrap(), "{corrupt");
+        // Repair file to the pre-corruption content, then a second
+        // write must replay pending save(3)+remove(1).
+        std::fs::write(&path2, serde_json::to_string(&seed).unwrap()).unwrap();
+        state2.save_active_session(store_test_session(4));
+        let on_disk =
+            super::AppState::load_active_sessions_from_disk(dir2.path());
+        assert!(
+            !on_disk.contains_key(&1),
+            "pending remove resurrected: {on_disk:?}"
+        );
+        assert!(
+            on_disk.contains_key(&2)
+                && on_disk.contains_key(&3)
+                && on_disk.contains_key(&4),
+            "pending save swallowed: {on_disk:?}"
+        );
+        let _ = (state, dir);
     }
 }

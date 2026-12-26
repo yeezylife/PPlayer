@@ -227,6 +227,12 @@ pub(crate) fn push_recent_syncs(
     }
 }
 
+/// Overview-navigation handshake state shared between native notification
+/// activation and the main WebView mount lifecycle.
+const OVERVIEW_NAV_NOT_READY: u8 = 0;
+const OVERVIEW_NAV_PENDING: u8 = 1;
+const OVERVIEW_NAV_READY: u8 = 2;
+
 pub struct GuiState {
     pub running: AtomicBool,
     pub app_state: Mutex<Option<SharedState>>,
@@ -253,11 +259,21 @@ pub struct GuiState {
     /// listener is ready (window not yet created, or created but not yet
     /// mounted); consumed once by the frontend.
     pub pending_about: AtomicBool,
+    /// Atomic 3-state handshake (`OVERVIEW_NAV_NOT_READY` / `_PENDING` /
+    /// `_READY`) coordinating notification-click Overview navigation with
+    /// frontend `"navigate-overview"` listener readiness without TOCTOU races.
+    pub overview_nav_state: std::sync::atomic::AtomicU8,
     /// In-memory ring buffer of recent actionable sync outcomes (newest first).
     /// Lives on `GuiState` so restarting/reloading the embedded server does not
-    /// wipe history.
+    /// wipe history. Local deviation: seeded at startup from the persisted
+    /// JSONL history in the data directory and appended on each settlement,
+    /// so history also survives process restarts.
     pub sync_history:
         Arc<Mutex<std::collections::VecDeque<etlp_server::SyncRecord>>>,
+    /// Append-only JSONL store backing `sync_history` (dual-file rotation,
+    /// 10 MiB total cap) in the platform data directory — `<exe_dir>\data`
+    /// on Windows Portable, `%LOCALAPPDATA%\etlp` installed.
+    pub sync_history_store: Arc<Mutex<etlp_server::SyncHistoryStore>>,
     /// Reusable channel sender attached to each newly created `AppState`.
     pub sync_notify_tx: Mutex<Option<etlp_server::SyncNotifySender>>,
 }
@@ -278,6 +294,9 @@ impl Default for GuiState {
             .and_then(|d| etlp_config::Config::load_from_dir(&d).ok())
             .and_then(|c| u16::try_from(c.server.listen_port).ok())
             .unwrap_or(etlp_config::DEFAULT_LISTEN_PORT as u16);
+        let mut sync_history_store =
+            etlp_server::SyncHistoryStore::new(data.clone());
+        let sync_history = sync_history_store.load_recent(SYNC_HISTORY_MAX);
         Self {
             running: AtomicBool::new(false),
             app_state: Mutex::new(None),
@@ -293,9 +312,11 @@ impl Default for GuiState {
             log_handle: Mutex::new(None),
             update_in_progress: AtomicBool::new(false),
             pending_about: AtomicBool::new(false),
-            sync_history: Arc::new(Mutex::new(
-                std::collections::VecDeque::new(),
-            )),
+            overview_nav_state: std::sync::atomic::AtomicU8::new(
+                OVERVIEW_NAV_NOT_READY,
+            ),
+            sync_history: Arc::new(Mutex::new(sync_history)),
+            sync_history_store: Arc::new(Mutex::new(sync_history_store)),
             sync_notify_tx: Mutex::new(None),
         }
     }
@@ -338,6 +359,68 @@ impl GuiState {
     pub fn take_pending_about_flag(&self) -> bool {
         self.pending_about.swap(false, Ordering::AcqRel)
     }
+
+    /// Coordinate an Overview navigation request with frontend readiness.
+    ///
+    /// Returns `true` when the main window exists and its frontend listener is
+    /// already ready (caller should emit `"navigate-overview"`). Otherwise
+    /// atomically records `OVERVIEW_NAV_PENDING` so the upcoming frontend mount
+    /// consumes it via [`Self::mark_main_window_ready_and_take_pending_overview`]
+    /// without any TOCTOU window.
+    #[cfg(target_os = "windows")]
+    pub fn request_overview_navigation(&self, window_exists: bool) -> bool {
+        if !window_exists {
+            self.overview_nav_state
+                .store(OVERVIEW_NAV_PENDING, Ordering::Release);
+            return false;
+        }
+        let mut cur = self.overview_nav_state.load(Ordering::Acquire);
+        loop {
+            if cur == OVERVIEW_NAV_READY {
+                return true;
+            }
+            match self.overview_nav_state.compare_exchange_weak(
+                cur,
+                OVERVIEW_NAV_PENDING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return false,
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    /// Clear `OVERVIEW_NAV_READY` when the main window is being created or
+    /// destroyed, while preserving any already-queued `OVERVIEW_NAV_PENDING`.
+    pub fn mark_main_window_not_ready(&self) {
+        let _ = self.overview_nav_state.compare_exchange(
+            OVERVIEW_NAV_READY,
+            OVERVIEW_NAV_NOT_READY,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Drop a queued `OVERVIEW_NAV_PENDING` (e.g. the window could not be
+    /// created to honour it) so a later, unrelated window open does not
+    /// jump to Overview. A live `READY` frontend is left untouched.
+    pub fn clear_pending_overview_navigation(&self) {
+        let _ = self.overview_nav_state.compare_exchange(
+            OVERVIEW_NAV_PENDING,
+            OVERVIEW_NAV_NOT_READY,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Atomically mark the main frontend ready for live navigation events and
+    /// return whether an Overview navigation request was queued before mount.
+    pub fn mark_main_window_ready_and_take_pending_overview(&self) -> bool {
+        self.overview_nav_state
+            .swap(OVERVIEW_NAV_READY, Ordering::AcqRel)
+            == OVERVIEW_NAV_PENDING
+    }
 }
 
 /// Return recent actionable sync records (newest first) from in-memory state.
@@ -352,12 +435,61 @@ pub fn get_recent_syncs(
         .unwrap_or_default()
 }
 
-/// Clear all in-memory recent sync records.
-#[tauri::command]
-pub fn clear_recent_syncs(state: State<'_, GuiState>) {
-    if let Ok(mut buf) = state.sync_history.lock() {
-        buf.clear();
+/// Append `batch` to the persisted history and the in-memory list as
+/// one critical section (Local deviation): the store lock is held
+/// across both, and the epoch captured at receive time is checked
+/// under it, so a clear landing in between drops the batch from both
+/// file and memory instead of letting it resurrect in either. Lock
+/// order is always store → history. Returns `Ok(false)` when the
+/// batch was dropped as stale; a persist failure is returned but the
+/// in-memory push still happens (history display must not depend on
+/// the file), matching the previous consumer behaviour.
+pub(crate) fn append_and_push_recent_syncs(
+    store: &Mutex<etlp_server::SyncHistoryStore>,
+    history: &Mutex<std::collections::VecDeque<etlp_server::SyncRecord>>,
+    batch: &etlp_server::SyncBatchSummary,
+    epoch: u64,
+) -> Result<bool, String> {
+    let mut store = store
+        .lock()
+        .map_err(|_| "sync history store lock poisoned".to_owned())?;
+    match store.append_batch_if_epoch(batch, epoch) {
+        Ok(false) => Ok(false),
+        Ok(true) => {
+            push_recent_syncs(history, batch);
+            Ok(true)
+        }
+        Err(e) => {
+            push_recent_syncs(history, batch);
+            Err(e.to_string())
+        }
     }
+}
+
+/// Clear persisted + in-memory history as one critical section under
+/// the store lock (Local deviation, see
+/// [`append_and_push_recent_syncs`]). Persisted clear failure is
+/// returned and the in-memory list is kept, instead of silently
+/// resurrecting on restart; a poisoned store lock is likewise an
+/// error rather than a memory-only clear.
+pub(crate) fn clear_recent_syncs_locked(
+    store: &Mutex<etlp_server::SyncHistoryStore>,
+    history: &Mutex<std::collections::VecDeque<etlp_server::SyncRecord>>,
+) -> Result<(), String> {
+    let mut store = store
+        .lock()
+        .map_err(|_| "sync history store lock poisoned".to_owned())?;
+    store.clear().map_err(|e| e.to_string())?;
+    // Poisoned history lock: still clear via into_inner, or the
+    // in-memory list would resurrect what the file no longer holds.
+    history.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    Ok(())
+}
+
+/// Clear all recent sync records, in memory and persisted.
+#[tauri::command]
+pub fn clear_recent_syncs(state: State<'_, GuiState>) -> Result<(), String> {
+    clear_recent_syncs_locked(&state.sync_history_store, &state.sync_history)
 }
 
 /// Consume whether the tray "About" action was triggered before the frontend
@@ -365,6 +497,13 @@ pub fn clear_recent_syncs(state: State<'_, GuiState>) {
 #[tauri::command]
 pub fn take_pending_about(state: State<'_, GuiState>) -> bool {
     state.take_pending_about_flag()
+}
+
+/// Mark the main frontend as ready for live navigation events and return
+/// whether a desktop notification click requested opening Overview before mount.
+#[tauri::command]
+pub fn take_pending_overview(state: State<'_, GuiState>) -> bool {
+    state.mark_main_window_ready_and_take_pending_overview()
 }
 
 // ── Config DTO ─────────────────────────────────────────────────────────────────
@@ -508,11 +647,11 @@ impl From<&Config> for ConfigDto {
             trakt_duplicate_throttle_secs: c.trakt.duplicate_throttle_secs,
             bangumi_access_token: c.bangumi.access_token.clone(),
             bangumi_enabled: c.bangumi.enabled,
-            bangumi_enable_host: if c.bangumi.enable_host.trim().is_empty() {
-                ".".to_owned()
-            } else {
-                c.bangumi.enable_host.clone()
-            },
+            // Local deviation: report the stored value verbatim. An
+            // empty enable_host means sync is disabled for every host
+            // and must display as no tags / unconfigured; only a real
+            // "." in the config is the all-servers wildcard tag.
+            bangumi_enable_host: c.bangumi.enable_host.clone(),
             bangumi_username: c.bangumi.username.clone(),
             bangumi_private: c.bangumi.private,
             bangumi_genres: c.bangumi.genres.clone(),
@@ -747,10 +886,27 @@ pub fn get_server_status(state: State<'_, GuiState>) -> serde_json::Value {
 /// something to show and subsequent `update_config_field` calls have a file to
 /// patch into.
 #[tauri::command]
-pub async fn get_config() -> Result<ConfigDto, String> {
+pub async fn get_config(
+    state: State<'_, GuiState>,
+) -> Result<ConfigDto, String> {
+    // Local deviation (config-writer closure): get_config may seed a
+    // default config, so it takes config_lock like every other config
+    // writer instead of racing update/restore/reset.
+    let _cfg_guard = state.config_lock.lock().await;
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
     std::fs::create_dir_all(&cfg_dir).map_err(err_create_config_dir)?;
 
+    // Local deviation from upstream: an existing but unreadable/invalid
+    // config is reported (Settings surfaces it as a toast) instead of
+    // silently showing defaults, which hid hand-edit breakage. Only a
+    // missing file falls through to the write-defaults path.
+    if let Some(path) = etlp_config::existing_config_path(&cfg_dir) {
+        let config = Config::load_file(&path).map_err(|e| {
+            error!(path = %path.display(), "config load failed: {e}");
+            format!("config {} is invalid: {e}", path.display())
+        })?;
+        return Ok(ConfigDto::from(&config));
+    }
     let config = load_or_default_config(&cfg_dir)?;
     Ok(ConfigDto::from(&config))
 }
@@ -833,11 +989,11 @@ pub async fn update_config_field(
     let path = etlp_config::existing_config_path(&cfg_dir)
         .unwrap_or_else(|| cfg_dir.join("config.toml"));
 
-    // If the file does not exist yet, write the default template so toml_edit
-    // has a valid document to patch into.
-    if !path.exists() {
-        write_default_config(&path)?;
-    }
+    // If the file does not exist yet, seed the default template so
+    // toml_edit has a valid document to patch into. Seeding never
+    // overwrites (atomic create-new), so a file appearing concurrently
+    // is patched, not clobbered.
+    seed_default_config(&path)?;
 
     let previous_listen_port = if is_listen_port_field(&section, &key) {
         Some(configured_listen_port(&cfg_dir)?)
@@ -912,11 +1068,45 @@ pub async fn update_config_field(
                     .lock()
                     .ok()
                     .and_then(|guard| guard.as_ref().cloned());
-                if let Some(app_state) = app_state
-                    && let Ok(new_config) = load_or_default_config(&cfg_dir)
-                    && let Ok(mut cfg) = app_state.config.write()
-                {
-                    *cfg = new_config;
+                if let Some(app_state) = app_state {
+                    let new_config = match Config::load_file(&path) {
+                        Ok(cfg) => cfg,
+                        Err(e) => {
+                            warn!(
+                                path = %path.display(),
+                                "config reload failed; keeping existing in-memory config: {e}"
+                            );
+                            return Err(format!(
+                                "reload config {}: {e}",
+                                path.display()
+                            ));
+                        }
+                    };
+                    let (bangumi_or_tmdb_changed, old_bgm_cache) = {
+                        let mut cfg = app_state
+                            .config
+                            .write()
+                            .map_err(|e| format!("lock config: {e}"))?;
+                        let changed = cfg.bangumi != new_config.bangumi
+                            || cfg.tmdb != new_config.tmdb;
+                        let auth_changed = cfg.bangumi.username
+                            != new_config.bangumi.username
+                            || cfg.bangumi.access_token
+                                != new_config.bangumi.access_token;
+                        *cfg = new_config;
+                        let old_cache = if auth_changed {
+                            Some(app_state.replace_bgm_read_cache())
+                        } else {
+                            None
+                        };
+                        (changed, old_cache)
+                    };
+                    if bangumi_or_tmdb_changed {
+                        app_state.clear_bangumi_unmatched();
+                    }
+                    if let Some(old) = old_bgm_cache {
+                        old.invalidate_all();
+                    }
                 }
             }
             Ok(())
@@ -1225,7 +1415,18 @@ pub async fn reload_config(state: State<'_, GuiState>) -> Result<(), String> {
 
 async fn reload_config_locked(state: &GuiState) -> Result<(), String> {
     let working_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
-    let new_config = load_or_default_config(&working_dir)?;
+    let path = etlp_config::existing_config_path(&working_dir)
+        .unwrap_or_else(|| working_dir.join("config.toml"));
+    let new_config = match Config::load_file(&path) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            warn!(
+                path = %path.display(),
+                "config reload failed; keeping existing in-memory config: {e}"
+            );
+            return Err(format!("reload config {}: {e}", path.display()));
+        }
+    };
     let new_port = u16::try_from(new_config.server.listen_port)
         .map_err(|e| format!("invalid listen port: {e}"))?;
 
@@ -1296,12 +1497,32 @@ async fn reload_config_locked(state: &GuiState) -> Result<(), String> {
     if let Some(app_state) = app_state {
         let new_speed_limit =
             new_config.gui.speed_limit_mb.saturating_mul(1024 * 1024);
-        {
+        let (bangumi_or_tmdb_changed, old_bgm_cache) = {
             let mut cfg = app_state
                 .config
                 .write()
                 .map_err(|e| format!("lock config: {e}"))?;
+            let changed = cfg.bangumi != new_config.bangumi
+                || cfg.tmdb != new_config.tmdb;
+            let auth_changed = cfg.bangumi.username
+                != new_config.bangumi.username
+                || cfg.bangumi.access_token != new_config.bangumi.access_token;
             *cfg = new_config;
+            let old_cache = if auth_changed {
+                Some(app_state.replace_bgm_read_cache())
+            } else {
+                None
+            };
+            (changed, old_cache)
+        };
+        // Clear cached Bangumi Unmatched entries only when Bangumi/TMDB config
+        // changed so unrelated reloads (e.g. proxy or speed limit) keep the
+        // 30-minute negative cache intact.
+        if bangumi_or_tmdb_changed {
+            app_state.clear_bangumi_unmatched();
+        }
+        if let Some(old) = old_bgm_cache {
+            old.invalidate_all();
         }
         {
             let mut http = app_state
@@ -1383,14 +1604,19 @@ fn open_with_association(path: &std::path::Path) -> bool {
 /// and only fall back to `notepad.exe` when `.toml` has no associated app, so a
 /// user who set their own editor gets it instead of always landing in Notepad.
 #[tauri::command]
-pub async fn edit_config(app: tauri::AppHandle) -> Result<(), String> {
+pub async fn edit_config(
+    state: State<'_, GuiState>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    // Local deviation (config-writer closure): seeding takes
+    // config_lock; the guard is held across the editor launch (spawn
+    // only, never waits on the editor) so no writer interleaves.
+    let _cfg_guard = state.config_lock.lock().await;
     let path = config_file_path()?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(err_create_config_dir)?;
     }
-    if !path.exists() {
-        write_default_config(&path)?;
-    }
+    seed_default_config(&path)?;
     #[cfg(target_os = "windows")]
     {
         // `app` drives the opener on other platforms; the shell verb and the
@@ -1558,17 +1784,15 @@ pub async fn refresh_trakt_auth(
             Ok(AUTH_VALID.to_owned())
         }
         Ok(false) => begin_trakt_device_flow(&app, api).await,
-        Err(
-            e @ (etlp_sync::SyncError::Io(_) | etlp_sync::SyncError::Json(_)),
-        ) => {
-            warn!("refresh_trakt_auth: local token/response error: {e}");
-            Err(format!("trakt auth failed: {e}"))
-        }
-        Err(e) => {
+        Err(etlp_sync::SyncError::InvalidRefreshToken) => {
             warn!(
-                "refresh_trakt_auth: token refresh failed, starting device flow: {e}"
+                "refresh_trakt_auth: refresh token rejected, starting device flow"
             );
             begin_trakt_device_flow(&app, api).await
+        }
+        Err(e) => {
+            warn!("refresh_trakt_auth: token refresh failed: {e}");
+            Err(format!("trakt auth failed: {e}"))
         }
     }
 }
@@ -1589,7 +1813,7 @@ pub async fn refresh_bangumi_auth(
     };
 
     match api.verify_token().await {
-        Ok(()) => {
+        Ok(_) => {
             info!("refresh_bangumi_auth: authorization valid");
             Ok(AUTH_VALID.to_owned())
         }
@@ -1644,7 +1868,7 @@ pub async fn test_bangumi_auth() -> Result<bool, String> {
         return Err(ERR_NOT_CONFIGURED.to_owned());
     };
     match api.verify_token().await {
-        Ok(()) => {
+        Ok(_) => {
             info!("test_bangumi_auth: ok");
             Ok(true)
         }
@@ -2169,7 +2393,13 @@ pub async fn list_config_backups()
 /// The underlying I/O is synchronous (zip + write); `spawn_blocking` keeps
 /// it off the async executor thread so the Tokio runtime stays responsive.
 #[tauri::command]
-pub async fn backup_config() -> Result<crate::backup::BackupEntry, String> {
+pub async fn backup_config(
+    state: State<'_, GuiState>,
+) -> Result<crate::backup::BackupEntry, String> {
+    // Local deviation (config-writer closure): create_backup may seed
+    // a default config when none exists, and must snapshot a config
+    // that no concurrent writer is mid-way through replacing.
+    let _cfg_guard = state.config_lock.lock().await;
     let entry =
         tauri::async_runtime::spawn_blocking(crate::backup::create_backup)
             .await
@@ -2187,6 +2417,9 @@ pub async fn restore_config(
     state: State<'_, GuiState>,
     path: String,
 ) -> Result<(), String> {
+    // Serialize with update_config_field/reload_config so a concurrent UI
+    // edit cannot interleave with the restore write + reload.
+    let _cfg_guard = state.config_lock.lock().await;
     let path_clone = path.clone();
     tauri::async_runtime::spawn_blocking(move || {
         crate::backup::restore_backup(&path_clone)
@@ -2194,8 +2427,10 @@ pub async fn restore_config(
     .await
     .map_err(|e| format!("restore task panicked: {e}"))??;
     debug!(path = %path, "config restored from backup");
-    // Push the restored config into a running server, if any.
-    reload_config(state)
+    // Push the restored config into a running server, if any. The backup
+    // was validated as a Config before overwriting, so this reload can
+    // only fail operationally (e.g. port rebind), not on config content.
+    reload_config_locked(&state)
         .await
         .map_err(|e| format!("apply restored config: {e}"))?;
     Ok(())
@@ -2224,9 +2459,14 @@ pub async fn reveal_config_backup(
 /// Reset the config to the bundled default, then reload the server.
 #[tauri::command]
 pub async fn reset_config(state: State<'_, GuiState>) -> Result<(), String> {
+    // Local deviation (config-writer closure): reset is a config
+    // writer; hold config_lock across the overwrite + reload so a
+    // concurrent field edit cannot land between them (and use the
+    // already-locked reload to avoid re-acquiring).
+    let _cfg_guard = state.config_lock.lock().await;
     crate::backup::reset_config()?;
     debug!("config reset to default");
-    let _ = reload_config(state).await;
+    let _ = reload_config_locked(&state).await;
     Ok(())
 }
 
@@ -3677,7 +3917,9 @@ pub(crate) fn load_or_default_config(
             // Attempt to persist defaults; failure is non-fatal. This covers
             // the case where the user cleared the config directory but it still
             // exists — the app should start with defaults rather than erroring.
-            let _ = write_default_config(&path);
+            // Seed only: never overwrite a file that appeared (or was
+            // patched) since the load check above.
+            let _ = seed_default_config(&path);
             match Config::load_file(&path) {
                 Ok(c) => {
                     debug!(
@@ -3715,10 +3957,33 @@ pub(crate) fn load_or_default_config(
     }
 }
 
+/// Overwrite `path` with the default template (reset path). The
+/// template — which may be a user-provided `~/Downloads/config.toml`
+/// adopted verbatim — is validated as a full [`Config`] before
+/// persisting, so an invalid template can never replace a live config
+/// and only fail the subsequent reload (Local deviation:
+/// config-writer closure).
 pub(crate) fn write_default_config(
     path: &std::path::Path,
 ) -> Result<(), String> {
-    let template = default_config_template();
+    write_default_config_with_template(path, &default_config_template())
+}
+
+fn validate_default_template(
+    path: &std::path::Path,
+    template: &str,
+) -> Result<(), String> {
+    Config::parse_toml(template, path).map(|_| ()).map_err(|e| {
+        format!("default config template is invalid, not written: {e}")
+    })
+}
+
+fn write_default_config_with_template(
+    path: &std::path::Path,
+    template: &str,
+) -> Result<(), String> {
+    validate_default_template(path, template)?;
+    let template = template.to_owned();
     match etlp_config::write_config_str(path, &template) {
         Ok(()) => {
             debug!(path = %path.display(), "default config written");
@@ -3740,6 +4005,80 @@ pub(crate) fn write_default_config(
         Err(e) => {
             error!(path = %path.display(), "write default config failed: {e}");
             Err(format!("write default config: {e}"))
+        }
+    }
+}
+
+/// Seed the default template only when no config exists yet; returns
+/// whether this call created the file. Never overwrites: the create
+/// is atomic (`write_config_str_if_absent`), so seeding writers that
+/// cannot take `config_lock` (the many `load_or_default_config`
+/// readers) still cannot clobber a concurrent create/patch.
+///
+/// Local deviation: existence is checked first and returns `Ok(false)`
+/// without even resolving the template, so an invalid user template in
+/// `~/Downloads/config.toml` cannot block saves/edits when a live
+/// config already exists. The template is validated as a full
+/// [`Config`] only when actually seeding, like
+/// [`write_default_config`]. Local deviation: config-writer closure.
+pub(crate) fn seed_default_config(
+    path: &std::path::Path,
+) -> Result<bool, String> {
+    if path.is_file() {
+        return Ok(false);
+    }
+    seed_default_config_with_template(path, &default_config_template())
+}
+
+fn seed_default_config_with_template(
+    path: &std::path::Path,
+    template: &str,
+) -> Result<bool, String> {
+    // Local deviation (see seed_default_config): a live config wins
+    // over template validation, including one that appeared after the
+    // caller's existence check — re-check on validation failure so a
+    // concurrent create is not reported as a template error.
+    if path.is_file() {
+        return Ok(false);
+    }
+    if let Err(e) = validate_default_template(path, template) {
+        if path.is_file() {
+            return Ok(false);
+        }
+        return Err(e);
+    }
+    match etlp_config::write_config_str_if_absent(path, template) {
+        Ok(created) => {
+            if created {
+                debug!(path = %path.display(), "default config seeded");
+            }
+            Ok(created)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            // Elevated copy overwrites unconditionally, so only use it
+            // when the file is still absent; a file that appeared in
+            // the meantime wins. (Residual: a create landing between
+            // this check and the elevated copy can still be clobbered;
+            // that path needs both a permission-denied config dir and
+            // a concurrent creator.)
+            if path.exists() {
+                return Ok(false);
+            }
+            let tmp = std::env::temp_dir().join(format!(
+                "etlp-default-config-{}.toml",
+                std::process::id()
+            ));
+            etlp_config::write_config_str(&tmp, template)
+                .map_err(|e| format!("write temp default config: {e}"))?;
+            let result = crate::elevated_fs::copy_file(&tmp, path);
+            let _ = std::fs::remove_file(&tmp);
+            result
+                .map(|()| true)
+                .map_err(|e| format!("seed default config with elevation: {e}"))
+        }
+        Err(e) => {
+            error!(path = %path.display(), "seed default config failed: {e}");
+            Err(format!("seed default config: {e}"))
         }
     }
 }
@@ -3775,15 +4114,35 @@ fn default_config_template() -> String {
 mod tests {
     use super::{
         Config, ConfigDto, GithubRelease, GithubReleaseAsset, GuiState,
-        configured_listen_port, effective_update_channel, is_listen_port_field,
-        listen_port_changed, needs_server_reload, read_lines_before,
-        release_asset_url, resolve_nightly_update, resolve_stable_update,
-        scan_system_fonts, version_gt,
+        OVERVIEW_NAV_PENDING, OVERVIEW_NAV_READY, configured_listen_port,
+        effective_update_channel, is_listen_port_field, listen_port_changed,
+        needs_server_reload, read_lines_before, release_asset_url,
+        resolve_nightly_update, resolve_stable_update, scan_system_fonts,
+        version_gt,
     };
     use std::io::Write as _;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn clear_pending_overview_drops_queue_but_keeps_ready() {
+        let state = GuiState::default();
+        state
+            .overview_nav_state
+            .store(OVERVIEW_NAV_PENDING, Ordering::Release);
+        state.clear_pending_overview_navigation();
+        assert!(
+            !state.mark_main_window_ready_and_take_pending_overview(),
+            "cleared pending must not navigate on a later open"
+        );
+        // READY (live listener) survives a clear.
+        state.clear_pending_overview_navigation();
+        assert_eq!(
+            state.overview_nav_state.load(Ordering::Acquire),
+            OVERVIEW_NAV_READY
+        );
+    }
 
     #[test]
     fn listen_port_field_is_detected_exactly() {
@@ -3804,6 +4163,26 @@ mod tests {
         assert_eq!(dto.resume_rewind_sec, 5);
         let json = serde_json::to_value(&dto).expect("serialize dto");
         assert_eq!(json["resume_rewind_sec"], 5);
+    }
+
+    #[test]
+    fn config_dto_enable_host_empty_is_not_wildcard() {
+        // Empty stored enable_host (sync disabled everywhere) must not
+        // surface as the "." all-servers tag; a real "." and a host
+        // list round-trip verbatim for both platforms.
+        let mut cfg =
+            Config::with_defaults(std::path::PathBuf::from("config.toml"));
+        cfg.bangumi.enable_host = String::new();
+        cfg.trakt.enable_host = String::new();
+        let dto = ConfigDto::from(&cfg);
+        assert_eq!(dto.bangumi_enable_host, "");
+        assert_eq!(dto.trakt_enable_host, "");
+
+        cfg.bangumi.enable_host = ".".into();
+        cfg.trakt.enable_host = "emby.example.com, 192.168.".into();
+        let dto = ConfigDto::from(&cfg);
+        assert_eq!(dto.bangumi_enable_host, ".");
+        assert_eq!(dto.trakt_enable_host, "emby.example.com, 192.168.");
     }
 
     #[test]
@@ -4272,5 +4651,158 @@ mod tests {
             buf.back().map(|r| r.id),
             Some(super::SYNC_HISTORY_MAX as u64)
         );
+    }
+
+    #[test]
+    fn write_default_config_rejects_invalid_template_without_writing() {
+        // Local deviation (config-writer closure): a user template in
+        // Downloads that is valid TOML but an invalid Config must not
+        // be persisted over a live config (reset) or seeded.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let original = "[server]\nlisten_port = 58000\n";
+        std::fs::write(&path, original).expect("write original");
+        for template in [
+            "[server]\nlisten_port = \"abc\"\n",
+            "[gui]\nsync_notify_mode = \"loud\"\n",
+            "[server\n",
+        ] {
+            let err =
+                super::write_default_config_with_template(&path, template)
+                    .expect_err("invalid template must be rejected");
+            assert!(err.contains("not written"), "unexpected: {err}");
+            assert_eq!(
+                std::fs::read_to_string(&path).expect("read"),
+                original,
+                "rejected template must leave the file untouched"
+            );
+        }
+        // The embedded template itself must validate and write.
+        super::write_default_config_with_template(
+            &path,
+            include_str!("../default_config.toml"),
+        )
+        .expect("embedded template writes");
+        Config::load_file(&path).expect("embedded template parses");
+    }
+
+    #[test]
+    fn seed_default_config_skips_template_validation_when_config_exists() {
+        // Local deviation: an invalid Downloads template must not block
+        // saves when a live config exists (existence check first, no
+        // validation), but must still be rejected when actually seeding.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let original = "[server]\nlisten_port = 58000\n";
+        let invalid = "[server]\nlisten_port = \"abc\"\n";
+
+        // Existing config + invalid template: Ok(false), untouched.
+        std::fs::write(&path, original).expect("write original");
+        assert_eq!(
+            super::seed_default_config_with_template(&path, invalid)
+                .expect("existing config must not validate template"),
+            false
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read"),
+            original,
+            "seed over existing config must leave the file untouched"
+        );
+
+        // Missing config + invalid template: Err, nothing seeded.
+        std::fs::remove_file(&path).expect("remove original");
+        let err = super::seed_default_config_with_template(&path, invalid)
+            .expect_err("invalid template must be rejected when seeding");
+        assert!(err.contains("not written"), "unexpected: {err}");
+        assert!(!path.exists(), "rejected template must not be seeded");
+
+        // Missing config + valid template: seeded once, then no-op.
+        assert_eq!(
+            super::seed_default_config_with_template(
+                &path,
+                include_str!("../default_config.toml"),
+            )
+            .expect("embedded template seeds"),
+            true
+        );
+        Config::load_file(&path).expect("seeded template parses");
+        assert_eq!(
+            super::seed_default_config_with_template(&path, invalid)
+                .expect("seeded config must not validate template"),
+            false
+        );
+    }
+
+    #[test]
+    fn clear_epoch_drops_in_flight_batch_from_memory_and_file() {
+        // Local deviation: batch captured before clear resurrects in
+        // neither memory nor file; batch after clear lands in both.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = std::sync::Mutex::new(etlp_server::SyncHistoryStore::new(
+            dir.path().to_path_buf(),
+        ));
+        let history = std::sync::Mutex::new(std::collections::VecDeque::new());
+        let batch = |id: u64| etlp_server::SyncBatchSummary {
+            timestamp_ms: id,
+            items: vec![etlp_server::SyncRecord {
+                id,
+                timestamp_ms: id,
+                title: format!("Show {id}"),
+                series_title: format!("Show {id}"),
+                season_label: None,
+                watched_summary: "E1".to_owned(),
+                backfill_count: 0,
+                is_movie: false,
+                results: vec![etlp_server::SyncPlatformResult {
+                    platform: etlp_server::SyncPlatform::Bangumi,
+                    outcome: etlp_server::SyncOutcome::Failed {
+                        target_title: format!("Show {id}"),
+                        reason: "x".to_owned(),
+                        url: None,
+                        open_mapping: false,
+                        mapping_hint: None,
+                    },
+                }],
+            }],
+        };
+        let epoch0 = store.lock().unwrap().epoch();
+        assert!(
+            super::append_and_push_recent_syncs(
+                &store,
+                &history,
+                &batch(1),
+                epoch0
+            )
+            .unwrap()
+        );
+        // In-flight batch captured at epoch0; clear lands first.
+        super::clear_recent_syncs_locked(&store, &history).unwrap();
+        assert!(
+            !super::append_and_push_recent_syncs(
+                &store,
+                &history,
+                &batch(2),
+                epoch0
+            )
+            .unwrap(),
+            "stale batch must be dropped"
+        );
+        assert!(history.lock().unwrap().is_empty());
+        assert!(
+            !dir.path()
+                .join(etlp_server::sync_notify::SYNC_HISTORY_FILE)
+                .exists()
+        );
+        let epoch1 = store.lock().unwrap().epoch();
+        assert!(
+            super::append_and_push_recent_syncs(
+                &store,
+                &history,
+                &batch(3),
+                epoch1
+            )
+            .unwrap()
+        );
+        assert_eq!(history.lock().unwrap().front().map(|r| r.id), Some(3));
     }
 }

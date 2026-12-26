@@ -20,7 +20,7 @@ import type {
 import { ACCENT_PALETTES, THEME_ACCENT_SWATCHES } from "../display";
 import { useI18n } from "../i18n";
 import type { I18nKey } from "../i18n";
-import type { UpdateInstallState } from "../App";
+import type { MappingJumpIntent, UpdateInstallState } from "../App";
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -102,6 +102,8 @@ interface Props {
     onCustomIconChange: (url: string | null) => void;
     onAbout: () => void;
     updateInstall: UpdateInstallState;
+    pendingMappingJump?: MappingJumpIntent | null;
+    onConsumeMappingJump?: (seq: number) => void;
 }
 
 interface CustomIconInfo {
@@ -1338,6 +1340,32 @@ function FontPickerRow({
     );
 }
 
+/**
+ * Persistent get_config failure state (Local deviation): shows the
+ * backend error verbatim (it names the invalid file/field) and a retry
+ * that re-runs loadConfig, e.g. after fixing the file via ConfigSection.
+ * Reuses the existing "Refresh" label; no dedicated i18n key exists.
+ */
+function ConfigErrorState({
+    message,
+    onRetry,
+}: {
+    message: string;
+    onRetry: () => Promise<void>;
+}) {
+    const t = useI18n();
+    return (
+        <div style={{ padding: 40, textAlign: "center" }}>
+            <div className="field-status err" style={{ fontSize: 13, marginBottom: 16 }}>
+                {message}
+            </div>
+            <button className="btn btn-primary" onClick={() => void onRetry()}>
+                {t("sync_refresh_confirm_ok")}
+            </button>
+        </div>
+    );
+}
+
 // ── Main component ─────────────────────────────────────────────────────────────
 
 export default function Settings({
@@ -1349,23 +1377,42 @@ export default function Settings({
     onCustomIconChange,
     onAbout,
     updateInstall,
+    pendingMappingJump,
+    onConsumeMappingJump,
 }: Props) {
     const t = useI18n();
     const [cfg, setCfg] = useState<ConfigDto | null>(null);
+    // Local deviation: a failed get_config (e.g. hand-edited invalid
+    // config) is a persistent error state, not eternal loading, so the
+    // user can reach ConfigSection (edit/backup/reset) and fix it.
+    const [cfgError, setCfgError] = useState<string | null>(null);
     const [autostart, setAutostart] = useState(false);
-    const loaded = useRef(false);
+    const loadSeq = useRef(0);
 
     const loadConfig = useCallback(async () => {
-        try {
-            const [c, a] = await Promise.all([
-                invoke<ConfigDto>("get_config"),
-                invoke<boolean>("get_autostart"),
-            ]);
-            setCfg(c);
-            setAutostart(a);
-            loaded.current = true;
-        } catch (e) {
-            addToast(mapBackendError(e, t), true);
+        const seq = ++loadSeq.current;
+        // Local deviation: get_config and get_autostart are decoupled
+        // (allSettled, not Promise.all) so one failure cannot drop the
+        // other's result — an invalid config must not lose autostart,
+        // and an autostart query failure must not blank Settings.
+        const [cfgResult, autostartResult] = await Promise.allSettled([
+            invoke<ConfigDto>("get_config"),
+            invoke<boolean>("get_autostart"),
+        ]);
+        // A newer load (retry/restore/reset) supersedes this one; its
+        // result must not be overwritten by this older completion.
+        if (seq !== loadSeq.current) return;
+        if (cfgResult.status === "fulfilled") {
+            setCfg(cfgResult.value);
+            setCfgError(null);
+        } else {
+            setCfg(null);
+            setCfgError(mapBackendError(cfgResult.reason, t));
+        }
+        if (autostartResult.status === "fulfilled") {
+            setAutostart(autostartResult.value);
+        } else {
+            addToast(mapBackendError(autostartResult.reason, t), true);
         }
     }, [addToast, t]);
 
@@ -1417,7 +1464,24 @@ export default function Settings({
         [addToast, t],
     );
 
+    // Local deviation: ConfigSection needs no cfg (edit/backup/reset
+    // act on the file directly), so it renders even while loading or
+    // when the config is invalid — it is the recovery path. The error
+    // banner stays visible above it until a reload succeeds.
+    if (section === "config")
+        return (
+            <>
+                {cfgError && <ConfigErrorState message={cfgError} onRetry={loadConfig} />}
+                <ConfigSection addToast={addToast} onConfigRestored={loadConfig} />
+            </>
+        );
+
     if (!cfg) {
+        // Local deviation: sections that need cfg show the load error
+        // (with retry) instead of loading forever when get_config failed.
+        if (cfgError) {
+            return <ConfigErrorState message={cfgError} onRetry={loadConfig} />;
+        }
         return (
             <div style={{ color: "var(--text-3)", padding: 40, textAlign: "center" }}>
                 {t("loading")}
@@ -1430,10 +1494,16 @@ export default function Settings({
     if (section === "version-prefer")
         return <VersionPreferSection cfg={cfg} update={update} />;
     if (section === "network") return <NetworkSection cfg={cfg} update={update} />;
-    if (section === "config")
-        return <ConfigSection addToast={addToast} onConfigRestored={loadConfig} />;
     if (section === "bangumi")
-        return <BangumiSection cfg={cfg} update={update} addToast={addToast} />;
+        return (
+            <BangumiSection
+                cfg={cfg}
+                update={update}
+                addToast={addToast}
+                pendingMappingJump={pendingMappingJump}
+                onConsumeMappingJump={onConsumeMappingJump}
+            />
+        );
     if (section === "trakt")
         return <TraktSection cfg={cfg} update={update} addToast={addToast} />;
     if (section === "download") return <DownloadSection cfg={cfg} update={update} />;
@@ -1959,6 +2029,10 @@ function ConfigSection({
         setBusy(true);
         try {
             await invoke("reset_config");
+            // Local deviation: reload like restore does, so resetting
+            // from the invalid-config error state recovers Settings
+            // instead of leaving cfg null until remount.
+            await onConfigRestored();
             addToast(t("cfg_reset_done"));
         } catch (e) {
             addToast(mapBackendError(e, t), true);
@@ -3028,14 +3102,45 @@ function parseGroups(items: string[]): GroupEntry[] {
 function GroupAddRow({
     allExisting,
     onAdd,
+    pendingJump,
+    onConsumeJump,
 }: {
     allExisting: string[];
     onAdd: (canonical: string) => void;
+    pendingJump?: MappingJumpIntent | null;
+    onConsumeJump?: (seq: number) => void;
 }) {
     const t = useI18n();
-    const [input, setInput] = useState("");
+    const [input, setInput] = useState(() => pendingJump?.prefill ?? "");
     const [error, setError] = useState<string | null>(null);
     const [checking, setChecking] = useState(false);
+    const [lastJumpSeq, setLastJumpSeq] = useState<number | null>(
+        () => pendingJump?.seq ?? null,
+    );
+    const inputRef = useRef<HTMLInputElement | null>(null);
+
+    if (pendingJump && pendingJump.seq !== lastJumpSeq) {
+        setLastJumpSeq(pendingJump.seq);
+        if (pendingJump.prefill) {
+            setInput(pendingJump.prefill);
+            setError(null);
+        }
+    }
+
+    useEffect(() => {
+        if (!pendingJump) return;
+        const { seq, prefill } = pendingJump;
+        const rafId = requestAnimationFrame(() => {
+            const el = inputRef.current;
+            if (el) {
+                el.focus({ preventScroll: true });
+                const len = prefill ? prefill.length : el.value.length;
+                el.setSelectionRange(len, len);
+            }
+            onConsumeJump?.(seq);
+        });
+        return () => cancelAnimationFrame(rafId);
+    }, [pendingJump, onConsumeJump]);
 
     const handleAdd = async () => {
         const line = input.trim();
@@ -3064,6 +3169,7 @@ function GroupAddRow({
         <>
             <div className="map-add" style={{ marginTop: 4 }}>
                 <input
+                    ref={inputRef}
                     className="input code"
                     value={input}
                     placeholder={t("map_placeholder")}
@@ -3095,14 +3201,19 @@ function GroupedSubjectMap({
     items,
     onUpdate,
     addToast,
+    pendingMappingJump,
+    onConsumeMappingJump,
 }: {
     label: string;
     desc?: string;
     items: string[];
     onUpdate: (newItems: string[]) => void;
     addToast: (msg: string, err?: boolean) => void;
+    pendingMappingJump?: MappingJumpIntent | null;
+    onConsumeMappingJump?: (seq: number) => void;
 }) {
     const t = useI18n();
+    const containerRef = useRef<HTMLDivElement | null>(null);
     const groups = useMemo(() => parseGroups(items), [items]);
 
     // Extra groups created by the user but not yet containing any mappings.
@@ -3115,7 +3226,29 @@ function GroupedSubjectMap({
     const [showUrlInput, setShowUrlInput] = useState(false);
     const [urlInput, setUrlInput] = useState("");
     const [urlBusy, setUrlBusy] = useState(false);
-    const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
+    const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() =>
+        pendingMappingJump ? new Set(["#"]) : new Set(),
+    );
+    const [lastJumpSeq, setLastJumpSeq] = useState<number | null>(
+        () => pendingMappingJump?.seq ?? null,
+    );
+
+    if (pendingMappingJump && pendingMappingJump.seq !== lastJumpSeq) {
+        setLastJumpSeq(pendingMappingJump.seq);
+        if (!expandedGroups.has("#")) {
+            const next = new Set(expandedGroups);
+            next.add("#");
+            setExpandedGroups(next);
+        }
+    }
+
+    useEffect(() => {
+        if (!pendingMappingJump) return;
+        containerRef.current?.scrollIntoView({
+            behavior: "smooth",
+            block: "center",
+        });
+    }, [pendingMappingJump]);
     const [deleteGroupTarget, setDeleteGroupTarget] = useState<string | null>(null);
     const [deleteItemTarget, setDeleteItemTarget] = useState<{
         groupName: string;
@@ -3395,7 +3528,7 @@ function GroupedSubjectMap({
     };
 
     return (
-        <div className="row row-block">
+        <div ref={containerRef} className="row row-block">
             <div className="row-label">
                 <div>{label}</div>
                 {desc && <div className="row-desc">{desc}</div>}
@@ -3622,6 +3755,12 @@ function GroupedSubjectMap({
                                         onAdd={(canonical) =>
                                             handleAddToGroup(groupName, canonical)
                                         }
+                                        pendingJump={
+                                            isDefault ? pendingMappingJump : null
+                                        }
+                                        onConsumeJump={
+                                            isDefault ? onConsumeMappingJump : undefined
+                                        }
                                     />
                                 )}
                             </div>
@@ -3713,10 +3852,14 @@ function BangumiSection({
     cfg,
     update,
     addToast,
+    pendingMappingJump,
+    onConsumeMappingJump,
 }: {
     cfg: ConfigDto;
     update: (s: string, k: string, v: unknown) => void;
     addToast: (msg: string, err?: boolean) => void;
+    pendingMappingJump?: MappingJumpIntent | null;
+    onConsumeMappingJump?: (seq: number) => void;
 }) {
     const t = useI18n();
     const complete =
@@ -3855,6 +3998,8 @@ function BangumiSection({
                     items={cfg.bangumi_subject_map}
                     onUpdate={(newItems) => update("bangumi", "subject_map", newItems)}
                     addToast={addToast}
+                    pendingMappingJump={pendingMappingJump}
+                    onConsumeMappingJump={onConsumeMappingJump}
                 />
                 <ToggleRow
                     label={t("sys_bangumi_dup")}

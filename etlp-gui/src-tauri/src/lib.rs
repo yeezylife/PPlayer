@@ -186,10 +186,13 @@ fn build_tray_menu(
 
 /// On Windows portable builds, lazily ensure `HKCU\Software\Classes\AppUserModelId\{identifier}`
 /// exists with `DisplayName` and optional `IconUri` once per process before the
-/// first desktop notification is sent. `notify()` skips this helper when
-/// `sync_notify_mode` is `off`, so `off` mode performs zero registry
-/// operations. Registration failure is logged and never blocks startup or
-/// the notification itself.
+/// first desktop notification is sent. Local deviation from upstream: this
+/// runs whenever a notification is actually shown — `sync_notify_mode=off`
+/// only suppresses sync notifications upstream (`format_notification`
+/// returns `None`), while generic notifications (service failure, autostart
+/// migration) still display in `off` mode and would silently drop on a
+/// portable build if the AUMID were never registered. Registration failure
+/// is logged and never blocks startup or the notification itself.
 #[cfg(target_os = "windows")]
 fn ensure_portable_aumid(app: &tauri::AppHandle) {
     static INIT: std::sync::Once = std::sync::Once::new();
@@ -383,28 +386,311 @@ fn current_sync_notify_mode(
         .unwrap_or_default()
 }
 
-/// Show a best-effort system notification using an already-read mode, so the
-/// AUMID-registration decision and the sync-body formatting observe the same
-/// mode snapshot. Failures are ignored so notification problems never affect
-/// the app.
-fn notify_with_mode(
+/// Maximum number of active WinRT toast handles retained in memory so clicks
+/// in Windows Notification Center remain responsive without unbounded growth.
+#[cfg(target_os = "windows")]
+const MAX_ACTIVE_TOASTS: usize = 10;
+
+#[cfg(target_os = "windows")]
+struct MtaUsageGuard;
+
+#[cfg(target_os = "windows")]
+fn ensure_mta_alive() {
+    use std::sync::OnceLock;
+    use windows::Win32::System::Com::CoIncrementMTAUsage;
+
+    static MTA_KEEPALIVE: OnceLock<MtaUsageGuard> = OnceLock::new();
+    let _ = MTA_KEEPALIVE.get_or_init(|| {
+        // SAFETY: Process-lifetime MTA keepalive so WinRT toast callbacks
+        // continue firing after `spawn_blocking` workers return.
+        let _ = unsafe { CoIncrementMTAUsage() };
+        MtaUsageGuard
+    });
+}
+
+#[cfg(target_os = "windows")]
+struct RoInitGuard(bool);
+
+#[cfg(target_os = "windows")]
+impl RoInitGuard {
+    fn init_mta() -> Result<Self, windows::core::Error> {
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows::Win32::System::WinRT::{
+            RO_INIT_MULTITHREADED, RoInitialize,
+        };
+
+        // SAFETY: Initializes WinRT on the current thread; `Ok(())` covers
+        // both `S_OK` and `S_FALSE`, each requiring a matching `RoUninitialize`.
+        match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
+            Ok(()) => Ok(Self(true)),
+            Err(err) if err.code() == RPC_E_CHANGED_MODE => Ok(Self(false)),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for RoInitGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: Balances the `RoInitialize` call on this thread; the
+            // process MTA stays alive via `ensure_mta_alive()`.
+            unsafe {
+                windows::Win32::System::WinRT::RoUninitialize();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn active_toasts() -> &'static std::sync::Mutex<
+    std::collections::VecDeque<(
+        u64,
+        windows::UI::Notifications::ToastNotification,
+    )>,
+> {
+    static STORE: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::VecDeque<(
+                u64,
+                windows::UI::Notifications::ToastNotification,
+            )>,
+        >,
+    > = std::sync::OnceLock::new();
+    STORE.get_or_init(|| {
+        std::sync::Mutex::new(std::collections::VecDeque::new())
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn next_toast_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[cfg(target_os = "windows")]
+fn store_active_toast(
+    id: u64,
+    toast: windows::UI::Notifications::ToastNotification,
+) {
+    let mut evicted = Vec::new();
+    if let Ok(mut guard) = active_toasts().lock() {
+        while guard.len() >= MAX_ACTIVE_TOASTS {
+            if let Some(old) = guard.pop_front() {
+                evicted.push(old);
+            }
+        }
+        guard.push_back((id, toast));
+    }
+    // Release COM objects outside the mutex so any synchronous teardown
+    // callback cannot re-enter the non-reentrant lock.
+    drop(evicted);
+}
+
+#[cfg(target_os = "windows")]
+fn remove_active_toast(
+    id: u64,
+) -> Vec<windows::UI::Notifications::ToastNotification> {
+    let mut removed = Vec::new();
+    if let Ok(mut guard) = active_toasts().lock() {
+        while let Some(pos) =
+            guard.iter().position(|(entry_id, _)| *entry_id == id)
+        {
+            if let Some((_, toast)) = guard.remove(pos) {
+                removed.push(toast);
+            }
+        }
+    }
+    removed
+}
+
+#[cfg(target_os = "windows")]
+fn escape_toast_xml(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            // Strip XML 1.0 illegal control characters while preserving tabs/newlines.
+            c if c < '\u{20}' && c != '\t' && c != '\n' && c != '\r' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Outcome of a WinRT toast attempt, distinguishing failures before
+/// `Show` (safe to fall back to the notification plugin) from a `Show`
+/// error, where the toast may already be enqueued and a plugin fallback
+/// would duplicate it. (Local deviation from upstream.)
+#[cfg(target_os = "windows")]
+enum ToastSendOutcome {
+    Sent,
+    FailedBeforeShow,
+    ShowFailed,
+}
+
+// Click handling is deliberately in-process only (local deviation /
+// accepted residual): the `Activated` handler below lives in this
+// process, with no COM activator or launch-activation registration.
+// While the app runs, banner and Notification Center clicks work; after
+// the app exits, clicking a leftover Notification Center entry does
+// nothing (it cannot relaunch the app). Building a COM activator to
+// fix that is explicitly out of scope.
+#[cfg(target_os = "windows")]
+fn send_windows_clickable_toast(
     app: &tauri::AppHandle,
     title: &str,
     body: &str,
-    mode: etlp_config::SyncNotifyMode,
-) {
-    if mode != etlp_config::SyncNotifyMode::Off {
-        ensure_portable_aumid(app);
+    open_overview_on_click: bool,
+) -> ToastSendOutcome {
+    let show_attempted = std::cell::Cell::new(false);
+    match send_windows_clickable_toast_inner(
+        app,
+        title,
+        body,
+        open_overview_on_click,
+        &show_attempted,
+    ) {
+        Ok(()) => ToastSendOutcome::Sent,
+        Err(e) if show_attempted.get() => {
+            tracing::warn!(
+                "WinRT toast Show failed ({e}); not falling back, the toast may already be enqueued"
+            );
+            ToastSendOutcome::ShowFailed
+        }
+        Err(_) => ToastSendOutcome::FailedBeforeShow,
     }
+}
+
+#[cfg(target_os = "windows")]
+fn send_windows_clickable_toast_inner(
+    app: &tauri::AppHandle,
+    title: &str,
+    body: &str,
+    open_overview_on_click: bool,
+    show_attempted: &std::cell::Cell<bool>,
+) -> windows::core::Result<()> {
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::Foundation::TypedEventHandler;
+    use windows::UI::Notifications::{
+        ToastDismissalReason, ToastDismissedEventArgs, ToastFailedEventArgs,
+        ToastNotification, ToastNotificationManager,
+    };
+    use windows::core::{HSTRING, IInspectable};
+
+    ensure_mta_alive();
+    let _ro_guard = RoInitGuard::init_mta()?;
+
+    let xml = format!(
+        "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+        escape_toast_xml(title),
+        escape_toast_xml(body),
+    );
+    let doc = XmlDocument::new()?;
+    doc.LoadXml(&HSTRING::from(xml))?;
+
+    let toast = ToastNotification::CreateToastNotification(&doc)?;
+    let toast_id = next_toast_id();
+
+    let app_for_activate = app.clone();
+    let activate_handler =
+        TypedEventHandler::<ToastNotification, IInspectable>::new(
+            move |_, _| {
+                // Keep the toast alive until the handler returns; COM release
+                // also happens outside the mutex.
+                let _keep = remove_active_toast(toast_id);
+                let app_on_main = app_for_activate.clone();
+                let _ = app_for_activate.run_on_main_thread(move || {
+                    // Only sync-result toasts jump to Overview; generic
+                    // notifications (service failure, autostart) just
+                    // bring the window forward.
+                    if open_overview_on_click {
+                        show_overview_page(&app_on_main);
+                    } else {
+                        show_main_window(&app_on_main);
+                    }
+                });
+                Ok(())
+            },
+        );
+    toast.Activated(&activate_handler)?;
+
+    let dismiss_handler = TypedEventHandler::<
+        ToastNotification,
+        ToastDismissedEventArgs,
+    >::new(move |_, args| {
+        let should_remove = args
+            .as_ref()
+            .and_then(|a| a.Reason().ok())
+            .is_some_and(|reason| {
+                reason == ToastDismissalReason::UserCanceled
+                    || reason == ToastDismissalReason::ApplicationHidden
+            });
+        let _keep = should_remove.then(|| remove_active_toast(toast_id));
+        Ok(())
+    });
+    toast.Dismissed(&dismiss_handler)?;
+
+    let fail_handler = TypedEventHandler::<
+        ToastNotification,
+        ToastFailedEventArgs,
+    >::new(move |_, _| {
+        let _keep = remove_active_toast(toast_id);
+        Ok(())
+    });
+    toast.Failed(&fail_handler)?;
+
+    let aumid = HSTRING::from(app.config().identifier.as_str());
+    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&aumid)?;
+
+    // Store before `Show` so immediate callbacks can cleanly find/remove it.
+    store_active_toast(toast_id, toast.clone());
+    show_attempted.set(true);
+    if let Err(err) = notifier.Show(&toast) {
+        drop(remove_active_toast(toast_id));
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Show a best-effort system notification. The caller has already decided
+/// this notification should display (sync mode gating happens in
+/// `format_notification`), so the portable AUMID is always ensured first —
+/// including for generic notifications shown while sync mode is `off`.
+/// Failures are ignored so notification problems never affect the app.
+/// (Local deviation from upstream.)
+fn show_notification(
+    app: &tauri::AppHandle,
+    title: &str,
+    body: &str,
+    open_overview_on_click: bool,
+) {
+    ensure_portable_aumid(app);
+    #[cfg(target_os = "windows")]
+    match send_windows_clickable_toast(app, title, body, open_overview_on_click)
+    {
+        // ShowFailed: the toast may already be enqueued; a plugin
+        // fallback would show a duplicate, so stop here.
+        ToastSendOutcome::Sent | ToastSendOutcome::ShowFailed => return,
+        ToastSendOutcome::FailedBeforeShow => {}
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = open_overview_on_click;
     use tauri_plugin_notification::NotificationExt as _;
     let _ = app.notification().builder().title(title).body(body).show();
 }
 
-/// Show a best-effort system notification. Failures (e.g. permissions denied)
-/// are ignored so notification problems never affect the app.
+/// Show a best-effort generic system notification (service failure,
+/// autostart migration): clicking it brings the window forward but does
+/// not jump to Overview. Failures (e.g. permissions denied) are ignored
+/// so notification problems never affect the app.
 fn notify(app: &tauri::AppHandle, title: &str, body: &str) {
-    let mode = current_sync_notify_mode(app);
-    notify_with_mode(app, title, body, mode);
+    show_notification(app, title, body, false);
 }
 
 /// On Windows, re-register the autostart entry to keep the exe path and
@@ -439,7 +725,9 @@ fn refresh_portable_autostart(_app: &tauri::AppHandle) {}
 ///
 /// A marker file guards the migration so it runs at most once. Every step is
 /// best-effort: failures are logged (and surfaced to the user for the login-item
-/// cleanup) but never block startup.
+/// cleanup) but never block startup. The marker is written only when every
+/// step succeeded (Local deviation): a failed enable/cleanup/strip is
+/// retried on the next launch instead of being permanently skipped.
 fn migrate_autostart(app: &tauri::AppHandle, legacy_pref: bool) {
     let Some(cfg_dir) = etlp_server::platform::config_dir() else {
         return;
@@ -449,6 +737,8 @@ fn migrate_autostart(app: &tauri::AppHandle, legacy_pref: bool) {
         return;
     }
 
+    let mut migration_ok = true;
+
     // 1. Carry a saved "on" preference forward to the reliable backend.
     if legacy_pref {
         use tauri_plugin_autostart::ManagerExt;
@@ -457,11 +747,13 @@ fn migrate_autostart(app: &tauri::AppHandle, legacy_pref: bool) {
             && let Err(e) = launcher.enable()
         {
             eprintln!("[etlp] autostart migrate enable failed: {e}");
+            migration_ok = false;
         }
     }
 
     // 2. Remove any stale login item the AppleScript backend left behind.
     if let Err(e) = remove_legacy_login_item() {
+        migration_ok = false;
         eprintln!("[etlp] autostart legacy login-item cleanup failed: {e}");
         let (title, body) = if sys_is_chinese() {
             (
@@ -495,10 +787,13 @@ fn migrate_autostart(app: &tauri::AppHandle, legacy_pref: bool) {
         )
     {
         eprintln!("[etlp] autostart config strip failed: {e}");
+        migration_ok = false;
     }
 
-    // 4. Record completion so the migration runs only once.
-    if let Err(e) = std::fs::write(&marker, b"1") {
+    // 4. Record completion so the migration runs only once — only on
+    // full success, so a transient failure retries next launch
+    // instead of leaving autostart unmigrated forever.
+    if migration_ok && let Err(e) = std::fs::write(&marker, b"1") {
         eprintln!("[etlp] autostart migration marker write failed: {e}");
     }
 }
@@ -656,6 +951,9 @@ fn create_main_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
     if let Some(existing) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         return Some(existing);
     }
+
+    app.state::<GuiState>().mark_main_window_not_ready();
+
     let builder = tauri::WebviewWindowBuilder::new(
         app,
         MAIN_WINDOW_LABEL,
@@ -799,6 +1097,26 @@ fn show_about_modal(app: &tauri::AppHandle) {
     }
     if existed {
         let _ = app.emit("show-about", ());
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn show_overview_page(app: &tauri::AppHandle) {
+    use tauri::Emitter as _;
+
+    let window_exists = app.get_webview_window(MAIN_WINDOW_LABEL).is_some();
+    let emit_live = app
+        .state::<GuiState>()
+        .request_overview_navigation(window_exists);
+    if !show_main_window(app) {
+        // No window could be created; drop any queued PENDING rather
+        // than surprising the user with Overview on a later, unrelated
+        // tray open (mirrors show_about_modal).
+        app.state::<GuiState>().clear_pending_overview_navigation();
+        return;
+    }
+    if emit_live {
+        let _ = app.emit("navigate-overview", ());
     }
 }
 
@@ -1196,23 +1514,79 @@ pub fn run() {
 
             // ── Sync result notification & in-memory history consumer ─────────
             let (sync_tx, mut sync_rx) = tokio::sync::mpsc::unbounded_channel::<
-                etlp_server::SyncBatchSummary,
+                etlp_server::HostEvent,
             >();
-            let sync_history = {
+            let (sync_history, sync_history_store) = {
                 let state = app.state::<GuiState>();
                 if let Ok(mut slot) = state.sync_notify_tx.lock() {
                     *slot = Some(sync_tx);
                 }
-                state.sync_history.clone()
+                (
+                    state.sync_history.clone(),
+                    state.sync_history_store.clone(),
+                )
             };
             let notify_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                while let Some(batch) = sync_rx.recv().await {
+                while let Some(event) = sync_rx.recv().await {
+                    // Playback launch failures are generic toasts,
+                    // not sync-mode gated and never persisted.
+                    let batch = match event {
+                        etlp_server::HostEvent::SyncBatch(batch) => batch,
+                        etlp_server::HostEvent::PlaybackLaunchFailed {
+                            media_title,
+                            outcome,
+                        } => {
+                            let (title, body) = outcome
+                                .notification(&media_title, sys_is_chinese());
+                            let app_handle = notify_app.clone();
+                            drop(tauri::async_runtime::spawn_blocking(
+                                move || {
+                                    show_notification(
+                                        &app_handle, &title, &body, false,
+                                    );
+                                },
+                            ));
+                            continue;
+                        }
+                    };
+                    // Capture the clear epoch at receive time (Local
+                    // deviation): if the user clears history while this
+                    // batch is in flight, the append+push below drops
+                    // it from both file and memory instead of
+                    // resurrecting cleared records. The toast still
+                    // fires — clearing history does not mute sync
+                    // notifications.
+                    let epoch = sync_history_store
+                        .lock()
+                        .map(|store| store.epoch())
+                        .unwrap_or(u64::MAX);
                     let actionable = batch.retain_actionable();
                     if actionable.is_empty() {
                         continue;
                     }
-                    commands::push_recent_syncs(&sync_history, &actionable);
+                    // Persist + in-memory insert as one critical
+                    // section under the store lock; a persist failure
+                    // only logs — it must not block history display
+                    // or the toast.
+                    match commands::append_and_push_recent_syncs(
+                        &sync_history_store,
+                        &sync_history,
+                        &actionable,
+                        epoch,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            tracing::debug!(
+                                "sync history batch dropped: cleared                                  while in flight"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "sync history persist failed: {e}"
+                            );
+                        }
+                    }
                     let mode = current_sync_notify_mode(&notify_app);
                     if let Some(formatted) =
                         etlp_server::sync_notify::format_notification(
@@ -1222,14 +1596,15 @@ pub fn run() {
                         )
                     {
                         let app_handle = notify_app.clone();
-                        tauri::async_runtime::spawn_blocking(move || {
-                            notify_with_mode(
+                        drop(tauri::async_runtime::spawn_blocking(move || {
+                            // Sync-result toast: click opens Overview.
+                            show_notification(
                                 &app_handle,
                                 &formatted.title,
                                 &formatted.body,
-                                mode,
+                                true,
                             );
-                        });
+                        }));
                     }
                 }
             });
@@ -1329,6 +1704,7 @@ pub fn run() {
             commands::import_bangumi_map_url,
             commands::validate_regex,
             commands::take_pending_about,
+            commands::take_pending_overview,
             commands::get_recent_syncs,
             commands::clear_recent_syncs,
             set_window_visual_style,
@@ -1367,6 +1743,13 @@ pub fn run() {
                     set_dock_visible(window.app_handle(), false);
                     schedule_lightweight(window.app_handle());
                     api.prevent_close();
+                }
+
+                WindowEvent::Destroyed => {
+                    window
+                        .app_handle()
+                        .state::<GuiState>()
+                        .mark_main_window_not_ready();
                 }
 
                 _ => {}

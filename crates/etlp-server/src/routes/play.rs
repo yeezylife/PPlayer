@@ -4406,6 +4406,7 @@ fn trakt_token_hash_of(file_content: Option<&str>) -> String {
         .and_then(|text| {
             serde_json::from_str::<etlp_sync::TraktToken>(text).ok()
         })
+        .map(etlp_sync::TraktToken::normalized)
         .filter(|tok| !tok.refresh_token.is_empty())
         .map(|tok| sha256_hex(&tok.refresh_token))
         .unwrap_or_else(|| "none".to_owned())
@@ -4447,7 +4448,9 @@ fn capture_settlement_snapshot(state: &SharedState) -> SettlementSnapshot {
     )
     .ok();
     let trakt_token = trakt_token_file.as_deref().and_then(|text| {
-        serde_json::from_str::<etlp_sync::TraktToken>(text).ok()
+        serde_json::from_str::<etlp_sync::TraktToken>(text)
+            .ok()
+            .map(etlp_sync::TraktToken::normalized)
     });
     SettlementSnapshot {
         config_fingerprint: fingerprint_from_config(&cfg),
@@ -5668,7 +5671,8 @@ async fn sync_bangumi_with_base_urls(
             // (v14): stray whitespace in config must not fail
             // closed as a phantom account switch.
             if verify_bangumi_identity
-                && actual_username.as_deref() != Some(username.trim())
+                && actual_username.as_deref().map(str::trim)
+                    != Some(username.trim())
             {
                 warn!(
                     configured = %username,

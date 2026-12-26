@@ -100,12 +100,26 @@ impl TraktToken {
     /// Both halves present (local deviation v13/v14): an adopted
     /// candidate with an empty or whitespace-only access or
     /// refresh token only earns a 401 / Device Flow, so adoption
-    /// paths and the `ensure_auth` fast path require this in
-    /// addition to expiry validity.
+    /// paths require this in addition to expiry validity. The
+    /// `ensure_auth` fast path deliberately does NOT: a held
+    /// valid access token stays usable until expiry even when
+    /// the refresh half is blank (follow-up on 0550075).
     #[must_use]
     pub fn is_usable(&self) -> bool {
         !self.access_token.trim().is_empty()
             && !self.refresh_token.trim().is_empty()
+    }
+
+    /// Trim whitespace padding from both token halves (local
+    /// deviation, follow-up on 0550075): a hand-edited token
+    /// file with `" abc "` passed `is_usable` but sent the
+    /// padding verbatim in the Authorization header, earning a
+    /// 401. Applied at every token-file parse site.
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        self.access_token = self.access_token.trim().to_owned();
+        self.refresh_token = self.refresh_token.trim().to_owned();
+        self
     }
 
     /// Returns `true` while the access token is still usable (i.e. not yet
@@ -744,7 +758,7 @@ impl TraktApi {
             Err(e) => return Err(e.into()),
         };
         let tok: TraktToken = serde_json::from_str(&data)?;
-        self.token = Some(tok);
+        self.token = Some(tok.normalized());
         Ok(true)
     }
 
@@ -917,7 +931,8 @@ impl TraktApi {
         let current = std::fs::read_to_string(&self.token_path).ok();
         let candidate = current
             .as_deref()
-            .and_then(|text| serde_json::from_str::<TraktToken>(text).ok());
+            .and_then(|text| serde_json::from_str::<TraktToken>(text).ok())
+            .map(TraktToken::normalized);
         let Some(candidate) = candidate else {
             // Missing/corrupt file: proceed with the in-memory
             // grant; the save recreates or (snapshot guard)
@@ -1112,7 +1127,9 @@ impl TraktApi {
             // refresh and eat a 401 every settlement. Blank access
             // with a usable refresh token falls into refresh and
             // self-heals.
-            Some(tok) if tok.is_valid() && tok.is_usable() => {
+            Some(tok)
+                if tok.is_valid() && !tok.access_token.trim().is_empty() =>
+            {
                 debug!("trakt: token valid");
                 Ok(true)
             }
@@ -2114,6 +2131,54 @@ mod tests {
 
         assert!(api.ensure_auth().await.unwrap());
         assert_eq!(api.token.as_ref().unwrap().access_token, "new_acc");
+    }
+
+    #[tokio::test]
+    async fn ensure_auth_valid_access_blank_refresh_stays_fast_path() {
+        // Follow-up on 0550075: a held valid access token must
+        // not be discarded for a blank refresh half — refreshing
+        // with an empty grant earns invalid_grant / Device Flow
+        // while the access token still works until expiry.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(400))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let mut api = make_api(&server).await;
+        let mut tok = test_token();
+        tok.refresh_token = "  ".into();
+        assert!(tok.is_valid());
+        assert!(!tok.is_usable());
+        api.save_token(&tok).unwrap();
+        api.token = None;
+
+        assert!(api.ensure_auth().await.unwrap());
+        assert_eq!(
+            api.token.as_ref().unwrap().access_token,
+            test_token().access_token
+        );
+    }
+
+    #[tokio::test]
+    async fn load_token_trims_padded_token_fields() {
+        // Follow-up on 0550075: whitespace-padded halves are
+        // normalized at load so the Authorization header never
+        // carries the padding verbatim.
+        let server = MockServer::start().await;
+        let mut api = make_api(&server).await;
+        let mut padded = test_token();
+        padded.access_token = format!("  {}  ", padded.access_token);
+        padded.refresh_token = format!("\t{}\n", padded.refresh_token);
+        api.save_token(&padded).unwrap();
+        api.token = None;
+
+        assert!(api.load_token().unwrap());
+        let loaded = api.token.as_ref().unwrap();
+        assert_eq!(loaded.access_token, test_token().access_token);
+        assert_eq!(loaded.refresh_token, test_token().refresh_token);
     }
 
     // ── add_to_history ────────────────────────────────────────────────────────

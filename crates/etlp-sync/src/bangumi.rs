@@ -4413,6 +4413,45 @@ pub struct BackfillMarkOutcome {
     pub marked_indices: Vec<i64>,
 }
 
+/// Local deviation: a failed [`mark_backfill_in_subject_ctx`] call
+/// plus the confirmed-existence evidence gathered before the
+/// failure. A chunk can prove the subject exists (already-watched
+/// episodes in the user collection, an existing subject
+/// collection, or a successful add) and then fail on a later
+/// write; discarding that evidence made the report layer route
+/// the write 404 to ID Mapping as if the subject did not exist.
+#[derive(Debug)]
+pub struct BackfillMarkError {
+    pub error: SyncError,
+    /// Media-server indices already watched on Bangumi in this chunk.
+    pub already_watched_indices: Vec<i64>,
+    /// The subject collection existed, or was added successfully,
+    /// before the failure.
+    pub collection_confirmed: bool,
+}
+
+impl BackfillMarkError {
+    fn bare(error: SyncError) -> Self {
+        Self {
+            error,
+            already_watched_indices: Vec::new(),
+            collection_confirmed: false,
+        }
+    }
+}
+
+/// Local deviation: precomputed backfill match plus the episode
+/// list snapshot it was computed from. Passing the snapshot into
+/// the marking chunks means the episode list is fetched once per
+/// pass: a v0 list is read-cached either way, but a legacy-served
+/// list is not in the v0 cache, so re-fetching per chunk retried
+/// the (possibly blackholed) v0 episodes endpoint once per chunk
+/// before falling back to the cached legacy payload.
+pub struct BackfillPrecompute {
+    pub matched_indices: Vec<i64>,
+    pub ep_list: BangumiEpisodeList,
+}
+
 /// Mark a batch of history episodes that belong to one already-resolved subject.
 ///
 /// Unlike [`sync_episodes`], the input is keyed by the media server's episode
@@ -4468,7 +4507,7 @@ pub async fn mark_backfill_in_subject(
     subject_id: u64,
     pending: &[BackfillEpisode],
     ep_offset: i64,
-) -> Result<BackfillMarkOutcome> {
+) -> std::result::Result<BackfillMarkOutcome, BackfillMarkError> {
     let mut ctx = BackfillBatchContext::for_candidates(pending, ep_offset);
     mark_backfill_in_subject_ctx(api, subject_id, pending, ep_offset, &mut ctx)
         .await
@@ -4580,28 +4619,38 @@ fn match_backfill_episodes(
 /// Local deviation: indices of `candidates` that belong to
 /// `subject_id`, computed with the same matching (including claim
 /// arbitration over the whole candidate set) the marking pass
-/// uses, but without any write. The episode list comes from the
-/// shared read cache, so calling this before a chunked marking
-/// pass adds no request: the marking chunks reuse the cached
-/// list. Callers use the result to pre-skip a failed subject's
+/// uses, but without any write, plus the episode-list snapshot
+/// for the marking chunks to reuse (see [`BackfillPrecompute`]).
+/// Callers use the indices to pre-skip a failed subject's
 /// remaining anchors before re-resolving them.
-pub async fn matched_backfill_indices(
+pub async fn precompute_backfill(
     api: &BangumiApi,
     subject_id: u64,
     candidates: &[BackfillEpisode],
     ep_offset: i64,
-) -> Result<Vec<i64>> {
+) -> Result<BackfillPrecompute> {
     if candidates.is_empty() {
-        return Ok(Vec::new());
+        return Ok(BackfillPrecompute {
+            matched_indices: Vec::new(),
+            ep_list: BangumiEpisodeList {
+                total: 0,
+                data: Vec::new(),
+                from_legacy: false,
+            },
+        });
     }
     let ep_list = api.get_episodes(subject_id).await?;
     let mut ctx = BackfillBatchContext::for_candidates(candidates, ep_offset);
-    Ok(match_backfill_episodes(
+    let matched_indices = match_backfill_episodes(
         subject_id, &ep_list, candidates, ep_offset, &mut ctx,
     )
     .into_iter()
     .map(|(index, _)| index)
-    .collect())
+    .collect();
+    Ok(BackfillPrecompute {
+        matched_indices,
+        ep_list,
+    })
 }
 
 pub async fn mark_backfill_in_subject_ctx(
@@ -4610,15 +4659,53 @@ pub async fn mark_backfill_in_subject_ctx(
     pending: &[BackfillEpisode],
     ep_offset: i64,
     ctx: &mut BackfillBatchContext,
-) -> Result<BackfillMarkOutcome> {
+) -> std::result::Result<BackfillMarkOutcome, BackfillMarkError> {
+    if pending.is_empty() {
+        return Ok(BackfillMarkOutcome::default());
+    }
+    let ep_list = api
+        .get_episodes(subject_id)
+        .await
+        .map_err(BackfillMarkError::bare)?;
+    mark_backfill_in_subject_ctx_episodes(
+        api, subject_id, pending, ep_offset, ctx, &ep_list,
+    )
+    .await
+}
+
+/// Local deviation: [`mark_backfill_in_subject_ctx`] over a
+/// caller-supplied episode-list snapshot (from
+/// [`precompute_backfill`]), so chunked marking fetches the list
+/// once per pass instead of retrying a failing v0 episodes
+/// endpoint per chunk before the legacy fallback.
+pub async fn mark_backfill_in_subject_ctx_episodes(
+    api: &BangumiApi,
+    subject_id: u64,
+    pending: &[BackfillEpisode],
+    ep_offset: i64,
+    ctx: &mut BackfillBatchContext,
+    ep_list: &BangumiEpisodeList,
+) -> std::result::Result<BackfillMarkOutcome, BackfillMarkError> {
     let mut outcome = BackfillMarkOutcome::default();
     if pending.is_empty() {
         return Ok(outcome);
     }
+    // Confirmed-existence evidence gathered before any failure;
+    // carried out on the error (see `BackfillMarkError`).
+    let mut already_watched_indices: Vec<i64> = Vec::new();
+    let mut collection_confirmed = false;
+    macro_rules! fail {
+        ($e:expr) => {
+            return Err(BackfillMarkError {
+                error: $e,
+                already_watched_indices,
+                collection_confirmed,
+            })
+        };
+    }
 
-    let ep_list = api.get_episodes(subject_id).await?;
     let matched =
-        match_backfill_episodes(subject_id, &ep_list, pending, ep_offset, ctx);
+        match_backfill_episodes(subject_id, ep_list, pending, ep_offset, ctx);
 
     // Nothing in `pending` belongs to this subject: return without touching
     // the user's collection so an unrelated subject is never added as Watching.
@@ -4630,7 +4717,10 @@ pub async fn mark_backfill_in_subject_ctx(
     // `unwrap_or_default()` — an empty map here reads as "nothing
     // watched" and re-marks episodes, which is exactly the silent
     // partial/truncated-collection failure pagination now errors on.
-    let user_eps = api.get_user_eps_collection(subject_id).await?;
+    let user_eps = match api.get_user_eps_collection(subject_id).await {
+        Ok(v) => v,
+        Err(e) => fail!(e),
+    };
 
     let mut to_mark: Vec<u64> = Vec::new();
     let mut marked_indices: Vec<i64> = Vec::new();
@@ -4645,6 +4735,7 @@ pub async fn mark_backfill_in_subject_ctx(
                 subject_id,
                 index, ep_id, "bangumi: backfill already watched, skip"
             );
+            already_watched_indices.push(index);
         } else {
             to_mark.push(ep_id);
             marked_indices.push(index);
@@ -4658,16 +4749,28 @@ pub async fn mark_backfill_in_subject_ctx(
     if !to_mark.is_empty() {
         // Ensure the subject is collected only when we actually have episodes
         // to mark. A subject already marked Watched (2) is left as-is.
-        match api.get_subject_collection(subject_id).await? {
+        let collection = match api.get_subject_collection(subject_id).await {
+            Ok(v) => v,
+            Err(e) => fail!(e),
+        };
+        // An existing collection proves the subject exists even if
+        // the upgrade add or the PATCH below then fails.
+        collection_confirmed = collection.is_some();
+        match collection {
             None => {
                 info!(
                     "bangumi: subject {subject_id} not collected, adding as Watching"
                 );
-                api.add_collection_subject(
-                    subject_id,
-                    CollectionState::Watching,
-                )
-                .await?;
+                if let Err(e) = api
+                    .add_collection_subject(
+                        subject_id,
+                        CollectionState::Watching,
+                    )
+                    .await
+                {
+                    fail!(e);
+                }
+                collection_confirmed = true;
             }
             Some(ref c) => match c.get("type").and_then(|t| t.as_u64()) {
                 Some(1) | Some(4) => {
@@ -4675,16 +4778,22 @@ pub async fn mark_backfill_in_subject_ctx(
                         "bangumi: subject {subject_id} marked as Wish or OnHold, \
                          upgrading to Watching"
                     );
-                    api.add_collection_subject(
-                        subject_id,
-                        CollectionState::Watching,
-                    )
-                    .await?;
+                    if let Err(e) = api
+                        .add_collection_subject(
+                            subject_id,
+                            CollectionState::Watching,
+                        )
+                        .await
+                    {
+                        fail!(e);
+                    }
                 }
                 _ => {}
             },
         }
-        api.mark_episodes_watched(subject_id, &to_mark).await?;
+        if let Err(e) = api.mark_episodes_watched(subject_id, &to_mark).await {
+            fail!(e);
+        }
         info!(
             subject_id,
             count = to_mark.len(),

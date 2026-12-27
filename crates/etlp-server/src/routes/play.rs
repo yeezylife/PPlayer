@@ -3526,6 +3526,11 @@ struct BangumiSubjectReport {
     /// the recording sites, which only kept current-session
     /// already-watched episodes.
     backfill_already_watched_eps: Vec<i64>,
+    /// Local deviation: a failed backfill chunk proved the subject
+    /// collection exists (or added it) before failing on a later
+    /// write. Display-silent; only keeps a following 404 from
+    /// being misrouted to ID Mapping.
+    collection_confirmed: bool,
     movie_ok: bool,
     movie_already_watched: bool,
     errors: Vec<&'static str>,
@@ -3540,6 +3545,7 @@ impl BangumiSubjectReport {
             backfill_eps: Vec::new(),
             already_watched_eps: Vec::new(),
             backfill_already_watched_eps: Vec::new(),
+            collection_confirmed: false,
             movie_ok: false,
             movie_already_watched: false,
             errors: Vec::new(),
@@ -3566,6 +3572,7 @@ impl BangumiSubjectReport {
         self.has_progress()
             || self.has_already_watched()
             || !self.backfill_already_watched_eps.is_empty()
+            || self.collection_confirmed
     }
 
     fn push_error(&mut self, reason: &'static str) {
@@ -3721,7 +3728,13 @@ struct SyncGroupReport {
     bangumi_unmatched_subjects: std::collections::BTreeSet<u64>,
     /// Local deviation: the group unmatched also (or instead) came
     /// from a source with no subject id (search/movie unmatched), so
-    /// no subject success can revoke it.
+    /// no subject success can revoke it. Known residual: a Phase-1
+    /// anchor that resolves unmatched and is then claimed by a
+    /// subject another anchor opens in the same settlement keeps
+    /// this group Failed(open_mapping) beside that subject's
+    /// Succeeded — display-only (the episode is marked, guards
+    /// commit, nothing repeats next settlement), recorded rather
+    /// than threading anchor attribution through revocation.
     bangumi_unmatched_unattributed: bool,
 }
 
@@ -4020,9 +4033,22 @@ impl SyncGroupReport {
                 backfill_already_watched.push(idx);
             }
         }
+        // Failed-chunk evidence: already-watched indices gathered
+        // before the failing write, split current vs backfill the
+        // same way as consumed ones.
+        for &idx in &bf_res.already_watched_indices {
+            if season_completed_indices.contains(&idx) {
+                if !already_watched_current.contains(&idx) {
+                    already_watched_current.push(idx);
+                }
+            } else if !backfill_already_watched.contains(&idx) {
+                backfill_already_watched.push(idx);
+            }
+        }
         if bf_res.marked_indices.is_empty()
             && already_watched_current.is_empty()
             && backfill_already_watched.is_empty()
+            && !bf_res.collection_confirmed
         {
             return;
         }
@@ -4039,6 +4065,7 @@ impl SyncGroupReport {
         sr.already_watched_eps.extend(already_watched_current);
         sr.backfill_already_watched_eps
             .extend(backfill_already_watched);
+        sr.collection_confirmed |= bf_res.collection_confirmed;
     }
 }
 
@@ -7229,6 +7256,12 @@ struct BackfillCollectionResult {
     /// remaining episode. Not consumed: guards stay uncommitted
     /// and the next settlement retries.
     failed_indices: Vec<i64>,
+    /// Local deviation: already-watched indices a failed chunk
+    /// confirmed before its write failed, plus whether the subject
+    /// collection was confirmed to exist. Preserved so the report
+    /// guard does not route the chunk's 404 to ID Mapping.
+    already_watched_indices: Vec<i64>,
+    collection_confirmed: bool,
     error: Option<&'static str>,
 }
 
@@ -7251,8 +7284,9 @@ const BACKFILL_CANDIDATE_CHUNK: usize = 100;
 /// visible to the report guard. Request cost vs the upstream
 /// single call, quantified: user-episode-collection pagination
 /// is memoized per settlement on the client (see `BangumiApi`
-/// memo) and the episode list is a read-cache hit, so extra
-/// chunks add at most one subject-collection GET each (that
+/// memo) and the episode list is fetched once per pass as a
+/// precompute snapshot reused by every chunk, so extra chunks
+/// add at most one subject-collection GET each (that
 /// check is deliberately unmemoized: a stale subject type could
 /// downgrade Watched to Watching); PATCH count is
 /// ceil(marked / 100) either way (the sync layer chunks PATCH ids
@@ -7274,33 +7308,40 @@ async fn mark_backfill_chunked(
     label: &str,
 ) -> Option<&'static str> {
     // Local deviation: learn which candidates belong to this
-    // subject before writing. When the v0 episode list is
-    // read-cached this adds no request and the chunks below reuse
-    // it; a legacy-served list is not in that cache, so the
-    // precompute can add one v0 episodes request per pass.
+    // subject before writing, and reuse the precompute episode
+    // list snapshot for every chunk: the list is fetched once
+    // per pass, so a legacy-served list (not in the v0 read
+    // cache) no longer retries the failing v0 episodes endpoint
+    // once per chunk before the cached legacy fallback.
     // On a write failure the unconsumed matched indices are
     // exposed as `failed_indices` so Phase 2 can skip those
     // anchors before resolve. An empty match set means no chunk
     // would touch the collection either, so return early.
-    let matched_indices = match etlp_sync::matched_backfill_indices(
+    let precompute = match etlp_sync::precompute_backfill(
         api, subject_id, candidates, ep_offset,
     )
     .await
     {
-        Ok(indices) => indices,
+        Ok(precompute) => precompute,
         Err(e) => {
             warn!("bangumi {label} error for subject {subject_id}: {e}");
             return Some(crate::sync_notify::classify_sync_error(&e));
         }
     };
+    let matched_indices = &precompute.matched_indices;
     if matched_indices.is_empty() {
         return None;
     }
     let mut ctx =
         etlp_sync::BackfillBatchContext::for_candidates(candidates, ep_offset);
     for chunk in candidates.chunks(BACKFILL_CANDIDATE_CHUNK) {
-        match etlp_sync::mark_backfill_in_subject_ctx(
-            api, subject_id, chunk, ep_offset, &mut ctx,
+        match etlp_sync::mark_backfill_in_subject_ctx_episodes(
+            api,
+            subject_id,
+            chunk,
+            ep_offset,
+            &mut ctx,
+            &precompute.ep_list,
         )
         .await
         {
@@ -7320,13 +7361,22 @@ async fn mark_backfill_chunked(
                 }
             }
             Err(e) => {
-                warn!("bangumi {label} error for subject {subject_id}: {e}");
+                warn!(
+                    "bangumi {label} error for subject {subject_id}: {}",
+                    e.error
+                );
+                // Preserve the chunk's confirmed-existence evidence
+                // for the report guard (see BackfillMarkError).
+                result
+                    .already_watched_indices
+                    .extend(e.already_watched_indices);
+                result.collection_confirmed |= e.collection_confirmed;
                 result.failed_indices.extend(
                     matched_indices
                         .iter()
                         .filter(|idx| !result.consumed_indices.contains(idx)),
                 );
-                return Some(crate::sync_notify::classify_sync_error(&e));
+                return Some(crate::sync_notify::classify_sync_error(&e.error));
             }
         }
     }
@@ -15386,6 +15436,8 @@ mod tests {
             consumed_indices: vec![1, 2],
             marked_indices: Vec::new(),
             failed_indices: Vec::new(),
+            already_watched_indices: Vec::new(),
+            collection_confirmed: false,
             error: None,
         };
         let mut r_silent = super::SyncBatchReport::default();
@@ -15521,6 +15573,8 @@ mod tests {
             consumed_indices: (1..=100).collect(),
             marked_indices: (1..=100).collect(),
             failed_indices: Vec::new(),
+            already_watched_indices: Vec::new(),
+            collection_confirmed: false,
             error: Some(crate::sync_notify::REASON_UNMATCHED),
         };
         let completed_101: std::collections::HashSet<i64> =
@@ -15773,6 +15827,273 @@ mod tests {
                 ..
             }) if reason == crate::sync_notify::REASON_REQUEST_FAILED
         ));
+        Ok(())
+    }
+
+    /// Minimal Bangumi mock: `handler` maps the request line to
+    /// (status, JSON body). Returns the base URL.
+    async fn spawn_bangumi_mock<F>(handler: F) -> String
+    where
+        F: Fn(&str) -> (u16, String) + Send + Sync + 'static,
+    {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let handler = Arc::new(handler);
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(
+                        buf.get(..n).unwrap_or_default(),
+                    );
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (status, body) = handler(first_line);
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: \
+                         application/json\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn bangumi_legacy_backfill_tries_v0_episodes_once_per_pass()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // v0 episodes blackholes (504) and the legacy list serves
+        // 201 episodes across three candidate chunks. The
+        // precompute snapshot must make the v0 endpoint attempted
+        // exactly once for the whole pass; re-fetching per chunk
+        // would attempt it once per chunk (plus precompute)
+        // before each cached legacy fallback.
+        let v0_calls = Arc::new(AtomicUsize::new(0));
+        let legacy_calls = Arc::new(AtomicUsize::new(0));
+        let patch_calls = Arc::new(AtomicUsize::new(0));
+        let (v0_bg, legacy_bg, patch_bg) = (
+            Arc::clone(&v0_calls),
+            Arc::clone(&legacy_calls),
+            Arc::clone(&patch_calls),
+        );
+        let base_url = spawn_bangumi_mock(move |first_line| {
+            if first_line.starts_with("PATCH /users/-/collections/100/episodes")
+            {
+                patch_bg.fetch_add(1, Ordering::SeqCst);
+                (204, String::new())
+            } else if first_line.starts_with("GET /episodes") {
+                v0_bg.fetch_add(1, Ordering::SeqCst);
+                (504, r#"{"title":"Gateway Timeout"}"#.to_owned())
+            } else if first_line.starts_with("GET /subject/100") {
+                legacy_bg.fetch_add(1, Ordering::SeqCst);
+                let eps: Vec<String> = (1..=201)
+                    .map(|i| {
+                        format!(
+                            r#"{{"id":{},"type":0,"sort":{i}.0,"name":"E{i}","name_cn":"","airdate":"2024-01-01"}}"#,
+                            1000 + i
+                        )
+                    })
+                    .collect();
+                (
+                    200,
+                    format!(
+                        r#"{{"id":100,"name":"Demo","name_cn":"","air_date":"2024-01-01","eps":[{}]}}"#,
+                        eps.join(",")
+                    ),
+                )
+            } else if first_line.contains("/collections/100/episodes") {
+                (200, r#"{"total":0,"data":[]}"#.to_owned())
+            } else if first_line.contains("/collections/100") {
+                (200, r#"{"type":3}"#.to_owned())
+            } else {
+                (200, r#"{}"#.to_owned())
+            }
+        })
+        .await;
+        let proxy = etlp_sync::SyncProxy::new(None, None, false);
+        let api = etlp_sync::BangumiApi::new(
+            "u",
+            "t",
+            false,
+            &base_url,
+            etlp_sync::new_bgm_read_cache(),
+            proxy.clone(),
+        )?;
+        let tmdb = etlp_sync::TmdbClient::new("k", &base_url, proxy)?;
+        let mut pending: std::collections::BTreeMap<i64, Option<String>> =
+            (1..=201).map(|i| (i, None)).collect();
+        let mut touched = std::collections::HashSet::new();
+        let bf_res = super::process_backfill_collection(
+            &api,
+            &tmdb,
+            None,
+            1,
+            100,
+            0,
+            etlp_config::DatePreference::Emby,
+            &std::collections::HashMap::new(),
+            &mut pending,
+            &mut touched,
+        )
+        .await;
+        assert_eq!(v0_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(legacy_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(patch_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(bf_res.marked_indices.len(), 201);
+        assert_eq!(bf_res.error, None);
+        assert!(pending.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bangumi_failed_chunk_evidence_blocks_mapping_route()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Subject 100: E1 already watched, E2 to mark, collection
+        // exists, PATCH 404s. Subject 101: no already-watched,
+        // collection exists, PATCH 404s. Both chunks proved the
+        // subject exists before failing, so neither 404 may route
+        // to ID Mapping; dropping the failed-chunk evidence flips
+        // both to a group Failed with open_mapping.
+        let base_url = spawn_bangumi_mock(move |first_line| {
+            if first_line.starts_with("PATCH /users/-/collections/") {
+                (404, r#"{"title":"Not Found"}"#.to_owned())
+            } else if first_line.starts_with("GET /episodes")
+                && first_line.contains("subject_id=101")
+            {
+                (
+                    200,
+                    r#"{"total":1,"data":[{"id":2001,"sort":1.0,"ep":1.0,"name":"E1","name_cn":"","airdate":"2024-01-01"}]}"#
+                        .to_owned(),
+                )
+            } else if first_line.starts_with("GET /episodes") {
+                (
+                    200,
+                    r#"{"total":2,"data":[{"id":1001,"sort":1.0,"ep":1.0,"name":"E1","name_cn":"","airdate":"2024-01-01"},{"id":1002,"sort":2.0,"ep":2.0,"name":"E2","name_cn":"","airdate":"2024-01-08"}]}"#
+                        .to_owned(),
+                )
+            } else if first_line.contains("/collections/100/episodes") {
+                (
+                    200,
+                    r#"{"total":2,"data":[{"type":2,"episode":{"id":1001,"sort":1.0,"ep":1.0,"date":"2024-01-01"}},{"type":0,"episode":{"id":1002,"sort":2.0,"ep":2.0,"date":"2024-01-08"}}]}"#
+                        .to_owned(),
+                )
+            } else if first_line.contains("/collections/101/episodes") {
+                (200, r#"{"total":0,"data":[]}"#.to_owned())
+            } else if first_line.contains("/collections/") {
+                (200, r#"{"type":3}"#.to_owned())
+            } else {
+                (200, r#"{}"#.to_owned())
+            }
+        })
+        .await;
+        let proxy = etlp_sync::SyncProxy::new(None, None, false);
+        let api = etlp_sync::BangumiApi::new(
+            "u",
+            "t",
+            false,
+            &base_url,
+            etlp_sync::new_bgm_read_cache(),
+            proxy.clone(),
+        )?;
+        let tmdb = etlp_sync::TmdbClient::new("k", &base_url, proxy)?;
+        let data = PlaybackData {
+            item_type: "Episode".into(),
+            series_name: "Demo Show".into(),
+            season_number: Some(1),
+            index: Some(2),
+            ..Default::default()
+        };
+        let provider_ids = std::collections::BTreeMap::new();
+        let completed: std::collections::HashSet<i64> =
+            [2].into_iter().collect();
+
+        for (subject_id, last_ep) in [(100_u64, 2_i64), (101, 1)] {
+            let mut pending: std::collections::BTreeMap<i64, Option<String>> =
+                (1..=last_ep).map(|i| (i, None)).collect();
+            let mut touched = std::collections::HashSet::new();
+            let bf_res = super::process_backfill_collection(
+                &api,
+                &tmdb,
+                None,
+                1,
+                subject_id,
+                0,
+                etlp_config::DatePreference::Emby,
+                &std::collections::HashMap::new(),
+                &mut pending,
+                &mut touched,
+            )
+            .await;
+            assert_eq!(
+                bf_res.error,
+                Some(crate::sync_notify::REASON_UNMATCHED)
+            );
+            assert!(bf_res.consumed_indices.is_empty());
+            assert!(bf_res.collection_confirmed);
+            if subject_id == 100 {
+                assert_eq!(bf_res.already_watched_indices, vec![1]);
+            } else {
+                assert!(bf_res.already_watched_indices.is_empty());
+            }
+
+            let mut report = super::SyncBatchReport::default();
+            report
+                .group_mut(&data)
+                .record_bangumi_backfill(
+                    &api,
+                    subject_id,
+                    "Demo Show",
+                    &bf_res,
+                    &completed,
+                )
+                .await;
+            report
+                .group_mut(&data)
+                .record_bangumi_subject_error(
+                    &api,
+                    subject_id,
+                    "Demo Show",
+                    crate::sync_notify::REASON_UNMATCHED,
+                    &provider_ids,
+                    Some(1),
+                )
+                .await;
+            let summary = report.into_summary();
+            assert_eq!(summary.items.first().map(|i| i.results.len()), Some(1));
+            assert!(matches!(
+                summary
+                    .items
+                    .first()
+                    .and_then(|i| i.results.first())
+                    .map(|x| &x.outcome),
+                Some(crate::sync_notify::SyncOutcome::Failed {
+                    reason,
+                    url: Some(url),
+                    open_mapping: false,
+                    ..
+                }) if reason == crate::sync_notify::REASON_REQUEST_FAILED
+                    && *url
+                        == format!("https://bgm.tv/subject/{subject_id}")
+            ));
+        }
         Ok(())
     }
 

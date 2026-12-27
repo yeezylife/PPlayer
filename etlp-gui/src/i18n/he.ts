@@ -10,6 +10,8 @@ export const he: typeof zhCN = {
     ov_recent_sync_already: "נצפה כבר",
     ov_recent_sync_failed: "שגיאת סנכרון",
     ov_recent_sync_open_mapping_tip: "פתח את מיפוי מזהי Bangumi כדי להוסיף כלל",
+    ov_recent_sync_search_bangumi: "חפש ב-Bangumi את {target}",
+    ov_recent_sync_open_link_tip: "פתח קישור",
     ov_recent_sync_multi_bgm: "{count} רשומות Bangumi",
     ov_recent_sync_movie: "סרט",
     ov_recent_sync_plus_eps: "+{count} פרקים",

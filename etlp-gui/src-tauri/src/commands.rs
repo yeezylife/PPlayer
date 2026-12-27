@@ -4761,6 +4761,7 @@ mod tests {
                         url: None,
                         open_mapping: false,
                         mapping_hint: None,
+                        search_url: None,
                     },
                 }],
             }],

@@ -10,6 +10,8 @@ export const sk: typeof zhCN = {
     ov_recent_sync_already: "Už pozreté",
     ov_recent_sync_failed: "Chyba synchronizácie",
     ov_recent_sync_open_mapping_tip: "Otvoriť mapovanie ID Bangumi a pridať pravidlo",
+    ov_recent_sync_search_bangumi: "Hľadať {target} na Bangumi",
+    ov_recent_sync_open_link_tip: "Otvoriť odkaz",
     ov_recent_sync_multi_bgm: "{count} položiek Bangumi",
     ov_recent_sync_movie: "Film",
     ov_recent_sync_plus_eps: "+{count} ep.",

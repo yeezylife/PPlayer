@@ -283,14 +283,15 @@ async fn smoke_emby_parse_playback_data() {
     // Mock server provides the Emby host URL; actual parsing uses the
     // pre-filled MediaSources so no HTTP call reaches the mock.
     let mock_server = MockServer::start().await;
+    let response = ResponseTemplate::new(200).set_body_raw(
+        include_str!(
+            "../../etlp-media-server/tests/fixtures/playback_info.json"
+        ),
+        "application/json",
+    );
     Mock::given(method("GET"))
         .and(path("/emby/Items/ep001/PlaybackInfo"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(
-            include_str!(
-                "../../etlp-media-server/tests/fixtures/playback_info.json"
-            ),
-            "application/json",
-        ))
+        .respond_with(response)
         .expect(0) // not called for standard network play
         .mount(&mock_server)
         .await;

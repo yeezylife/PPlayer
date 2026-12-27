@@ -189,6 +189,10 @@ pub enum SyncOutcome {
         /// Optional provider prefix to prefill in Bangumi ID Mapping.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mapping_hint: Option<String>,
+        /// Optional Bangumi search URL paired with `open_mapping` so Overview
+        /// can offer a side-by-side search action without overriding mapping jump.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search_url: Option<String>,
     },
     /// Intentional no-op (disabled, unconfigured, skipped).
     NoOp,
@@ -657,12 +661,29 @@ pub fn bangumi_subject_url(subject_id: u64) -> String {
 /// Build a Bangumi anime search fallback URL (`cat=2`, covering TV and movies)
 /// when subject search fails before locking a specific `subject_id`.
 ///
-/// Returns `None` for blank keywords or path segments such as `.` / `..` that
+/// Returns `None` for blank keywords or dot segments (`.` / `..`) that
 /// collapse or escape `/subject_search/`.
+///
+/// Local deviation: tab/LF/CR inside a title are normalized to spaces
+/// before segment encoding. The WHATWG URL parser strips those three
+/// characters outright, so a title such as `.\t.` would otherwise
+/// collapse into the `..` dot segment and escape `/subject_search/`,
+/// and `a\tb` would silently search for `ab`.
 #[must_use]
 pub fn bangumi_search_url(keyword: &str) -> Option<String> {
-    let trimmed = keyword.trim();
-    if trimmed.is_empty() {
+    let normalized: String = keyword
+        .trim()
+        .chars()
+        .map(|c| {
+            if matches!(c, '\t' | '\n' | '\r') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() || matches!(trimmed, "." | "..") {
         return None;
     }
     let mut url = url::Url::parse("https://bgm.tv/subject_search").ok()?;
@@ -670,8 +691,11 @@ pub fn bangumi_search_url(keyword: &str) -> Option<String> {
         let mut segments = url.path_segments_mut().ok()?;
         segments.push(trimmed);
     }
+    // Defense in depth: the pushed segment must stay under
+    // `/subject_search/` as one non-dot segment, whatever the
+    // segment encoder normalized.
     let tail = url.path().strip_prefix("/subject_search/")?;
-    if tail.is_empty() {
+    if tail.is_empty() || matches!(tail, "." | "..") {
         return None;
     }
     url.set_query(Some("cat=2"));
@@ -698,7 +722,61 @@ pub fn trakt_direct_url(
         .map(|id| format!("https://app.trakt.tv/{section}/{id}"))
 }
 
+/// Standard concise reason when no Bangumi subject matched. The
+/// wording promises an ID Mapping entry, so it may only be reported
+/// where the outcome actually carries `open_mapping` (or an
+/// equivalent mapping jump); see [`reason_without_unmatched`] for
+/// the sites where a 404 means something else.
+pub const REASON_UNMATCHED: &str = "未匹配到条目（可加 ID 映射）";
+
+/// Standard concise reason when no Trakt item matched (distinct from
+/// [`REASON_UNMATCHED`] because Trakt has no ID Mapping).
+pub const REASON_TRAKT_UNMATCHED: &str = "未匹配到条目";
+
+/// Standard concise reason when a resolved Bangumi subject consumed
+/// none of the completed episodes. Distinct from
+/// [`REASON_UNMATCHED`]: the subject entry itself is shown and no
+/// mapping jump is offered, so the wording must not promise one.
+pub const REASON_EPISODE_UNMATCHED: &str = "未匹配到对应集";
+
+/// Standard concise reason for a failed request whose cause is not
+/// an unmatched item (e.g. a 404 from a verify/auth/history
+/// endpoint, or from a subject already confirmed to exist).
+pub const REASON_REQUEST_FAILED: &str = "请求失败";
+
+/// Standard concise reason when a media-server series lookup returns
+/// HTTP 404 (distinct from [`REASON_UNMATCHED`] because adding a
+/// Bangumi ID mapping cannot fix a missing media-server item).
+pub const REASON_MEDIA_SERVER_NOT_FOUND: &str = "媒体服务器条目不存在";
+
+/// Demote a classified reason that must not claim an unmatched item:
+/// [`REASON_UNMATCHED`] becomes [`REASON_REQUEST_FAILED`], every
+/// other reason passes through unchanged.
+///
+/// Local deviation: [`classify_sync_error`] maps every HTTP 404 to
+/// [`REASON_UNMATCHED`], which is only accurate for subject/item
+/// resolution and writes against a not-yet-confirmed subject. A 404
+/// from token verification, Trakt auth/history, or a subject that
+/// already synced in this settlement is a plain request failure —
+/// reporting it as unmatched would promise a mapping entry the
+/// outcome does not carry (or misroute an existing subject to
+/// mapping).
+#[must_use]
+pub fn reason_without_unmatched(reason: &'static str) -> &'static str {
+    if reason == REASON_UNMATCHED {
+        REASON_REQUEST_FAILED
+    } else {
+        reason
+    }
+}
+
 /// Classify a [`etlp_sync::SyncError`] into a concise user-facing reason.
+///
+/// HTTP 404 classifies as [`REASON_UNMATCHED`] (the constant itself,
+/// not a copy of its text, so routing comparisons against the
+/// constant cannot drift from the classifier). Callers whose 404
+/// does not mean "unmatched" demote it via
+/// [`reason_without_unmatched`].
 #[must_use]
 pub fn classify_sync_error(err: &etlp_sync::SyncError) -> &'static str {
     match err {
@@ -711,7 +789,7 @@ pub fn classify_sync_error(err: &etlp_sync::SyncError) -> &'static str {
             "认证已过期"
         }
         etlp_sync::SyncError::Api { status, .. } if *status == 404 => {
-            "未匹配到条目（可加 ID 映射）"
+            REASON_UNMATCHED
         }
         etlp_sync::SyncError::Api { status, .. } if *status == 408 => {
             "请求超时"
@@ -719,7 +797,7 @@ pub fn classify_sync_error(err: &etlp_sync::SyncError) -> &'static str {
         etlp_sync::SyncError::Api { status, .. } if *status >= 500 => {
             "服务端错误"
         }
-        etlp_sync::SyncError::Api { .. } => "请求失败",
+        etlp_sync::SyncError::Api { .. } => REASON_REQUEST_FAILED,
         etlp_sync::SyncError::Json(_) => "响应解析失败",
         etlp_sync::SyncError::Io(_) => "本地读写失败",
         etlp_sync::SyncError::TokenNotFound { .. }
@@ -757,18 +835,10 @@ pub fn classify_media_server_error(err: &etlp_net::NetError) -> &'static str {
             "服务端错误"
         }
         etlp_net::NetError::Status { .. } | etlp_net::NetError::Build(_) => {
-            "请求失败"
+            REASON_REQUEST_FAILED
         }
     }
 }
-
-/// Return the standard concise reason when no Bangumi subject matched.
-pub const REASON_UNMATCHED: &str = "未匹配到条目（可加 ID 映射）";
-
-/// Return the standard concise reason when a media-server series lookup
-/// returns HTTP 404 (distinct from [`REASON_UNMATCHED`] because adding a
-/// Bangumi ID mapping cannot fix a missing media-server item).
-pub const REASON_MEDIA_SERVER_NOT_FOUND: &str = "媒体服务器条目不存在";
 
 /// Compress positive episode indices into sorted, deduplicated range segments
 /// (e.g. `[1, 2, 3, 5, 6]` → `["E1–E3", "E5–E6"]`).
@@ -1949,6 +2019,7 @@ mod tests {
                 url: None,
                 open_mapping: false,
                 mapping_hint: None,
+                search_url: None,
             }),
             SyncNotifyMode::All,
             false,
@@ -2290,6 +2361,7 @@ mod tests {
             url: None,
             open_mapping: false,
             mapping_hint: None,
+            search_url: None,
         };
 
         let mixed = sample_batch(ok.clone(), fail.clone());
@@ -2422,6 +2494,7 @@ mod tests {
                     url: None,
                     open_mapping: false,
                     mapping_hint: None,
+                    search_url: None,
                 },
             },
             SyncPlatformResult {
@@ -2436,6 +2509,7 @@ mod tests {
                     url: None,
                     open_mapping: false,
                     mapping_hint: None,
+                    search_url: None,
                 },
             },
             SyncPlatformResult {
@@ -2446,6 +2520,7 @@ mod tests {
                     url: None,
                     open_mapping: false,
                     mapping_hint: None,
+                    search_url: None,
                 },
             },
             SyncPlatformResult {
@@ -2456,6 +2531,7 @@ mod tests {
                     url: None,
                     open_mapping: false,
                     mapping_hint: None,
+                    search_url: None,
                 },
             },
         ];
@@ -2607,6 +2683,7 @@ mod tests {
                         url: None,
                         open_mapping: false,
                         mapping_hint: None,
+                        search_url: None,
                     },
                 }],
             }],
@@ -2672,6 +2749,93 @@ mod tests {
             bangumi_search_url(".hidden").as_deref(),
             Some("https://bgm.tv/subject_search/.hidden?cat=2")
         );
+        // Dot segments stay rejected with surrounding whitespace, and
+        // slash-bearing titles cannot traverse out of the prefix.
+        assert_eq!(bangumi_search_url(" .. "), None);
+        assert_eq!(
+            bangumi_search_url("../x").as_deref(),
+            Some("https://bgm.tv/subject_search/..%2Fx?cat=2")
+        );
+        // Tab/LF/CR are normalized to spaces instead of being stripped
+        // by the URL parser: `.\t.` must not collapse into the `..`
+        // dot segment (which escapes `/subject_search/`), and `a\tb`
+        // must not silently search for `ab`.
+        assert_eq!(
+            bangumi_search_url(".\t.").as_deref(),
+            Some("https://bgm.tv/subject_search/.%20.?cat=2")
+        );
+        assert_eq!(
+            bangumi_search_url("a\tb").as_deref(),
+            Some("https://bgm.tv/subject_search/a%20b?cat=2")
+        );
+        assert_eq!(
+            bangumi_search_url("a\nb\rc").as_deref(),
+            Some("https://bgm.tv/subject_search/a%20b%20c?cat=2")
+        );
+        assert_eq!(bangumi_search_url("\t..\n"), None);
+    }
+
+    #[test]
+    fn classify_404_is_the_unmatched_constant_and_demotes_cleanly() {
+        let err404 = etlp_sync::SyncError::Api {
+            status: 404,
+            body: String::new(),
+        };
+        // Routing code compares against REASON_UNMATCHED; the
+        // classifier returns that constant (not a copy of its text),
+        // so the two cannot drift apart.
+        assert_eq!(classify_sync_error(&err404), REASON_UNMATCHED);
+        assert_eq!(
+            reason_without_unmatched(classify_sync_error(&err404)),
+            REASON_REQUEST_FAILED
+        );
+        // Non-unmatched reasons pass through the demotion unchanged.
+        assert_eq!(reason_without_unmatched("请求超时"), "请求超时");
+        assert_eq!(
+            reason_without_unmatched(REASON_TRAKT_UNMATCHED),
+            REASON_TRAKT_UNMATCHED
+        );
+        let err400 = etlp_sync::SyncError::Api {
+            status: 400,
+            body: String::new(),
+        };
+        assert_eq!(classify_sync_error(&err400), REASON_REQUEST_FAILED);
+    }
+
+    #[test]
+    fn failed_search_url_serde_is_backward_compatible() {
+        let legacy_json = r#"{"kind":"failed","target_title":"Show","reason":"未匹配到条目（可加 ID 映射）","url":null,"open_mapping":true}"#;
+        let parsed: SyncOutcome = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(
+            parsed,
+            SyncOutcome::Failed {
+                target_title: "Show".to_owned(),
+                reason: REASON_UNMATCHED.to_owned(),
+                url: None,
+                open_mapping: true,
+                mapping_hint: None,
+                search_url: None,
+            }
+        );
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        assert!(!serialized.contains("search_url"));
+
+        let with_search = SyncOutcome::Failed {
+            target_title: "Show".to_owned(),
+            reason: REASON_UNMATCHED.to_owned(),
+            url: None,
+            open_mapping: true,
+            mapping_hint: None,
+            search_url: Some(
+                "https://bgm.tv/subject_search/Show?cat=2".to_owned(),
+            ),
+        };
+        let serialized_with = serde_json::to_string(&with_search).unwrap();
+        assert!(serialized_with.contains("search_url"));
+        assert_eq!(
+            serde_json::from_str::<SyncOutcome>(&serialized_with).unwrap(),
+            with_search
+        );
     }
 
     #[test]
@@ -2708,6 +2872,7 @@ mod tests {
                         url: Some("https://bgm.tv/subject/590553".to_owned()),
                         open_mapping: false,
                         mapping_hint: None,
+                        search_url: None,
                     },
                 }],
             }],
@@ -2740,6 +2905,7 @@ mod tests {
                             url: None,
                             open_mapping: false,
                             mapping_hint: None,
+                            search_url: None,
                         },
                     }],
                 },
@@ -2760,6 +2926,7 @@ mod tests {
                             url: None,
                             open_mapping: false,
                             mapping_hint: None,
+                            search_url: None,
                         },
                     }],
                 },
@@ -2817,6 +2984,7 @@ mod tests {
                             url: None,
                             open_mapping: false,
                             mapping_hint: None,
+                            search_url: None,
                         },
                     }],
                 },
@@ -2837,6 +3005,7 @@ mod tests {
                             url: None,
                             open_mapping: false,
                             mapping_hint: None,
+                            search_url: None,
                         },
                     }],
                 },
@@ -2921,6 +3090,7 @@ mod tests {
                         url: None,
                         open_mapping: false,
                         mapping_hint: None,
+                        search_url: None,
                     },
                 ),
                 mk_rec(
@@ -2932,6 +3102,7 @@ mod tests {
                         url: None,
                         open_mapping: false,
                         mapping_hint: None,
+                        search_url: None,
                     },
                 ),
             ],

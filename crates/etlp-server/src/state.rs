@@ -31,6 +31,8 @@ type RecentSyncMap = Arc<RwLock<HashMap<String, RecentSyncEntry>>>;
 const BANGUMI_UNMATCHED_TTL: Duration = Duration::from_secs(30 * 60);
 /// Upper bound on the in-memory Bangumi unmatched negative cache.
 const BANGUMI_UNMATCHED_CAP: usize = 1024;
+/// Upper bound on per-series Bangumi Phase 2 probe-rotation cursors.
+const BANGUMI_PROBE_CURSOR_CAP: usize = 1024;
 
 /// Cross-settlement Trakt show-ids cache, keyed by
 /// `(server, scheme, netloc, user_id, series_id)` — the account and
@@ -537,6 +539,16 @@ pub struct AppState {
     /// Bangumi mapping/matching settings change; transient errors are never
     /// inserted here.
     bangumi_unmatched: RwLock<HashMap<String, Instant>>,
+    /// Local deviation: per-series Phase 2 probe-rotation cursor —
+    /// the last episode index whose resolve ended in a skip
+    /// (unmatched / skipped / failed subject). Anchor selection
+    /// resumes after the cursor and wraps, so a deterministic
+    /// resolve-skip head longer than the per-settlement cap cannot
+    /// starve the tail across settlements. This records probe
+    /// order only; it never suppresses a resolve by itself, so
+    /// degraded unmatched results keep their no-negative-cache
+    /// semantics (the head is re-probed once rotation wraps).
+    bangumi_probe_cursor: RwLock<HashMap<String, (i64, Instant)>>,
     /// Shared read-only Bangumi API cache (10-minute TTL) swapped atomically
     /// when `bangumi.username` or `bangumi.access_token` changes so in-flight
     /// requests from a previous account cannot backfill the new account's
@@ -589,6 +601,7 @@ impl AppState {
             active_sessions: std::sync::Mutex::new(initial_sessions),
             alt_media_sources_support: RwLock::new(HashMap::new()),
             bangumi_unmatched: RwLock::new(HashMap::new()),
+            bangumi_probe_cursor: RwLock::new(HashMap::new()),
             bgm_read_cache: RwLock::new(etlp_sync::new_bgm_read_cache()),
             last_config_reload_error: RwLock::new(None),
             sync_notify_tx: RwLock::new(None),
@@ -753,11 +766,42 @@ impl AppState {
     }
 
     /// Clear all cached Bangumi `Unmatched` entries (e.g. after editing
-    /// `bangumi.subject_map`).
+    /// `bangumi.subject_map`). Probe-rotation cursors reset with
+    /// them: a settings change can make the head matchable again,
+    /// so rotation restarts from the oldest episode.
     pub fn clear_bangumi_unmatched(&self) {
         if let Ok(mut map) = self.bangumi_unmatched.write() {
             map.clear();
         }
+        if let Ok(mut map) = self.bangumi_probe_cursor.write() {
+            map.clear();
+        }
+    }
+
+    /// Last resolve-skip episode index probed for this series key,
+    /// if any. Phase 2 anchor selection resumes after it.
+    #[must_use]
+    pub fn bangumi_probe_cursor(&self, key: &str) -> Option<i64> {
+        let map = self.bangumi_probe_cursor.read().ok()?;
+        map.get(key).map(|(ep, _)| *ep)
+    }
+
+    /// Record that `ep` was probed and resolve-skipped, advancing
+    /// the series rotation cursor to it.
+    pub fn mark_bangumi_probed(&self, key: &str, ep: i64) {
+        let Ok(mut map) = self.bangumi_probe_cursor.write() else {
+            return;
+        };
+        if map.len() >= BANGUMI_PROBE_CURSOR_CAP
+            && !map.contains_key(key)
+            && let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
+        map.insert(key.to_owned(), (ep, Instant::now()));
     }
 
     /// Return a cloned handle to the current shared Bangumi API read cache.
@@ -1188,6 +1232,19 @@ mod tests {
         // Explicit invalidation clears active entries immediately.
         state.clear_bangumi_unmatched();
         assert!(!state.is_bangumi_unmatched_at("bangumi:movie:h:1", t0));
+    }
+
+    #[test]
+    fn bangumi_probe_cursor_advances_and_clears_with_unmatched() {
+        let (state, _dir) = test_state();
+        assert_eq!(state.bangumi_probe_cursor("k"), None);
+        state.mark_bangumi_probed("k", 64);
+        assert_eq!(state.bangumi_probe_cursor("k"), Some(64));
+        state.mark_bangumi_probed("k", 128);
+        assert_eq!(state.bangumi_probe_cursor("k"), Some(128));
+        // Settings-change invalidation resets rotation too.
+        state.clear_bangumi_unmatched();
+        assert_eq!(state.bangumi_probe_cursor("k"), None);
     }
 
     #[test]

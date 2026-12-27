@@ -11,6 +11,8 @@ export const es: typeof zhCN = {
     ov_recent_sync_failed: "Error de sincronización",
     ov_recent_sync_open_mapping_tip:
         "Abrir el mapeo de ID de Bangumi para añadir una regla",
+    ov_recent_sync_search_bangumi: "Buscar {target} en Bangumi",
+    ov_recent_sync_open_link_tip: "Abrir enlace",
     ov_recent_sync_multi_bgm: "{count} fichas de Bangumi",
     ov_recent_sync_movie: "Película",
     ov_recent_sync_plus_eps: "+{count} ep.",

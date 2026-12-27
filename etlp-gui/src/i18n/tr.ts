@@ -10,6 +10,8 @@ export const tr: typeof zhCN = {
     ov_recent_sync_already: "Zaten izlendi",
     ov_recent_sync_failed: "Senkronizasyon hatası",
     ov_recent_sync_open_mapping_tip: "Kural eklemek için Bangumi ID eşlemesini aç",
+    ov_recent_sync_search_bangumi: "Bangumi'de {target} ara",
+    ov_recent_sync_open_link_tip: "Bağlantıyı aç",
     ov_recent_sync_multi_bgm: "{count} Bangumi kaydı",
     ov_recent_sync_movie: "Film",
     ov_recent_sync_plus_eps: "+{count} böl.",

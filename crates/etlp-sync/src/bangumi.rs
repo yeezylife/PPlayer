@@ -646,6 +646,23 @@ pub struct BangumiApi {
     /// detected even when the legacy-derived candidate/detail is later
     /// discarded or truncated from the pool.
     legacy_served: std::sync::atomic::AtomicUsize,
+    /// Local deviation: per-instance (settlement-scoped) memo for
+    /// user-episode-collection reads. Chunked backfill calls
+    /// `get_user_eps_collection` once per 100-candidate chunk;
+    /// without this the pagination repeated per chunk and total
+    /// GETs grew quadratically in subject size (~100 GETs for a
+    /// 1000-episode subject). Writes through this client update the
+    /// memo in place, so later chunks and the Stage-7 check see
+    /// this settlement's own marks without a refetch. A stale read
+    /// here only causes an idempotent repeat PATCH. The subject
+    /// collection is deliberately NOT memoized: a stale subject
+    /// type could POST Watching over a Watched entry changed
+    /// externally (or landed server-side despite a client-side
+    /// timeout) mid-settlement, downgrading real collection state
+    /// to save at most one GET per chunk.
+    user_eps_memo: std::sync::Mutex<
+        std::collections::HashMap<u64, HashMap<u64, EpCollectionState>>,
+    >,
 }
 
 impl BangumiApi {
@@ -689,6 +706,9 @@ impl BangumiApi {
             http,
             cache,
             legacy_served: std::sync::atomic::AtomicUsize::new(0),
+            user_eps_memo: std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            ),
         })
     }
 
@@ -1241,6 +1261,31 @@ impl BangumiApi {
                     body: text,
                 });
             }
+            if let Some(map) = self
+                .user_eps_memo
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&subject_id)
+            {
+                // Local deviation: episodes absent from the fetched
+                // collection get a synthetic entry so Stage-7's
+                // watched_count and the already-watched skip see this
+                // client's own PATCH. Only `watched` is valid on a
+                // synthetic entry — `sort: 0.0` / `airdate: None` are
+                // placeholders, not server data; consumers must not
+                // read them (pinned by
+                // user_collection_reads_memoized_per_client).
+                for &ep_id in chunk {
+                    map.entry(ep_id)
+                        .or_insert(EpCollectionState {
+                            ep_id,
+                            sort: 0.0,
+                            watched: true,
+                            airdate: None,
+                        })
+                        .watched = true;
+                }
+            }
         }
         Ok(())
     }
@@ -1265,6 +1310,14 @@ impl BangumiApi {
         &self,
         subject_id: u64,
     ) -> Result<HashMap<u64, EpCollectionState>> {
+        if let Some(hit) = self
+            .user_eps_memo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&subject_id)
+        {
+            return Ok(hit.clone());
+        }
         const LIMIT: u64 = 100;
         /// Page cap: at most 100 * 100 = 10,000 collection entries.
         /// Beyond that the result would be partial, so it errors
@@ -1410,6 +1463,10 @@ impl BangumiApi {
                         ),
                     });
                 }
+                self.user_eps_memo
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(subject_id, map.clone());
                 return Ok(map);
             }
             if fetched == 0 {
@@ -4373,32 +4430,64 @@ pub struct BackfillMarkOutcome {
 ///
 /// Pending entries that resolve to no episode in this subject are left
 /// untouched, so the caller can route them to the next collection.
+/// Local deviation: claim arbitration state shared across the
+/// 100-candidate chunks of one backfill pass. Without it, an
+/// episode at a chunk boundary could claim the next chunk's first
+/// sort (date ambiguity) and the next chunk would then re-claim or
+/// double-consume it. `batch_targets` holds every candidate's
+/// target sort for the whole pass; `claimed_ids` accumulates across
+/// chunks.
+#[derive(Default)]
+pub struct BackfillBatchContext {
+    pub batch_targets: std::collections::HashSet<u32>,
+    pub claimed_ids: std::collections::HashSet<u64>,
+}
+
+impl BackfillBatchContext {
+    pub fn for_candidates(
+        candidates: &[BackfillEpisode],
+        ep_offset: i64,
+    ) -> Self {
+        Self {
+            batch_targets: candidates
+                .iter()
+                .filter_map(|item| {
+                    item.index
+                        .checked_add(ep_offset)
+                        .and_then(|s| u32::try_from(s).ok())
+                        .filter(|&s| s > 0)
+                })
+                .collect(),
+            claimed_ids: std::collections::HashSet::new(),
+        }
+    }
+}
+
 pub async fn mark_backfill_in_subject(
     api: &BangumiApi,
     subject_id: u64,
     pending: &[BackfillEpisode],
     ep_offset: i64,
 ) -> Result<BackfillMarkOutcome> {
-    let mut outcome = BackfillMarkOutcome::default();
-    if pending.is_empty() {
-        return Ok(outcome);
-    }
+    let mut ctx = BackfillBatchContext::for_candidates(pending, ep_offset);
+    mark_backfill_in_subject_ctx(api, subject_id, pending, ep_offset, &mut ctx)
+        .await
+}
 
-    let ep_list = api.get_episodes(subject_id).await?;
-
-    let batch_targets: std::collections::HashSet<u32> = pending
-        .iter()
-        .filter_map(|item| {
-            item.index
-                .checked_add(ep_offset)
-                .and_then(|s| u32::try_from(s).ok())
-                .filter(|&s| s > 0)
-        })
-        .collect();
-
+/// Local deviation: pure matching half of
+/// [`mark_backfill_in_subject_ctx`], extracted so callers can learn
+/// which candidate indices belong to a subject without writing.
+/// Claim arbitration mutates `ctx` exactly as the marking pass does.
+fn match_backfill_episodes(
+    subject_id: u64,
+    ep_list: &BangumiEpisodeList,
+    pending: &[BackfillEpisode],
+    ep_offset: i64,
+    ctx: &mut BackfillBatchContext,
+) -> Vec<(i64, u64)> {
+    let batch_targets = &ctx.batch_targets;
+    let claimed_ids = &mut ctx.claimed_ids;
     let mut matched: Vec<(i64, u64)> = Vec::new();
-    let mut claimed_ids: std::collections::HashSet<u64> =
-        std::collections::HashSet::new();
 
     for item in pending {
         let index = item.index;
@@ -4456,7 +4545,7 @@ pub async fn mark_backfill_in_subject(
         if claimed_ids.contains(&ep.id) {
             if let Some(alt) = resolve_claimed_collision(
                 &ep_list.data,
-                &claimed_ids,
+                claimed_ids,
                 ep,
                 target_sort,
             ) {
@@ -4484,6 +4573,52 @@ pub async fn mark_backfill_in_subject(
         claimed_ids.insert(ep.id);
         matched.push((index, ep.id));
     }
+
+    matched
+}
+
+/// Local deviation: indices of `candidates` that belong to
+/// `subject_id`, computed with the same matching (including claim
+/// arbitration over the whole candidate set) the marking pass
+/// uses, but without any write. The episode list comes from the
+/// shared read cache, so calling this before a chunked marking
+/// pass adds no request: the marking chunks reuse the cached
+/// list. Callers use the result to pre-skip a failed subject's
+/// remaining anchors before re-resolving them.
+pub async fn matched_backfill_indices(
+    api: &BangumiApi,
+    subject_id: u64,
+    candidates: &[BackfillEpisode],
+    ep_offset: i64,
+) -> Result<Vec<i64>> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ep_list = api.get_episodes(subject_id).await?;
+    let mut ctx = BackfillBatchContext::for_candidates(candidates, ep_offset);
+    Ok(match_backfill_episodes(
+        subject_id, &ep_list, candidates, ep_offset, &mut ctx,
+    )
+    .into_iter()
+    .map(|(index, _)| index)
+    .collect())
+}
+
+pub async fn mark_backfill_in_subject_ctx(
+    api: &BangumiApi,
+    subject_id: u64,
+    pending: &[BackfillEpisode],
+    ep_offset: i64,
+    ctx: &mut BackfillBatchContext,
+) -> Result<BackfillMarkOutcome> {
+    let mut outcome = BackfillMarkOutcome::default();
+    if pending.is_empty() {
+        return Ok(outcome);
+    }
+
+    let ep_list = api.get_episodes(subject_id).await?;
+    let matched =
+        match_backfill_episodes(subject_id, &ep_list, pending, ep_offset, ctx);
 
     // Nothing in `pending` belongs to this subject: return without touching
     // the user's collection so an unrelated subject is never added as Watching.
@@ -4987,6 +5122,65 @@ mod tests {
     }
 
     // ── add_collection_subject ────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn user_collection_reads_memoized_per_client() {
+        let server = MockServer::start().await;
+        // The episode-collection pagination is hit exactly once
+        // despite repeated calls: chunked backfill must not
+        // re-paginate per chunk (quadratic GET growth on long
+        // subjects). The subject collection is deliberately not
+        // memoized (stale type could downgrade Watched), so two
+        // calls cost two GETs.
+        Mock::given(method("GET"))
+            .and(path("/users/-/collections/42/episodes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "total": 1,
+                    "data": [{
+                        "type": 0,
+                        "episode": { "id": 4201, "ep": 1.0, "sort": 1.0 }
+                    }]
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/users/testuser/collections/42"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "type": 3 })),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/users/-/collections/42/episodes"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let first = api.get_user_eps_collection(42).await.unwrap();
+        assert!(!first.get(&4201).unwrap().watched);
+        // 4299 is absent from the fetched collection: its memo entry
+        // is synthetic (see mark_episodes_watched).
+        api.mark_episodes_watched(42, &[4201, 4299]).await.unwrap();
+        // Memo reflects this client's own PATCH without a refetch.
+        let second = api.get_user_eps_collection(42).await.unwrap();
+        assert!(second.get(&4201).unwrap().watched);
+        // Existing entries keep their server sort; synthetic entries
+        // carry only `watched` (sort 0.0 / airdate None placeholders).
+        assert_eq!(second.get(&4201).unwrap().sort, 1.0);
+        let synthetic = second.get(&4299).unwrap();
+        assert!(synthetic.watched);
+        assert_eq!(synthetic.sort, 0.0);
+        assert_eq!(synthetic.airdate, None);
+        assert!(api.get_subject_collection(42).await.unwrap().is_some());
+        assert!(api.get_subject_collection(42).await.unwrap().is_some());
+    }
 
     #[tokio::test]
     async fn add_collection_subject_posts_correct_state() {

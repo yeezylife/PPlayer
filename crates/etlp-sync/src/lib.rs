@@ -21,10 +21,11 @@ pub mod tmdb;
 pub mod trakt;
 
 pub use bangumi::{
-    BackfillCache, BackfillEpisode, BackfillMarkOutcome, BangumiApi,
-    BangumiResolveError, BangumiResolveOutcome, BgmReadCache, CollectionState,
-    LockedSubjectHint, MovieSyncOutcome, SubjectCache, WebScrapeReq,
-    mark_backfill_in_subject, new_bgm_read_cache, normalize_title,
+    BackfillBatchContext, BackfillCache, BackfillEpisode, BackfillMarkOutcome,
+    BangumiApi, BangumiResolveError, BangumiResolveOutcome, BgmReadCache,
+    CollectionState, LockedSubjectHint, MovieSyncOutcome, SubjectCache,
+    WebScrapeReq, mark_backfill_in_subject, mark_backfill_in_subject_ctx,
+    matched_backfill_indices, new_bgm_read_cache, normalize_title,
     resolve_by_web_scrape_with_chain, resolve_by_web_scrape_with_chain_result,
     resolve_by_web_scrape_with_context,
     resolve_by_web_scrape_with_context_outcome, sync_episode_by_bangumi_id,

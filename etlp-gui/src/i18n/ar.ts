@@ -10,6 +10,8 @@ export const ar: typeof zhCN = {
     ov_recent_sync_already: "تمت المشاهدة مسبقاً",
     ov_recent_sync_failed: "خطأ في المزامنة",
     ov_recent_sync_open_mapping_tip: "افتح ربط معرّف Bangumi لإضافة قاعدة",
+    ov_recent_sync_search_bangumi: "ابحث في Bangumi عن {target}",
+    ov_recent_sync_open_link_tip: "فتح الرابط",
     ov_recent_sync_multi_bgm: "{count} عناصر Bangumi",
     ov_recent_sync_movie: "فيلم",
     ov_recent_sync_plus_eps: "+{count} حلقات",

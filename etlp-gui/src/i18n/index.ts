@@ -1,6 +1,7 @@
 import { createContext, useContext } from "react";
 import type { LangMode } from "../App";
 import { resolveLocale } from "../display";
+import { interpolate } from "./interpolate";
 import { zhCN } from "./zh-CN";
 
 export type Messages = typeof zhCN;
@@ -39,15 +40,8 @@ export async function loadMessages(lang: LangMode): Promise<Messages> {
 }
 
 export function makeT(messages: Messages): T {
-    return (key, vars) => {
-        let str = (messages[key] ?? zhCN[key] ?? key) as string;
-        if (vars) {
-            for (const [k, v] of Object.entries(vars)) {
-                str = str.replace(`{${k}}`, String(v));
-            }
-        }
-        return str;
-    };
+    return (key, vars) =>
+        interpolate((messages[key] ?? zhCN[key] ?? key) as string, vars);
 }
 
 export const I18nContext = createContext<T>(makeT(zhCN));

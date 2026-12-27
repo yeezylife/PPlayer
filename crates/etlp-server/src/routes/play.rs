@@ -2096,8 +2096,8 @@ async fn fetch_series_trakt_ids_cached(
 
 /// Three-state outcome of resolving a show on Trakt (local deviation from
 /// upstream's `Option`, which collapsed the last two): resolved, genuinely
-/// not found (report `REASON_UNMATCHED`), or a transient lookup failure
-/// carrying its classified reason (report that instead).
+/// not found (report `REASON_TRAKT_UNMATCHED`), or a transient lookup
+/// failure carrying its classified reason (report that instead).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ShowTargetResolution {
     Resolved(etlp_sync::TraktResolvedIds),
@@ -2114,14 +2114,30 @@ impl ShowTargetResolution {
     }
 
     /// Failure reason to report, or `None` when resolved. Not-found maps
-    /// to `REASON_UNMATCHED`; transient failures keep their classified
-    /// reason. Callers dedupe via `push_error`.
+    /// to `REASON_TRAKT_UNMATCHED` (local deviation: Trakt has no ID
+    /// Mapping, so the Bangumi mapping wording must never surface on a
+    /// Trakt outcome); transient failures keep their classified reason.
+    /// Callers dedupe via `push_error`.
     fn failure_reason(&self) -> Option<&'static str> {
         match self {
             Self::Resolved(_) => None,
-            Self::NotFound => Some(crate::sync_notify::REASON_UNMATCHED),
+            Self::NotFound => Some(crate::sync_notify::REASON_TRAKT_UNMATCHED),
             Self::Failed(reason) => Some(reason),
         }
+    }
+}
+
+/// Classify a Trakt *resolve* failure reason: a 404 from the ID lookup
+/// means the provider id is not on Trakt, i.e. genuinely unmatched, so
+/// it becomes `REASON_TRAKT_UNMATCHED`. This is the only place a
+/// classified 404 may turn into a Trakt unmatched report — auth,
+/// history, and other endpoint 404s demote to a plain request failure
+/// instead (see `TraktGroupReport::push_error`).
+fn trakt_resolve_failure_reason(reason: &'static str) -> &'static str {
+    if reason == crate::sync_notify::REASON_UNMATCHED {
+        crate::sync_notify::REASON_TRAKT_UNMATCHED
+    } else {
+        reason
     }
 }
 
@@ -2166,7 +2182,9 @@ async fn resolve_and_cache_show_target(
             return ShowTargetResolution::NotFound;
         }
         Err(e) => {
-            let reason = crate::sync_notify::classify_sync_error(&e);
+            let reason = trakt_resolve_failure_reason(
+                crate::sync_notify::classify_sync_error(&e),
+            );
             if let Some(k) = key {
                 cache.mark_resolve_failed(k, Some(reason));
             }
@@ -2217,7 +2235,9 @@ async fn resolve_and_cache_movie_url(
         Err(e) => {
             cache.mark_resolve_failed(
                 cache_key,
-                Some(crate::sync_notify::classify_sync_error(&e)),
+                Some(trakt_resolve_failure_reason(
+                    crate::sync_notify::classify_sync_error(&e),
+                )),
             );
             return None;
         }
@@ -2329,7 +2349,9 @@ async fn trakt_item_url(
                 if let Some(k) = key {
                     cache.mark_resolve_failed(
                         k,
-                        Some(crate::sync_notify::classify_sync_error(&e)),
+                        Some(trakt_resolve_failure_reason(
+                            crate::sync_notify::classify_sync_error(&e),
+                        )),
                     );
                 }
                 return None;
@@ -3107,7 +3129,11 @@ async fn scrobble_stop_with_fallback(
                         }
                         Err(e) => {
                             warn!("trakt scrobble stop fallback error: {e}");
-                            Some(crate::sync_notify::classify_sync_error(&e))
+                            // A scrobble 404 addresses the item itself:
+                            // not found on Trakt, like resolve-not-found.
+                            Some(trakt_resolve_failure_reason(
+                                crate::sync_notify::classify_sync_error(&e),
+                            ))
                         }
                     }
                 }
@@ -3116,7 +3142,7 @@ async fn scrobble_stop_with_fallback(
                         item = %data.media_title,
                         "trakt scrobble stop returned 404 and no show+episode fallback available"
                     );
-                    Some(crate::sync_notify::REASON_UNMATCHED)
+                    Some(crate::sync_notify::REASON_TRAKT_UNMATCHED)
                 }
                 Err(reason) => {
                     warn!(
@@ -3130,7 +3156,9 @@ async fn scrobble_stop_with_fallback(
         }
         Err(e) => {
             warn!("trakt scrobble stop error: {e}");
-            Some(crate::sync_notify::classify_sync_error(&e))
+            Some(trakt_resolve_failure_reason(
+                crate::sync_notify::classify_sync_error(&e),
+            ))
         }
     }
 }
@@ -3272,7 +3300,7 @@ async fn backfill_trakt_episodes<'a>(
             report
                 .group_mut(data)
                 .trakt_mut()
-                .push_error(crate::sync_notify::REASON_UNMATCHED);
+                .push_error(crate::sync_notify::REASON_TRAKT_UNMATCHED);
             return;
         }
         Err(reason) => {
@@ -3289,8 +3317,8 @@ async fn backfill_trakt_episodes<'a>(
     // The show's history on Trakt (one whole-show history query). Reuses a
     // known `trakt` ID without extra `/search/*` calls; when resolving from
     // external IDs, also caches the canonical `slug` if returned.
-    // Not-found reports REASON_UNMATCHED; a transient resolve failure
-    // reports its classified reason instead (local deviation).
+    // Not-found reports REASON_TRAKT_UNMATCHED; a transient resolve
+    // failure reports its classified reason instead (local deviation).
     let resolved =
         resolve_and_cache_show_target(state, api, data, &mut show_ids, cache)
             .await;
@@ -3338,7 +3366,11 @@ async fn backfill_trakt_episodes<'a>(
                 warn!(
                     "trakt: fetch show watch history failed, skip backfill: {e}"
                 );
-                let reason = crate::sync_notify::classify_sync_error(&e);
+                // A history-endpoint 404 (mid-pagination) is not an
+                // unmatched item; demote before memoizing/reporting.
+                let reason = crate::sync_notify::reason_without_unmatched(
+                    crate::sync_notify::classify_sync_error(&e),
+                );
                 history_memo.insert(show_id, Err(reason));
                 let tg = report.group_mut(data).trakt_mut();
                 tg.push_error(reason);
@@ -3415,18 +3447,26 @@ impl TraktGroupReport {
     }
 
     fn push_error(&mut self, reason: &'static str) {
+        // Local deviation: only an explicit resolve-not-found (or a
+        // no-usable-ids item) may report REASON_TRAKT_UNMATCHED, and
+        // those callers pass it directly. A stray classified 404
+        // reaching here came from auth/history/another endpoint, so it
+        // demotes to a plain request failure instead of claiming the
+        // item is unmatched — and the Bangumi mapping wording can
+        // never surface on a Trakt outcome.
+        let reason = crate::sync_notify::reason_without_unmatched(reason);
         if !self.errors.contains(&reason) {
             self.errors.push(reason);
         }
     }
 
     fn into_outcome(self, is_movie: bool) -> crate::sync_notify::SyncOutcome {
-        use crate::sync_notify::{REASON_UNMATCHED, SyncOutcome};
+        use crate::sync_notify::{REASON_TRAKT_UNMATCHED, SyncOutcome};
         let has_err = self.unmatched || !self.errors.is_empty();
         let reason = if !self.errors.is_empty() {
             self.errors.join(" / ")
         } else {
-            REASON_UNMATCHED.to_owned()
+            REASON_TRAKT_UNMATCHED.to_owned()
         };
         if self.has_progress() {
             let parts = crate::sync_notify::build_episode_summary_parts(
@@ -3463,6 +3503,7 @@ impl TraktGroupReport {
                 url: self.url,
                 open_mapping: false,
                 mapping_hint: None,
+                search_url: None,
             }
         } else {
             SyncOutcome::NoOp
@@ -3476,6 +3517,15 @@ struct BangumiSubjectReport {
     current_eps: Vec<i64>,
     backfill_eps: Vec<i64>,
     already_watched_eps: Vec<i64>,
+    /// Local deviation: history (backfill) episodes this subject
+    /// consumed as already watched on Bangumi. They are not displayed
+    /// (a backfill-only already-watched subject stays a silent NoOp,
+    /// as upstream), but they prove the subject exists, so a later
+    /// write-phase 404 for the same subject must not be misrouted to
+    /// ID Mapping. Without this field that evidence was dropped at
+    /// the recording sites, which only kept current-session
+    /// already-watched episodes.
+    backfill_already_watched_eps: Vec<i64>,
     movie_ok: bool,
     movie_already_watched: bool,
     errors: Vec<&'static str>,
@@ -3489,6 +3539,7 @@ impl BangumiSubjectReport {
             current_eps: Vec::new(),
             backfill_eps: Vec::new(),
             already_watched_eps: Vec::new(),
+            backfill_already_watched_eps: Vec::new(),
             movie_ok: false,
             movie_already_watched: false,
             errors: Vec::new(),
@@ -3503,6 +3554,18 @@ impl BangumiSubjectReport {
 
     fn has_already_watched(&self) -> bool {
         self.movie_already_watched || !self.already_watched_eps.is_empty()
+    }
+
+    /// Whether this settlement already proved the subject exists on
+    /// Bangumi: freshly marked progress (including a chunked backfill
+    /// whose earlier chunks succeeded before a later chunk failed),
+    /// current-session already-watched, or backfill-only
+    /// already-watched episodes. A confirmed subject's 404 is a plain
+    /// request failure, never an unmatched/mapping report.
+    fn has_confirmed_existing(&self) -> bool {
+        self.has_progress()
+            || self.has_already_watched()
+            || !self.backfill_already_watched_eps.is_empty()
     }
 
     fn push_error(&mut self, reason: &'static str) {
@@ -3550,6 +3613,25 @@ impl BangumiSubjectReport {
                     url,
                 }
             }
+        } else if has_err && self.has_already_watched() {
+            // Local deviation: already-watched plus a failure is a
+            // Partial, not a Failed that hides the watched side (and
+            // whose reason must not promise a mapping entry).
+            let parts = crate::sync_notify::build_episode_summary_parts(
+                &self.already_watched_eps,
+                &[],
+                is_movie,
+            );
+            SyncOutcome::Partial {
+                target_title: self.target_title,
+                current_summary: parts.current_summary,
+                backfill_summary: parts.backfill_summary,
+                backfill_count: parts.backfill_count,
+                backfill_single_segment: parts.backfill_single_segment,
+                episodes_summary: parts.combined_summary,
+                url,
+                reason: self.errors.join(" / "),
+            }
         } else if has_err {
             SyncOutcome::Failed {
                 target_title: self.target_title,
@@ -3557,6 +3639,7 @@ impl BangumiSubjectReport {
                 url,
                 open_mapping: false,
                 mapping_hint: None,
+                search_url: None,
             }
         } else if self.has_already_watched() {
             let parts = crate::sync_notify::build_episode_summary_parts(
@@ -3629,6 +3712,17 @@ struct SyncGroupReport {
     allow_bangumi_search_fallback: bool,
     open_mapping: bool,
     mapping_hint: Option<String>,
+    /// Local deviation: subjects whose write/resolve-phase 404
+    /// contributed the group-level unmatched (`open_mapping`) report.
+    /// Tracked per subject so aggregation can revoke the stale
+    /// group Failed when the same subject later succeeds in this
+    /// settlement, without revoking an unmatched that belongs to a
+    /// different (or unknown) subject.
+    bangumi_unmatched_subjects: std::collections::BTreeSet<u64>,
+    /// Local deviation: the group unmatched also (or instead) came
+    /// from a source with no subject id (search/movie unmatched), so
+    /// no subject success can revoke it.
+    bangumi_unmatched_unattributed: bool,
 }
 
 impl SyncGroupReport {
@@ -3660,6 +3754,8 @@ impl SyncGroupReport {
             allow_bangumi_search_fallback: false,
             open_mapping: false,
             mapping_hint: None,
+            bangumi_unmatched_subjects: std::collections::BTreeSet::new(),
+            bangumi_unmatched_unattributed: false,
         }
     }
 
@@ -3692,16 +3788,20 @@ impl SyncGroupReport {
     /// (or the group-level unmatched) so one cause reports once. This
     /// never writes the negative cache — the caller keeps the guard
     /// uncommitted so the next settlement retries.
+    ///
+    /// The reason is `REASON_EPISODE_UNMATCHED`, not
+    /// `REASON_UNMATCHED`: the outcome shows the subject entry with
+    /// no mapping jump, so the wording must not promise one.
     fn push_bangumi_unconsumed(&mut self, subject_id: u64) {
-        if self
-            .bangumi_errors
-            .contains(&crate::sync_notify::REASON_UNMATCHED)
-        {
-            return;
-        }
+        // Always record at subject level; aggregation drops this
+        // error when a group-level unmatched survives (one cause,
+        // one report), but keeps it when that unmatched is revoked
+        // by a later success — deduping here against a revocable
+        // group unmatched silently swallowed the unconsumed
+        // episode when revocation removed the group report.
         let sr = self.bangumi_subject_mut(subject_id);
         if sr.errors.is_empty() {
-            sr.push_error(crate::sync_notify::REASON_UNMATCHED);
+            sr.push_error(crate::sync_notify::REASON_EPISODE_UNMATCHED);
         }
     }
 
@@ -3728,7 +3828,42 @@ impl SyncGroupReport {
     ) {
         let reason = crate::sync_notify::classify_sync_error(&err.error);
         if reason == crate::sync_notify::REASON_UNMATCHED {
-            self.push_bangumi_unmatched(provider_ids, season_number);
+            // Attribute the unmatched to the locked subject when one
+            // is known, so a later success of that same subject in
+            // this settlement revokes the stale group report at
+            // aggregation instead of showing Failed(open_mapping)
+            // beside its Succeeded.
+            if let Some(hint) = &err.locked_subject {
+                // Same routing as record_bangumi_subject_error: a
+                // subject already confirmed existing keeps its entry
+                // with a demoted reason; otherwise prior subject
+                // errors migrate to the group so the resolve 404
+                // does not produce two Failed entries for one cause.
+                if self
+                    .bangumi_subjects
+                    .get(&hint.subject_id)
+                    .is_some_and(|sr| sr.has_confirmed_existing())
+                {
+                    self.bangumi_subject_mut(hint.subject_id).push_error(
+                        crate::sync_notify::reason_without_unmatched(reason),
+                    );
+                } else {
+                    if let Some(prev) =
+                        self.bangumi_subjects.remove(&hint.subject_id)
+                    {
+                        for e in prev.errors {
+                            self.push_bangumi_error(e);
+                        }
+                    }
+                    self.push_bangumi_unmatched_subject(
+                        hint.subject_id,
+                        provider_ids,
+                        season_number,
+                    );
+                }
+            } else {
+                self.push_bangumi_unmatched(provider_ids, season_number);
+            }
             return;
         }
         if let Some(hint) = &err.locked_subject {
@@ -3772,6 +3907,28 @@ impl SyncGroupReport {
         provider_ids: &std::collections::BTreeMap<String, String>,
         season_number: Option<i64>,
     ) {
+        self.bangumi_unmatched_unattributed = true;
+        self.note_bangumi_unmatched(provider_ids, season_number);
+    }
+
+    /// Group unmatched attributed to one subject (see
+    /// `bangumi_unmatched_subjects`): revocable at aggregation if
+    /// that subject later succeeds in this settlement.
+    fn push_bangumi_unmatched_subject(
+        &mut self,
+        subject_id: u64,
+        provider_ids: &std::collections::BTreeMap<String, String>,
+        season_number: Option<i64>,
+    ) {
+        self.bangumi_unmatched_subjects.insert(subject_id);
+        self.note_bangumi_unmatched(provider_ids, season_number);
+    }
+
+    fn note_bangumi_unmatched(
+        &mut self,
+        provider_ids: &std::collections::BTreeMap<String, String>,
+        season_number: Option<i64>,
+    ) {
         self.push_bangumi_error(crate::sync_notify::REASON_UNMATCHED);
         self.open_mapping = true;
         if self.mapping_hint.is_none() {
@@ -3781,6 +3938,107 @@ impl SyncGroupReport {
                 self.is_movie,
             );
         }
+    }
+
+    async fn record_bangumi_subject_error(
+        &mut self,
+        api: &etlp_sync::BangumiApi,
+        subject_id: u64,
+        fallback_title: &str,
+        reason: &'static str,
+        provider_ids: &std::collections::BTreeMap<String, String>,
+        season_number: Option<i64>,
+    ) {
+        // Local deviation: a 404 for a subject this settlement has
+        // not confirmed to exist routes to the group unmatched
+        // (open_mapping + search), attributed to the subject so a
+        // later success revokes it. Prior subject errors migrate to
+        // the group so one cause still reports once, in one entry.
+        // A confirmed subject (marked progress incl. chunked partial
+        // success, current already-watched, or backfill-only
+        // already-watched) instead keeps its subject entry and the
+        // 404 demotes to a plain request failure: mapping cannot fix
+        // a subject that demonstrably exists.
+        if reason == crate::sync_notify::REASON_UNMATCHED
+            && !self
+                .bangumi_subjects
+                .get(&subject_id)
+                .is_some_and(|sr| sr.has_confirmed_existing())
+        {
+            if let Some(prev) = self.bangumi_subjects.remove(&subject_id) {
+                for err in prev.errors {
+                    self.push_bangumi_error(err);
+                }
+            }
+            self.push_bangumi_unmatched_subject(
+                subject_id,
+                provider_ids,
+                season_number,
+            );
+            return;
+        }
+        let reason = crate::sync_notify::reason_without_unmatched(reason);
+        let title = fetch_bangumi_title(api, subject_id, fallback_title).await;
+        let sr = self.bangumi_subject_mut(subject_id);
+        if sr.target_title.is_empty()
+            || sr.target_title == fallback_title
+            || title != fallback_title
+        {
+            sr.target_title = title;
+        }
+        sr.push_error(reason);
+    }
+
+    /// Record one backfill collection result on its subject report,
+    /// before any accompanying error is routed through
+    /// `record_bangumi_subject_error` — the guard there must see
+    /// every form of confirmed existence this result carries:
+    /// freshly marked episodes (current vs backfill), current-session
+    /// already-watched, and backfill-only already-watched (consumed
+    /// but neither marked nor completed this session; recorded in
+    /// `backfill_already_watched_eps`, display-silent). Chunked
+    /// partial success arrives here as the earlier chunks'
+    /// marked/consumed indices alongside the later chunk's error
+    /// (see `process_backfill_collection`).
+    async fn record_bangumi_backfill(
+        &mut self,
+        api: &etlp_sync::BangumiApi,
+        subject_id: u64,
+        fallback_title: &str,
+        bf_res: &BackfillCollectionResult,
+        season_completed_indices: &std::collections::HashSet<i64>,
+    ) {
+        let mut already_watched_current: Vec<i64> = Vec::new();
+        let mut backfill_already_watched: Vec<i64> = Vec::new();
+        for &idx in &bf_res.consumed_indices {
+            if bf_res.marked_indices.contains(&idx) {
+                continue;
+            }
+            if season_completed_indices.contains(&idx) {
+                already_watched_current.push(idx);
+            } else {
+                backfill_already_watched.push(idx);
+            }
+        }
+        if bf_res.marked_indices.is_empty()
+            && already_watched_current.is_empty()
+            && backfill_already_watched.is_empty()
+        {
+            return;
+        }
+        let title = fetch_bangumi_title(api, subject_id, fallback_title).await;
+        let sr = self.bangumi_subject_mut(subject_id);
+        sr.target_title = title;
+        for &idx in &bf_res.marked_indices {
+            if season_completed_indices.contains(&idx) {
+                sr.current_eps.push(idx);
+            } else {
+                sr.backfill_eps.push(idx);
+            }
+        }
+        sr.already_watched_eps.extend(already_watched_current);
+        sr.backfill_already_watched_eps
+            .extend(backfill_already_watched);
     }
 }
 
@@ -3835,10 +4093,48 @@ impl SyncBatchReport {
                 crate::sync_notify::format_episode_ranges(&watched_eps)
             };
 
+            // Local deviation: revoke a stale group unmatched
+            // (Failed + open_mapping) when every subject it was
+            // attributed to later confirmed existing in this same
+            // settlement (404-then-success order; the reverse order
+            // is already guarded in `record_bangumi_subject_error`).
+            // An unattributed unmatched, or one attributed to a
+            // subject that never confirmed, stays. Other group
+            // errors (e.g. a migrated timeout) stay too, but lose
+            // the mapping entry that only the revoked unmatched
+            // justified.
+            let mut bangumi_errors = g.bangumi_errors;
+            let mut open_mapping = g.open_mapping;
+            let mut mapping_hint = g.mapping_hint;
+            let unmatched_revoked = !g.bangumi_unmatched_unattributed
+                && !g.bangumi_unmatched_subjects.is_empty()
+                && g.bangumi_unmatched_subjects.iter().all(|subject_id| {
+                    g.bangumi_subjects
+                        .get(subject_id)
+                        .is_some_and(|sr| sr.has_confirmed_existing())
+                });
+            if unmatched_revoked {
+                bangumi_errors
+                    .retain(|r| *r != crate::sync_notify::REASON_UNMATCHED);
+                open_mapping = false;
+                mapping_hint = None;
+            }
+            // One cause, one report: a surviving group unmatched
+            // already covers subject-level unconsumed errors; a
+            // revoked one does not, so they stay visible then.
+            let mut bangumi_subjects = g.bangumi_subjects;
+            if bangumi_errors.contains(&crate::sync_notify::REASON_UNMATCHED) {
+                for sr in bangumi_subjects.values_mut() {
+                    sr.errors.retain(|r| {
+                        *r != crate::sync_notify::REASON_EPISODE_UNMATCHED
+                    });
+                }
+            }
+
             let mut bgm_results: Vec<SyncPlatformResult> = Vec::new();
             let mut bgm_backfill_total: usize = 0;
 
-            for sr in g.bangumi_subjects.into_values() {
+            for sr in bangumi_subjects.into_values() {
                 if !sr.is_actionable() {
                     continue;
                 }
@@ -3852,21 +4148,27 @@ impl SyncBatchReport {
                     });
                 }
             }
-            if !g.bangumi_errors.is_empty() {
+            if !bangumi_errors.is_empty() {
                 let fallback_url =
-                    if !g.open_mapping && g.allow_bangumi_search_fallback {
+                    if !open_mapping && g.allow_bangumi_search_fallback {
                         crate::sync_notify::bangumi_search_url(&series_title)
                     } else {
                         None
                     };
+                let search_url = if open_mapping {
+                    crate::sync_notify::bangumi_search_url(&series_title)
+                } else {
+                    None
+                };
                 bgm_results.push(SyncPlatformResult {
                     platform: SyncPlatform::Bangumi,
                     outcome: SyncOutcome::Failed {
                         target_title: series_title.clone(),
-                        reason: g.bangumi_errors.join(" / "),
+                        reason: bangumi_errors.join(" / "),
                         url: fallback_url,
-                        open_mapping: g.open_mapping,
-                        mapping_hint: g.mapping_hint,
+                        open_mapping,
+                        mapping_hint,
+                        search_url,
                     },
                 });
             }
@@ -5219,7 +5521,10 @@ async fn sync_trakt(
         }
         Err(e) => {
             warn!("trakt auth failed: {e}");
-            let reason = crate::sync_notify::classify_sync_error(&e);
+            // An auth-endpoint 404 is not an unmatched item.
+            let reason = crate::sync_notify::reason_without_unmatched(
+                crate::sync_notify::classify_sync_error(&e),
+            );
             if let Some(first) = entries
                 .iter()
                 .find(|e| host_enabled(&e.data.netloc, &enable_host))
@@ -5253,7 +5558,7 @@ async fn sync_trakt(
                     report
                         .group_mut(first.data)
                         .trakt_mut()
-                        .push_error(crate::sync_notify::REASON_UNMATCHED);
+                        .push_error("账号已变更，已跳过同步");
                 }
                 return;
             }
@@ -5267,7 +5572,9 @@ async fn sync_trakt(
                     .find(|e| host_enabled(&e.data.netloc, &enable_host))
                 {
                     report.group_mut(first.data).trakt_mut().push_error(
-                        crate::sync_notify::classify_sync_error(&e),
+                        crate::sync_notify::reason_without_unmatched(
+                            crate::sync_notify::classify_sync_error(&e),
+                        ),
                     );
                 }
                 return;
@@ -5332,7 +5639,7 @@ async fn sync_trakt(
                             );
                         } else {
                             report.group_mut(data).trakt_mut().push_error(
-                                crate::sync_notify::REASON_UNMATCHED,
+                                crate::sync_notify::REASON_TRAKT_UNMATCHED,
                             );
                         }
                     }
@@ -5698,7 +6005,12 @@ async fn sync_bangumi_with_base_urls(
             } else {
                 warn!("bangumi: token verification failed: {e}");
             }
-            let reason = crate::sync_notify::classify_sync_error(&e);
+            // A verify (`/me`) 404 is not an unmatched subject: it
+            // must not promise an ID Mapping entry this group-level
+            // failure does not carry.
+            let reason = crate::sync_notify::reason_without_unmatched(
+                crate::sync_notify::classify_sync_error(&e),
+            );
             if let Some(first) = entries
                 .iter()
                 .find(|e| host_enabled(&e.data.netloc, &enable_host))
@@ -5892,19 +6204,19 @@ async fn sync_bangumi_with_base_urls(
                              movie subject {}: {e}",
                             t.subject_id
                         );
-                        let resolved_title = fetch_bangumi_title(
-                            &api,
-                            t.subject_id,
-                            &movie_title,
-                        )
-                        .await;
-                        let sr = report
+                        let reason =
+                            crate::sync_notify::classify_sync_error(&e);
+                        report
                             .group_mut(data)
-                            .bangumi_subject_mut(t.subject_id);
-                        sr.target_title = resolved_title;
-                        sr.push_error(crate::sync_notify::classify_sync_error(
-                            &e,
-                        ));
+                            .record_bangumi_subject_error(
+                                &api,
+                                t.subject_id,
+                                &movie_title,
+                                reason,
+                                &data.provider_ids,
+                                None,
+                            )
+                            .await;
                     }
                 }
                 Ok(MovieSyncOutcome::AlreadyWatched) => {
@@ -5947,14 +6259,18 @@ async fn sync_bangumi_with_base_urls(
                         "bangumi movie sync error for subject {}: {e}",
                         t.subject_id
                     );
-                    let resolved_title =
-                        fetch_bangumi_title(&api, t.subject_id, &movie_title)
-                            .await;
-                    let sr = report
+                    let reason = crate::sync_notify::classify_sync_error(&e);
+                    report
                         .group_mut(data)
-                        .bangumi_subject_mut(t.subject_id);
-                    sr.target_title = resolved_title;
-                    sr.push_error(crate::sync_notify::classify_sync_error(&e));
+                        .record_bangumi_subject_error(
+                            &api,
+                            t.subject_id,
+                            &movie_title,
+                            reason,
+                            &data.provider_ids,
+                            None,
+                        )
+                        .await;
                 }
             }
             continue;
@@ -6196,19 +6512,19 @@ async fn sync_bangumi_with_base_urls(
                                 &data.series_name,
                                 &data.media_title,
                             );
-                            let title = fetch_bangumi_title(
-                                &api,
-                                t.subject_id,
-                                &fallback,
-                            )
-                            .await;
-                            let sr = report
+                            let reason =
+                                crate::sync_notify::classify_sync_error(&e);
+                            report
                                 .group_mut(data)
-                                .bangumi_subject_mut(t.subject_id);
-                            sr.target_title = title;
-                            sr.push_error(
-                                crate::sync_notify::classify_sync_error(&e),
-                            );
+                                .record_bangumi_subject_error(
+                                    &api,
+                                    t.subject_id,
+                                    &fallback,
+                                    reason,
+                                    &series_provider_ids,
+                                    data.season_number,
+                                )
+                                .await;
                         }
                     }
                 }
@@ -6255,6 +6571,35 @@ async fn sync_bangumi_with_base_urls(
 
         let mut degraded_subjects: std::collections::HashSet<u64> =
             std::collections::HashSet::new();
+        // Local deviation: subjects whose backfill write already failed
+        // in this settlement. Their remaining candidates stay in
+        // `pending`, so without this set Phase 2 would re-resolve the
+        // same subject and repeat the failing PATCH once per remaining
+        // episode. Skip the subject for the rest of the settlement;
+        // guards stay uncommitted and the next settlement retries.
+        // Other subjects still process. The failed subject's matched
+        // candidate indices are remembered in `failed_anchor_indices`
+        // (exposed by `process_backfill_collection`), so Phase 2
+        // never selects those anchors — no repeated search POST
+        // per remaining episode. They stay in `pending` (matched
+        // is heuristic, not ownership), so another subject opened
+        // by a different anchor can still claim them. Residual:
+        // anchors that belong to the subject but did not match its
+        // episode list (date mismatch), or whose matched set is
+        // unknown because the episode-list fetch itself failed,
+        // still resolve once and are skipped by subject id below;
+        // those resolve-type skips are capped per settlement (see
+        // `resolve_skips` in Phase 2) and rotate via the probe
+        // cursor so the tail progresses across settlements.
+        // Skipped anchors do not consume the MAX_COLLECTIONS
+        // budget below.
+        let mut failed_subjects: std::collections::HashSet<u64> =
+            std::collections::HashSet::new();
+        let mut failed_anchor_indices: std::collections::HashSet<i64> =
+            std::collections::HashSet::new();
+        // Local deviation: probe-rotation cursor key for this
+        // series/season (see `next_phase2_anchor`).
+        let probe_cursor_key = bangumi_tv_probe_cursor_key(data);
         let mut touched: std::collections::HashSet<u64> =
             std::collections::HashSet::new();
         // Local deviation: subjects that resolved but consumed no
@@ -6262,12 +6607,24 @@ async fn sync_bangumi_with_base_urls(
         // guards remain uncommitted after Phase 2, these report
         // REASON_UNMATCHED instead of dropping silently.
         let mut unconsumed_subjects: Vec<u64> = Vec::new();
-        // Local deviation (P1-4): episodes whose Phase 1 judgment was a
-        // degraded unmatched. They are not written to the cross-settlement
-        // negative cache, but Phase 2 must not re-probe the same episode
-        // within this settlement either (that would repeat the relation
-        // request the degraded path just made).
-        let mut degraded_unmatched_eps: std::collections::HashSet<i64> =
+        // Local deviation: the Phase 1 anchor episode when its
+        // judgment was Unmatched, Skipped, or a negative-cache
+        // hit. Phase 2 must not re-probe it within this
+        // settlement (that would repeat the resolve Phase 1 just
+        // made; Skipped and degraded / series-lookup-error
+        // unmatched write no negative cache to stop it), so it
+        // joins the anchor-exclusion set — excluded from
+        // selection but NOT removed from `pending`, so a
+        // different subject opened by another anchor can still
+        // claim it (the anchor may belong to that subject even
+        // though its own resolve was skipped/unmatched). Phase 1
+        // deliberately does NOT advance the probe cursor: the
+        // anchor is the highest completed episode (or a replayed
+        // low one), unrelated to Phase 2 rotation order, so
+        // persisting it would reset rotation every settlement
+        // and starve the tail forever. Only Phase 2
+        // resolve-skips rotate the cursor.
+        let mut phase1_excluded_eps: std::collections::HashSet<i64> =
             std::collections::HashSet::new();
         let season_completed_indices: std::collections::HashSet<i64> =
             season_completed.iter().map(|(_, idx)| *idx).collect();
@@ -6292,6 +6649,10 @@ async fn sync_bangumi_with_base_urls(
                     ep = anchor_ep_index,
                     "bangumi: Phase 1 episode recently unmatched, skip"
                 );
+                // Same exclusion as Unmatched/Skipped: Phase 2
+                // must not select it as an anchor, but it stays
+                // in `pending` claimable by another subject.
+                phase1_excluded_eps.insert(anchor_ep_index);
                 None
             } else {
                 let tmdb_errs_before = tmdb.degraded_error_count();
@@ -6315,9 +6676,7 @@ async fn sync_bangumi_with_base_urls(
                 {
                     Ok(ResolveBangumiOutcome::Matched(t)) => Some(t),
                     Ok(ResolveBangumiOutcome::Unmatched { degraded }) => {
-                        if degraded {
-                            degraded_unmatched_eps.insert(anchor_ep_index);
-                        }
+                        phase1_excluded_eps.insert(anchor_ep_index);
                         if let Some(reason) = series_lookup_err {
                             report
                                 .group_mut(anchor_data)
@@ -6340,6 +6699,7 @@ async fn sync_bangumi_with_base_urls(
                         None
                     }
                     Ok(ResolveBangumiOutcome::Skipped) => {
+                        phase1_excluded_eps.insert(anchor_ep_index);
                         if let Some(reason) = series_lookup_err {
                             report
                                 .group_mut(anchor_data)
@@ -6380,6 +6740,10 @@ async fn sync_bangumi_with_base_urls(
                 if t.degraded {
                     degraded_subjects.insert(t.subject_id);
                 }
+                if bf_res.error.is_some() {
+                    failed_subjects.insert(t.subject_id);
+                    failed_anchor_indices.extend(&bf_res.failed_indices);
+                }
                 if bf_res.consumed_indices.is_empty()
                     && bf_res.error.is_none()
                     && !season_completed.is_empty()
@@ -6399,41 +6763,38 @@ async fn sync_bangumi_with_base_urls(
                         }
                     }
                 }
-                let already_watched_current: Vec<i64> = bf_res
-                    .consumed_indices
-                    .iter()
-                    .copied()
-                    .filter(|idx| {
-                        season_completed_indices.contains(idx)
-                            && !bf_res.marked_indices.contains(idx)
-                    })
-                    .collect();
-                if !bf_res.marked_indices.is_empty()
-                    || !already_watched_current.is_empty()
-                    || bf_res.error.is_some()
                 {
                     let fallback = crate::sync_notify::media_base_title(
                         &anchor_data.series_name,
                         &anchor_data.media_title,
                     );
-                    let title =
-                        fetch_bangumi_title(&api, t.subject_id, &fallback)
-                            .await;
-                    let sr = report
+                    report
                         .group_mut(anchor_data)
-                        .bangumi_subject_mut(t.subject_id);
-                    sr.target_title = title;
-                    for idx in bf_res.marked_indices {
-                        if season_completed_indices.contains(&idx) {
-                            sr.current_eps.push(idx);
-                        } else {
-                            sr.backfill_eps.push(idx);
-                        }
-                    }
-                    sr.already_watched_eps.extend(already_watched_current);
-                    if let Some(reason) = bf_res.error {
-                        sr.push_error(reason);
-                    }
+                        .record_bangumi_backfill(
+                            &api,
+                            t.subject_id,
+                            &fallback,
+                            &bf_res,
+                            &season_completed_indices,
+                        )
+                        .await;
+                }
+                if let Some(reason) = bf_res.error {
+                    let fallback = crate::sync_notify::media_base_title(
+                        &anchor_data.series_name,
+                        &anchor_data.media_title,
+                    );
+                    report
+                        .group_mut(anchor_data)
+                        .record_bangumi_subject_error(
+                            &api,
+                            t.subject_id,
+                            &fallback,
+                            reason,
+                            &series_provider_ids,
+                            anchor_data.season_number,
+                        )
+                        .await;
                 }
                 // If no episode belonged to the anchor collection (e.g. only
                 // earlier split-arc episodes were pending) and the current
@@ -6460,19 +6821,19 @@ async fn sync_bangumi_with_base_urls(
                                 &anchor_data.series_name,
                                 &anchor_data.media_title,
                             );
-                            let title = fetch_bangumi_title(
-                                &api,
-                                t.subject_id,
-                                &fallback,
-                            )
-                            .await;
-                            let sr = report
+                            let reason =
+                                crate::sync_notify::classify_sync_error(&e);
+                            report
                                 .group_mut(anchor_data)
-                                .bangumi_subject_mut(t.subject_id);
-                            sr.target_title = title;
-                            sr.push_error(
-                                crate::sync_notify::classify_sync_error(&e),
-                            );
+                                .record_bangumi_subject_error(
+                                    &api,
+                                    t.subject_id,
+                                    &fallback,
+                                    reason,
+                                    &series_provider_ids,
+                                    anchor_data.season_number,
+                                )
+                                .await;
                         }
                     }
                 }
@@ -6480,20 +6841,52 @@ async fn sync_bangumi_with_base_urls(
         }
 
         // Phase 2 — remaining collections (for split arcs or backfilled history).
-        for _ in 0..MAX_COLLECTIONS {
+        // The budget counts only rounds that actually process a
+        // collection; every selected anchor is removed from
+        // `pending` (or the loop breaks), and excluded anchors
+        // (failed-subject matched, Phase 1 judged) are never
+        // selected, so the iteration cap derived from the
+        // initial pending size still bounds the loop.
+        let mut processed_collections = 0usize;
+        // Local deviation: last anchor that actually processed a
+        // collection, for cap-pressure rotation below.
+        let mut last_processed_anchor: Option<i64> = None;
+        // Local deviation: resolve-type skips (resolve unmatched /
+        // skipped, or a failed subject recognized only after
+        // resolve) each cost one resolve — search cache keys include
+        // the episode date window, so a whole-season unmatched first
+        // settlement would otherwise repeat search POSTs per
+        // episode (pending-sized). Cap resolve-skip anchors at
+        // MAX_COLLECTIONS per settlement (plus the Phase 1 anchor,
+        // so at most 65 resolve-skip anchors; the search count per
+        // resolve varies with keywords/stages, so 65 is an anchor
+        // cap, not a search-request bound). Remaining episodes
+        // retry next settlement: negative-cached ones skip cheaply,
+        // and non-negative-cached shapes (degraded unmatched,
+        // Skipped, unknown matched set) progress via the probe
+        // cursor instead of re-probing the same head. Pre-resolve
+        // skips (degraded, negative cache) cost no request and are
+        // not capped; failed-subject matched anchors are excluded
+        // from anchor selection outright (see `next_phase2_anchor`),
+        // so a failed subject's remaining episodes never starve
+        // other subjects.
+        let mut resolve_skips = 0usize;
+        let max_phase2_iterations = pending.len() + MAX_COLLECTIONS;
+        let mut phase2_iterations = 0usize;
+        while processed_collections < MAX_COLLECTIONS {
+            phase2_iterations += 1;
+            if phase2_iterations > max_phase2_iterations {
+                break;
+            }
             let Some(rem_index) = next_phase2_anchor(
                 &pending,
                 history_follow,
                 &season_completed_indices,
+                &[&failed_anchor_indices, &phase1_excluded_eps],
+                state.bangumi_probe_cursor(&probe_cursor_key),
             ) else {
                 break;
             };
-            // Local deviation (P1-4): same-episode degraded unmatched from
-            // Phase 1 — already reported there; skip without re-probing.
-            if degraded_unmatched_eps.contains(&rem_index) {
-                let _ = pending.remove(&rem_index);
-                continue;
-            }
             let phase2_key = tv_unmatched_key(rem_index);
             if state.is_bangumi_unmatched(&phase2_key) {
                 debug!(
@@ -6544,7 +6937,14 @@ async fn sync_bangumi_with_base_urls(
                             anchor_data.season_number,
                         );
                     }
+                    // Rotation only: degraded/TMDB-transient
+                    // unmatched still writes no negative cache.
+                    state.mark_bangumi_probed(&probe_cursor_key, rem_index);
                     let _ = pending.remove(&rem_index);
+                    resolve_skips += 1;
+                    if resolve_skips >= MAX_COLLECTIONS {
+                        break;
+                    }
                     continue;
                 }
                 Ok(ResolveBangumiOutcome::Skipped) => {
@@ -6553,7 +6953,12 @@ async fn sync_bangumi_with_base_urls(
                             .group_mut(anchor_data)
                             .push_bangumi_error(reason);
                     }
+                    state.mark_bangumi_probed(&probe_cursor_key, rem_index);
                     let _ = pending.remove(&rem_index);
+                    resolve_skips += 1;
+                    if resolve_skips >= MAX_COLLECTIONS {
+                        break;
+                    }
                     continue;
                 }
                 Err(e) => {
@@ -6571,6 +6976,28 @@ async fn sync_bangumi_with_base_urls(
                     break;
                 }
             };
+            if failed_subjects.contains(&t.subject_id) {
+                // Write already failed this settlement: drop this
+                // anchor without repeating the PATCH or error report.
+                // Matched anchors are excluded from selection; reaching
+                // here means the anchor did not match the subject's
+                // episode list or the matched set was unknown (see
+                // the failed_subjects residual note), so resolve
+                // already ran and this counts as a resolve-type
+                // skip. The episode's guard stays uncommitted
+                // (never consumed), so the next settlement retries;
+                // the probe cursor keeps a long failed head from
+                // starving the tail in the meantime.
+                state.mark_bangumi_probed(&probe_cursor_key, rem_index);
+                let _ = pending.remove(&rem_index);
+                resolve_skips += 1;
+                if resolve_skips >= MAX_COLLECTIONS {
+                    break;
+                }
+                continue;
+            }
+            processed_collections += 1;
+            last_processed_anchor = Some(rem_index);
             let bf_res = process_backfill_collection(
                 &api,
                 &tmdb,
@@ -6587,12 +7014,23 @@ async fn sync_bangumi_with_base_urls(
             if t.degraded {
                 degraded_subjects.insert(t.subject_id);
             }
-            if bf_res.consumed_indices.is_empty()
-                && bf_res.error.is_none()
-                && !season_completed.is_empty()
-                && !unconsumed_subjects.contains(&t.subject_id)
-            {
-                unconsumed_subjects.push(t.subject_id);
+            if bf_res.error.is_some() {
+                failed_subjects.insert(t.subject_id);
+                failed_anchor_indices.extend(&bf_res.failed_indices);
+            }
+            if bf_res.consumed_indices.is_empty() && bf_res.error.is_none() {
+                // Matched-but-unconsumed anchor (date/index
+                // mismatch): no negative cache is written, so
+                // rotate the probe cursor like other
+                // resolve-skips or a >64-episode head of these
+                // re-probes from the start every settlement and
+                // starves the tail behind the processed cap.
+                state.mark_bangumi_probed(&probe_cursor_key, rem_index);
+                if !season_completed.is_empty()
+                    && !unconsumed_subjects.contains(&t.subject_id)
+                {
+                    unconsumed_subjects.push(t.subject_id);
+                }
             }
             for &idx in &bf_res.consumed_indices {
                 if let Some(guards) = season_completed_guards.remove(&idx) {
@@ -6603,44 +7041,65 @@ async fn sync_bangumi_with_base_urls(
                     }
                 }
             }
-            let already_watched_current: Vec<i64> = bf_res
-                .consumed_indices
-                .iter()
-                .copied()
-                .filter(|idx| {
-                    season_completed_indices.contains(idx)
-                        && !bf_res.marked_indices.contains(idx)
-                })
-                .collect();
-            if !bf_res.marked_indices.is_empty()
-                || !already_watched_current.is_empty()
-                || bf_res.error.is_some()
             {
                 let fallback = crate::sync_notify::media_base_title(
                     &anchor_data.series_name,
                     &anchor_data.media_title,
                 );
-                let title =
-                    fetch_bangumi_title(&api, t.subject_id, &fallback).await;
-                let sr = report
+                report
                     .group_mut(anchor_data)
-                    .bangumi_subject_mut(t.subject_id);
-                sr.target_title = title;
-                for idx in bf_res.marked_indices {
-                    if season_completed_indices.contains(&idx) {
-                        sr.current_eps.push(idx);
-                    } else {
-                        sr.backfill_eps.push(idx);
-                    }
-                }
-                sr.already_watched_eps.extend(already_watched_current);
-                if let Some(reason) = bf_res.error {
-                    sr.push_error(reason);
-                }
+                    .record_bangumi_backfill(
+                        &api,
+                        t.subject_id,
+                        &fallback,
+                        &bf_res,
+                        &season_completed_indices,
+                    )
+                    .await;
+            }
+            if let Some(reason) = bf_res.error {
+                let fallback = crate::sync_notify::media_base_title(
+                    &anchor_data.series_name,
+                    &anchor_data.media_title,
+                );
+                report
+                    .group_mut(anchor_data)
+                    .record_bangumi_subject_error(
+                        &api,
+                        t.subject_id,
+                        &fallback,
+                        reason,
+                        &series_provider_ids,
+                        anchor_data.season_number,
+                    )
+                    .await;
             }
             if pending.contains_key(&rem_index) {
                 let _ = pending.remove(&rem_index);
             }
+        }
+
+        // Local deviation: consumed/error outcomes do not rotate
+        // the probe cursor per anchor (the normal case needs no
+        // rotation state), but under processed-cap pressure a
+        // >64-distinct-subject head of them would re-process the
+        // same 64 collections every settlement and starve the
+        // tail. Only when the cap actually truncated Phase 2
+        // with eligible pending remaining, mark the last
+        // processed anchor so the next settlement resumes after
+        // it in rotation order.
+        if processed_collections >= MAX_COLLECTIONS
+            && let Some(last) = last_processed_anchor
+            && next_phase2_anchor(
+                &pending,
+                history_follow,
+                &season_completed_indices,
+                &[&failed_anchor_indices, &phase1_excluded_eps],
+                state.bangumi_probe_cursor(&probe_cursor_key),
+            )
+            .is_some()
+        {
+            state.mark_bangumi_probed(&probe_cursor_key, last);
         }
 
         // Local deviation: completed episodes whose guard never
@@ -6677,13 +7136,18 @@ async fn sync_bangumi_with_base_urls(
                         &anchor_data.series_name,
                         &anchor_data.media_title,
                     );
-                    let title =
-                        fetch_bangumi_title(&api, *subject_id, &fallback).await;
-                    let sr = report
+                    let reason = crate::sync_notify::classify_sync_error(&e);
+                    report
                         .group_mut(anchor_data)
-                        .bangumi_subject_mut(*subject_id);
-                    sr.target_title = title;
-                    sr.push_error(crate::sync_notify::classify_sync_error(&e));
+                        .record_bangumi_subject_error(
+                            &api,
+                            *subject_id,
+                            &fallback,
+                            reason,
+                            &series_provider_ids,
+                            anchor_data.season_number,
+                        )
+                        .await;
                 }
             }
         }
@@ -6699,28 +7163,58 @@ async fn sync_bangumi_with_base_urls(
 ///   preserving earlier Emby-played episodes in `pending` so they are still
 ///   backfilled within those touched collections, while stopping before older
 ///   untouched collections.
+///
+/// Local deviation: `excluded` indices (matched candidates of a
+/// subject whose write already failed this settlement, and the
+/// Phase 1 anchor already judged Unmatched/Skipped/negative-
+/// cached there) are never chosen as anchors but stay in
+/// `pending`, so a different subject opened by another anchor
+/// can still claim them — matched is a heuristic, not proof of
+/// ownership (split-cour episodes can match the failed
+/// subject's list yet belong to the next one), and a skipped
+/// Phase 1 anchor may likewise belong to a later-opened
+/// subject. Residual: if an excluded index is the only anchor
+/// that could open its true subject, that subject waits for a
+/// later settlement (or the failed subject recovering).
+///
+/// Local deviation: `probe_cursor` rotates selection across
+/// settlements — the first eligible index after the cursor wins,
+/// wrapping to the oldest. Resolve-skip outcomes advance the
+/// cursor, so a deterministic skip head longer than the
+/// per-settlement cap (degraded unmatched, Skipped, a failed
+/// subject whose matched set is unknown, or a matched subject
+/// that consumed nothing — none of which write a negative
+/// cache) cannot starve the tail forever; the head is
+/// re-probed once rotation wraps, preserving degraded
+/// semantics. Consumed/error outcomes advance it only under
+/// processed-cap pressure (see the Phase 2 loop tail).
 fn next_phase2_anchor(
     pending: &std::collections::BTreeMap<i64, Option<String>>,
     history_follow: bool,
     season_completed_indices: &std::collections::HashSet<i64>,
+    excluded: &[&std::collections::HashSet<i64>],
+    probe_cursor: Option<i64>,
 ) -> Option<i64> {
-    if history_follow {
-        pending.keys().next().copied()
-    } else {
-        pending
-            .keys()
-            .find(|idx| season_completed_indices.contains(idx))
-            .copied()
+    let eligible = |idx: &i64| {
+        !excluded.iter().any(|set| set.contains(idx))
+            && (history_follow || season_completed_indices.contains(idx))
+    };
+    if let Some(cursor) = probe_cursor
+        && let Some(idx) =
+            pending.keys().find(|idx| eligible(idx) && **idx > cursor)
+    {
+        return Some(*idx);
     }
+    pending.keys().find(|idx| eligible(idx)).copied()
 }
 
 /// Mark every pending history episode that belongs to one resolved subject.
 ///
-/// Pulls the subject's episode list and the user's watched state once, matches
-/// the whole `pending` set against it by air date (with a sort fallback), marks
-/// the not-yet-watched matches in a single batch, and removes the matched
-/// indices from `pending`. If any candidates remain unconsumed and TMDB data
-/// is available, retries them with TMDB air dates.
+/// Matches the whole `pending` set against the subject's episode list by
+/// air date (with a sort fallback), marks the not-yet-watched matches,
+/// and removes the matched indices from `pending`. If any candidates
+/// remain unconsumed and TMDB data is available, retries them with TMDB
+/// air dates.
 ///
 /// `touched` gains the subject id when at least one episode was freshly marked
 /// (so the caller can run the Stage-7 completion check on it).
@@ -6728,7 +7222,115 @@ fn next_phase2_anchor(
 struct BackfillCollectionResult {
     consumed_indices: Vec<i64>,
     marked_indices: Vec<i64>,
+    /// Local deviation: candidate indices that belong to this
+    /// subject but were not consumed because a write chunk failed.
+    /// The caller remembers them so Phase 2 skips those anchors
+    /// before resolve instead of repeating one search POST per
+    /// remaining episode. Not consumed: guards stay uncommitted
+    /// and the next settlement retries.
+    failed_indices: Vec<i64>,
     error: Option<&'static str>,
+}
+
+/// Candidate chunk size for one `mark_backfill_in_subject` call.
+/// Mirrors the Bangumi PATCH limit (100 episode ids) enforced inside
+/// `mark_episodes_watched`, so one call can issue at most one PATCH.
+const BACKFILL_CANDIDATE_CHUNK: usize = 100;
+
+/// Mark backfill candidates in chunks of [`BACKFILL_CANDIDATE_CHUNK`],
+/// accumulating consumed/marked indices into `result` and removing
+/// them from `pending`. Returns the classified error of the first
+/// failing chunk, if any; earlier chunks' success stays accumulated.
+///
+/// Local deviation: upstream passes all candidates in one call, and
+/// the sync layer then PATCHes in 100-id chunks internally — a later
+/// chunk's failure discards the whole outcome, so a >100-episode
+/// backfill whose first PATCH chunk succeeded reported no progress
+/// at all and its 404 was misrouted to ID Mapping as if the subject
+/// did not exist. Chunking candidates here makes partial success
+/// visible to the report guard. Request cost vs the upstream
+/// single call, quantified: user-episode-collection pagination
+/// is memoized per settlement on the client (see `BangumiApi`
+/// memo) and the episode list is a read-cache hit, so extra
+/// chunks add at most one subject-collection GET each (that
+/// check is deliberately unmemoized: a stale subject type could
+/// downgrade Watched to Watching); PATCH count is
+/// ceil(marked / 100) either way (the sync layer chunks PATCH ids
+/// internally too), except a chunk whose matched set is partly
+/// already-watched can split one upstream PATCH into two at the
+/// boundary — at most ceil(candidates / 100) - 1 extra PATCHes in
+/// the pathological alternating case. Claim arbitration is shared
+/// across chunks via `BackfillBatchContext`, so a date-ambiguous
+/// episode at a chunk boundary cannot steal the next chunk's sort.
+#[allow(clippy::too_many_arguments)]
+async fn mark_backfill_chunked(
+    api: &etlp_sync::BangumiApi,
+    subject_id: u64,
+    candidates: &[etlp_sync::BackfillEpisode],
+    ep_offset: i64,
+    pending: &mut std::collections::BTreeMap<i64, Option<String>>,
+    touched: &mut std::collections::HashSet<u64>,
+    result: &mut BackfillCollectionResult,
+    label: &str,
+) -> Option<&'static str> {
+    // Local deviation: learn which candidates belong to this
+    // subject before writing. When the v0 episode list is
+    // read-cached this adds no request and the chunks below reuse
+    // it; a legacy-served list is not in that cache, so the
+    // precompute can add one v0 episodes request per pass.
+    // On a write failure the unconsumed matched indices are
+    // exposed as `failed_indices` so Phase 2 can skip those
+    // anchors before resolve. An empty match set means no chunk
+    // would touch the collection either, so return early.
+    let matched_indices = match etlp_sync::matched_backfill_indices(
+        api, subject_id, candidates, ep_offset,
+    )
+    .await
+    {
+        Ok(indices) => indices,
+        Err(e) => {
+            warn!("bangumi {label} error for subject {subject_id}: {e}");
+            return Some(crate::sync_notify::classify_sync_error(&e));
+        }
+    };
+    if matched_indices.is_empty() {
+        return None;
+    }
+    let mut ctx =
+        etlp_sync::BackfillBatchContext::for_candidates(candidates, ep_offset);
+    for chunk in candidates.chunks(BACKFILL_CANDIDATE_CHUNK) {
+        match etlp_sync::mark_backfill_in_subject_ctx(
+            api, subject_id, chunk, ep_offset, &mut ctx,
+        )
+        .await
+        {
+            Ok(outcome) => {
+                for idx in &outcome.consumed {
+                    let _ = pending.remove(idx);
+                }
+                result.consumed_indices.extend(outcome.consumed);
+                if !outcome.marked.is_empty() {
+                    info!(
+                        "bangumi: {label} marked {} episode(s) for subject {}",
+                        outcome.marked.len(),
+                        subject_id
+                    );
+                    let _ = touched.insert(subject_id);
+                    result.marked_indices.extend(outcome.marked_indices);
+                }
+            }
+            Err(e) => {
+                warn!("bangumi {label} error for subject {subject_id}: {e}");
+                result.failed_indices.extend(
+                    matched_indices
+                        .iter()
+                        .filter(|idx| !result.consumed_indices.contains(idx)),
+                );
+                return Some(crate::sync_notify::classify_sync_error(&e));
+            }
+        }
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6772,34 +7374,20 @@ async fn process_backfill_collection(
                 })
                 .collect(),
         };
-    match etlp_sync::mark_backfill_in_subject(
+    if let Some(reason) = mark_backfill_chunked(
         api,
         subject_id,
         &candidates,
         ep_offset,
+        pending,
+        touched,
+        &mut result,
+        "backfill",
     )
     .await
     {
-        Ok(outcome) => {
-            for idx in &outcome.consumed {
-                let _ = pending.remove(idx);
-            }
-            result.consumed_indices.extend(outcome.consumed);
-            if !outcome.marked.is_empty() {
-                info!(
-                    "bangumi: backfill marked {} episode(s) for subject {}",
-                    outcome.marked.len(),
-                    subject_id
-                );
-                let _ = touched.insert(subject_id);
-                result.marked_indices.extend(outcome.marked_indices);
-            }
-        }
-        Err(e) => {
-            warn!("bangumi backfill error for subject {subject_id}: {e}");
-            result.error = Some(crate::sync_notify::classify_sync_error(&e));
-            return result;
-        }
+        result.error = Some(reason);
+        return result;
     }
 
     // If any episodes remain pending in this collection, retry with the alternate date source.
@@ -6823,43 +7411,21 @@ async fn process_backfill_collection(
                         });
                     }
                 }
-                if !emby_candidates.is_empty() {
-                    match etlp_sync::mark_backfill_in_subject(
+                if !emby_candidates.is_empty()
+                    && let Some(reason) = mark_backfill_chunked(
                         api,
                         subject_id,
                         &emby_candidates,
                         ep_offset,
+                        pending,
+                        touched,
+                        &mut result,
+                        "backfill via Emby air_date fallback",
                     )
                     .await
-                    {
-                        Ok(outcome) => {
-                            for idx in &outcome.consumed {
-                                let _ = pending.remove(idx);
-                            }
-                            result.consumed_indices.extend(outcome.consumed);
-                            if !outcome.marked.is_empty() {
-                                info!(
-                                    "bangumi: backfill marked {} episode(s) for subject {} via Emby air_date fallback",
-                                    outcome.marked.len(),
-                                    subject_id
-                                );
-                                let _ = touched.insert(subject_id);
-                                result
-                                    .marked_indices
-                                    .extend(outcome.marked_indices);
-                            }
-                        }
-                        Err(e) => {
-                            warn!(
-                                "bangumi Emby air_date fallback backfill error for subject {subject_id}: {e}"
-                            );
-                            if result.error.is_none() {
-                                result.error = Some(
-                                    crate::sync_notify::classify_sync_error(&e),
-                                );
-                            }
-                        }
-                    }
+                    && result.error.is_none()
+                {
+                    result.error = Some(reason);
                 }
             }
             etlp_config::DatePreference::Emby => {
@@ -6889,48 +7455,21 @@ async fn process_backfill_collection(
                             });
                         }
                     }
-                    if !tmdb_candidates.is_empty() {
-                        match etlp_sync::mark_backfill_in_subject(
+                    if !tmdb_candidates.is_empty()
+                        && let Some(reason) = mark_backfill_chunked(
                             api,
                             subject_id,
                             &tmdb_candidates,
                             ep_offset,
+                            pending,
+                            touched,
+                            &mut result,
+                            "backfill via TMDB air_date fallback",
                         )
                         .await
-                        {
-                            Ok(outcome) => {
-                                for idx in &outcome.consumed {
-                                    let _ = pending.remove(idx);
-                                }
-                                result
-                                    .consumed_indices
-                                    .extend(outcome.consumed);
-                                if !outcome.marked.is_empty() {
-                                    info!(
-                                        "bangumi: backfill marked {} episode(s) for subject \
-                                         {} via TMDB air_date fallback",
-                                        outcome.marked.len(),
-                                        subject_id
-                                    );
-                                    let _ = touched.insert(subject_id);
-                                    result
-                                        .marked_indices
-                                        .extend(outcome.marked_indices);
-                                }
-                            }
-                            Err(e) => {
-                                warn!(
-                                    "bangumi TMDB air_date fallback backfill error for subject {subject_id}: {e}"
-                                );
-                                if result.error.is_none() {
-                                    result.error = Some(
-                                        crate::sync_notify::classify_sync_error(
-                                            &e,
-                                        ),
-                                    );
-                                }
-                            }
-                        }
+                        && result.error.is_none()
+                    {
+                        result.error = Some(reason);
                     }
                 }
             }
@@ -7013,6 +7552,25 @@ fn bangumi_tv_unmatched_key(
     let kind = if watching { "watching" } else { "tv" };
     format!(
         "bangumi:{kind}:{}:{}:{}:{}:{series}:{:?}:{ep}",
+        data.server.as_str(),
+        data.scheme,
+        data.netloc,
+        data.user_id,
+        data.season_number
+    )
+}
+
+/// Local deviation: per-series Phase 2 probe-rotation cursor key,
+/// same identity dimensions as [`bangumi_tv_unmatched_key`] minus
+/// the episode. See `AppState::mark_bangumi_probed`.
+fn bangumi_tv_probe_cursor_key(data: &PlaybackData) -> String {
+    let series = if data.series_id.is_empty() {
+        &data.item_id
+    } else {
+        &data.series_id
+    };
+    format!(
+        "bangumi:probe-cursor:{}:{}:{}:{}:{series}:{:?}",
         data.server.as_str(),
         data.scheme,
         data.netloc,
@@ -9301,17 +9859,31 @@ mod tests {
             .collect();
         let completed: std::collections::HashSet<i64> =
             [12, 13].into_iter().collect();
+        let empty: std::collections::HashSet<i64> =
+            std::collections::HashSet::new();
 
         // history_follow = true: picks earliest remaining episode (1).
         assert_eq!(
-            super::next_phase2_anchor(&pending, true, &completed),
+            super::next_phase2_anchor(
+                &pending,
+                true,
+                &completed,
+                &[&empty],
+                None
+            ),
             Some(1)
         );
 
         // history_follow = false: picks E12 (completed in this session) while
         // leaving E01..E11 in `pending` so E12's collection can backfill them.
         assert_eq!(
-            super::next_phase2_anchor(&pending, false, &completed),
+            super::next_phase2_anchor(
+                &pending,
+                false,
+                &completed,
+                &[&empty],
+                None
+            ),
             Some(12)
         );
 
@@ -9321,18 +9893,83 @@ mod tests {
             pending.remove(&i);
         }
         assert_eq!(
-            super::next_phase2_anchor(&pending, false, &completed),
+            super::next_phase2_anchor(
+                &pending,
+                false,
+                &completed,
+                &[&empty],
+                None
+            ),
             None
         );
         assert_eq!(
-            super::next_phase2_anchor(&pending, true, &completed),
+            super::next_phase2_anchor(
+                &pending,
+                true,
+                &completed,
+                &[&empty],
+                None
+            ),
             Some(1)
         );
 
         // Empty season_completed with history_follow = false: never opens Phase 2.
-        let empty: std::collections::HashSet<i64> =
-            std::collections::HashSet::new();
-        assert_eq!(super::next_phase2_anchor(&pending, false, &empty), None);
+        assert_eq!(
+            super::next_phase2_anchor(&pending, false, &empty, &[&empty], None),
+            None
+        );
+
+        // Excluded (failed-subject matched) indices are never
+        // chosen but stay in pending for another subject to claim;
+        // all-excluded yields no anchor.
+        let excluded: std::collections::HashSet<i64> =
+            [1, 2].into_iter().collect();
+        assert_eq!(
+            super::next_phase2_anchor(
+                &pending,
+                true,
+                &completed,
+                &[&excluded],
+                None
+            ),
+            Some(3)
+        );
+        let all_excluded: std::collections::HashSet<i64> =
+            pending.keys().copied().collect();
+        assert_eq!(
+            super::next_phase2_anchor(
+                &pending,
+                true,
+                &completed,
+                &[&all_excluded],
+                None
+            ),
+            None
+        );
+        assert_eq!(pending.len(), 4, "exclusion must not remove pending");
+
+        // Probe cursor resumes after the last probed index and
+        // wraps to the oldest eligible.
+        assert_eq!(
+            super::next_phase2_anchor(
+                &pending,
+                true,
+                &completed,
+                &[&empty],
+                Some(2)
+            ),
+            Some(3)
+        );
+        assert_eq!(
+            super::next_phase2_anchor(
+                &pending,
+                true,
+                &completed,
+                &[&empty],
+                Some(4)
+            ),
+            Some(1)
+        );
     }
 
     fn make_ep(id: &str, idx: i64) -> PlaybackData {
@@ -10632,7 +11269,7 @@ mod tests {
         assert!(matches!(
             trakt_outcome(report),
             crate::sync_notify::SyncOutcome::Partial { reason, .. }
-                if reason == crate::sync_notify::REASON_UNMATCHED
+                if reason == crate::sync_notify::REASON_TRAKT_UNMATCHED
         ));
         Ok(())
     }
@@ -10735,7 +11372,7 @@ mod tests {
         assert!(matches!(
             trakt_outcome(report),
             crate::sync_notify::SyncOutcome::Partial { reason, .. }
-                if reason == crate::sync_notify::REASON_UNMATCHED
+                if reason == crate::sync_notify::REASON_TRAKT_UNMATCHED
         ));
         Ok(())
     }
@@ -10786,7 +11423,7 @@ mod tests {
         assert!(matches!(
             trakt_outcome(report),
             crate::sync_notify::SyncOutcome::Partial { reason, .. }
-                if reason == crate::sync_notify::REASON_UNMATCHED
+                if reason == crate::sync_notify::REASON_TRAKT_UNMATCHED
         ));
         Ok(())
     }
@@ -11281,6 +11918,8 @@ mod tests {
             ..Default::default()
         };
         // Resolved-but-unconsumed: visible Failed with subject URL.
+        // The wording must not promise an ID Mapping entry the
+        // outcome does not carry (open_mapping stays false).
         let mut r = super::SyncBatchReport::default();
         r.group_mut(&data).push_bangumi_unconsumed(100);
         r.group_mut(&data).push_bangumi_unconsumed(100);
@@ -11293,8 +11932,13 @@ mod tests {
         assert_eq!(outcomes.len(), 1);
         assert!(matches!(
             outcomes.first(),
-            Some(crate::sync_notify::SyncOutcome::Failed { reason, url, .. })
-                if reason == crate::sync_notify::REASON_UNMATCHED
+            Some(crate::sync_notify::SyncOutcome::Failed {
+                reason,
+                url,
+                open_mapping: false,
+                ..
+            }) if reason == crate::sync_notify::REASON_EPISODE_UNMATCHED
+                    && !reason.contains("ID 映射")
                     && url.as_deref() == Some("https://bgm.tv/subject/100")
         ));
         // Error already recorded for the subject: no second reason.
@@ -11351,7 +11995,7 @@ mod tests {
         assert!(matches!(
             s3.items.first().and_then(|i| i.results.first()).map(|x| &x.outcome),
             Some(crate::sync_notify::SyncOutcome::Partial { reason, .. })
-                if reason == crate::sync_notify::REASON_UNMATCHED
+                if reason == crate::sync_notify::REASON_EPISODE_UNMATCHED
         ));
     }
 
@@ -12004,11 +12648,1726 @@ mod tests {
         assert_eq!(search2.load(Ordering::SeqCst), 2);
         assert_eq!(related2.load(Ordering::SeqCst), 1);
         let s2 = r2.into_summary();
+        // Ep 3 was already watched on subject 100 and the Phase 2
+        // resolve failed: Partial (watched side visible), subject URL.
         assert!(matches!(
             s2.items.first().and_then(|i| i.results.first()).map(|r| &r.outcome),
-            Some(crate::sync_notify::SyncOutcome::Failed { url, .. })
+            Some(crate::sync_notify::SyncOutcome::Partial { url, .. })
                 if url.as_deref() == Some("https://bgm.tv/subject/100")
         ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sync_bangumi_phase2_skips_failed_subject_but_processes_others()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Split arcs: E1-E2 -> subject 100 (PATCH always 500),
+        // E3-E4 -> subject 200, anchor E5 -> subject 300. Phase 2
+        // hits subject 100 at E1 and its write fails; E2 must not
+        // repeat the failing PATCH (failed-subject skip), while
+        // subject 200 (E3-E4) still processes afterwards.
+        let patch100 = Arc::new(AtomicUsize::new(0));
+        let patch200 = Arc::new(AtomicUsize::new(0));
+        let patch300 = Arc::new(AtomicUsize::new(0));
+        let search_count = Arc::new(AtomicUsize::new(0));
+        let (p100, p200, p300, p_search) = (
+            Arc::clone(&patch100),
+            Arc::clone(&patch200),
+            Arc::clone(&patch300),
+            Arc::clone(&search_count),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            // (subject_id, subject date, [(sort, airdate)])
+            type SubjectFixture =
+                (u64, &'static str, &'static [(i64, &'static str)]);
+            let subjects: [SubjectFixture; 3] = [
+                (100, "2024-01-01", &[(1, "2024-01-01"), (2, "2024-01-08")]),
+                (200, "2024-02-01", &[(3, "2024-02-01"), (4, "2024-02-08")]),
+                (300, "2024-03-01", &[(5, "2024-03-01")]),
+            ];
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let (c100, c200, c300, c_search) = (
+                    Arc::clone(&p100),
+                    Arc::clone(&p200),
+                    Arc::clone(&p300),
+                    Arc::clone(&p_search),
+                );
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(
+                        buf.get(..n).unwrap_or_default(),
+                    );
+                    let first_line = req.lines().next().unwrap_or("");
+                    let subject_of = |text: &str| -> u64 {
+                        subjects
+                            .iter()
+                            .find(|(id, _, _)| {
+                                text.contains(&format!("/{id}"))
+                                    || text
+                                        .contains(&format!("subject_id={id}"))
+                            })
+                            .map(|(id, _, _)| *id)
+                            .unwrap_or(0)
+                    };
+                    let (status, body) = if first_line.starts_with("GET /me") {
+                        (200, r#"{"username":"u"}"#.to_owned())
+                    } else if first_line.contains("/search/subjects") {
+                        c_search.fetch_add(1, Ordering::SeqCst);
+                        // Pick the arc by the search window's lower
+                        // air_date bound.
+                        let lower = req
+                            .split(">=")
+                            .nth(1)
+                            .map(|v| v.chars().take(10).collect::<String>())
+                            .unwrap_or_default();
+                        let (id, date, _) = if lower.as_str() < "2024-01-20" {
+                            subjects[0]
+                        } else if lower.as_str() < "2024-02-20" {
+                            subjects[1]
+                        } else {
+                            subjects[2]
+                        };
+                        (
+                            200,
+                            format!(
+                                r#"{{"total":1,"data":[{{"id":{id},"name":"SplitShow","name_cn":"SplitShow","date":"{date}","rank":10}}]}}"#
+                            ),
+                        )
+                    } else if first_line.starts_with("PATCH") {
+                        match subject_of(first_line) {
+                            100 => {
+                                c100.fetch_add(1, Ordering::SeqCst);
+                                (500, r#"{"title":"boom"}"#.to_owned())
+                            }
+                            200 => {
+                                c200.fetch_add(1, Ordering::SeqCst);
+                                (204, String::new())
+                            }
+                            _ => {
+                                c300.fetch_add(1, Ordering::SeqCst);
+                                (204, String::new())
+                            }
+                        }
+                    } else if first_line.matches("/subjects/").count() >= 2 {
+                        // Related subjects: /subjects/{id}/subjects
+                        (200, "[]".to_owned())
+                    } else if first_line.contains("/collections/")
+                        && first_line.contains("/episodes")
+                    {
+                        (200, r#"{"total":0,"data":[]}"#.to_owned())
+                    } else if first_line.contains("/collections/") {
+                        (200, r#"{"type":3}"#.to_owned())
+                    } else if first_line.contains("/episodes") {
+                        let id = subject_of(first_line);
+                        let (_, _, eps) = subjects
+                            .iter()
+                            .find(|(sid, _, _)| *sid == id)
+                            .copied()
+                            .unwrap_or(subjects[0]);
+                        let data: Vec<String> = eps
+                            .iter()
+                            .map(|(sort, airdate)| {
+                                format!(
+                                    r#"{{"id":{},"sort":{sort}.0,"ep":{sort}.0,"name":"E{sort}","name_cn":"","airdate":"{airdate}"}}"#,
+                                    id * 10 + *sort as u64
+                                )
+                            })
+                            .collect();
+                        (
+                            200,
+                            format!(
+                                r#"{{"total":{},"data":[{}]}}"#,
+                                data.len(),
+                                data.join(",")
+                            ),
+                        )
+                    } else if first_line.contains("/subjects/") {
+                        let id = subject_of(first_line);
+                        let (_, date, _) = subjects
+                            .iter()
+                            .find(|(sid, _, _)| *sid == id)
+                            .copied()
+                            .unwrap_or(subjects[0]);
+                        (
+                            200,
+                            format!(
+                                r#"{{"id":{id},"name":"SplitShow","name_cn":"SplitShow","date":"{date}"}}"#
+                            ),
+                        )
+                    } else {
+                        (200, "{}".to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let url = format!("http://{addr}");
+        let (state, _dir) = crate::state::test_helpers::test_state();
+        if let Ok(mut cfg) = state.config.write() {
+            cfg.bangumi.enabled = true;
+            cfg.bangumi.username = "u".into();
+            cfg.bangumi.access_token = "t".into();
+            cfg.bangumi.enable_host = "plex.local:32400".into();
+            cfg.bangumi.title_search_fallback = true;
+            cfg.bangumi.history_follow_media_server = true;
+            cfg.bangumi.mark_watching = false;
+            cfg.bangumi.auto_mark_subject_watched = false;
+            cfg.bangumi.genres = String::new();
+        }
+        let dates = [
+            (1, "2024-01-01"),
+            (2, "2024-01-08"),
+            (3, "2024-02-01"),
+            (4, "2024-02-08"),
+            (5, "2024-03-01"),
+        ];
+        let eps: Vec<PlaybackData> = dates
+            .iter()
+            .map(|(idx, date)| {
+                let mut d = PlaybackData {
+                    server: etlp_core::Server::Plex,
+                    netloc: "plex.local:32400".into(),
+                    item_type: "Episode".into(),
+                    item_id: format!("ep-{idx}"),
+                    series_id: "series-1".into(),
+                    series_name: "SplitShow".into(),
+                    media_title: format!("SplitShow E{idx}"),
+                    season_number: Some(1),
+                    index: Some(*idx),
+                    premiere_date: Some((*date).to_owned()),
+                    ..Default::default()
+                };
+                d.genres.push("Animation".into());
+                d
+            })
+            .collect();
+        let entries: Vec<super::SyncEntry<'_>> = eps
+            .iter()
+            .map(|d| super::SyncEntry {
+                stop_sec: 1200,
+                progress: 100.0,
+                completed: true,
+                played_marked: true,
+                data: d,
+            })
+            .collect();
+        let mut r = super::SyncBatchReport::default();
+        super::sync_bangumi_with_base_urls(
+            &state,
+            &entries,
+            &mut r,
+            &super::capture_settlement_snapshot(&state),
+            &url,
+            &url,
+            false,
+        )
+        .await;
+        let summary = r.into_summary();
+        assert_eq!(
+            patch100.load(Ordering::SeqCst),
+            1,
+            "failed subject must not repeat the PATCH for E2: {summary:?}"
+        );
+        assert_eq!(
+            patch200.load(Ordering::SeqCst),
+            1,
+            "other subject must still process after the failure"
+        );
+        assert_eq!(patch300.load(Ordering::SeqCst), 1);
+        // Search count pinned: Phase 1 anchor E5 (subject 300),
+        // Phase 2 E1 (subject 100), E3 (subject 200). E2 belongs
+        // to the failed subject's matched candidate set, so it is
+        // skipped before resolve and repeats no search.
+        assert_eq!(
+            search_count.load(Ordering::SeqCst),
+            3,
+            "failed-subject anchor must skip before resolve"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sync_bangumi_phase2_failed_subject_over_64_no_starvation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // E1-E70 -> subject 100 (PATCH always 500), E71-E72 ->
+        // subject 200, anchor E73 -> subject 300. The failed
+        // subject leaves 69 matched anchors in pending: they must
+        // skip before resolve (no per-episode search repeat, no
+        // MAX_COLLECTIONS budget consumption), and subject 200
+        // must still process in this settlement.
+        fn date_of(idx: i64) -> String {
+            // Weekly from 2024-01-01.
+            let mut days = (idx - 1) * 7;
+            let mut year = 2024i64;
+            loop {
+                let leap =
+                    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+                let year_days = if leap { 366 } else { 365 };
+                if days < year_days {
+                    break;
+                }
+                days -= year_days;
+                year += 1;
+            }
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            let months = [
+                31,
+                if leap { 29 } else { 28 },
+                31,
+                30,
+                31,
+                30,
+                31,
+                31,
+                30,
+                31,
+                30,
+                31,
+            ];
+            let mut month = 1usize;
+            for &md in &months {
+                if days < md {
+                    break;
+                }
+                days -= md;
+                month += 1;
+            }
+            format!("{year}-{month:02}-{:02}", days + 1)
+        }
+
+        let patch100 = Arc::new(AtomicUsize::new(0));
+        let patch200 = Arc::new(AtomicUsize::new(0));
+        let patch300 = Arc::new(AtomicUsize::new(0));
+        let search_count = Arc::new(AtomicUsize::new(0));
+        let (p100, p200, p300, p_search) = (
+            Arc::clone(&patch100),
+            Arc::clone(&patch200),
+            Arc::clone(&patch300),
+            Arc::clone(&search_count),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            // (subject_id, first sort, last sort)
+            let subjects: [(u64, i64, i64); 3] =
+                [(100, 1, 70), (200, 71, 72), (300, 73, 73)];
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let (c100, c200, c300, c_search) = (
+                    Arc::clone(&p100),
+                    Arc::clone(&p200),
+                    Arc::clone(&p300),
+                    Arc::clone(&p_search),
+                );
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(
+                        buf.get(..n).unwrap_or_default(),
+                    );
+                    let first_line = req.lines().next().unwrap_or("");
+                    let subject_of = |text: &str| -> u64 {
+                        subjects
+                            .iter()
+                            .find(|(id, _, _)| {
+                                text.contains(&format!("/{id}"))
+                                    || text
+                                        .contains(&format!("subject_id={id}"))
+                            })
+                            .map(|(id, _, _)| *id)
+                            .unwrap_or(0)
+                    };
+                    let (status, body) = if first_line.starts_with("GET /me") {
+                        (200, r#"{"username":"u"}"#.to_owned())
+                    } else if first_line.contains("/search/subjects") {
+                        c_search.fetch_add(1, Ordering::SeqCst);
+                        let lower = req
+                            .split(">=")
+                            .nth(1)
+                            .map(|v| v.chars().take(10).collect::<String>())
+                            .unwrap_or_default();
+                        // E71 = 2025-05-05, E73 = 2025-05-19 weekly
+                        // from 2024-01-01; windows sit a few days
+                        // around the episode date.
+                        let (id, first, _) = if lower.as_str() < "2025-04-20" {
+                            subjects[0]
+                        } else if lower.as_str() < "2025-05-12" {
+                            subjects[1]
+                        } else {
+                            subjects[2]
+                        };
+                        (
+                            200,
+                            format!(
+                                r#"{{"total":1,"data":[{{"id":{id},"name":"LongShow","name_cn":"LongShow","date":"{}","rank":10}}]}}"#,
+                                date_of(first)
+                            ),
+                        )
+                    } else if first_line.starts_with("PATCH") {
+                        match subject_of(first_line) {
+                            100 => {
+                                c100.fetch_add(1, Ordering::SeqCst);
+                                (500, r#"{"title":"boom"}"#.to_owned())
+                            }
+                            200 => {
+                                c200.fetch_add(1, Ordering::SeqCst);
+                                (204, String::new())
+                            }
+                            _ => {
+                                c300.fetch_add(1, Ordering::SeqCst);
+                                (204, String::new())
+                            }
+                        }
+                    } else if first_line.matches("/subjects/").count() >= 2 {
+                        (200, "[]".to_owned())
+                    } else if first_line.contains("/collections/")
+                        && first_line.contains("/episodes")
+                    {
+                        (200, r#"{"total":0,"data":[]}"#.to_owned())
+                    } else if first_line.contains("/collections/") {
+                        (200, r#"{"type":3}"#.to_owned())
+                    } else if first_line.contains("/episodes") {
+                        let id = subject_of(first_line);
+                        let (_, first, last) = subjects
+                            .iter()
+                            .find(|(sid, _, _)| *sid == id)
+                            .copied()
+                            .unwrap_or(subjects[0]);
+                        // Honor limit/offset pagination.
+                        let param = |name: &str| -> usize {
+                            first_line
+                                .split(&format!("{name}="))
+                                .nth(1)
+                                .and_then(|v| {
+                                    v.chars()
+                                        .take_while(|c| c.is_ascii_digit())
+                                        .collect::<String>()
+                                        .parse()
+                                        .ok()
+                                })
+                                .unwrap_or(0)
+                        };
+                        let limit = param("limit").max(1);
+                        let offset = param("offset");
+                        let all: Vec<String> = (first..=last)
+                            .map(|sort| {
+                                format!(
+                                    r#"{{"id":{},"sort":{sort}.0,"ep":{sort}.0,"name":"E{sort}","name_cn":"","airdate":"{}"}}"#,
+                                    id * 1000 + sort as u64,
+                                    date_of(sort)
+                                )
+                            })
+                            .collect();
+                        let page: Vec<&String> =
+                            all.iter().skip(offset).take(limit).collect();
+                        (
+                            200,
+                            format!(
+                                r#"{{"total":{},"data":[{}]}}"#,
+                                all.len(),
+                                page.iter()
+                                    .map(|s| s.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            ),
+                        )
+                    } else if first_line.contains("/subjects/") {
+                        let id = subject_of(first_line);
+                        let (_, first, _) = subjects
+                            .iter()
+                            .find(|(sid, _, _)| *sid == id)
+                            .copied()
+                            .unwrap_or(subjects[0]);
+                        (
+                            200,
+                            format!(
+                                r#"{{"id":{id},"name":"LongShow","name_cn":"LongShow","date":"{}"}}"#,
+                                date_of(first)
+                            ),
+                        )
+                    } else {
+                        (200, "{}".to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let url = format!("http://{addr}");
+        let (state, _dir) = crate::state::test_helpers::test_state();
+        if let Ok(mut cfg) = state.config.write() {
+            cfg.bangumi.enabled = true;
+            cfg.bangumi.username = "u".into();
+            cfg.bangumi.access_token = "t".into();
+            cfg.bangumi.enable_host = "plex.local:32400".into();
+            cfg.bangumi.title_search_fallback = true;
+            cfg.bangumi.history_follow_media_server = true;
+            cfg.bangumi.mark_watching = false;
+            cfg.bangumi.auto_mark_subject_watched = false;
+            cfg.bangumi.genres = String::new();
+        }
+        let eps: Vec<PlaybackData> = (1..=73)
+            .map(|idx| {
+                let mut d = PlaybackData {
+                    server: etlp_core::Server::Plex,
+                    netloc: "plex.local:32400".into(),
+                    item_type: "Episode".into(),
+                    item_id: format!("ep-{idx}"),
+                    series_id: "series-1".into(),
+                    series_name: "LongShow".into(),
+                    media_title: format!("LongShow E{idx}"),
+                    season_number: Some(1),
+                    index: Some(idx),
+                    premiere_date: Some(date_of(idx)),
+                    ..Default::default()
+                };
+                d.genres.push("Animation".into());
+                d
+            })
+            .collect();
+        let entries: Vec<super::SyncEntry<'_>> = eps
+            .iter()
+            .map(|d| super::SyncEntry {
+                stop_sec: 1200,
+                progress: 100.0,
+                completed: true,
+                played_marked: true,
+                data: d,
+            })
+            .collect();
+        let mut r = super::SyncBatchReport::default();
+        super::sync_bangumi_with_base_urls(
+            &state,
+            &entries,
+            &mut r,
+            &super::capture_settlement_snapshot(&state),
+            &url,
+            &url,
+            false,
+        )
+        .await;
+        let summary = r.into_summary();
+        assert_eq!(
+            patch100.load(Ordering::SeqCst),
+            1,
+            "failed subject PATCH must not repeat: {summary:?}"
+        );
+        assert_eq!(
+            patch200.load(Ordering::SeqCst),
+            1,
+            "subject after >64 failed pending must not starve"
+        );
+        assert_eq!(patch300.load(Ordering::SeqCst), 1);
+        // Phase 1 anchor E73, Phase 2 E1 (subject 100), E71
+        // (subject 200). E2-E70 skip before resolve: zero repeat
+        // searches for the 69 remaining failed anchors.
+        assert_eq!(
+            search_count.load(Ordering::SeqCst),
+            3,
+            "failed anchors must skip before resolve"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sync_bangumi_phase2_unmatched_resolve_skips_capped()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Whole-season unmatched first settlement: every anchor
+        // resolves unmatched (search returns nothing). Resolve-type
+        // skips are capped at MAX_COLLECTIONS anchors, so Phase 2
+        // stops after 64 unmatched anchors instead of resolving
+        // once per episode for all 200; the rest retry next
+        // settlement behind the negative cache / probe cursor.
+        // The 131 search count below is this fixture's value
+        // (single keyword, distinct date windows, empty results),
+        // not a general search-request bound: the cap bounds
+        // anchors (65 incl. Phase 1), and searches per resolve
+        // vary with keywords and stages.
+        let search_count = Arc::new(AtomicUsize::new(0));
+        let p_search = Arc::clone(&search_count);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let c_search = Arc::clone(&p_search);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(
+                        buf.get(..n).unwrap_or_default(),
+                    );
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (status, body) = if first_line.starts_with("GET /me") {
+                        (200, r#"{"username":"u"}"#.to_owned())
+                    } else if first_line.contains("/search/subjects") {
+                        c_search.fetch_add(1, Ordering::SeqCst);
+                        (200, r#"{"total":0,"data":[]}"#.to_owned())
+                    } else {
+                        (200, "{}".to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let url = format!("http://{addr}");
+        let (state, _dir) = crate::state::test_helpers::test_state();
+        if let Ok(mut cfg) = state.config.write() {
+            cfg.bangumi.enabled = true;
+            cfg.bangumi.username = "u".into();
+            cfg.bangumi.access_token = "t".into();
+            cfg.bangumi.enable_host = "plex.local:32400".into();
+            cfg.bangumi.title_search_fallback = true;
+            cfg.bangumi.history_follow_media_server = true;
+            cfg.bangumi.mark_watching = false;
+            cfg.bangumi.auto_mark_subject_watched = false;
+            cfg.bangumi.genres = String::new();
+        }
+        // Weekly dates from 2024-01-01 via a fixed day count; only
+        // distinctness matters (search cache keys carry the window).
+        let date_of = |idx: i64| -> String {
+            let mut days = (idx - 1) * 7;
+            let mut year = 2024i64;
+            loop {
+                let leap =
+                    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+                let year_days = if leap { 366 } else { 365 };
+                if days < year_days {
+                    break;
+                }
+                days -= year_days;
+                year += 1;
+            }
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            let months = [
+                31,
+                if leap { 29 } else { 28 },
+                31,
+                30,
+                31,
+                30,
+                31,
+                31,
+                30,
+                31,
+                30,
+                31,
+            ];
+            let mut month = 1usize;
+            for &md in &months {
+                if days < md {
+                    break;
+                }
+                days -= md;
+                month += 1;
+            }
+            format!("{year}-{month:02}-{:02}", days + 1)
+        };
+        let eps: Vec<PlaybackData> = (1..=200)
+            .map(|idx| {
+                let mut d = PlaybackData {
+                    server: etlp_core::Server::Plex,
+                    netloc: "plex.local:32400".into(),
+                    item_type: "Episode".into(),
+                    item_id: format!("ep-{idx}"),
+                    series_id: "series-1".into(),
+                    series_name: "NoMatchShow".into(),
+                    media_title: format!("NoMatchShow E{idx}"),
+                    season_number: Some(1),
+                    index: Some(idx),
+                    premiere_date: Some(date_of(idx)),
+                    ..Default::default()
+                };
+                d.genres.push("Animation".into());
+                d
+            })
+            .collect();
+        let entries: Vec<super::SyncEntry<'_>> = eps
+            .iter()
+            .map(|d| super::SyncEntry {
+                stop_sec: 1200,
+                progress: 100.0,
+                completed: true,
+                played_marked: true,
+                data: d,
+            })
+            .collect();
+        let mut r = super::SyncBatchReport::default();
+        super::sync_bangumi_with_base_urls(
+            &state,
+            &entries,
+            &mut r,
+            &super::capture_settlement_snapshot(&state),
+            &url,
+            &url,
+            false,
+        )
+        .await;
+        // Each resolve issues two windowed searches (normal +
+        // fuzzy; the unbounded stage is cache-shared after the
+        // first). Phase 1 anchor + 64 capped Phase 2 anchors:
+        // 65 * 2 + 1 = 131, vs 401 uncapped for all 200 episodes.
+        assert_eq!(
+            search_count.load(Ordering::SeqCst),
+            131,
+            "unmatched resolve skips must cap search amplification"
+        );
+        // Pin the Phase 2 Unmatched cursor mark: 64 Phase 2
+        // anchors (E1-E64) advance the cursor to 64. The Phase 1
+        // anchor (E200, also unmatched) must not persist it.
+        assert_eq!(
+            state.bangumi_probe_cursor(&super::bangumi_tv_probe_cursor_key(
+                eps.first().expect("fixture episode")
+            )),
+            Some(64),
+            "Phase 2 unmatched anchors must rotate the probe cursor"
+        );
+        Ok(())
+    }
+
+    /// Weekly episode date from 2024-01-01 for Phase 2 fixtures.
+    fn phase2_date_of(idx: i64) -> String {
+        let mut days = (idx - 1) * 7;
+        let mut year = 2024i64;
+        loop {
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            let year_days = if leap { 366 } else { 365 };
+            if days < year_days {
+                break;
+            }
+            days -= year_days;
+            year += 1;
+        }
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+        let months = [
+            31,
+            if leap { 29 } else { 28 },
+            31,
+            30,
+            31,
+            30,
+            31,
+            31,
+            30,
+            31,
+            30,
+            31,
+        ];
+        let mut month = 1usize;
+        for &md in &months {
+            if days < md {
+                break;
+            }
+            days -= md;
+            month += 1;
+        }
+        format!("{year}-{month:02}-{:02}", days + 1)
+    }
+
+    /// Mock Bangumi for Phase 2 subject fixtures. Each subject:
+    /// (id, sorts, patch_status, episodes_status); episode dates
+    /// are `phase2_date_of(sort)`. Search routing: first
+    /// `(lower_bound_exclusive, subject_id)` whose bound exceeds
+    /// the search window's `>=` date wins; last entry is fallback.
+    /// Returns (url, search_count, patch_bodies by subject).
+    async fn spawn_phase2_subjects_mock(
+        subjects: Vec<(u64, Vec<i64>, u16, u16)>,
+        routes: Vec<(String, u64)>,
+    ) -> Result<
+        (
+            String,
+            std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            std::sync::Arc<std::sync::Mutex<Vec<(u64, String)>>>,
+        ),
+        std::io::Error,
+    > {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let search_count = Arc::new(AtomicUsize::new(0));
+        let patch_bodies: Arc<std::sync::Mutex<Vec<(u64, String)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (p_search, p_patch) =
+            (Arc::clone(&search_count), Arc::clone(&patch_bodies));
+        let subjects = Arc::new(subjects);
+        let routes = Arc::new(routes);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let (c_search, c_patch, subjects, routes) = (
+                    Arc::clone(&p_search),
+                    Arc::clone(&p_patch),
+                    Arc::clone(&subjects),
+                    Arc::clone(&routes),
+                );
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(
+                        buf.get(..n).unwrap_or_default(),
+                    )
+                    .into_owned();
+                    let first_line =
+                        req.lines().next().unwrap_or("").to_owned();
+                    let subject_of = |text: &str| -> u64 {
+                        subjects
+                            .iter()
+                            .find(|(id, _, _, _)| {
+                                text.contains(&format!("/{id}"))
+                                    || text
+                                        .contains(&format!("subject_id={id}"))
+                            })
+                            .map(|(id, _, _, _)| *id)
+                            .unwrap_or(0)
+                    };
+                    let find_subject = |id: u64| {
+                        subjects
+                            .iter()
+                            .find(|(sid, _, _, _)| *sid == id)
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                subjects
+                                    .first()
+                                    .expect("fixture subject")
+                                    .clone()
+                            })
+                    };
+                    let (status, body) = if first_line.starts_with("GET /me") {
+                        (200, r#"{"username":"u"}"#.to_owned())
+                    } else if first_line.contains("/search/subjects") {
+                        c_search.fetch_add(1, Ordering::SeqCst);
+                        let lower = req
+                            .split(">=")
+                            .nth(1)
+                            .map(|v| v.chars().take(10).collect::<String>())
+                            .unwrap_or_default();
+                        let id = routes
+                            .iter()
+                            .find(|(bound, _)| lower.as_str() < bound.as_str())
+                            .map(|(_, id)| *id)
+                            .unwrap_or_else(|| {
+                                routes.last().expect("fixture route").1
+                            });
+                        let (_, sorts, _, _) = find_subject(id);
+                        (
+                            200,
+                            format!(
+                                r#"{{"total":1,"data":[{{"id":{id},"name":"Show","name_cn":"Show","date":"{}","rank":10}}]}}"#,
+                                phase2_date_of(
+                                    *sorts.first().expect("fixture sort")
+                                )
+                            ),
+                        )
+                    } else if first_line.starts_with("PATCH") {
+                        let id = subject_of(&first_line);
+                        let (_, _, patch_status, _) = find_subject(id);
+                        if let Ok(mut bodies) = c_patch.lock() {
+                            bodies.push((id, req.clone()));
+                        }
+                        (patch_status, String::new())
+                    } else if first_line.matches("/subjects/").count() >= 2 {
+                        (200, "[]".to_owned())
+                    } else if first_line.contains("/collections/")
+                        && first_line.contains("/episodes")
+                    {
+                        (200, r#"{"total":0,"data":[]}"#.to_owned())
+                    } else if first_line.contains("/collections/") {
+                        (200, r#"{"type":3}"#.to_owned())
+                    } else if first_line.contains("/episodes")
+                        || first_line.contains("/subject/")
+                    {
+                        // v0 episodes list, or legacy subject-large
+                        // fallback for the same subject.
+                        let id = subject_of(&first_line);
+                        let (_, sorts, _, episodes_status) = find_subject(id);
+                        if episodes_status != 200 {
+                            (episodes_status, r#"{"title":"boom"}"#.to_owned())
+                        } else {
+                            let param = |name: &str| -> usize {
+                                first_line
+                                    .split(&format!("{name}="))
+                                    .nth(1)
+                                    .and_then(|v| {
+                                        v.chars()
+                                            .take_while(|c| c.is_ascii_digit())
+                                            .collect::<String>()
+                                            .parse()
+                                            .ok()
+                                    })
+                                    .unwrap_or(0)
+                            };
+                            let limit = param("limit").max(1);
+                            let offset = param("offset");
+                            let all: Vec<String> = sorts
+                                .iter()
+                                .map(|sort| {
+                                    format!(
+                                        r#"{{"id":{},"sort":{sort}.0,"ep":{sort}.0,"name":"E{sort}","name_cn":"","airdate":"{}"}}"#,
+                                        id * 1000 + *sort as u64,
+                                        phase2_date_of(*sort)
+                                    )
+                                })
+                                .collect();
+                            let page: Vec<&String> =
+                                all.iter().skip(offset).take(limit).collect();
+                            (
+                                200,
+                                format!(
+                                    r#"{{"total":{},"data":[{}]}}"#,
+                                    all.len(),
+                                    page.iter()
+                                        .map(|s| s.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(",")
+                                ),
+                            )
+                        }
+                    } else if first_line.contains("/subjects/") {
+                        let id = subject_of(&first_line);
+                        let (_, sorts, _, _) = find_subject(id);
+                        (
+                            200,
+                            format!(
+                                r#"{{"id":{id},"name":"Show","name_cn":"Show","date":"{}"}}"#,
+                                phase2_date_of(
+                                    *sorts.first().expect("fixture sort")
+                                )
+                            ),
+                        )
+                    } else {
+                        (200, "{}".to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        Ok((format!("http://{addr}"), search_count, patch_bodies))
+    }
+
+    fn phase2_entries(eps: &[PlaybackData]) -> Vec<super::SyncEntry<'_>> {
+        eps.iter()
+            .map(|d| super::SyncEntry {
+                stop_sec: 1200,
+                progress: 100.0,
+                completed: true,
+                played_marked: true,
+                data: d,
+            })
+            .collect()
+    }
+
+    fn phase2_eps(range: std::ops::RangeInclusive<i64>) -> Vec<PlaybackData> {
+        range
+            .map(|idx| {
+                let mut d = PlaybackData {
+                    server: etlp_core::Server::Plex,
+                    netloc: "plex.local:32400".into(),
+                    item_type: "Episode".into(),
+                    item_id: format!("ep-{idx}"),
+                    series_id: "series-1".into(),
+                    series_name: "Show".into(),
+                    media_title: format!("Show E{idx}"),
+                    season_number: Some(1),
+                    index: Some(idx),
+                    premiere_date: Some(phase2_date_of(idx)),
+                    ..Default::default()
+                };
+                d.genres.push("Animation".into());
+                d
+            })
+            .collect()
+    }
+
+    fn phase2_state() -> (crate::state::SharedState, tempfile::TempDir) {
+        let (state, dir) = crate::state::test_helpers::test_state();
+        if let Ok(mut cfg) = state.config.write() {
+            cfg.bangumi.enabled = true;
+            cfg.bangumi.username = "u".into();
+            cfg.bangumi.access_token = "t".into();
+            cfg.bangumi.enable_host = "plex.local:32400".into();
+            cfg.bangumi.title_search_fallback = true;
+            cfg.bangumi.history_follow_media_server = true;
+            cfg.bangumi.mark_watching = false;
+            cfg.bangumi.auto_mark_subject_watched = false;
+            cfg.bangumi.genres = String::new();
+        }
+        (state, dir)
+    }
+
+    #[tokio::test]
+    async fn sync_bangumi_phase2_failed_anchor_claimable_by_split_cour()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::Ordering;
+        // Split-cour false positive: E13 heuristically matches
+        // subject 100's episode list (sort 13, same date) but
+        // belongs to subject 200 (sorts 13-14). Subject 100's
+        // PATCH fails; E13 must stay in pending (excluded as an
+        // anchor, not deleted) so subject 200, opened by E14, can
+        // still claim it in the same settlement. Anchor E15 ->
+        // subject 300.
+        let (url, search_count, patch_bodies) = spawn_phase2_subjects_mock(
+            vec![
+                (100, (1..=13).collect(), 500, 200),
+                (200, vec![13, 14], 204, 200),
+                (300, vec![15], 204, 200),
+            ],
+            vec![
+                ("2024-03-25".to_owned(), 100),
+                ("2024-04-05".to_owned(), 200),
+                ("9999-01-01".to_owned(), 300),
+            ],
+        )
+        .await?;
+        let (state, _dir) = phase2_state();
+        let eps = phase2_eps(1..=15);
+        let entries = phase2_entries(&eps);
+        let mut r = super::SyncBatchReport::default();
+        super::sync_bangumi_with_base_urls(
+            &state,
+            &entries,
+            &mut r,
+            &super::capture_settlement_snapshot(&state),
+            &url,
+            &url,
+            false,
+        )
+        .await;
+        let bodies = patch_bodies.lock().unwrap().clone();
+        let patch_for = |id: u64| {
+            bodies
+                .iter()
+                .filter(|(sid, _)| *sid == id)
+                .map(|(_, b)| b.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(patch_for(100).len(), 1, "failed PATCH must not repeat");
+        let b_patches = patch_for(200);
+        assert_eq!(b_patches.len(), 1, "split-cour subject must process");
+        assert!(
+            b_patches
+                .first()
+                .expect("subject 200 patch")
+                .contains("200013"),
+            "E13 must remain claimable by subject 200: {}",
+            b_patches.first().expect("subject 200 patch")
+        );
+        assert!(
+            b_patches
+                .first()
+                .expect("subject 200 patch")
+                .contains("200014"),
+            "E14 must be marked by subject 200: {}",
+            b_patches.first().expect("subject 200 patch")
+        );
+        assert_eq!(patch_for(300).len(), 1);
+        // Phase 1 E15, Phase 2 E1 (100), E14 (200): excluded
+        // E2-E13 anchors repeat no search.
+        assert_eq!(search_count.load(Ordering::SeqCst), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sync_bangumi_phase2_probe_cursor_progresses_past_skip_head()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::Ordering;
+        // Non-negative-cache skip head: title fallback off, so
+        // E1-E140 resolve Skipped every settlement (no negative
+        // cache written). Only E141-E142 (subject 200) and the
+        // anchors E143-E145 (subject 300) have user mappings.
+        // Without rotation every settlement re-probes E1-E64 and
+        // subject 200 starves behind the resolve-skip cap; with
+        // the probe cursor the tail is reached within
+        // ceil(140/64) settlements. Degraded-unmatched and
+        // unknown-matched-set failed subjects take the same
+        // resolve-skip + cursor path.
+        let (url, search_count, patch_bodies) = spawn_phase2_subjects_mock(
+            vec![
+                (200, vec![141, 142], 204, 200),
+                (300, vec![143, 144, 145], 204, 200),
+            ],
+            vec![("9999-01-01".to_owned(), 300)],
+        )
+        .await?;
+        let (state, _dir) = phase2_state();
+        if let Ok(mut cfg) = state.config.write() {
+            cfg.bangumi.title_search_fallback = false;
+            cfg.bangumi.subject_map = vec![
+                "tmdb:12345|type:tv|S1E141~S1E142 -> bgm:200".into(),
+                "tmdb:12345|type:tv|S1E143~S1E145 -> bgm:300".into(),
+            ];
+        }
+        let patch_count = |id: u64| {
+            patch_bodies
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(sid, _)| *sid == id)
+                .count()
+        };
+        for round in 1..=3 {
+            // Each settlement anchors on a newly watched episode
+            // (E143, E144, E145 -> subject 300); the played head
+            // stays pending behind the skip cap.
+            let mut eps = phase2_eps(1..=(142 + round));
+            for d in &mut eps {
+                d.provider_ids.insert("Tmdb".into(), "12345".into());
+            }
+            let entries = phase2_entries(&eps);
+            let mut r = super::SyncBatchReport::default();
+            super::sync_bangumi_with_base_urls(
+                &state,
+                &entries,
+                &mut r,
+                &super::capture_settlement_snapshot(&state),
+                &url,
+                &url,
+                false,
+            )
+            .await;
+            if round < 3 {
+                assert_eq!(
+                    patch_count(200),
+                    0,
+                    "round {round}: cap stops before the tail"
+                );
+            }
+            if round == 1 {
+                // Pin the Phase 2 Skipped cursor mark.
+                assert_eq!(
+                    state.bangumi_probe_cursor(
+                        &super::bangumi_tv_probe_cursor_key(
+                            eps.first().expect("fixture episode")
+                        )
+                    ),
+                    Some(64),
+                    "Phase 2 Skipped anchors must rotate the cursor"
+                );
+            }
+        }
+        assert_eq!(
+            patch_count(200),
+            1,
+            "probe cursor must reach the tail by round 3"
+        );
+        assert_eq!(
+            search_count.load(Ordering::SeqCst),
+            0,
+            "Skipped/mapped resolves issue no search"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sync_bangumi_phase1_skip_does_not_reset_probe_cursor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::Ordering;
+        // High-anchor shape: E1-E140 resolve Skipped, E141-E142
+        // map to subject 200, and the Phase 1 anchor E143 (the
+        // highest completed episode) also resolves Skipped every
+        // settlement. If Phase 1 persisted the probe cursor it
+        // would reset rotation to E143 each settlement, Phase 2
+        // would wrap and re-probe E1-E64 forever, and subject
+        // 200 would starve. The local Phase 1 skip set must also
+        // stop Phase 2 re-resolving E143 (which would mark the
+        // cursor 143 in Phase 2).
+        let (url, search_count, patch_bodies) = spawn_phase2_subjects_mock(
+            vec![(200, vec![141, 142], 204, 200)],
+            vec![("9999-01-01".to_owned(), 200)],
+        )
+        .await?;
+        let (state, _dir) = phase2_state();
+        if let Ok(mut cfg) = state.config.write() {
+            cfg.bangumi.title_search_fallback = false;
+            cfg.bangumi.subject_map =
+                vec!["tmdb:12345|type:tv|S1E141~S1E142 -> bgm:200".into()];
+        }
+        let patch200 = || {
+            patch_bodies
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(sid, _)| *sid == 200)
+                .count()
+        };
+        let mut eps = phase2_eps(1..=143);
+        for d in &mut eps {
+            d.provider_ids.insert("Tmdb".into(), "12345".into());
+        }
+        let cursor_key = super::bangumi_tv_probe_cursor_key(
+            eps.first().expect("fixture episode"),
+        );
+        for round in 1..=3 {
+            let entries = phase2_entries(&eps);
+            let mut r = super::SyncBatchReport::default();
+            super::sync_bangumi_with_base_urls(
+                &state,
+                &entries,
+                &mut r,
+                &super::capture_settlement_snapshot(&state),
+                &url,
+                &url,
+                false,
+            )
+            .await;
+            if round < 3 {
+                assert_eq!(
+                    patch200(),
+                    0,
+                    "round {round}: cap stops before the tail"
+                );
+            }
+        }
+        assert_eq!(
+            patch200(),
+            1,
+            "rotation must reach the tail despite the Phase 1 skip"
+        );
+        // Round 3 wraps after the tail: E129-E140 skip, E141
+        // processes, E143 is excluded by the local Phase 1
+        // skip set, then selection wraps to E1 and re-probes until
+        // the 64 resolve-skip cap (12 + 52). Cursor 52 pins the
+        // local skip: re-resolving E143 in Phase 2 would mark
+        // 143 and end at 51.
+        assert_eq!(
+            state.bangumi_probe_cursor(&cursor_key),
+            Some(52),
+            "Phase 1 anchor must not be re-probed in Phase 2"
+        );
+        assert_eq!(search_count.load(Ordering::SeqCst), 0);
+
+        // Low-episode replay shape: cursor already ahead at 128,
+        // the settlement anchor is a replayed E1 resolving
+        // Skipped. Phase 1 must not write the cursor back to 1.
+        state.mark_bangumi_probed(&cursor_key, 128);
+        let entries = phase2_entries(eps.get(..1).expect("fixture episode"));
+        let mut r = super::SyncBatchReport::default();
+        super::sync_bangumi_with_base_urls(
+            &state,
+            &entries,
+            &mut r,
+            &super::capture_settlement_snapshot(&state),
+            &url,
+            &url,
+            false,
+        )
+        .await;
+        assert_eq!(
+            state.bangumi_probe_cursor(&cursor_key),
+            Some(128),
+            "Phase 1 skip must not persist the probe cursor"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sync_bangumi_phase2_failed_subject_skip_rotates_cursor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::Ordering;
+        // Unknown matched set: E1-E72 map to subject 100, whose
+        // episode list only covers sorts 1-70 and whose PATCH
+        // always 500s. E1 processes and fails; E2-E70 are known
+        // matched anchors and skip before resolve, but E71-E72
+        // did not match the episode list, so they resolve to the
+        // failed subject and skip after resolve. Pin that skip's
+        // cursor mark: deleting it leaves the cursor unset.
+        let (url, search_count, patch_bodies) = spawn_phase2_subjects_mock(
+            vec![
+                (100, (1..=70).collect(), 500, 200),
+                (300, vec![73], 204, 200),
+            ],
+            vec![("9999-01-01".to_owned(), 300)],
+        )
+        .await?;
+        let (state, _dir) = phase2_state();
+        if let Ok(mut cfg) = state.config.write() {
+            cfg.bangumi.title_search_fallback = false;
+            cfg.bangumi.subject_map = vec![
+                "tmdb:12345|type:tv|S1E1~S1E72 -> bgm:100".into(),
+                "tmdb:12345|type:tv|S1E73~S1E73 -> bgm:300".into(),
+            ];
+        }
+        let mut eps = phase2_eps(1..=73);
+        for d in &mut eps {
+            d.provider_ids.insert("Tmdb".into(), "12345".into());
+        }
+        let entries = phase2_entries(&eps);
+        let mut r = super::SyncBatchReport::default();
+        super::sync_bangumi_with_base_urls(
+            &state,
+            &entries,
+            &mut r,
+            &super::capture_settlement_snapshot(&state),
+            &url,
+            &url,
+            false,
+        )
+        .await;
+        assert_eq!(
+            state.bangumi_probe_cursor(&super::bangumi_tv_probe_cursor_key(
+                eps.first().expect("fixture episode")
+            )),
+            Some(72),
+            "failed-subject resolve-skips must rotate the cursor"
+        );
+        assert_eq!(search_count.load(Ordering::SeqCst), 0);
+        let bodies = patch_bodies.lock().unwrap();
+        assert_eq!(
+            bodies.iter().filter(|(sid, _)| *sid == 100).count(),
+            1,
+            "failed PATCH must not repeat"
+        );
+        assert_eq!(bodies.iter().filter(|(sid, _)| *sid == 300).count(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sync_bangumi_phase2_unconsumed_head_rotates_cursor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::Ordering;
+        // Matched-but-unconsumed head: E1-E140 each map to a
+        // distinct subject whose only episode (sort 999) matches
+        // no pending index, so every anchor resolves, consumes
+        // nothing, and writes no negative cache. Without cursor
+        // rotation each settlement re-probes E1-E64 behind the
+        // processed cap and subject 200 (E141-E142) starves.
+        let mut subjects: Vec<(u64, Vec<i64>, u16, u16)> = (1..=140)
+            .map(|idx| (1000 + idx as u64, vec![999], 204, 200))
+            .collect();
+        subjects.push((200, vec![141, 142], 204, 200));
+        subjects.push((300, vec![143, 144, 145], 204, 200));
+        let (url, search_count, patch_bodies) = spawn_phase2_subjects_mock(
+            subjects,
+            vec![("9999-01-01".to_owned(), 300)],
+        )
+        .await?;
+        let (state, _dir) = phase2_state();
+        if let Ok(mut cfg) = state.config.write() {
+            cfg.bangumi.title_search_fallback = false;
+            let mut map: Vec<String> = (1..=140)
+                .map(|idx| {
+                    format!(
+                        "tmdb:12345|type:tv|S1E{idx}~S1E{idx} -> bgm:{}",
+                        1000 + idx
+                    )
+                })
+                .collect();
+            map.push("tmdb:12345|type:tv|S1E141~S1E142 -> bgm:200".into());
+            map.push("tmdb:12345|type:tv|S1E143~S1E145 -> bgm:300".into());
+            cfg.bangumi.subject_map = map;
+        }
+        let patch200 = || {
+            patch_bodies
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(sid, _)| *sid == 200)
+                .count()
+        };
+        for round in 1..=3 {
+            let mut eps = phase2_eps(1..=(142 + round));
+            for d in &mut eps {
+                d.provider_ids.insert("Tmdb".into(), "12345".into());
+            }
+            let entries = phase2_entries(&eps);
+            let mut r = super::SyncBatchReport::default();
+            super::sync_bangumi_with_base_urls(
+                &state,
+                &entries,
+                &mut r,
+                &super::capture_settlement_snapshot(&state),
+                &url,
+                &url,
+                false,
+            )
+            .await;
+            if round < 3 {
+                assert_eq!(
+                    patch200(),
+                    0,
+                    "round {round}: processed cap stops before the tail"
+                );
+                // Exact rotation boundary: 64 unconsumed anchors
+                // processed per round, cursor at the last one.
+                assert_eq!(
+                    state.bangumi_probe_cursor(
+                        &super::bangumi_tv_probe_cursor_key(
+                            eps.first().expect("fixture episode")
+                        )
+                    ),
+                    Some(64 * round),
+                    "round {round}: unconsumed rotation boundary"
+                );
+            }
+        }
+        assert_eq!(
+            patch200(),
+            1,
+            "unconsumed anchors must rotate the cursor to the tail"
+        );
+        assert_eq!(search_count.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sync_bangumi_phase1_excluded_anchor_claimable_after_open()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::Ordering;
+        // Claim-after-open: pending {E1, E142, E143}, cursor at
+        // 142, Phase 1 anchor E143 resolves Skipped. Phase 2
+        // selection first reaches E143 (after the cursor); it
+        // must be excluded from selection, not deleted from
+        // pending, so when selection wraps and E142 opens
+        // subject 200 (episode list covers sorts 142-143), E143
+        // is still claimable in the same settlement.
+        let (url, search_count, patch_bodies) = spawn_phase2_subjects_mock(
+            vec![(300, vec![1], 204, 200), (200, vec![142, 143], 204, 200)],
+            vec![("9999-01-01".to_owned(), 200)],
+        )
+        .await?;
+        let (state, _dir) = phase2_state();
+        if let Ok(mut cfg) = state.config.write() {
+            cfg.bangumi.title_search_fallback = false;
+            cfg.bangumi.subject_map = vec![
+                "tmdb:12345|type:tv|S1E1~S1E1 -> bgm:300".into(),
+                "tmdb:12345|type:tv|S1E142~S1E142 -> bgm:200".into(),
+            ];
+        }
+        let mut eps: Vec<PlaybackData> = [1, 142, 143]
+            .into_iter()
+            .flat_map(|idx| phase2_eps(idx..=idx))
+            .collect();
+        for d in &mut eps {
+            d.provider_ids.insert("Tmdb".into(), "12345".into());
+        }
+        state.mark_bangumi_probed(
+            &super::bangumi_tv_probe_cursor_key(
+                eps.first().expect("fixture episode"),
+            ),
+            142,
+        );
+        let entries = phase2_entries(&eps);
+        let mut r = super::SyncBatchReport::default();
+        super::sync_bangumi_with_base_urls(
+            &state,
+            &entries,
+            &mut r,
+            &super::capture_settlement_snapshot(&state),
+            &url,
+            &url,
+            false,
+        )
+        .await;
+        let bodies = patch_bodies.lock().unwrap().clone();
+        let patch_for = |id: u64| {
+            bodies
+                .iter()
+                .filter(|(sid, _)| *sid == id)
+                .map(|(_, b)| b.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(patch_for(300).len(), 1);
+        let b_patches = patch_for(200);
+        assert_eq!(b_patches.len(), 1, "subject 200 must process");
+        assert!(
+            b_patches
+                .first()
+                .expect("subject 200 patch")
+                .contains("200143"),
+            "Phase 1 excluded E143 must remain claimable: {}",
+            b_patches.first().expect("subject 200 patch")
+        );
+        assert_eq!(search_count.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sync_bangumi_phase1_degraded_unmatched_keeps_cursor()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::Ordering;
+        // Low-episode replay, Unmatched arm: cursor already
+        // ahead at 128, the settlement anchor is a replayed E1
+        // resolving degraded-unmatched (legacy fallback, no
+        // negative cache). Phase 1 must not persist the cursor
+        // (writing 1 would reset rotation), and the local
+        // exclusion must stop Phase 2 re-resolving E1 (a second
+        // legacy search, cursor marked 1 in Phase 2).
+        let (url, legacy_hits, _related) =
+            spawn_bangumi_degraded_mock("legacy_unmatched").await?;
+        let (state, _dir) = phase2_state();
+        let mut eps = phase2_eps(1..=1);
+        for d in &mut eps {
+            d.series_name = "RootShow".into();
+            d.premiere_date = Some("2024-05-15".into());
+        }
+        let cursor_key = super::bangumi_tv_probe_cursor_key(
+            eps.first().expect("fixture episode"),
+        );
+        state.mark_bangumi_probed(&cursor_key, 128);
+        let entries = phase2_entries(&eps);
+        let mut r = super::SyncBatchReport::default();
+        super::sync_bangumi_with_base_urls(
+            &state,
+            &entries,
+            &mut r,
+            &super::capture_settlement_snapshot(&state),
+            &url,
+            &url,
+            false,
+        )
+        .await;
+        assert_eq!(
+            legacy_hits.load(Ordering::SeqCst),
+            1,
+            "Phase 2 must not re-probe the Phase 1 unmatched anchor"
+        );
+        assert_eq!(
+            state.bangumi_probe_cursor(&cursor_key),
+            Some(128),
+            "Phase 1 unmatched must not persist the probe cursor"
+        );
+        assert!(
+            !state.is_bangumi_unmatched(&super::bangumi_tv_unmatched_key(
+                eps.first().expect("fixture episode"),
+                1,
+                false
+            )),
+            "degraded unmatched must not be negative-cached"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sync_bangumi_phase2_consumed_error_heads_rotate_under_cap()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::Ordering;
+        // Consumed and error families: E1-E140 each map to a
+        // distinct subject consuming (204) or failing (500) its
+        // single episode. Neither outcome rotates the cursor
+        // per anchor, so without cap-pressure marking each
+        // settlement re-processes E1-E64 behind the processed
+        // cap and subject 200 (E141-E142) starves. Marking the
+        // last processed anchor only when the cap truncates
+        // Phase 2 with eligible pending remaining reaches the
+        // tail within ceil(140/64) settlements.
+        for (patch_status, label) in [(204u16, "consumed"), (500, "error")] {
+            let mut subjects: Vec<(u64, Vec<i64>, u16, u16)> = (1..=140)
+                .map(|idx| (1000 + idx as u64, vec![idx], patch_status, 200))
+                .collect();
+            subjects.push((200, vec![141, 142], 204, 200));
+            subjects.push((300, vec![143, 144, 145], 204, 200));
+            let (url, search_count, patch_bodies) = spawn_phase2_subjects_mock(
+                subjects,
+                vec![("9999-01-01".to_owned(), 300)],
+            )
+            .await?;
+            let (state, _dir) = phase2_state();
+            if let Ok(mut cfg) = state.config.write() {
+                cfg.bangumi.title_search_fallback = false;
+                let mut map: Vec<String> = (1..=140)
+                    .map(|idx| {
+                        format!(
+                            "tmdb:12345|type:tv|S1E{idx}~S1E{idx} -> bgm:{}",
+                            1000 + idx
+                        )
+                    })
+                    .collect();
+                map.push("tmdb:12345|type:tv|S1E141~S1E142 -> bgm:200".into());
+                map.push("tmdb:12345|type:tv|S1E143~S1E145 -> bgm:300".into());
+                cfg.bangumi.subject_map = map;
+            }
+            let patch200 = || {
+                patch_bodies
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(sid, _)| *sid == 200)
+                    .count()
+            };
+            for round in 1..=3 {
+                let mut eps = phase2_eps(1..=(142 + round));
+                for d in &mut eps {
+                    d.provider_ids.insert("Tmdb".into(), "12345".into());
+                }
+                let entries = phase2_entries(&eps);
+                let mut r = super::SyncBatchReport::default();
+                super::sync_bangumi_with_base_urls(
+                    &state,
+                    &entries,
+                    &mut r,
+                    &super::capture_settlement_snapshot(&state),
+                    &url,
+                    &url,
+                    false,
+                )
+                .await;
+                if round < 3 {
+                    assert_eq!(
+                        patch200(),
+                        0,
+                        "{label} round {round}: cap stops before the tail"
+                    );
+                    assert_eq!(
+                        state.bangumi_probe_cursor(
+                            &super::bangumi_tv_probe_cursor_key(
+                                eps.first().expect("fixture episode")
+                            )
+                        ),
+                        Some(64 * round),
+                        "{label} round {round}: cap-pressure mark must \
+                         record the last processed anchor"
+                    );
+                }
+            }
+            assert_eq!(
+                patch200(),
+                1,
+                "{label} head must rotate to the tail by round 3"
+            );
+            assert_eq!(search_count.load(Ordering::SeqCst), 0, "{label}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sync_bangumi_phase2_unconsumed_same_subject_rotates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::atomic::Ordering;
+        // Same-subject unconsumed head: E1-E140 all map to one
+        // subject whose only episode (sort 999) matches no
+        // pending index. Every anchor must advance rotation
+        // (per-anchor unconsumed mark and/or the cap-pressure
+        // mark), not just the first anchor that registers the
+        // subject as unconsumed; otherwise each settlement
+        // re-probes from near the head and subject 200 starves.
+        let (url, search_count, patch_bodies) = spawn_phase2_subjects_mock(
+            vec![
+                (1000, vec![999], 204, 200),
+                (200, vec![141, 142], 204, 200),
+                (300, vec![143, 144, 145], 204, 200),
+            ],
+            vec![("9999-01-01".to_owned(), 300)],
+        )
+        .await?;
+        let (state, _dir) = phase2_state();
+        if let Ok(mut cfg) = state.config.write() {
+            cfg.bangumi.title_search_fallback = false;
+            cfg.bangumi.subject_map = vec![
+                "tmdb:12345|type:tv|S1E1~S1E140 -> bgm:1000".into(),
+                "tmdb:12345|type:tv|S1E141~S1E142 -> bgm:200".into(),
+                "tmdb:12345|type:tv|S1E143~S1E145 -> bgm:300".into(),
+            ];
+        }
+        let patch200 = || {
+            patch_bodies
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(sid, _)| *sid == 200)
+                .count()
+        };
+        for round in 1..=3 {
+            let mut eps = phase2_eps(1..=(142 + round));
+            for d in &mut eps {
+                d.provider_ids.insert("Tmdb".into(), "12345".into());
+            }
+            let entries = phase2_entries(&eps);
+            let mut r = super::SyncBatchReport::default();
+            super::sync_bangumi_with_base_urls(
+                &state,
+                &entries,
+                &mut r,
+                &super::capture_settlement_snapshot(&state),
+                &url,
+                &url,
+                false,
+            )
+            .await;
+            if round < 3 {
+                assert_eq!(
+                    patch200(),
+                    0,
+                    "round {round}: processed cap stops before the tail"
+                );
+                assert_eq!(
+                    state.bangumi_probe_cursor(
+                        &super::bangumi_tv_probe_cursor_key(
+                            eps.first().expect("fixture episode")
+                        )
+                    ),
+                    Some(64 * round),
+                    "round {round}: unconsumed anchors must rotate \
+                     the cursor to the cap boundary"
+                );
+            }
+        }
+        assert_eq!(
+            patch200(),
+            1,
+            "same-subject unconsumed head must reach the tail"
+        );
+        assert_eq!(search_count.load(Ordering::SeqCst), 0);
         Ok(())
     }
 
@@ -12076,8 +14435,8 @@ mod tests {
             assert!(
                 matches!(
                     summary.items.first().and_then(|i| i.results.first()).map(|x| &x.outcome),
-                    Some(crate::sync_notify::SyncOutcome::Failed { reason, url, .. })
-                        if reason == crate::sync_notify::REASON_UNMATCHED
+                    Some(crate::sync_notify::SyncOutcome::Failed { reason, url, open_mapping: false, .. })
+                        if reason == crate::sync_notify::REASON_EPISODE_UNMATCHED
                             && url.as_deref() == Some("https://bgm.tv/subject/100")
                 ),
                 "round {round}: unconsumed completed episode must report unmatched: {summary:?}"
@@ -12227,7 +14586,7 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Plain search timeout gets clean series_title (no S1) + search URL.
+        // 1. Plain search timeout gets clean series_title (no S1) + search URL (no split search_url).
         let mut r_search = super::SyncBatchReport::default();
         r_search.group_mut(&data).push_bangumi_search_error(
             "请求超时",
@@ -12237,13 +14596,14 @@ mod tests {
         let s_search = r_search.into_summary();
         assert!(matches!(
             s_search.items.first().and_then(|i| i.results.first()).map(|r| &r.outcome),
-            Some(crate::sync_notify::SyncOutcome::Failed { target_title, url, open_mapping, .. })
+            Some(crate::sync_notify::SyncOutcome::Failed { target_title, url, open_mapping, search_url, .. })
                 if target_title == "铁旅！邂逅铁道少女"
                     && !open_mapping
+                    && search_url.is_none()
                     && url.as_deref().is_some_and(|u| u.starts_with("https://bgm.tv/subject_search/") && u.ends_with("?cat=2"))
         ));
 
-        // 2. Real HTTP 404 (REASON_UNMATCHED) routes to open_mapping with url=None.
+        // 2. Real HTTP 404 (REASON_UNMATCHED) routes to open_mapping with url=None and search_url populated.
         let mut r_404 = super::SyncBatchReport::default();
         r_404.group_mut(&data).push_bangumi_search_error(
             crate::sync_notify::REASON_UNMATCHED,
@@ -12260,11 +14620,12 @@ mod tests {
             Some(crate::sync_notify::SyncOutcome::Failed {
                 url: None,
                 open_mapping: true,
+                search_url: Some(su),
                 ..
-            })
+            }) if su == "https://bgm.tv/subject_search/%E9%93%81%E6%97%85%EF%BC%81%E9%82%82%E9%80%85%E9%93%81%E9%81%93%E5%B0%91%E5%A5%B3?cat=2"
         ));
 
-        // 3. open_mapping + search timeout keeps url=None so mapping jump wins.
+        // 3. open_mapping + search timeout keeps url=None so mapping jump wins, while exposing search_url.
         let mut r_mixed = super::SyncBatchReport::default();
         let g = r_mixed.group_mut(&data);
         g.push_bangumi_unmatched(&provider_ids, Some(1));
@@ -12272,8 +14633,10 @@ mod tests {
         let s_mixed = r_mixed.into_summary();
         assert!(matches!(
             s_mixed.items.first().and_then(|i| i.results.first()).map(|r| &r.outcome),
-            Some(crate::sync_notify::SyncOutcome::Failed { url: None, open_mapping: true, reason, .. })
-                if reason.contains("未匹配到条目") && reason.contains("请求超时")
+            Some(crate::sync_notify::SyncOutcome::Failed { url: None, open_mapping: true, reason, search_url: Some(su), .. })
+                if reason.contains("未匹配到条目")
+                    && reason.contains("请求超时")
+                    && su == "https://bgm.tv/subject_search/%E9%93%81%E6%97%85%EF%BC%81%E9%82%82%E9%80%85%E9%93%81%E9%81%93%E5%B0%91%E5%A5%B3?cat=2"
         ));
 
         // 4. verify_token / series_lookup_err via push_bangumi_error stay non-clickable.
@@ -12289,10 +14652,1130 @@ mod tests {
             Some(crate::sync_notify::SyncOutcome::Failed {
                 url: None,
                 open_mapping: false,
+                search_url: None,
                 ..
             })
         ));
+
+        // 5. open_mapping with empty or path-traversal series titles omits search_url.
+        for bad_title in ["", "   ", ".", ".."] {
+            let bad_data = PlaybackData {
+                item_type: "Episode".into(),
+                series_name: bad_title.into(),
+                media_title: bad_title.into(),
+                season_number: Some(1),
+                index: Some(1),
+                ..Default::default()
+            };
+            let mut r_bad = super::SyncBatchReport::default();
+            r_bad
+                .group_mut(&bad_data)
+                .push_bangumi_unmatched(&provider_ids, Some(1));
+            let s_bad = r_bad.into_summary();
+            assert!(
+                matches!(
+                    s_bad
+                        .items
+                        .first()
+                        .and_then(|i| i.results.first())
+                        .map(|r| &r.outcome),
+                    Some(crate::sync_notify::SyncOutcome::Failed {
+                        url: None,
+                        open_mapping: true,
+                        search_url: None,
+                        ..
+                    })
+                ),
+                "expected search_url=None for bad title {bad_title:?}"
+            );
+        }
     }
+
+    #[test]
+    fn trakt_unmatched_omits_bangumi_mapping_hint() {
+        let data = PlaybackData {
+            item_type: "Episode".into(),
+            series_name: "Demo Show".into(),
+            season_number: Some(1),
+            index: Some(1),
+            ..Default::default()
+        };
+
+        // 1. Trakt not_found (`unmatched = true`) uses clean Trakt reason.
+        let mut r_unmatched = super::SyncBatchReport::default();
+        r_unmatched.group_mut(&data).trakt_mut().unmatched = true;
+        let s_unmatched = r_unmatched.into_summary();
+        assert!(matches!(
+            s_unmatched
+                .items
+                .first()
+                .and_then(|i| i.results.first())
+                .map(|r| &r.outcome),
+            Some(crate::sync_notify::SyncOutcome::Failed {
+                reason,
+                open_mapping: false,
+                search_url: None,
+                ..
+            }) if reason == crate::sync_notify::REASON_TRAKT_UNMATCHED
+                && !reason.contains("ID 映射")
+        ));
+
+        // 2. A stray classified 404 (auth/history endpoint) reaching the
+        // Trakt report demotes to a plain request failure; only
+        // resolve-not-found may claim unmatched.
+        let mut r_404 = super::SyncBatchReport::default();
+        r_404
+            .group_mut(&data)
+            .trakt_mut()
+            .push_error(crate::sync_notify::REASON_UNMATCHED);
+        let s_404 = r_404.into_summary();
+        assert!(matches!(
+            s_404
+                .items
+                .first()
+                .and_then(|i| i.results.first())
+                .map(|r| &r.outcome),
+            Some(crate::sync_notify::SyncOutcome::Failed {
+                reason,
+                open_mapping: false,
+                ..
+            }) if reason == crate::sync_notify::REASON_REQUEST_FAILED
+                && !reason.contains("ID 映射")
+        ));
+
+        // 2b. Resolve-not-found is the unmatched source: both the
+        // three-state NotFound and a resolve-site 404 classification.
+        assert_eq!(
+            super::ShowTargetResolution::NotFound.failure_reason(),
+            Some(crate::sync_notify::REASON_TRAKT_UNMATCHED)
+        );
+        assert_eq!(
+            super::trakt_resolve_failure_reason(
+                crate::sync_notify::REASON_UNMATCHED
+            ),
+            crate::sync_notify::REASON_TRAKT_UNMATCHED
+        );
+        assert_eq!(super::trakt_resolve_failure_reason("请求超时"), "请求超时");
+
+        // 3. Account-mismatch reason is not rewritten to unmatched.
+        let mut r_acct = super::SyncBatchReport::default();
+        r_acct
+            .group_mut(&data)
+            .trakt_mut()
+            .push_error("账号已变更，已跳过同步");
+        let s_acct = r_acct.into_summary();
+        assert!(matches!(
+            s_acct
+                .items
+                .first()
+                .and_then(|i| i.results.first())
+                .map(|r| &r.outcome),
+            Some(crate::sync_notify::SyncOutcome::Failed { reason, .. })
+                if reason == "账号已变更，已跳过同步"
+        ));
+    }
+
+    #[tokio::test]
+    async fn bangumi_write_phase_404_routes_to_mapping_split_pill()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let proxy = etlp_sync::SyncProxy::new(None, None, false);
+        let api = etlp_sync::BangumiApi::new(
+            "u",
+            "t",
+            false,
+            "http://127.0.0.1:9",
+            etlp_sync::new_bgm_read_cache(),
+            proxy,
+        )?;
+        let data = PlaybackData {
+            item_type: "Episode".into(),
+            series_name: "铁旅！邂逅铁道少女".into(),
+            season_number: Some(1),
+            index: Some(1),
+            ..Default::default()
+        };
+        let mut provider_ids = std::collections::BTreeMap::new();
+        provider_ids.insert("Tmdb".to_owned(), "12345".to_owned());
+
+        // 1. Pure write-phase 404 routes to open_mapping + search_url (no dead subject link).
+        let mut r_404 = super::SyncBatchReport::default();
+        r_404
+            .group_mut(&data)
+            .record_bangumi_subject_error(
+                &api,
+                999999,
+                "铁旅！邂逅铁道少女",
+                crate::sync_notify::REASON_UNMATCHED,
+                &provider_ids,
+                Some(1),
+            )
+            .await;
+        let s_404 = r_404.into_summary();
+        assert_eq!(s_404.items.first().map(|i| i.results.len()), Some(1));
+        assert!(matches!(
+            s_404
+                .items
+                .first()
+                .and_then(|i| i.results.first())
+                .map(|r| &r.outcome),
+            Some(crate::sync_notify::SyncOutcome::Failed {
+                target_title,
+                reason,
+                url: None,
+                open_mapping: true,
+                mapping_hint: Some(hint),
+                search_url: Some(su),
+            }) if target_title == "铁旅！邂逅铁道少女"
+                && reason == crate::sync_notify::REASON_UNMATCHED
+                && hint == "tmdb:12345|type:tv|S1 -> bgm:"
+                && su.starts_with("https://bgm.tv/subject_search/")
+                && su.ends_with("?cat=2")
+        ));
+
+        // 2. Write-phase 404 after prior progress stays Partial with working subject URL.
+        let mut r_partial = super::SyncBatchReport::default();
+        {
+            let sr = r_partial.group_mut(&data).bangumi_subject_mut(590553);
+            sr.target_title = "已有中文标题".to_owned();
+            sr.current_eps.push(1);
+        }
+        r_partial
+            .group_mut(&data)
+            .record_bangumi_subject_error(
+                &api,
+                590553,
+                "铁旅！邂逅铁道少女",
+                crate::sync_notify::REASON_UNMATCHED,
+                &provider_ids,
+                Some(1),
+            )
+            .await;
+        let s_partial = r_partial.into_summary();
+        assert!(matches!(
+            s_partial
+                .items
+                .first()
+                .and_then(|i| i.results.first())
+                .map(|r| &r.outcome),
+            Some(crate::sync_notify::SyncOutcome::Partial {
+                target_title,
+                url: Some(url),
+                reason,
+                ..
+            }) if target_title == "已有中文标题"
+                && url == "https://bgm.tv/subject/590553"
+                // Confirmed subject: the 404 demotes, no mapping promise.
+                && reason == crate::sync_notify::REASON_REQUEST_FAILED
+        ));
+        assert_eq!(s_partial.items.first().map(|i| i.results.len()), Some(1));
+
+        // 3. Non-404 write-phase error keeps direct subject URL (open_mapping=false).
+        let mut r_timeout = super::SyncBatchReport::default();
+        r_timeout
+            .group_mut(&data)
+            .record_bangumi_subject_error(
+                &api,
+                590553,
+                "铁旅！邂逅铁道少女",
+                "请求超时",
+                &provider_ids,
+                Some(1),
+            )
+            .await;
+        let s_timeout = r_timeout.into_summary();
+        assert!(matches!(
+            s_timeout
+                .items
+                .first()
+                .and_then(|i| i.results.first())
+                .map(|r| &r.outcome),
+            Some(crate::sync_notify::SyncOutcome::Failed {
+                reason,
+                url: Some(url),
+                open_mapping: false,
+                search_url: None,
+                ..
+            }) if reason == "请求超时" && url == "https://bgm.tv/subject/590553"
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bangumi_404_then_success_revokes_stale_group_unmatched()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let proxy = etlp_sync::SyncProxy::new(None, None, false);
+        let api = etlp_sync::BangumiApi::new(
+            "u",
+            "t",
+            false,
+            "http://127.0.0.1:9",
+            etlp_sync::new_bgm_read_cache(),
+            proxy,
+        )?;
+        let data = PlaybackData {
+            item_type: "Episode".into(),
+            series_name: "Demo Show".into(),
+            season_number: Some(1),
+            index: Some(1),
+            ..Default::default()
+        };
+        let mut provider_ids = std::collections::BTreeMap::new();
+        provider_ids.insert("Tmdb".to_owned(), "12345".to_owned());
+
+        // 404 first, then the same subject succeeds: only Succeeded.
+        // Without aggregation revocation a stale Failed(open_mapping)
+        // would sit beside it (2 results).
+        let mut r = super::SyncBatchReport::default();
+        r.group_mut(&data)
+            .record_bangumi_subject_error(
+                &api,
+                100,
+                "Demo Show",
+                crate::sync_notify::REASON_UNMATCHED,
+                &provider_ids,
+                Some(1),
+            )
+            .await;
+        r.group_mut(&data)
+            .bangumi_subject_mut(100)
+            .current_eps
+            .push(1);
+        let summary = r.into_summary();
+        assert_eq!(summary.items.first().map(|i| i.results.len()), Some(1));
+        assert!(matches!(
+            summary
+                .items
+                .first()
+                .and_then(|i| i.results.first())
+                .map(|x| &x.outcome),
+            Some(crate::sync_notify::SyncOutcome::Succeeded { url, .. })
+                if url.as_deref() == Some("https://bgm.tv/subject/100")
+        ));
+
+        // Reverse order (success, then 404): one Partial, demoted
+        // reason, no group Failed.
+        let mut r_rev = super::SyncBatchReport::default();
+        r_rev
+            .group_mut(&data)
+            .bangumi_subject_mut(100)
+            .current_eps
+            .push(1);
+        r_rev
+            .group_mut(&data)
+            .record_bangumi_subject_error(
+                &api,
+                100,
+                "Demo Show",
+                crate::sync_notify::REASON_UNMATCHED,
+                &provider_ids,
+                Some(1),
+            )
+            .await;
+        let s_rev = r_rev.into_summary();
+        assert_eq!(s_rev.items.first().map(|i| i.results.len()), Some(1));
+        assert!(matches!(
+            s_rev
+                .items
+                .first()
+                .and_then(|i| i.results.first())
+                .map(|x| &x.outcome),
+            Some(crate::sync_notify::SyncOutcome::Partial { reason, .. })
+                if reason == crate::sync_notify::REASON_REQUEST_FAILED
+        ));
+
+        // 404 for subject 100, success of a *different* subject: the
+        // group Failed(open_mapping) stays.
+        let mut r_diff = super::SyncBatchReport::default();
+        r_diff
+            .group_mut(&data)
+            .record_bangumi_subject_error(
+                &api,
+                100,
+                "Demo Show",
+                crate::sync_notify::REASON_UNMATCHED,
+                &provider_ids,
+                Some(1),
+            )
+            .await;
+        r_diff
+            .group_mut(&data)
+            .bangumi_subject_mut(200)
+            .current_eps
+            .push(1);
+        let s_diff = r_diff.into_summary();
+        assert_eq!(s_diff.items.first().map(|i| i.results.len()), Some(2));
+        assert!(s_diff.items.first().is_some_and(|i| {
+            i.results.iter().any(|x| {
+                matches!(
+                    &x.outcome,
+                    crate::sync_notify::SyncOutcome::Failed {
+                        open_mapping: true,
+                        ..
+                    }
+                )
+            })
+        }));
+
+        // Unattributed unmatched (search/movie) is never revoked by
+        // a subject success.
+        let mut r_unattr = super::SyncBatchReport::default();
+        r_unattr
+            .group_mut(&data)
+            .push_bangumi_unmatched(&provider_ids, Some(1));
+        r_unattr
+            .group_mut(&data)
+            .bangumi_subject_mut(100)
+            .current_eps
+            .push(1);
+        let s_unattr = r_unattr.into_summary();
+        assert_eq!(s_unattr.items.first().map(|i| i.results.len()), Some(2));
+
+        // Two attributed 404s, only one later succeeds: Failed stays.
+        let mut r_two = super::SyncBatchReport::default();
+        for subject_id in [100_u64, 200] {
+            r_two
+                .group_mut(&data)
+                .record_bangumi_subject_error(
+                    &api,
+                    subject_id,
+                    "Demo Show",
+                    crate::sync_notify::REASON_UNMATCHED,
+                    &provider_ids,
+                    Some(1),
+                )
+                .await;
+        }
+        r_two
+            .group_mut(&data)
+            .bangumi_subject_mut(100)
+            .current_eps
+            .push(1);
+        let s_two = r_two.into_summary();
+        assert_eq!(s_two.items.first().map(|i| i.results.len()), Some(2));
+        assert!(s_two.items.first().is_some_and(|i| {
+            i.results.iter().any(|x| {
+                matches!(
+                    &x.outcome,
+                    crate::sync_notify::SyncOutcome::Failed {
+                        open_mapping: true,
+                        reason,
+                        ..
+                    } if reason == crate::sync_notify::REASON_UNMATCHED
+                )
+            })
+        }));
+
+        // Prior subject errors migrate to the group on 404 (one
+        // entry, both reasons, mapping entry present). Removing the
+        // migration would drop the timeout from the reason.
+        let mut r_mig = super::SyncBatchReport::default();
+        r_mig
+            .group_mut(&data)
+            .bangumi_subject_mut(100)
+            .push_error("请求超时");
+        r_mig
+            .group_mut(&data)
+            .record_bangumi_subject_error(
+                &api,
+                100,
+                "Demo Show",
+                crate::sync_notify::REASON_UNMATCHED,
+                &provider_ids,
+                Some(1),
+            )
+            .await;
+        let s_mig = r_mig.into_summary();
+        assert_eq!(s_mig.items.first().map(|i| i.results.len()), Some(1));
+        assert!(matches!(
+            s_mig
+                .items
+                .first()
+                .and_then(|i| i.results.first())
+                .map(|x| &x.outcome),
+            Some(crate::sync_notify::SyncOutcome::Failed {
+                reason,
+                open_mapping: true,
+                search_url: Some(_),
+                ..
+            }) if *reason
+                == format!(
+                    "请求超时 / {}",
+                    crate::sync_notify::REASON_UNMATCHED
+                )
+        ));
+
+        // Migration + later success: unmatched and its mapping entry
+        // are revoked, the migrated timeout remains as its own
+        // Failed beside the Succeeded.
+        let mut r_mig_ok = super::SyncBatchReport::default();
+        r_mig_ok
+            .group_mut(&data)
+            .bangumi_subject_mut(100)
+            .push_error("请求超时");
+        r_mig_ok
+            .group_mut(&data)
+            .record_bangumi_subject_error(
+                &api,
+                100,
+                "Demo Show",
+                crate::sync_notify::REASON_UNMATCHED,
+                &provider_ids,
+                Some(1),
+            )
+            .await;
+        r_mig_ok
+            .group_mut(&data)
+            .bangumi_subject_mut(100)
+            .current_eps
+            .push(1);
+        let s_mig_ok = r_mig_ok.into_summary();
+        assert_eq!(s_mig_ok.items.first().map(|i| i.results.len()), Some(2));
+        assert!(s_mig_ok.items.first().is_some_and(|i| {
+            i.results.iter().any(|x| {
+                matches!(
+                    &x.outcome,
+                    crate::sync_notify::SyncOutcome::Failed {
+                        reason,
+                        open_mapping: false,
+                        search_url: None,
+                        ..
+                    } if reason == "请求超时"
+                )
+            })
+        }));
+
+        // Two attributed 404s, both later succeed: fully revoked,
+        // only the two Succeeded entries remain.
+        let mut r_both = super::SyncBatchReport::default();
+        for subject_id in [100_u64, 200] {
+            r_both
+                .group_mut(&data)
+                .record_bangumi_subject_error(
+                    &api,
+                    subject_id,
+                    "Demo Show",
+                    crate::sync_notify::REASON_UNMATCHED,
+                    &provider_ids,
+                    Some(1),
+                )
+                .await;
+            r_both
+                .group_mut(&data)
+                .bangumi_subject_mut(subject_id)
+                .current_eps
+                .push(1);
+        }
+        let s_both = r_both.into_summary();
+        assert_eq!(s_both.items.first().map(|i| i.results.len()), Some(2));
+        assert!(s_both.items.first().is_some_and(|i| {
+            i.results.iter().all(|x| {
+                matches!(
+                    x.outcome,
+                    crate::sync_notify::SyncOutcome::Succeeded { .. }
+                )
+            })
+        }));
+
+        // Attributed + unattributed unmatched coexist: the subject
+        // success must not revoke the unattributed half, and the
+        // surviving Failed carries the mapping hint.
+        let mut r_mix = super::SyncBatchReport::default();
+        r_mix
+            .group_mut(&data)
+            .push_bangumi_unmatched(&provider_ids, Some(1));
+        r_mix
+            .group_mut(&data)
+            .record_bangumi_subject_error(
+                &api,
+                100,
+                "Demo Show",
+                crate::sync_notify::REASON_UNMATCHED,
+                &provider_ids,
+                Some(1),
+            )
+            .await;
+        r_mix
+            .group_mut(&data)
+            .bangumi_subject_mut(100)
+            .current_eps
+            .push(1);
+        let s_mix = r_mix.into_summary();
+        assert_eq!(s_mix.items.first().map(|i| i.results.len()), Some(2));
+        assert!(s_mix.items.first().is_some_and(|i| {
+            i.results.iter().any(|x| {
+                matches!(
+                    &x.outcome,
+                    crate::sync_notify::SyncOutcome::Failed {
+                        open_mapping: true,
+                        mapping_hint: Some(hint),
+                        ..
+                    } if hint == "tmdb:12345|type:tv|S1 -> bgm:"
+                )
+            })
+        }));
+
+        // Revocation + unconsumed: the group unmatched is revoked
+        // by the subject's backfill-only already-watched evidence,
+        // and the unconsumed completed episode stays visible as
+        // its own Failed instead of being deduped into silence.
+        let mut r_unc = super::SyncBatchReport::default();
+        r_unc
+            .group_mut(&data)
+            .record_bangumi_subject_error(
+                &api,
+                100,
+                "Demo Show",
+                crate::sync_notify::REASON_UNMATCHED,
+                &provider_ids,
+                Some(1),
+            )
+            .await;
+        r_unc
+            .group_mut(&data)
+            .bangumi_subject_mut(100)
+            .backfill_already_watched_eps
+            .push(1);
+        r_unc.group_mut(&data).push_bangumi_unconsumed(100);
+        let s_unc = r_unc.into_summary();
+        assert_eq!(s_unc.items.first().map(|i| i.results.len()), Some(1));
+        assert!(matches!(
+            s_unc
+                .items
+                .first()
+                .and_then(|i| i.results.first())
+                .map(|x| &x.outcome),
+            Some(crate::sync_notify::SyncOutcome::Failed {
+                reason,
+                open_mapping: false,
+                ..
+            }) if reason == crate::sync_notify::REASON_EPISODE_UNMATCHED
+        ));
+
+        // Surviving group unmatched dedupes the subject unconsumed
+        // error at aggregation: one Failed total.
+        let mut r_dedup = super::SyncBatchReport::default();
+        r_dedup
+            .group_mut(&data)
+            .push_bangumi_unmatched(&provider_ids, Some(1));
+        r_dedup.group_mut(&data).push_bangumi_unconsumed(100);
+        let s_dedup = r_dedup.into_summary();
+        assert_eq!(s_dedup.items.first().map(|i| i.results.len()), Some(1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bangumi_resolve_404_migrates_prior_subject_errors()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let proxy = etlp_sync::SyncProxy::new(None, None, false);
+        let api = etlp_sync::BangumiApi::new(
+            "u",
+            "t",
+            false,
+            "http://127.0.0.1:9",
+            etlp_sync::new_bgm_read_cache(),
+            proxy,
+        )?;
+        let data = PlaybackData {
+            item_type: "Episode".into(),
+            series_name: "Demo Show".into(),
+            season_number: Some(1),
+            index: Some(1),
+            ..Default::default()
+        };
+        let provider_ids = std::collections::BTreeMap::new();
+        let resolve_404 = || etlp_sync::BangumiResolveError {
+            error: etlp_sync::SyncError::Api {
+                status: 404,
+                body: String::new(),
+            },
+            locked_subject: Some(etlp_sync::LockedSubjectHint {
+                subject_id: 100,
+                title: "Demo Show".into(),
+            }),
+        };
+
+        // Prior subject error + resolve 404: one group Failed with
+        // both reasons, not a subject Failed beside a group Failed.
+        let mut r = super::SyncBatchReport::default();
+        r.group_mut(&data)
+            .bangumi_subject_mut(100)
+            .push_error("请求超时");
+        r.group_mut(&data)
+            .record_bangumi_resolve_error(
+                &api,
+                &resolve_404(),
+                &provider_ids,
+                Some(1),
+            )
+            .await;
+        let summary = r.into_summary();
+        assert_eq!(summary.items.first().map(|i| i.results.len()), Some(1));
+        assert!(matches!(
+            summary
+                .items
+                .first()
+                .and_then(|i| i.results.first())
+                .map(|x| &x.outcome),
+            Some(crate::sync_notify::SyncOutcome::Failed {
+                reason,
+                open_mapping: true,
+                ..
+            }) if *reason
+                == format!(
+                    "请求超时 / {}",
+                    crate::sync_notify::REASON_UNMATCHED
+                )
+        ));
+
+        // Confirmed subject + resolve 404: subject entry kept,
+        // reason demoted, no mapping route.
+        let mut r_ok = super::SyncBatchReport::default();
+        r_ok.group_mut(&data)
+            .bangumi_subject_mut(100)
+            .current_eps
+            .push(1);
+        r_ok.group_mut(&data)
+            .record_bangumi_resolve_error(
+                &api,
+                &resolve_404(),
+                &provider_ids,
+                Some(1),
+            )
+            .await;
+        let s_ok = r_ok.into_summary();
+        assert_eq!(s_ok.items.first().map(|i| i.results.len()), Some(1));
+        assert!(matches!(
+            s_ok.items
+                .first()
+                .and_then(|i| i.results.first())
+                .map(|x| &x.outcome),
+            Some(crate::sync_notify::SyncOutcome::Partial { reason, .. })
+                if reason == crate::sync_notify::REASON_REQUEST_FAILED
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bangumi_confirmed_subject_404_not_misrouted_to_mapping()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let proxy = etlp_sync::SyncProxy::new(None, None, false);
+        let api = etlp_sync::BangumiApi::new(
+            "u",
+            "t",
+            false,
+            "http://127.0.0.1:9",
+            etlp_sync::new_bgm_read_cache(),
+            proxy,
+        )?;
+        let data = PlaybackData {
+            item_type: "Episode".into(),
+            series_name: "Demo Show".into(),
+            season_number: Some(1),
+            index: Some(3),
+            ..Default::default()
+        };
+        let mut provider_ids = std::collections::BTreeMap::new();
+        provider_ids.insert("Tmdb".to_owned(), "12345".to_owned());
+        let season_completed: std::collections::HashSet<i64> =
+            [3].into_iter().collect();
+
+        // Backfill-only already-watched: consumed history episodes,
+        // nothing marked, current episode not among them. Silent
+        // without an error (no outcome at all)...
+        let bf_already = super::BackfillCollectionResult {
+            consumed_indices: vec![1, 2],
+            marked_indices: Vec::new(),
+            failed_indices: Vec::new(),
+            error: None,
+        };
+        let mut r_silent = super::SyncBatchReport::default();
+        r_silent
+            .group_mut(&data)
+            .record_bangumi_backfill(
+                &api,
+                100,
+                "Demo Show",
+                &bf_already,
+                &season_completed,
+            )
+            .await;
+        assert!(r_silent.into_summary().items.is_empty());
+
+        // ...but a following 404 keeps the subject entry (Failed
+        // with subject URL, demoted reason) instead of routing to
+        // mapping. Dropping backfill_already_watched_eps from the
+        // guard would flip this to open_mapping.
+        let mut r_bf = super::SyncBatchReport::default();
+        r_bf.group_mut(&data)
+            .record_bangumi_backfill(
+                &api,
+                100,
+                "Demo Show",
+                &bf_already,
+                &season_completed,
+            )
+            .await;
+        r_bf.group_mut(&data)
+            .record_bangumi_subject_error(
+                &api,
+                100,
+                "Demo Show",
+                crate::sync_notify::REASON_UNMATCHED,
+                &provider_ids,
+                Some(1),
+            )
+            .await;
+        let s_bf = r_bf.into_summary();
+        assert_eq!(s_bf.items.first().map(|i| i.results.len()), Some(1));
+        assert!(matches!(
+            s_bf.items
+                .first()
+                .and_then(|i| i.results.first())
+                .map(|x| &x.outcome),
+            Some(crate::sync_notify::SyncOutcome::Failed {
+                reason,
+                url: Some(url),
+                open_mapping: false,
+                ..
+            }) if reason == crate::sync_notify::REASON_REQUEST_FAILED
+                && url == "https://bgm.tv/subject/100"
+        ));
+
+        // Current-session already-watched + 404: Partial showing the
+        // watched side, demoted reason.
+        let mut r_cur = super::SyncBatchReport::default();
+        r_cur
+            .group_mut(&data)
+            .bangumi_subject_mut(100)
+            .already_watched_eps
+            .push(3);
+        r_cur
+            .group_mut(&data)
+            .record_bangumi_subject_error(
+                &api,
+                100,
+                "Demo Show",
+                crate::sync_notify::REASON_UNMATCHED,
+                &provider_ids,
+                Some(1),
+            )
+            .await;
+        let s_cur = r_cur.into_summary();
+        assert_eq!(s_cur.items.first().map(|i| i.results.len()), Some(1));
+        assert!(matches!(
+            s_cur
+                .items
+                .first()
+                .and_then(|i| i.results.first())
+                .map(|x| &x.outcome),
+            Some(crate::sync_notify::SyncOutcome::Partial {
+                reason,
+                episodes_summary,
+                ..
+            }) if reason == crate::sync_notify::REASON_REQUEST_FAILED
+                && episodes_summary == "E3"
+        ));
+
+        // Movie already-watched + Stage-7 404: Partial, demoted.
+        let movie = PlaybackData {
+            item_type: "Movie".into(),
+            media_title: "Demo Movie".into(),
+            ..Default::default()
+        };
+        let mut r_movie = super::SyncBatchReport::default();
+        r_movie
+            .group_mut(&movie)
+            .bangumi_subject_mut(100)
+            .movie_already_watched = true;
+        r_movie
+            .group_mut(&movie)
+            .record_bangumi_subject_error(
+                &api,
+                100,
+                "Demo Movie",
+                crate::sync_notify::REASON_UNMATCHED,
+                &provider_ids,
+                None,
+            )
+            .await;
+        let s_movie = r_movie.into_summary();
+        assert_eq!(s_movie.items.first().map(|i| i.results.len()), Some(1));
+        assert!(matches!(
+            s_movie
+                .items
+                .first()
+                .and_then(|i| i.results.first())
+                .map(|x| &x.outcome),
+            Some(crate::sync_notify::SyncOutcome::Partial {
+                reason,
+                episodes_summary,
+                ..
+            }) if reason == crate::sync_notify::REASON_REQUEST_FAILED
+                && episodes_summary == "电影"
+        ));
+
+        // Chunked partial success at report level: 100 backfill
+        // episodes marked, then the next chunk's 404. Partial with
+        // demoted reason; the guard sees the marked progress.
+        let bf_chunked = super::BackfillCollectionResult {
+            consumed_indices: (1..=100).collect(),
+            marked_indices: (1..=100).collect(),
+            failed_indices: Vec::new(),
+            error: Some(crate::sync_notify::REASON_UNMATCHED),
+        };
+        let completed_101: std::collections::HashSet<i64> =
+            [101].into_iter().collect();
+        let mut r_chunk = super::SyncBatchReport::default();
+        r_chunk
+            .group_mut(&data)
+            .record_bangumi_backfill(
+                &api,
+                100,
+                "Demo Show",
+                &bf_chunked,
+                &completed_101,
+            )
+            .await;
+        r_chunk
+            .group_mut(&data)
+            .record_bangumi_subject_error(
+                &api,
+                100,
+                "Demo Show",
+                crate::sync_notify::REASON_UNMATCHED,
+                &provider_ids,
+                Some(1),
+            )
+            .await;
+        let s_chunk = r_chunk.into_summary();
+        assert_eq!(s_chunk.items.first().map(|i| i.results.len()), Some(1));
+        assert!(matches!(
+            s_chunk
+                .items
+                .first()
+                .and_then(|i| i.results.first())
+                .map(|x| &x.outcome),
+            Some(crate::sync_notify::SyncOutcome::Partial {
+                reason,
+                backfill_count: 100,
+                ..
+            }) if reason == crate::sync_notify::REASON_REQUEST_FAILED
+        ));
+
+        // Prior error + confirmed progress + 404: errors stay on the
+        // subject (no migration to a group entry).
+        let mut r_prev = super::SyncBatchReport::default();
+        {
+            let sr = r_prev.group_mut(&data).bangumi_subject_mut(100);
+            sr.current_eps.push(3);
+            sr.push_error("请求超时");
+        }
+        r_prev
+            .group_mut(&data)
+            .record_bangumi_subject_error(
+                &api,
+                100,
+                "Demo Show",
+                crate::sync_notify::REASON_UNMATCHED,
+                &provider_ids,
+                Some(1),
+            )
+            .await;
+        let s_prev = r_prev.into_summary();
+        assert_eq!(s_prev.items.first().map(|i| i.results.len()), Some(1));
+        assert!(matches!(
+            s_prev
+                .items
+                .first()
+                .and_then(|i| i.results.first())
+                .map(|x| &x.outcome),
+            Some(crate::sync_notify::SyncOutcome::Partial { reason, .. })
+                if *reason
+                    == format!(
+                        "请求超时 / {}",
+                        crate::sync_notify::REASON_REQUEST_FAILED
+                    )
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bangumi_backfill_over_100_partial_success_reaches_guard()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Subject 100 with 201 episodes (three candidate chunks);
+        // the first PATCH succeeds, the second 404s, the third
+        // chunk must never be attempted. Candidate chunking must
+        // surface the first chunk's marked indices alongside the
+        // error; a single all-candidates call would discard them
+        // inside the sync layer's internal PATCH chunking. The
+        // user-collection GET is memoized per settlement, so two
+        // chunks cost one pagination pass, not two.
+        let patch_calls = Arc::new(AtomicUsize::new(0));
+        let patch_bg = Arc::clone(&patch_calls);
+        let collection_gets = Arc::new(AtomicUsize::new(0));
+        let collection_bg = Arc::clone(&collection_gets);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let patch_c = Arc::clone(&patch_bg);
+                let collection_c = Arc::clone(&collection_bg);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(
+                        buf.get(..n).unwrap_or_default(),
+                    );
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (status, body) = if first_line
+                        .starts_with("PATCH /users/-/collections/100/episodes")
+                    {
+                        if patch_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                            (204, String::new())
+                        } else {
+                            (404, r#"{"title":"Not Found"}"#.to_owned())
+                        }
+                    } else if first_line.starts_with("GET /episodes") {
+                        let offset: usize = first_line
+                            .split("offset=")
+                            .nth(1)
+                            .and_then(|v| {
+                                v.split(|c: char| !c.is_ascii_digit())
+                                    .next()
+                                    .and_then(|d| d.parse().ok())
+                            })
+                            .unwrap_or(0);
+                        let end = (offset + 100).min(201);
+                        let eps: Vec<String> = (offset + 1..=end)
+                            .map(|i| {
+                                format!(
+                                    r#"{{"id":{},"sort":{i}.0,"ep":{i}.0,"name":"E{i}","name_cn":"","airdate":"2024-01-01"}}"#,
+                                    1000 + i
+                                )
+                            })
+                            .collect();
+                        (
+                            200,
+                            format!(
+                                r#"{{"total":201,"data":[{}]}}"#,
+                                eps.join(",")
+                            ),
+                        )
+                    } else if first_line.contains("/collections/100/episodes") {
+                        collection_c.fetch_add(1, Ordering::SeqCst);
+                        (200, r#"{"total":0,"data":[]}"#.to_owned())
+                    } else if first_line.contains("/collections/100") {
+                        (200, r#"{"type":3}"#.to_owned())
+                    } else {
+                        (200, r#"{}"#.to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let base_url = format!("http://{addr}");
+        let proxy = etlp_sync::SyncProxy::new(None, None, false);
+        let api = etlp_sync::BangumiApi::new(
+            "u",
+            "t",
+            false,
+            &base_url,
+            etlp_sync::new_bgm_read_cache(),
+            proxy.clone(),
+        )?;
+        let tmdb = etlp_sync::TmdbClient::new("k", &base_url, proxy)?;
+        let mut pending: std::collections::BTreeMap<i64, Option<String>> =
+            (1..=201).map(|i| (i, None)).collect();
+        let mut touched = std::collections::HashSet::new();
+        let bf_res = super::process_backfill_collection(
+            &api,
+            &tmdb,
+            None,
+            1,
+            100,
+            0,
+            etlp_config::DatePreference::Emby,
+            &std::collections::HashMap::new(),
+            &mut pending,
+            &mut touched,
+        )
+        .await;
+        assert_eq!(patch_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(collection_gets.load(Ordering::SeqCst), 1);
+        assert_eq!(bf_res.marked_indices.len(), 100);
+        assert_eq!(bf_res.consumed_indices.len(), 100);
+        assert_eq!(bf_res.error, Some(crate::sync_notify::REASON_UNMATCHED));
+        assert_eq!(pending.len(), 101);
+        assert_eq!(pending.keys().next(), Some(&101));
+        assert!(touched.contains(&100));
+
+        // The partial success reaches the report guard: Partial,
+        // not a mapping-routed group Failed.
+        let data = PlaybackData {
+            item_type: "Episode".into(),
+            series_name: "Demo Show".into(),
+            season_number: Some(1),
+            index: Some(201),
+            ..Default::default()
+        };
+        let provider_ids = std::collections::BTreeMap::new();
+        let completed: std::collections::HashSet<i64> =
+            [201].into_iter().collect();
+        let mut report = super::SyncBatchReport::default();
+        report
+            .group_mut(&data)
+            .record_bangumi_backfill(
+                &api,
+                100,
+                "Demo Show",
+                &bf_res,
+                &completed,
+            )
+            .await;
+        report
+            .group_mut(&data)
+            .record_bangumi_subject_error(
+                &api,
+                100,
+                "Demo Show",
+                crate::sync_notify::REASON_UNMATCHED,
+                &provider_ids,
+                Some(1),
+            )
+            .await;
+        let summary = report.into_summary();
+        assert_eq!(summary.items.first().map(|i| i.results.len()), Some(1));
+        assert!(matches!(
+            summary
+                .items
+                .first()
+                .and_then(|i| i.results.first())
+                .map(|x| &x.outcome),
+            Some(crate::sync_notify::SyncOutcome::Partial {
+                reason,
+                backfill_count: 100,
+                ..
+            }) if reason == crate::sync_notify::REASON_REQUEST_FAILED
+        ));
+        Ok(())
+    }
+
     // ── Local deviation P1-4 regression tests ──────────────────────────────
 
     #[test]

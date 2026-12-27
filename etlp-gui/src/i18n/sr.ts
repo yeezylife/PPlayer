@@ -10,6 +10,8 @@ export const sr: typeof zhCN = {
     ov_recent_sync_already: "Već odgledano",
     ov_recent_sync_failed: "Greška sinhronizacije",
     ov_recent_sync_open_mapping_tip: "Otvori mapiranje Bangumi ID-a da dodaš pravilo",
+    ov_recent_sync_search_bangumi: "Pretraži Bangumi za {target}",
+    ov_recent_sync_open_link_tip: "Otvori link",
     ov_recent_sync_multi_bgm: "{count} Bangumi stavki",
     ov_recent_sync_movie: "Film",
     ov_recent_sync_plus_eps: "+{count} ep.",

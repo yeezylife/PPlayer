@@ -2066,6 +2066,101 @@ body.platform-windows .content {
     border-color: color-mix(in srgb, var(--red) 45%, transparent);
 }
 
+.recent-sync-pill-split {
+    padding: 0;
+    gap: 0;
+    align-items: stretch;
+    overflow: hidden;
+    min-width: 0;
+}
+
+.recent-sync-pill-half {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    background: transparent;
+    border: none;
+    color: inherit;
+    font: inherit;
+    line-height: inherit;
+    cursor: pointer;
+    transition:
+        color 140ms ease,
+        background-color 140ms ease,
+        box-shadow 140ms ease;
+}
+
+.recent-sync-pill-half:focus-visible {
+    outline: none;
+}
+
+/* Logical padding so the wider outer edge stays on the outside in RTL,
+   where the flex row (and thus the two halves) mirror. */
+.recent-sync-pill-half-main {
+    padding-block: 4px;
+    padding-inline: 11px 8px;
+    min-width: 0;
+    flex: 0 1 auto;
+    overflow: hidden;
+}
+
+.recent-sync-pill-divider {
+    width: 1px;
+    align-self: stretch;
+    flex: 0 0 auto;
+    background: color-mix(in srgb, var(--text-3) 26%, transparent);
+    transition: background-color 140ms ease;
+}
+
+.recent-sync-pill-half-search {
+    flex: 0 0 auto;
+    padding-inline: 7px 9px;
+    color: var(--text-3);
+}
+
+/* Only the hovered/focused half lights up, so it is clear which of the
+   two actions a click would take; the pill border still tints as a whole
+   to keep the upstream pill look. The split pill's overflow: hidden
+   clips each half's background to the pill radius. */
+.recent-sync-pill-split.is-fail:has(.recent-sync-pill-half:hover),
+.recent-sync-pill-split.is-fail:has(.recent-sync-pill-half:focus-visible) {
+    border-color: color-mix(in srgb, var(--red) 45%, transparent);
+}
+
+.recent-sync-pill-split.is-fail:has(.recent-sync-pill-half:hover)
+    .recent-sync-pill-divider,
+.recent-sync-pill-split.is-fail:has(.recent-sync-pill-half:focus-visible)
+    .recent-sync-pill-divider {
+    background: color-mix(in srgb, var(--red) 45%, transparent);
+}
+
+.recent-sync-pill-split.is-fail .recent-sync-pill-half:hover,
+.recent-sync-pill-split.is-fail .recent-sync-pill-half:focus-visible {
+    color: var(--red);
+    background: var(--red-soft);
+}
+
+.recent-sync-pill-split.is-fail .recent-sync-pill-half:focus-visible {
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--red) 45%, transparent);
+}
+
+/* Local deviation from upstream: forced-colors mode strips the tint /
+   inset-shadow focus cues above, and both pill halves and link pills
+   suppress the default outline, leaving no visible focus. Restore a
+   system-color outline; the halves use a negative offset so it stays
+   inside the split pill's overflow: hidden clip. */
+@media (forced-colors: active) {
+    .recent-sync-pill.is-link:focus-visible {
+        outline: 2px solid Highlight;
+        outline-offset: 2px;
+    }
+
+    .recent-sync-pill-half:focus-visible {
+        outline: 2px solid Highlight;
+        outline-offset: -2px;
+    }
+}
+
 .recent-sync-pill-text {
     overflow: hidden;
     text-overflow: ellipsis;

@@ -3,6 +3,12 @@ import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useI18n } from "../i18n";
 import { useDocumentVisible } from "../hooks/useDocumentVisible";
+import {
+    isOpenableSyncUrl,
+    syncPillAction,
+    syncSubtitleKind,
+    syncSubtitleShowsMultiBgm,
+} from "./overviewSync";
 import type { UpdateInfo, UpdateInstallState, UpdateProgressEvent } from "../App";
 
 interface ServerStatus {
@@ -50,6 +56,7 @@ type SyncOutcome =
           url: string | null;
           open_mapping?: boolean;
           mapping_hint?: string | null;
+          search_url?: string | null;
       }
     | { kind: "no_op" };
 
@@ -96,20 +103,6 @@ function formatSyncTime(ts: number): string {
 
 function platformLabel(p: SyncPlatform): string {
     return p === "bangumi" ? "BGM" : "Trakt";
-}
-
-function recordHasFailure(rec: SyncRecord): boolean {
-    return rec.results.some(
-        (r) => r.outcome.kind === "failed" || r.outcome.kind === "partial",
-    );
-}
-
-function recordAllAlreadyWatched(rec: SyncRecord): boolean {
-    const actionable = rec.results.filter((r) => r.outcome.kind !== "no_op");
-    return (
-        actionable.length > 0 &&
-        actionable.every((r) => r.outcome.kind === "already_watched")
-    );
 }
 
 function displayEpisodeToken(token: string, t: ReturnType<typeof useI18n>): string {
@@ -259,18 +252,12 @@ export default function Overview({
         }
     }, [addToast]);
 
-    // Local deviation from upstream: only open https:// sync URLs. Record
-    // URLs come from backend sync results; refuse anything else (http:,
-    // file:, custom schemes) instead of handing it to the OS opener.
+    // Local deviation from upstream: only open https:// sync URLs (see
+    // isOpenableSyncUrl); refuse anything else instead of handing it to
+    // the OS opener.
     const handleOpenSyncUrl = useCallback(
         async (url: string) => {
-            let isHttps: boolean;
-            try {
-                isHttps = new URL(url).protocol === "https:";
-            } catch {
-                isHttps = false;
-            }
-            if (!isHttps) {
+            if (!isOpenableSyncUrl(url)) {
                 addToast(t("toast_open_failed"), true);
                 return;
             }
@@ -516,13 +503,13 @@ export default function Overview({
                                 const actionable = rec.results.filter(
                                     (r) => r.outcome.kind !== "no_op",
                                 );
-                                const hasFail = recordHasFailure(rec);
-                                const allAlready = recordAllAlreadyWatched(rec);
-                                const dotClass = hasFail
-                                    ? "is-fail"
-                                    : allAlready
-                                      ? "is-muted"
-                                      : "is-ok";
+                                const subtitleKind = syncSubtitleKind(rec);
+                                const dotClass =
+                                    subtitleKind === "failed"
+                                        ? "is-fail"
+                                        : subtitleKind === "already"
+                                          ? "is-muted"
+                                          : "is-ok";
                                 const baseTitle = rec.series_title?.trim() || rec.title;
                                 const watchedToken = displayEpisodeToken(
                                     rec.watched_summary?.trim() || "",
@@ -541,21 +528,23 @@ export default function Overview({
                                 const subParts: string[] = [];
                                 const timeStr = formatSyncTime(rec.timestamp_ms);
                                 if (timeStr) subParts.push(timeStr);
-                                if (hasFail) {
-                                    subParts.push(t("ov_recent_sync_failed"));
-                                } else if (allAlready) {
-                                    subParts.push(t("ov_recent_sync_already"));
-                                } else if (!watchedToken && rec.backfill_count > 0) {
-                                    subParts.push(t("ov_recent_sync_backfill"));
-                                } else {
-                                    subParts.push(t("ov_recent_sync_completed"));
-                                    if (bgmCount > 1) {
-                                        subParts.push(
-                                            t("ov_recent_sync_multi_bgm", {
-                                                count: String(bgmCount),
-                                            }),
-                                        );
-                                    }
+                                subParts.push(
+                                    t(
+                                        subtitleKind === "failed"
+                                            ? "ov_recent_sync_failed"
+                                            : subtitleKind === "already"
+                                              ? "ov_recent_sync_already"
+                                              : subtitleKind === "backfill"
+                                                ? "ov_recent_sync_backfill"
+                                                : "ov_recent_sync_completed",
+                                    ),
+                                );
+                                if (syncSubtitleShowsMultiBgm(subtitleKind, bgmCount)) {
+                                    subParts.push(
+                                        t("ov_recent_sync_multi_bgm", {
+                                            count: String(bgmCount),
+                                        }),
+                                    );
                                 }
 
                                 return (
@@ -781,17 +770,25 @@ export default function Overview({
                                                 const pillText = isAlready
                                                     ? `${pLabel} · ${pillTarget} · ${t("ov_recent_sync_already")}`
                                                     : `${pLabel} · ${pillTarget}`;
-                                                const url = r.outcome.url;
-                                                const canJumpMapping =
-                                                    !url &&
-                                                    r.platform === "bangumi" &&
-                                                    r.outcome.kind === "failed" &&
-                                                    Boolean(r.outcome.open_mapping);
-                                                const mappingHint =
-                                                    r.outcome.kind === "failed"
-                                                        ? (r.outcome.mapping_hint ??
-                                                          undefined)
-                                                        : undefined;
+                                                const action = syncPillAction(
+                                                    r.platform,
+                                                    r.outcome,
+                                                );
+                                                // Local deviation from
+                                                // upstream: distinct
+                                                // accessible names per pill
+                                                // action, instead of every
+                                                // button reading as the
+                                                // pill text (indistinguishable
+                                                // from a static pill). The
+                                                // link pill names opening
+                                                // the link, the split main
+                                                // half / mapping-only pill
+                                                // the mapping jump, and the
+                                                // search half the Bangumi
+                                                // search.
+                                                const mappingLabel = `${pillText} — ${t("ov_recent_sync_open_mapping_tip")}`;
+                                                const linkLabel = `${pillText} — ${t("ov_recent_sync_open_link_tip")}`;
 
                                                 const inner = (
                                                     <span className="recent-sync-pill-text">
@@ -799,18 +796,19 @@ export default function Overview({
                                                     </span>
                                                 );
 
-                                                if (url) {
+                                                if (action.kind === "link") {
                                                     return (
                                                         <button
                                                             key={`${rec.id}-p-${r.platform}-${idx}`}
                                                             type="button"
                                                             className={`${cls} is-link`}
                                                             title={formatSyncPillTooltip(
-                                                                url,
+                                                                action.url,
                                                             )}
+                                                            aria-label={linkLabel}
                                                             onClick={() =>
                                                                 void handleOpenSyncUrl(
-                                                                    url,
+                                                                    action.url,
                                                                 )
                                                             }
                                                         >
@@ -818,7 +816,72 @@ export default function Overview({
                                                         </button>
                                                     );
                                                 }
-                                                if (canJumpMapping) {
+                                                if (action.kind === "split") {
+                                                    return (
+                                                        <span
+                                                            key={`${rec.id}-p-${r.platform}-${idx}`}
+                                                            className={`${cls} recent-sync-pill-split`}
+                                                        >
+                                                            <button
+                                                                type="button"
+                                                                className="recent-sync-pill-half recent-sync-pill-half-main"
+                                                                title={t(
+                                                                    "ov_recent_sync_open_mapping_tip",
+                                                                )}
+                                                                aria-label={mappingLabel}
+                                                                onClick={() =>
+                                                                    onOpenBangumiMapping(
+                                                                        action.mappingHint,
+                                                                    )
+                                                                }
+                                                            >
+                                                                {inner}
+                                                            </button>
+                                                            <span
+                                                                className="recent-sync-pill-divider"
+                                                                aria-hidden="true"
+                                                            />
+                                                            <button
+                                                                type="button"
+                                                                className="recent-sync-pill-half recent-sync-pill-half-search"
+                                                                title={formatSyncPillTooltip(
+                                                                    action.searchUrl,
+                                                                )}
+                                                                aria-label={t(
+                                                                    "ov_recent_sync_search_bangumi",
+                                                                    {
+                                                                        target: pillTarget,
+                                                                    },
+                                                                )}
+                                                                onClick={() =>
+                                                                    void handleOpenSyncUrl(
+                                                                        action.searchUrl,
+                                                                    )
+                                                                }
+                                                            >
+                                                                <svg
+                                                                    viewBox="0 0 16 16"
+                                                                    width="12"
+                                                                    height="12"
+                                                                    fill="none"
+                                                                    stroke="currentColor"
+                                                                    strokeWidth="1.6"
+                                                                    strokeLinecap="round"
+                                                                    strokeLinejoin="round"
+                                                                    aria-hidden="true"
+                                                                >
+                                                                    <circle
+                                                                        cx="7"
+                                                                        cy="7"
+                                                                        r="4.5"
+                                                                    />
+                                                                    <path d="M10.5 10.5L13.5 13.5" />
+                                                                </svg>
+                                                            </button>
+                                                        </span>
+                                                    );
+                                                }
+                                                if (action.kind === "mapping") {
                                                     return (
                                                         <button
                                                             key={`${rec.id}-p-${r.platform}-${idx}`}
@@ -827,9 +890,10 @@ export default function Overview({
                                                             title={t(
                                                                 "ov_recent_sync_open_mapping_tip",
                                                             )}
+                                                            aria-label={mappingLabel}
                                                             onClick={() =>
                                                                 onOpenBangumiMapping(
-                                                                    mappingHint,
+                                                                    action.mappingHint,
                                                                 )
                                                             }
                                                         >

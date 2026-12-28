@@ -510,8 +510,8 @@
         <button id="sideSortBtn" title="服务器排序" aria-label="服务器排序">
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d="M8 4v13M5 14l3 3 3-3M16 20V7M13 10l3-3 3 3"/></svg></button>
-        <button id="sideRefreshBtn" title="刷新数据（清缓存）"
-          aria-label="刷新数据（清缓存）">
+        <button id="sideRefreshBtn" title="清除当前服务器缓存"
+          aria-label="清除当前服务器缓存">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 3v4h-4"/></svg></button>
       </span></div>
     <div id="serverList"></div>
@@ -525,10 +525,8 @@
       <button id="aggregateSelectBtn">聚合搜索选择</button>
       <button id="addServerBtn">添加服务器</button>
       <button id="removeServerBtn">删除当前服务器</button>
-      <button id="refreshBtn"
-        title="清掉浏览数据缓存，重新从服务器拉取（图片缓存保留）">刷新数据</button>
       <button id="clearCacheBtn"
-        title="清掉所有服务器的全部缓存，包括图片">清除缓存</button>
+        title="清掉所有服务器的全部缓存，包括图片">清除所有服务器缓存</button>
     </div>
   </div>
 </aside>
@@ -553,7 +551,7 @@
   </div>
   <div class="header-right">
     <button id="topRefreshBtn" class="icon-btn hidden"
-      title="刷新数据（清缓存）" aria-label="刷新数据（清缓存）"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 3v4h-4"/></svg></button>
+      title="清除当前服务器缓存" aria-label="清除当前服务器缓存"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 3v4h-4"/></svg></button>
   </div>
 </header>
 <main>
@@ -577,7 +575,7 @@
       PPlayer 本地程序发出，服务器看不到浏览器。
       用户名、密码和 token 保存在本机，token 过期会自动重新登录。
       浏览数据和图片会缓存在安装目录的 cache 文件夹里，重复打开
-      不再请求服务器；服务器有新内容时在左下角设置里点“刷新数据”。</p>
+      不再请求服务器；服务器有新内容时点右上角刷新按钮清除当前服务器缓存。</p>
   </section>
   <section id="editPanel" class="panel hidden">
     <h2>编辑当前服务器</h2>
@@ -1774,7 +1772,7 @@ function renderDetail(item, defaults = {},
         <div class="actions">${playButtons}</div>
         ${pickers}
         ${pickers ? '<div class="muted" style="font-size:12px">' +
-          '版本/轨道信息来自本地缓存，与服务器不一致时在设置里点“刷新数据”</div>' : ""}
+          '版本/轨道信息来自本地缓存，与服务器不一致时回主页点右上角刷新按钮清除当前服务器缓存</div>' : ""}
         <div class="overview">${esc(item.Overview || "")}</div>
       </div>
     </div>
@@ -2038,7 +2036,7 @@ function updateTopRefreshTitle() {
   if (!btn) return;
   const detail = currentPage === "detail" && detailSeriesCtx;
   const label = detail
-    ? "刷新剧集列表（图片缓存保留）" : "刷新数据（清缓存）";
+    ? "刷新剧集列表" : "清除当前服务器缓存";
   btn.title = label;
   btn.setAttribute("aria-label", label);
 }
@@ -2088,7 +2086,7 @@ function homeRowLibraries() {
 // open, returning home): continue-watching is refetched from
 // the server (one request, coalesced backend-side with any
 // fetch from the last 10 seconds), so progress made elsewhere
-// shows up without a manual 刷新数据. The foreground render
+// shows up without a manual cache clear. The foreground render
 // is stale-while-revalidate: cached posters paint first, then
 // the forced fetch swaps fresh data in with no skeleton, so a
 // slow or dead server never blanks home behind placeholders
@@ -2184,7 +2182,7 @@ async function renderHome(seq, keepExisting = false,
   // 继续播放/最新上映 behind its skeleton. Same parameters as
   // the library list's first page (listParams), so this shares
   // its local cache entry, list-tier TTL included: rows refresh
-  // on 刷新数据 or TTL expiry, like the list page, and opening
+  // on cache clear or TTL expiry, like the list page, and opening
   // the library from the row title costs no server request
   // while cached. Render 24 of the 36 (a row shows ~10, the
   // rest is arrow scroll, images lazy-load).
@@ -2753,12 +2751,13 @@ for (const id of ["homeBtn", "brandBtn"])
   $(id).addEventListener("click", goHomeView);
 $("sideAddBtn").addEventListener("click", () => $("addServerBtn").click());
 $("sideSortBtn").addEventListener("click", () => $("sortServersBtn").click());
-$("sideRefreshBtn").addEventListener("click", () => $("refreshBtn").click());
+$("sideRefreshBtn").addEventListener("click",
+  () => clearCache("api", "刷新"));
 $("topRefreshBtn").addEventListener("click", () => {
   if (currentPage === "detail" && detailSeriesCtx)
     refreshDetailEpisodes();
   else
-    $("refreshBtn").click();
+    clearCache("api", "刷新");
 });
 function showEditPanel() {
   currentPage = "panel";
@@ -3296,10 +3295,9 @@ async function clearCache(scope, label) {
     await showView(currentView, false);
   } catch (e) { toast(e.message); }
 }
-$("refreshBtn").addEventListener("click", () => clearCache("api", "刷新"));
 $("clearCacheBtn").addEventListener("click", () => {
   if (confirm("清掉所有服务器的全部缓存（包括图片）？"))
-    clearCache("all", "清除缓存");
+    clearCache("all", "清除所有服务器缓存");
 });
 window.addEventListener("blur", () => {
   // Press released outside the browser: mouseup may never

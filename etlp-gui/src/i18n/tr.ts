@@ -227,10 +227,10 @@ export const tr: typeof zhCN = {
     sys_trakt_enabled_desc: "Kapalıyken izleme verileri Trakt ile eşitlenmez",
     sys_trakt_setup_title: "Kurulum",
     sys_trakt_setup_step1:
-        "1. Trakt Client ID ve Client Secret girin — uyumlu herkese açık uygulama bilgilerini kullanabilir veya Trakt'ta kendi uygulamanızı oluşturabilirsiniz: ",
+        "1. Bir Trakt Client ID girin (yeni PKCE uygulamaları için Client Secret alanını boş bırakın; eski uygulamalar veya uyumlu herkese açık bilgiler için her ikisini de girin) ya da Trakt üzerinde uygulama oluşturun: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
     sys_trakt_setup_step2:
-        "2. Kendi uygulamanızı oluştururken zorunlu 'Redirect uri' alanına aşağıdaki adresi girin (varsayılan cihaz kodu yetkilendirmesi, herkese açık bilgilerde bu adresin eşleşmesini gerektirmez):",
+        '2. Uygulamanızı oluştururken "Redirect uri" alanına aşağıdaki adresi girin (gizli anahtarsız PKCE yetkilendirmesi için gereklidir; Client Secret ile cihaz kodu yetkilendirmesinde eşleşmesi gerekmez):',
     sys_trakt_setup_step3:
         '3. Aşağıdaki alanları doldurduktan sonra sağ üstteki "Yetkilendirmeyi Yenile" düğmesine tıklayıp açılan sayfada onaylayın.',
     sys_trakt_setup_copy: "Kopyala",
@@ -242,8 +242,8 @@ export const tr: typeof zhCN = {
     sys_trakt_id_placeholder: "Trakt'ı devre dışı bırakmak için boş bırakın",
     sys_trakt_secret: "Client Secret",
     sys_trakt_secret_desc:
-        "trakt.tv'de uygulama oluştururken alınır — devre dışı bırakmak için boş bırakın",
-    sys_trakt_secret_placeholder: "Trakt'ı devre dışı bırakmak için boş bırakın",
+        "İsteğe bağlı: yeni PKCE uygulamaları için boş bırakın; eski cihaz kodu yetkilendirmesi için doldurun",
+    sys_trakt_secret_placeholder: "İsteğe bağlı (PKCE uygulamaları için boş bırakın)",
     sys_trakt_user: "Kullanıcı Adı",
     sys_trakt_user_desc: "Trakt kullanıcı adınız (görünen takma ad değil)",
     sys_trakt_user_placeholder: "örn. your_trakt_user",
@@ -397,6 +397,10 @@ export const tr: typeof zhCN = {
     ov_update_dismiss: "Bu Sürümü Atla",
     ov_update_downloading: "Güncelleme indiriliyor…",
     ov_update_failed: "Güncelleme başarısız",
+    ov_update_rate_limited:
+        "GitHub istek sınırına ulaşıldı. Daha sonra tekrar deneyin veya ağ düğümünü değiştirin.",
+    ov_update_checksum_mismatch:
+        "Güncelleme paketi bütünlük doğrulaması başarısız (SHA-256 uyuşmuyor). Kurulum iptal edildi; lütfen tekrar deneyin.",
     ov_update_extracting: "Güncelleme çıkarılıyor…",
     ov_update_installing: "Yeni sürüm yükleniyor…",
     sys_privacy: "Gizlilik",

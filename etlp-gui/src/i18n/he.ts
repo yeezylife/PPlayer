@@ -223,10 +223,10 @@ export const he: typeof zhCN = {
     sys_trakt_enabled_desc: "כאשר כבוי, נתוני צפייה לא יסונכרנו ל-Trakt",
     sys_trakt_setup_title: "הגדרה",
     sys_trakt_setup_step1:
-        "1. הזן Trakt Client ID ו-Client Secret — ניתן להשתמש בפרטי אפליקציה ציבורית תואמת או ליצור אפליקציה משלך ב-Trakt: ",
+        "1. הזן Trakt Client ID (השאר את Client Secret ריק עבור אפליקציות PKCE חדשות; הזן את שניהם עבור אפליקציות ישנות או פרטים ציבוריים תואמים), או צור אפליקציה ב-Trakt: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
     sys_trakt_setup_step2:
-        "2. בעת יצירת אפליקציה משלך, הזן את הכתובת למטה בשדה החובה 'Redirect uri' (אימות באמצעות קוד מכשיר משמש כברירת מחדל ואינו דורש התאמה של כתובת זו בעת שימוש בפרטים ציבוריים):",
+        '2. בעת יצירת האפליקציה, הגדר את "Redirect uri" לכתובת למטה (נדרש עבור אימות PKCE ללא סוד; לא נדרש בעת שימוש ב-Client Secret עם אימות קוד מכשיר):',
     sys_trakt_setup_step3:
         '3. לאחר מילוי השדות למטה, לחץ על "רענן הרשאה" בפינה העליונה ואשר בדף שייפתח.',
     sys_trakt_setup_copy: "העתק",
@@ -236,8 +236,9 @@ export const he: typeof zhCN = {
     sys_trakt_id_desc: "מתקבל בעת יצירת אפליקציה ב-trakt.tv — השאר ריק להשבתה",
     sys_trakt_id_placeholder: "השאר ריק להשבתת Trakt",
     sys_trakt_secret: "Client Secret",
-    sys_trakt_secret_desc: "מתקבל בעת יצירת אפליקציה ב-trakt.tv — השאר ריק להשבתה",
-    sys_trakt_secret_placeholder: "השאר ריק להשבתת Trakt",
+    sys_trakt_secret_desc:
+        "אופציונלי: השאר ריק עבור אפליקציות PKCE חדשות; מלא כדי להשתמש באימות קוד מכשיר ישן",
+    sys_trakt_secret_placeholder: "אופציונלי (השאר ריק ל-PKCE)",
     sys_trakt_user: "שם משתמש",
     sys_trakt_user_desc: "שם המשתמש שלך ב-Trakt (לא שם הצג)",
     sys_trakt_user_placeholder: "לדוג׳ your_trakt_user",
@@ -385,6 +386,10 @@ export const he: typeof zhCN = {
     ov_update_dismiss: "דלג על גרסה זו",
     ov_update_downloading: "מוריד עדכון…",
     ov_update_failed: "העדכון נכשל",
+    ov_update_rate_limited:
+        "הגעת למגבלת הבקשות של GitHub. נסה שוב מאוחר יותר או החלף צומת רשת.",
+    ov_update_checksum_mismatch:
+        "אימות שלמות חבילת העדכון נכשל (אי-התאמת SHA-256). ההתקנה בוטלה; נסה שוב.",
     ov_update_extracting: "מחלץ עדכון…",
     ov_update_installing: "מתקין את הגרסה החדשה…",
     sys_privacy: "פרטיות",

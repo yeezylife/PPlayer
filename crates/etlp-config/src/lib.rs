@@ -353,6 +353,14 @@ fn default_redirect_uri() -> String {
 }
 
 /// Return the local Trakt OAuth callback URI for the given server port.
+///
+/// NOTE (unverified compatibility): this localhost callback is
+/// the upstream etlp/Kiseki design. Trakt's current PKCE docs
+/// require an HTTPS redirect URI and advise against localhost;
+/// whether Trakt accepts this URI for secret-less PKCE apps has
+/// not been verified against a real Trakt application. If it
+/// does not, PKCE login needs an HTTPS callback scheme or
+/// Device Flow instead.
 #[must_use]
 pub fn trakt_redirect_uri(listen_port: u32) -> String {
     format!("http://localhost:{listen_port}/trakt_auth")

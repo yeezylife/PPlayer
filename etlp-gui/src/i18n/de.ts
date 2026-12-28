@@ -232,10 +232,10 @@ export const de: typeof zhCN = {
         "Wenn deaktiviert, werden keine Wiedergabedaten an Trakt synchronisiert",
     sys_trakt_setup_title: "Einrichtung",
     sys_trakt_setup_step1:
-        "1. Trakt Client ID & Secret eingeben — kompatible öffentliche App-Zugangsdaten wiederverwenden oder eine eigene App auf Trakt erstellen: ",
+        "1. Trakt Client ID eingeben (Client Secret für neue PKCE-Apps leer lassen; für ältere Apps oder kompatible öffentliche Zugangsdaten beides eingeben) oder eine App auf Trakt erstellen: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
     sys_trakt_setup_step2:
-        "2. Beim Erstellen einer eigenen App die untenstehende Adresse als Pflichtfeld „Redirect uri“ eintragen (standardmäßig wird Device-Code-Auth verwendet, sodass öffentliche Zugangsdaten diese URI nicht abgleichen müssen):",
+        "2. Trage beim Erstellen der App die untenstehende Adresse als „Redirect uri“ ein (für PKCE-Auth ohne Secret erforderlich; bei Gerätecode-Auth mit Client Secret nicht nötig):",
     sys_trakt_setup_step3:
         "3. Nach dem Ausfüllen oben rechts auf „Autorisierung aktualisieren“ klicken und auf der geöffneten Seite bestätigen.",
     sys_trakt_setup_copy: "Kopieren",
@@ -248,8 +248,8 @@ export const de: typeof zhCN = {
     sys_trakt_id_placeholder: "Leer lassen, um Trakt zu deaktivieren",
     sys_trakt_secret: "Client-Secret",
     sys_trakt_secret_desc:
-        "Nach dem Erstellen einer App auf trakt.tv erhältlich – leer lassen zum Deaktivieren",
-    sys_trakt_secret_placeholder: "Leer lassen, um Trakt zu deaktivieren",
+        "Optional: für neue PKCE-Apps leer lassen; bei Eingabe wird die ältere Gerätecode-Auth verwendet",
+    sys_trakt_secret_placeholder: "Optional (für PKCE-Apps leer lassen)",
     sys_trakt_user: "Benutzername",
     sys_trakt_user_desc: "Ihr Trakt-Benutzername (nicht der Anzeigename)",
     sys_trakt_user_placeholder: "z. B. your_trakt_user",
@@ -409,6 +409,10 @@ export const de: typeof zhCN = {
     ov_update_dismiss: "Diese Version ignorieren",
     ov_update_downloading: "Update wird heruntergeladen…",
     ov_update_failed: "Update fehlgeschlagen",
+    ov_update_rate_limited:
+        "GitHub-Anfragelimit erreicht. Bitte später erneut versuchen oder den Netzwerkknoten wechseln.",
+    ov_update_checksum_mismatch:
+        "Prüfsummenprüfung des Update-Pakets fehlgeschlagen (SHA-256 stimmt nicht überein). Installation abgebrochen; bitte erneut versuchen.",
     ov_update_extracting: "Update wird entpackt…",
     ov_update_installing: "Neue Version wird installiert…",
     sys_privacy: "Datenschutz",

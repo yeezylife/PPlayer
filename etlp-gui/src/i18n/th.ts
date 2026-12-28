@@ -226,10 +226,10 @@ export const th: typeof zhCN = {
     sys_trakt_enabled_desc: "เมื่อปิด จะไม่ซิงค์ข้อมูลการรับชมไปยัง Trakt",
     sys_trakt_setup_title: "การตั้งค่า",
     sys_trakt_setup_step1:
-        "1. กรอก Trakt Client ID และ Client Secret — ใช้ข้อมูลแอปสาธารณะที่เข้ากันได้ หรือสร้างแอปของคุณเองบน Trakt: ",
+        "1. กรอก Trakt Client ID (ปล่อย Client Secret ว่างไว้สำหรับแอป PKCE รุ่นใหม่ หรือกรอกทั้งสองช่องสำหรับแอปรุ่นเก่า/ข้อมูลสาธารณะที่เข้ากันได้) หรือสร้างแอปบน Trakt: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
     sys_trakt_setup_step2:
-        "2. เมื่อสร้างแอปเอง ให้กรอกที่อยู่ด้านล่างในช่อง 'Redirect uri' ที่จำเป็นต้องระบุ (ระบบใช้การยืนยันด้วยรหัสอุปกรณ์เป็นค่าเริ่มต้น จึงไม่จำเป็นต้องตรงกับที่อยู่นี้เมื่อใช้ข้อมูลสาธารณะ):",
+        '2. เมื่อสร้างแอป ให้ตั้งค่า "Redirect uri" เป็นที่อยู่ด้านล่าง (จำเป็นสำหรับการยืนยันแบบ PKCE ที่ไม่มี Secret แต่ไม่จำเป็นต้องตรงกันเมื่อใช้ Client Secret กับรหัสอุปกรณ์):',
     sys_trakt_setup_step3:
         '3. หลังกรอกข้อมูลด้านล่างเสร็จแล้ว คลิก "รีเฟรชการอนุญาต" ที่มุมขวาบนและกดยืนยันบนหน้าเว็บที่เปิดขึ้น',
     sys_trakt_setup_copy: "คัดลอก",
@@ -239,8 +239,9 @@ export const th: typeof zhCN = {
     sys_trakt_id_desc: "ได้รับเมื่อสร้างแอปบน trakt.tv — ปล่อยว่างเพื่อปิดใช้งาน",
     sys_trakt_id_placeholder: "ปล่อยว่างเพื่อปิดใช้งาน Trakt",
     sys_trakt_secret: "Client Secret",
-    sys_trakt_secret_desc: "ได้รับเมื่อสร้างแอปบน trakt.tv — ปล่อยว่างเพื่อปิดใช้งาน",
-    sys_trakt_secret_placeholder: "ปล่อยว่างเพื่อปิดใช้งาน Trakt",
+    sys_trakt_secret_desc:
+        "ไม่บังคับ: ปล่อยว่างไว้สำหรับแอป PKCE รุ่นใหม่ หากกรอกจะใช้การยืนยันด้วยรหัสอุปกรณ์แบบเดิม",
+    sys_trakt_secret_placeholder: "ไม่บังคับ (เว้นว่างสำหรับแอป PKCE)",
     sys_trakt_user: "ชื่อผู้ใช้",
     sys_trakt_user_desc: "ชื่อผู้ใช้ Trakt ของคุณ (ไม่ใช่ชื่อที่แสดง)",
     sys_trakt_user_placeholder: "เช่น your_trakt_user",
@@ -391,6 +392,10 @@ export const th: typeof zhCN = {
     ov_update_dismiss: "ข้ามเวอร์ชันนี้",
     ov_update_downloading: "กำลังดาวน์โหลดการอัปเดต…",
     ov_update_failed: "การอัปเดตล้มเหลว",
+    ov_update_rate_limited:
+        "ถึงขีดจำกัดคำขอของ GitHub แล้ว โปรดลองใหม่ภายหลังหรือสลับโหนดเครือข่าย",
+    ov_update_checksum_mismatch:
+        "การตรวจสอบความถูกต้องของแพ็กเกจล้มเหลว (SHA-256 ไม่ตรงกัน) ยกเลิกการติดตั้งแล้ว โปรดลองใหม่",
     ov_update_extracting: "กำลังแตกไฟล์อัปเดต…",
     ov_update_installing: "กำลังติดตั้งเวอร์ชันใหม่…",
     sys_privacy: "ความเป็นส่วนตัว",

@@ -233,10 +233,10 @@ export const pt: typeof zhCN = {
         "Quando desligado, nenhum dado de visualização é sincronizado com o Trakt",
     sys_trakt_setup_title: "Configuração",
     sys_trakt_setup_step1:
-        "1. Insira um Client ID e Client Secret do Trakt — reutilize credenciais públicas compatíveis ou crie sua própria aplicação no Trakt: ",
+        "1. Insira um Client ID do Trakt (deixe Client Secret vazio para novas aplicações PKCE; preencha ambos para aplicações antigas ou credenciais públicas compatíveis), ou crie uma aplicação no Trakt: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
     sys_trakt_setup_step2:
-        '2. Ao criar sua própria aplicação, preencha o campo obrigatório "Redirect uri" com o endereço abaixo (a autorização por código de dispositivo é usada por padrão e não exige correspondência ao reutilizar credenciais públicas):',
+        '2. Ao criar a sua aplicação, defina "Redirect uri" com o endereço abaixo (obrigatório para autenticação PKCE sem segredo; dispensável ao usar Client Secret com código de dispositivo):',
     sys_trakt_setup_step3:
         '3. Após preencher os campos abaixo, clique em "Atualizar autorização" no canto superior direito e aprove na página aberta.',
     sys_trakt_setup_copy: "Copiar",
@@ -248,8 +248,8 @@ export const pt: typeof zhCN = {
     sys_trakt_id_placeholder: "Deixe vazio para desativar o Trakt",
     sys_trakt_secret: "Client Secret",
     sys_trakt_secret_desc:
-        "Obtido após criar uma aplicação no trakt.tv — deixe vazio para desativar",
-    sys_trakt_secret_placeholder: "Deixe vazio para desativar o Trakt",
+        "Opcional: deixe vazio para novas aplicações PKCE; preencha para usar a autenticação antiga por código de dispositivo",
+    sys_trakt_secret_placeholder: "Opcional (vazio para apps PKCE)",
     sys_trakt_user: "Nome de utilizador",
     sys_trakt_user_desc: "O seu nome de utilizador do Trakt (não a alcunha apresentada)",
     sys_trakt_user_placeholder: "ex. your_trakt_user",
@@ -406,6 +406,10 @@ export const pt: typeof zhCN = {
     ov_update_dismiss: "Ignorar esta versão",
     ov_update_downloading: "Baixando atualização…",
     ov_update_failed: "Falha na atualização",
+    ov_update_rate_limited:
+        "Limite de solicitações do GitHub atingido. Tente novamente mais tarde ou troque o nó de rede.",
+    ov_update_checksum_mismatch:
+        "Falha na verificação de integridade do pacote (SHA-256 incompatível). Instalação cancelada; tente novamente.",
     ov_update_extracting: "Extraindo atualização…",
     ov_update_installing: "Instalando a nova versão…",
     sys_privacy: "Privacidade",

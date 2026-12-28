@@ -234,10 +234,10 @@ export const zhTW: typeof zhCN = {
     sys_trakt_enabled_desc: "關閉後不再同步任何觀看資料到 Trakt",
     sys_trakt_setup_title: "設定步驟",
     sys_trakt_setup_step1:
-        "1. 填入 Trakt 應用程式 ID 與密鑰：可直接複用相容公共專案的憑證，或在 Trakt 自行建立應用程式：",
+        "1. 填入 Trakt 應用程式 ID（新版 PKCE 應用程式無需密鑰；舊版帶密鑰應用程式或公共憑證可同時填入密鑰），可在 Trakt 建立應用程式：",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
     sys_trakt_setup_step2:
-        "2. 自行建立時表單必填的「Redirect uri」可填入下方位址（預設使用裝置碼授權，複用公共憑證時無需符合此位址）：",
+        "2. 在 Trakt 建立應用程式時，將「Redirect uri」設為下方位址（新版無密鑰 PKCE 授權依賴此回呼位址；填寫密鑰走裝置碼授權時無需符合）：",
     sys_trakt_setup_step3:
         "3. 填完下方設定後，點擊右上角「重新整理授權」，在彈出的網頁中確認即可完成登入",
     sys_trakt_setup_copy: "複製",
@@ -247,8 +247,8 @@ export const zhTW: typeof zhCN = {
     sys_trakt_id_desc: "在 trakt.tv 建立應用程式後取得；留空停用",
     sys_trakt_id_placeholder: "留空停用 Trakt 整合",
     sys_trakt_secret: "應用程式密鑰",
-    sys_trakt_secret_desc: "在 trakt.tv 建立應用程式後取得；留空停用",
-    sys_trakt_secret_placeholder: "留空停用 Trakt 整合",
+    sys_trakt_secret_desc: "選填：新版 PKCE 應用程式留空即可；填寫後將使用舊版裝置碼授權",
+    sys_trakt_secret_placeholder: "選填（新版 PKCE 應用程式留空）",
     sys_trakt_user: "使用者名稱",
     sys_trakt_user_desc: "你的 Trakt 使用者名稱（不是顯示暱稱）",
     sys_trakt_user_placeholder: "例：your_trakt_user",
@@ -410,6 +410,9 @@ export const zhTW: typeof zhCN = {
     ov_update_installing: "新版本開始安裝…",
     ov_update_completed: "已更新至 {version}",
     ov_update_in_progress: "更新正在進行中，請稍候",
+    ov_update_rate_limited: "GitHub 請求過於頻繁，請稍後再試或切換網路節點",
+    ov_update_checksum_mismatch:
+        "安裝包完整性校驗失敗（SHA-256 不相符），已取消安裝，請重試",
     sys_privacy: "隱私",
     sys_no_progress: "停用播放進度回報",
     sys_no_progress_desc: "開啟後不向 Emby/Jellyfin 伺服器傳送播放進度",

@@ -40,9 +40,10 @@ pub use bangumi_map::{
 pub use error::{Result, SyncError};
 pub use tmdb::TmdbClient;
 pub use trakt::{
-    DeviceCodeResponse, ScrobbleAction, TraktApi, TraktEpisode,
+    DeviceCodeResponse, PkcePair, ScrobbleAction, TraktApi, TraktEpisode,
     TraktHistoryItem, TraktIds, TraktItemKind, TraktResolvedIds,
-    TraktShowHistory, TraktToken, sync_history, trakt_authorize_url,
+    TraktShowHistory, TraktToken, generate_pkce_pair, pkce_s256_challenge,
+    sync_history, trakt_authorize_url, trakt_pkce_authorize_url,
 };
 
 /// Proxy configuration forwarded from the app config to sync HTTP clients.

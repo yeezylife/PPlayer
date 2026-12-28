@@ -252,6 +252,7 @@ struct StructuredRules {
     enable_host_kv: Regex,
     cookie_prefix: Regex,
     secret_kv: Regex,
+    oauth_param: Regex,
     bearer_auth: Regex,
     auth_prefix: Regex,
     device_id_kv: Regex,
@@ -296,7 +297,15 @@ impl StructuredRules {
                 r"(?i)\b(?:set-cookie|cookie)[\x22']?[ \t]*[:=][ \t]*",
             ),
             secret_kv: compile_regex(
-                r"(?i)\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|token|x-emby-token|x-mediabrowser-token|x-plex-token|x-plex-client-identifier|client[_-]?identifier|client[_-]?id|auth[_-]?key|signature|sig|sign|client[_-]?secret|trakt-api-key|password|passwd|secret|session[_-]?id)[\x22']?\s*[:=]\s*[\x22']?)([^\s\x22'&,})<>]+)",
+                r"(?i)\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|token|x-emby-token|x-mediabrowser-token|x-plex-token|x-plex-client-identifier|client[_-]?identifier|client[_-]?id|auth[_-]?key|signature|sig|sign|client[_-]?secret|code[_-]?verifier|code[_-]?challenge|trakt-api-key|password|passwd|secret|session[_-]?id)[\x22']?\s*[:=]\s*[\x22']?)([^\s\x22'&,})<>]+)",
+            ),
+            // OAuth callback/authorize parameters: bare `code`/`state`
+            // are secrets only in query or JSON-key position (the
+            // TraceLayer logs the full callback uri). A generic kv rule
+            // would also mask harmless `code=502` / `state=playing`
+            // fields, and `response_type=code` must stay readable.
+            oauth_param: compile_regex(
+                r"(?i)((?:[?&](?:code|state)=|[\x22'](?:code|state)[\x22']\s*:\s*[\x22']))([^\s\x22'&,})<>]+)",
             ),
             bearer_auth: compile_regex(
                 r"(?i)\b(Bearer|Basic)\s+([^\s\x22'&,})<>]+)",
@@ -516,6 +525,7 @@ impl StructuredRules {
         out = mask_value_to_eol(out, &self.auth_prefix);
 
         out = replace_kv_if_secret(out, &self.secret_kv, HIDE_API_KEY);
+        out = replace_kv_if_secret(out, &self.oauth_param, HIDE_API_KEY);
 
         out = apply_rule(out, &self.bearer_auth, |caps: &Captures<'_>| {
             let scheme = caps.get(1).map(|m| m.as_str()).unwrap_or_default();
@@ -871,6 +881,31 @@ mod tests {
         assert!(masked_trakt.contains("https://trakt.tv/oauth/authorize"));
         assert!(!masked_trakt.contains("cid_secret"));
         assert!(!masked_trakt.contains("csec_secret"));
+
+        let trakt_auth = "open_url: \"https://auth.trakt.tv/oauth/authorize?response_type=code&client_id=cid_pkce&code_challenge=chal_secret&code_challenge_method=S256\" code_verifier=ver_secret access_token=acc_secret refresh_token=ref_secret";
+        let masked_trakt_auth = m.mask(trakt_auth);
+        assert!(
+            masked_trakt_auth.contains("https://auth.trakt.tv/oauth/authorize")
+        );
+        assert!(!masked_trakt_auth.contains("cid_pkce"));
+        assert!(!masked_trakt_auth.contains("chal_secret"));
+        assert!(!masked_trakt_auth.contains("ver_secret"));
+        assert!(!masked_trakt_auth.contains("acc_secret"));
+        assert!(!masked_trakt_auth.contains("ref_secret"));
+        assert!(masked_trakt_auth.contains("response_type=code"));
+
+        // Callback uri as logged by TraceLayer: bare code/state redact,
+        // in query and JSON-key forms alike.
+        let callback = "request{method=GET uri=/trakt_auth?code=cb_code_secret&state=cb_state_secret} {\"code\": \"json_code_secret\", \"state\": \"json_state_secret\"} status code=502 state=playing";
+        let masked_callback = m.mask(callback);
+        assert!(!masked_callback.contains("cb_code_secret"));
+        assert!(!masked_callback.contains("cb_state_secret"));
+        assert!(!masked_callback.contains("json_code_secret"));
+        assert!(!masked_callback.contains("json_state_secret"));
+        assert!(masked_callback.contains("code=_hide_api_key_"));
+        assert!(masked_callback.contains("state=_hide_api_key_"));
+        assert!(masked_callback.contains("code=502"));
+        assert!(masked_callback.contains("state=playing"));
 
         let tmdb = "curl -X GET 'https://api.themoviedb.org/3/tv/1?api_key=tmdb_secret_key'";
         let masked_tmdb = m.mask(tmdb);

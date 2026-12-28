@@ -21,6 +21,7 @@ import { ACCENT_PALETTES, THEME_ACCENT_SWATCHES } from "../display";
 import { useI18n } from "../i18n";
 import type { I18nKey } from "../i18n";
 import type { MappingJumpIntent, UpdateInstallState } from "../App";
+import { mapUpdateError, runManualUpdateCheck } from "../updateHelpers";
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -128,6 +129,7 @@ async function patch(section: string, key: string, value: unknown): Promise<void
 function mapBackendError(e: unknown, t: ReturnType<typeof useI18n>): string {
     const msg = String(e);
     if (msg.includes("NOT_CONFIGURED")) return t("sync_not_configured");
+    if (msg.includes("SERVICE_NOT_RUNNING")) return t("sync_start_service_first");
     if (msg.includes("SERVICE_RUNNING")) return t("cache_stop_first");
     return msg;
 }
@@ -2474,10 +2476,15 @@ function SystemSection({
         setChecking(true);
         setUpdateResult(null);
         try {
-            const info = await invoke<UpdateInfo>("check_update");
+            // runManualUpdateCheck records the auto-check cooldown on
+            // success and failure alike, so a restart does not
+            // immediately re-hit GitHub.
+            const info = await runManualUpdateCheck(() =>
+                invoke<UpdateInfo>("check_update"),
+            );
             setUpdateResult(info);
-        } catch {
-            addToast(t("cfg_update_check_failed"), true);
+        } catch (e) {
+            addToast(mapUpdateError(e, t) ?? t("cfg_update_check_failed"), true);
         } finally {
             setChecking(false);
         }
@@ -4143,7 +4150,6 @@ function TraktSection({
     const t = useI18n();
     const complete =
         cfg.trakt_client_id.trim() !== "" &&
-        cfg.trakt_client_secret.trim() !== "" &&
         cfg.trakt_user_name.trim() !== "" &&
         cfg.trakt_enable_host.trim() !== "";
     const auth = useSyncAuth(

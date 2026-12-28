@@ -22,6 +22,12 @@ const WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const COPY_RETRY_LIMIT: usize = 5;
 const COPY_RETRY_DELAY: Duration = Duration::from_millis(200);
+const PREFERRED_NEW_MAIN_EXE: &str = "Kiseki.exe";
+/// Main-executable names a cross-name handoff may switch to, in priority
+/// order. Anything else in the update root (helpers such as `Player.exe`,
+/// `updater.exe`, or an unknown sole `.exe` from a bad package) must never
+/// become the new main program or trigger deletion of the current one.
+const KNOWN_MAIN_EXES: &[&str] = &[PREFERRED_NEW_MAIN_EXE, "Genshin.exe"];
 
 #[derive(Parser)]
 #[command(name = "updater", about = "ETLP Windows Portable updater")]
@@ -58,13 +64,22 @@ fn main() {
     }
     match apply_update(&args.update_dir, &args.install_dir) {
         Ok(()) => {
+            let next_exe = resolve_relaunch_exe(
+                &args.update_dir,
+                &args.install_dir,
+                &args.exe,
+            );
             cleanup_staging(&args.update_dir);
-            relaunch(&args.exe, &args.install_dir);
+            if relaunch(&next_exe, &args.install_dir) {
+                remove_superseded_exe(&args.exe, &next_exe, &args.install_dir);
+            } else if !exe_name_eq(&args.exe, &next_exe) {
+                let _ = relaunch(&args.exe, &args.install_dir);
+            }
         }
         Err(e) => {
             log_error(&args.install_dir, &format!("update failed: {e}"));
             // Still relaunch so the user is not left with no application.
-            relaunch(&args.exe, &args.install_dir);
+            let _ = relaunch(&args.exe, &args.install_dir);
         }
     }
 }
@@ -168,6 +183,142 @@ fn copy_file_with_retry(src: &Path, dest: &Path) -> Result<(), String> {
     ))
 }
 
+/// Returns whether two paths share the same ASCII-case-insensitive filename.
+fn exe_name_eq(a: &Path, b: &Path) -> bool {
+    match (a.file_name(), b.file_name()) {
+        (Some(fa), Some(fb)) => fa
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&fb.to_string_lossy()),
+        _ => false,
+    }
+}
+
+/// Resolve which main executable inside `install_dir` should be launched after
+/// copying `update_dir` into `install_dir`.
+///
+/// Supports cross-name transitions (such as `Genshin.exe` -> `Kiseki.exe`)
+/// between known main-executable names only:
+/// 1. If `update_dir` root contains a known main exe (`Kiseki.exe` first,
+///    then `Genshin.exe`) and it is present in `install_dir`, prefer it.
+/// 2. Otherwise, if `update_dir` root contains the current executable name,
+///    keep `current_exe`.
+/// 3. Otherwise keep `current_exe`: an unknown sole `.exe` (helper such as
+///    `Player.exe`, or a bad package) never becomes the main program, so the
+///    superseded-exe removal below can never delete the real one for it.
+fn resolve_relaunch_exe(
+    update_dir: &Path,
+    install_dir: &Path,
+    current_exe: &Path,
+) -> PathBuf {
+    let Ok(entries) = fs::read_dir(update_dir) else {
+        return current_exe.to_path_buf();
+    };
+
+    let current_name = current_exe
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned());
+    let mut has_current_name = false;
+    // Known-name candidates present in both update root and install dir,
+    // indexed by KNOWN_MAIN_EXES priority.
+    let mut known_candidates: Vec<Option<PathBuf>> =
+        vec![None; KNOWN_MAIN_EXES.len()];
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let is_exe = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+        if !is_exe {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let name_str = file_name.to_string_lossy();
+
+        if let Some(idx) = KNOWN_MAIN_EXES
+            .iter()
+            .position(|known| name_str.eq_ignore_ascii_case(known))
+        {
+            let dest = install_dir.join(&file_name);
+            if dest.is_file()
+                && let Some(slot) = known_candidates.get_mut(idx)
+            {
+                *slot = Some(dest);
+            }
+        }
+        if current_name
+            .as_deref()
+            .is_some_and(|cur| name_str.eq_ignore_ascii_case(cur))
+        {
+            has_current_name = true;
+        }
+    }
+
+    // A known name equal to the current exe is just the same-brand update;
+    // it resolves to current_exe either way. Prefer the highest-priority
+    // known candidate, then the current name.
+    if let Some(candidate) = known_candidates.into_iter().flatten().next() {
+        return candidate;
+    }
+    if has_current_name {
+        return current_exe.to_path_buf();
+    }
+    current_exe.to_path_buf()
+}
+
+/// Remove the superseded executable (e.g. `Genshin.exe`) after a cross-name
+/// handoff to `new_exe` (e.g. `Kiseki.exe`). Best-effort: failure is logged and
+/// never blocks launching `new_exe`.
+fn remove_superseded_exe(old_exe: &Path, new_exe: &Path, install_dir: &Path) {
+    if exe_name_eq(old_exe, new_exe) || !new_exe.is_file() || !old_exe.is_file()
+    {
+        return;
+    }
+
+    let same_install_dir = match (
+        old_exe.parent().and_then(|p| fs::canonicalize(p).ok()),
+        fs::canonicalize(install_dir).ok(),
+    ) {
+        (Some(old_parent), Some(install_canon)) => old_parent == install_canon,
+        _ => old_exe.parent() == Some(install_dir),
+    };
+    if !same_install_dir {
+        return;
+    }
+
+    let mut last_err = None;
+    for attempt in 0..COPY_RETRY_LIMIT {
+        match fs::remove_file(old_exe) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                let is_retryable =
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::Other
+                    ) || matches!(e.raw_os_error(), Some(5 | 32 | 33));
+                last_err = Some(e);
+                if !is_retryable || attempt + 1 >= COPY_RETRY_LIMIT {
+                    break;
+                }
+                thread::sleep(COPY_RETRY_DELAY);
+            }
+        }
+    }
+    if let Some(e) = last_err {
+        log_error(
+            install_dir,
+            &format!(
+                "failed to remove superseded executable {}: {e}",
+                old_exe.display()
+            ),
+        );
+    }
+}
+
 /// Remove the extracted staging directory (`update/tmp`) and any `.zip`
 /// archives left in its parent `update/` directory. Best-effort: the running
 /// `updater-runner.exe` itself cannot be deleted on Windows and is ignored.
@@ -216,12 +367,16 @@ fn log_error(install_dir: &Path, message: &str) {
     }
 }
 
-fn relaunch(exe: &Path, install_dir: &Path) {
-    if let Err(e) = Command::new(exe).spawn() {
-        log_error(
-            install_dir,
-            &format!("failed to relaunch {}: {e}", exe.display()),
-        );
+fn relaunch(exe: &Path, install_dir: &Path) -> bool {
+    match Command::new(exe).spawn() {
+        Ok(_) => true,
+        Err(e) => {
+            log_error(
+                install_dir,
+                &format!("failed to relaunch {}: {e}", exe.display()),
+            );
+            false
+        }
     }
 }
 
@@ -276,6 +431,143 @@ mod tests {
         assert!(!tmp_dir.exists());
         assert!(!update_dir.join("Genshin-portable-x64-0.2.3.zip").exists());
         assert!(update_dir.join("updater-runner.exe").exists());
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn rebrand_switches_from_genshin_to_kiseki_and_removes_old_exe()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = unique_test_dir("rebrand")?;
+        let install_dir = root.join("portable");
+        let update_dir = install_dir.join("update").join("tmp");
+
+        fs::create_dir_all(install_dir.join("config"))?;
+        fs::create_dir_all(install_dir.join("data"))?;
+        fs::create_dir_all(update_dir.join("data"))?;
+
+        let old_exe = install_dir.join("Genshin.exe");
+        fs::write(&old_exe, b"old-genshin")?;
+        fs::write(install_dir.join("updater.exe"), b"old-updater")?;
+        fs::write(
+            install_dir.join("config").join("config.toml"),
+            b"port=58000",
+        )?;
+        fs::write(install_dir.join("data").join("session.json"), b"{}")?;
+
+        fs::write(update_dir.join("Kiseki.exe"), b"new-kiseki")?;
+        fs::write(update_dir.join("updater.exe"), b"new-updater")?;
+        fs::write(update_dir.join("data").join("app_icon.png"), b"png")?;
+
+        apply_update(&update_dir, &install_dir)?;
+        let next_exe =
+            resolve_relaunch_exe(&update_dir, &install_dir, &old_exe);
+        remove_superseded_exe(&old_exe, &next_exe, &install_dir);
+        cleanup_staging(&update_dir);
+
+        assert_eq!(next_exe, install_dir.join("Kiseki.exe"));
+        assert_eq!(fs::read(&next_exe)?, b"new-kiseki");
+        assert!(!old_exe.exists(), "superseded Genshin.exe must be removed");
+        assert_eq!(
+            fs::read(install_dir.join("config").join("config.toml"))?,
+            b"port=58000"
+        );
+        assert_eq!(
+            fs::read(install_dir.join("data").join("session.json"))?,
+            b"{}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn same_brand_and_case_only_updates_preserve_main_exe()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = unique_test_dir("same_brand")?;
+        let install_dir = root.join("portable");
+        let update_dir = install_dir.join("update").join("tmp");
+        fs::create_dir_all(&install_dir)?;
+        fs::create_dir_all(&update_dir)?;
+
+        let old_exe = install_dir.join("Genshin.exe");
+        fs::write(&old_exe, b"v0.3.0")?;
+        fs::write(update_dir.join("Genshin.exe"), b"v0.3.1")?;
+        fs::write(update_dir.join("updater.exe"), b"updater")?;
+
+        apply_update(&update_dir, &install_dir)?;
+        let next_exe =
+            resolve_relaunch_exe(&update_dir, &install_dir, &old_exe);
+        remove_superseded_exe(&old_exe, &next_exe, &install_dir);
+
+        assert_eq!(next_exe, old_exe);
+        assert_eq!(fs::read(&old_exe)?, b"v0.3.1");
+
+        // Case-only difference on case-insensitive Windows FS must never delete
+        // the newly copied executable.
+        let lower_kiseki = install_dir.join("kiseki.exe");
+        let upper_kiseki = install_dir.join("Kiseki.exe");
+        fs::write(&upper_kiseki, b"kiseki-bin")?;
+        remove_superseded_exe(&lower_kiseki, &upper_kiseki, &install_dir);
+        assert!(upper_kiseki.is_file());
+
+        let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn resolver_rejects_unknown_sole_exe_and_keeps_current()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Portable packages also ship helpers such as Player.exe; if the
+        // main exe is missing from a bad/incomplete package, the sole
+        // helper must not become the main program (which would also
+        // delete the real Genshin.exe as "superseded").
+        for sole_name in ["Player.exe", "SomethingElse.exe"] {
+            let root = unique_test_dir("unknown_sole")?;
+            let install_dir = root.join("portable");
+            let update_dir = install_dir.join("update").join("tmp");
+            fs::create_dir_all(&install_dir)?;
+            fs::create_dir_all(&update_dir)?;
+
+            let old_exe = install_dir.join("Genshin.exe");
+            fs::write(&old_exe, b"old-genshin")?;
+            fs::write(update_dir.join(sole_name), b"helper")?;
+            fs::write(update_dir.join("updater.exe"), b"new-updater")?;
+
+            apply_update(&update_dir, &install_dir)?;
+            let next_exe =
+                resolve_relaunch_exe(&update_dir, &install_dir, &old_exe);
+            remove_superseded_exe(&old_exe, &next_exe, &install_dir);
+
+            assert_eq!(next_exe, old_exe, "sole {sole_name} must be rejected");
+            assert!(old_exe.is_file(), "current exe must not be deleted");
+
+            let _ = fs::remove_dir_all(&root);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolver_ignores_updater_helper_when_no_new_main_exe()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = unique_test_dir("helper_only")?;
+        let install_dir = root.join("portable");
+        let update_dir = install_dir.join("update").join("tmp");
+        fs::create_dir_all(&install_dir)?;
+        fs::create_dir_all(&update_dir)?;
+
+        let old_exe = install_dir.join("Genshin.exe");
+        fs::write(&old_exe, b"old-genshin")?;
+        fs::write(update_dir.join("updater.exe"), b"new-updater")?;
+
+        apply_update(&update_dir, &install_dir)?;
+        let next_exe =
+            resolve_relaunch_exe(&update_dir, &install_dir, &old_exe);
+        remove_superseded_exe(&old_exe, &next_exe, &install_dir);
+
+        assert_eq!(next_exe, old_exe);
+        assert!(old_exe.is_file());
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

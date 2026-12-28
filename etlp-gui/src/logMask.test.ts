@@ -268,3 +268,28 @@ test("plex.direct, client identifier and signed-url params", () => {
         "redirect_next_ep=https://emby.priva***/x?sig=***&sign=***&auth_key=***",
     );
 });
+
+test("Trakt PKCE material redacts (mask.rs parity)", () => {
+    const masked = maskSensitive(
+        'open_url: "https://auth.trakt.tv/oauth/authorize?response_type=code&client_id=cid_pkce&code_challenge=chal_secret&code_challenge_method=S256" code_verifier=ver_secret',
+    );
+    assert.ok(masked.includes("https://auth.trakt.tv/oauth/authorize"));
+    assert.ok(!masked.includes("cid_pkce"));
+    assert.ok(!masked.includes("chal_secret"));
+    assert.ok(!masked.includes("ver_secret"));
+    assert.ok(masked.includes("response_type=code"));
+
+    // Callback uri as logged by TraceLayer: bare code/state redact,
+    // in query and JSON-key forms alike; harmless fields stay.
+    const callback = maskSensitive(
+        'request{method=GET uri=/trakt_auth?code=cb_code_secret&state=cb_state_secret} {"code": "json_code_secret", "state": "json_state_secret"} status code=502 state=playing',
+    );
+    assert.ok(!callback.includes("cb_code_secret"));
+    assert.ok(!callback.includes("cb_state_secret"));
+    assert.ok(!callback.includes("json_code_secret"));
+    assert.ok(!callback.includes("json_state_secret"));
+    assert.ok(callback.includes("code=***"));
+    assert.ok(callback.includes("state=***"));
+    assert.ok(callback.includes("code=502"));
+    assert.ok(callback.includes("state=playing"));
+});

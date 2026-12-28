@@ -228,10 +228,10 @@ export const sr: typeof zhCN = {
         "Када је искључено, подаци о гледању се не синхронизују са Trakt",
     sys_trakt_setup_title: "Подешавање",
     sys_trakt_setup_step1:
-        "1. Унесите Trakt Client ID и Client Secret — можете користити компатибилне јавне податке апликације или направити сопствену на Trakt-у: ",
+        "1. Унесите Trakt Client ID (за нове PKCE апликације оставите Client Secret празно; за старије апликације или компатибилне јавне податке унесите оба поља) или направите апликацију на Trakt-у: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
     sys_trakt_setup_step2:
-        "2. Приликом прављења сопствене апликације унесите адресу испод у обавезно поље 'Redirect uri' (подразумевано се користи ауторизација кодом уређаја и код јавних података поклапање ове адресе није потребно):",
+        "2. Приликом прављења апликације поставите „Redirect uri“ на адресу испод (обавезно за PKCE ауторизацију без тајног кључа; није потребно када се користи Client Secret уз код уређаја):",
     sys_trakt_setup_step3:
         "3. Након попуњавања поља испод кликните на „Освежи ауторизацију“ у горњем десном углу и потврдите на отвореној страници.",
     sys_trakt_setup_copy: "Копирај",
@@ -243,8 +243,8 @@ export const sr: typeof zhCN = {
     sys_trakt_id_placeholder: "Оставите празно за онемогућавање Trakt-а",
     sys_trakt_secret: "Client Secret",
     sys_trakt_secret_desc:
-        "Добављено при прављењу апликације на trakt.tv — оставите празно за онемогућавање",
-    sys_trakt_secret_placeholder: "Оставите празно за онемогућавање Trakt-а",
+        "Опционо: оставите празно за нове PKCE апликације; попуните да бисте користили старију ауторизацију кодом уређаја",
+    sys_trakt_secret_placeholder: "Опционо (празно за PKCE апликације)",
     sys_trakt_user: "Корисничко име",
     sys_trakt_user_desc: "Ваше Trakt корисничко ime (а не приказно надимак)",
     sys_trakt_user_placeholder: "нпр. your_trakt_user",
@@ -397,6 +397,10 @@ export const sr: typeof zhCN = {
     ov_update_dismiss: "Прескочи ову верзију",
     ov_update_downloading: "Преузимање ажурирања…",
     ov_update_failed: "Ажурирање неуспешно",
+    ov_update_rate_limited:
+        "Достигнуто је ограничење захтева за GitHub. Покушајте поново касније или промените мрежни чвор.",
+    ov_update_checksum_mismatch:
+        "Провера интегритета пакета није успела (SHA-256 се не поклапа). Инсталација је отказана; покушајте поново.",
     ov_update_extracting: "Распакивање ажурирања…",
     ov_update_installing: "Инсталирање нове верзије…",
     sys_privacy: "Приватност",

@@ -229,10 +229,10 @@ export const id: typeof zhCN = {
         "Jika mati, tidak ada data tontonan yang disinkronkan ke Trakt",
     sys_trakt_setup_title: "Pengaturan",
     sys_trakt_setup_step1:
-        "1. Masukkan Client ID & Client Secret Trakt — gunakan kredensial aplikasi publik yang kompatibel atau buat aplikasi sendiri di Trakt: ",
+        "1. Masukkan Client ID Trakt (biarkan Client Secret kosong untuk aplikasi PKCE baru; isi keduanya untuk aplikasi lama atau kredensial publik yang kompatibel), atau buat aplikasi di Trakt: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
     sys_trakt_setup_step2:
-        "2. Saat membuat aplikasi sendiri, isi kolom wajib 'Redirect uri' dengan alamat di bawah (otorisasi kode perangkat digunakan secara bawaan dan tidak mensyaratkan kecocokan URI ini saat memakai kredensial publik):",
+        '2. Saat membuat aplikasi, atur "Redirect uri" ke alamat di bawah ini (diperlukan untuk otorisasi PKCE tanpa secret; tidak perlu cocok saat memakai Client Secret dengan kode perangkat):',
     sys_trakt_setup_step3:
         '3. Setelah mengisi kolom di bawah, klik "Perbarui Otorisasi" di kanan atas lalu setujui di halaman yang terbuka.',
     sys_trakt_setup_copy: "Salin",
@@ -244,8 +244,8 @@ export const id: typeof zhCN = {
     sys_trakt_id_placeholder: "Biarkan kosong untuk menonaktifkan Trakt",
     sys_trakt_secret: "Client Secret",
     sys_trakt_secret_desc:
-        "Diperoleh saat membuat aplikasi di trakt.tv — biarkan kosong untuk menonaktifkan",
-    sys_trakt_secret_placeholder: "Biarkan kosong untuk menonaktifkan Trakt",
+        "Opsional: biarkan kosong untuk aplikasi PKCE baru; isi untuk menggunakan otorisasi kode perangkat lama",
+    sys_trakt_secret_placeholder: "Opsional (kosongkan untuk aplikasi PKCE)",
     sys_trakt_user: "Nama Pengguna",
     sys_trakt_user_desc: "Nama pengguna Trakt Anda (bukan nama tampilan)",
     sys_trakt_user_placeholder: "mis. your_trakt_user",
@@ -401,6 +401,10 @@ export const id: typeof zhCN = {
     ov_update_dismiss: "Lewati Versi Ini",
     ov_update_downloading: "Mengunduh pembaruan…",
     ov_update_failed: "Pembaruan gagal",
+    ov_update_rate_limited:
+        "Batas permintaan GitHub tercapai. Coba lagi nanti atau ganti node jaringan.",
+    ov_update_checksum_mismatch:
+        "Verifikasi integritas paket gagal (SHA-256 tidak cocok). Pemasangan dibatalkan; silakan coba lagi.",
     ov_update_extracting: "Mengekstrak pembaruan…",
     ov_update_installing: "Memasang versi baru…",
     sys_privacy: "Privasi",

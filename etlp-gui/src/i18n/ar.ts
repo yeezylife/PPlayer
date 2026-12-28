@@ -228,10 +228,10 @@ export const ar: typeof zhCN = {
     sys_trakt_enabled_desc: "عند الإيقاف، لن تتم مزامنة أي بيانات مشاهدة إلى Trakt",
     sys_trakt_setup_title: "الإعداد",
     sys_trakt_setup_step1:
-        "1. أدخل معرّف التطبيق وسر التطبيق لـ Trakt — يمكنك إعادة استخدام بيانات تطبيق عام متوافق أو إنشاء تطبيقك الخاص على Trakt: ",
+        "1. أدخل معرّف تطبيق Trakt (Client ID) — اترك Client Secret فارغًا لتطبيقات PKCE الجديدة، أو أدخل كليهما للتطبيقات القديمة أو بيانات الاعتماد العامة المتوافقة — أو أنشئ تطبيقًا على Trakt: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
     sys_trakt_setup_step2:
-        "2. عند إنشاء تطبيقك الخاص، أدخل العنوان أدناه في حقل «Redirect uri» المطلوب (تُستخدم المصادقة برمز الجهاز افتراضيًا ولا تشترط مطابقة هذا العنوان عند استخدام بيانات تطبيق عام):",
+        "2. عند إنشاء تطبيقك، اضبط «Redirect uri» على العنوان أدناه (مطلوب لمصادقة PKCE بدون سر؛ غير مطلوب عند استخدام Client Secret مع مصادقة رمز الجهاز):",
     sys_trakt_setup_step3:
         "3. بعد تعبئة الحقول أدناه، انقر على «تحديث التفويض» أعلى اليمين ووافق في الصفحة التي ستفتح.",
     sys_trakt_setup_copy: "نسخ",
@@ -242,8 +242,8 @@ export const ar: typeof zhCN = {
     sys_trakt_id_placeholder: "اتركه فارغًا لتعطيل Trakt",
     sys_trakt_secret: "سرّ العميل",
     sys_trakt_secret_desc:
-        "يُحصل عليه بعد إنشاء تطبيق على trakt.tv — اتركه فارغًا للتعطيل",
-    sys_trakt_secret_placeholder: "اتركه فارغًا لتعطيل Trakt",
+        "اختياري: اتركه فارغًا لتطبيقات PKCE الجديدة؛ املأه لاستخدام مصادقة رمز الجهاز القديمة",
+    sys_trakt_secret_placeholder: "اختياري (اتركه فارغًا لتطبيقات PKCE)",
     sys_trakt_user: "اسم المستخدم",
     sys_trakt_user_desc: "اسم مستخدم Trakt الخاص بك (لا الاسم المعروض)",
     sys_trakt_user_placeholder: "مثال: your_trakt_user",
@@ -394,6 +394,9 @@ export const ar: typeof zhCN = {
     ov_update_dismiss: "تجاهل هذا الإصدار",
     ov_update_downloading: "جارٍ تنزيل التحديث…",
     ov_update_failed: "فشل التحديث",
+    ov_update_rate_limited: "تم بلوغ حد طلبات GitHub. حاول لاحقًا أو بدّل عقدة الشبكة.",
+    ov_update_checksum_mismatch:
+        "فشل التحقق من سلامة حزمة التحديث (عدم تطابق SHA-256). أُلغي التثبيت؛ يرجى المحاولة مجددًا.",
     ov_update_extracting: "جارٍ فك ضغط التحديث…",
     ov_update_installing: "جارٍ تثبيت الإصدار الجديد…",
     sys_privacy: "الخصوصية",

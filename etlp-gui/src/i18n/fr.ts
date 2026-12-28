@@ -234,10 +234,10 @@ export const fr: typeof zhCN = {
         "Désactivé, aucune donnée de visionnage n’est synchronisée vers Trakt",
     sys_trakt_setup_title: "Configuration",
     sys_trakt_setup_step1:
-        "1. Saisissez un Client ID et un Client Secret Trakt — réutilisez des identifiants publics compatibles ou créez votre propre application sur Trakt : ",
+        "1. Saisissez un Client ID Trakt (laissez Client Secret vide pour les nouvelles applications PKCE ; renseignez les deux pour les anciennes applications ou des identifiants publics compatibles), ou créez une application sur Trakt : ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
     sys_trakt_setup_step2:
-        "2. Lors de la création de votre application, renseignez le champ obligatoire « Redirect uri » avec l'adresse ci-dessous (l'authentification par code d'appareil est utilisée par défaut et ne nécessite pas cette URI pour des identifiants publics) :",
+        "2. Lors de la création de votre application, définissez « Redirect uri » sur l'adresse ci-dessous (requis pour l'authentification PKCE sans secret ; inutile avec un Client Secret en mode code d'appareil) :",
     sys_trakt_setup_step3:
         "3. Une fois les champs remplis, cliquez sur « Actualiser l'autorisation » en haut à droite puis validez sur la page ouverte.",
     sys_trakt_setup_copy: "Copier",
@@ -250,8 +250,8 @@ export const fr: typeof zhCN = {
     sys_trakt_id_placeholder: "Laissez vide pour désactiver Trakt",
     sys_trakt_secret: "Secret client",
     sys_trakt_secret_desc:
-        "Obtenu après avoir créé une application sur trakt.tv — laissez vide pour désactiver",
-    sys_trakt_secret_placeholder: "Laissez vide pour désactiver Trakt",
+        "Facultatif : laissez vide pour les nouvelles applications PKCE ; renseignez pour utiliser l'authentification par code d'appareil",
+    sys_trakt_secret_placeholder: "Facultatif (laisser vide pour PKCE)",
     sys_trakt_user: "Nom d'utilisateur",
     sys_trakt_user_desc: "Votre nom d'utilisateur Trakt (pas le pseudo affiché)",
     sys_trakt_user_placeholder: "ex. your_trakt_user",
@@ -413,6 +413,10 @@ export const fr: typeof zhCN = {
     ov_update_dismiss: "Ignorer cette version",
     ov_update_downloading: "Téléchargement de la mise à jour…",
     ov_update_failed: "Échec de la mise à jour",
+    ov_update_rate_limited:
+        "Limite de requêtes GitHub atteinte. Réessayez plus tard ou changez de nœud réseau.",
+    ov_update_checksum_mismatch:
+        "Échec de la vérification d’intégrité du paquet (SHA-256 incompatible). Installation annulée ; veuillez réessayer.",
     ov_update_extracting: "Extraction de la mise à jour…",
     ov_update_installing: "Installation de la nouvelle version…",
     sys_privacy: "Confidentialité",

@@ -231,10 +231,10 @@ export const sk: typeof zhCN = {
         "Po vypnutí sa žiadne údaje o sledovaní nebudú synchronizovať do Trakt",
     sys_trakt_setup_title: "Nastavenie",
     sys_trakt_setup_step1:
-        "1. Zadajte Trakt Client ID a Client Secret — môžete použiť kompatibilné verejné prihlasovacie údaje alebo si vytvoriť vlastnú aplikáciu na Trakt: ",
+        "1. Zadajte Trakt Client ID (pre nové PKCE aplikácie nechajte Client Secret prázdne; pre staršie aplikácie alebo kompatibilné verejné údaje zadajte oboje) alebo vytvorte aplikáciu na Trakt: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
     sys_trakt_setup_step2:
-        "2. Pri vytváraní vlastnej aplikácie zadajte nižšie uvedenú adresu do povinného poľa „Redirect uri” (predvolene sa používa autorizácia kódom zariadenia, ktorá pri verejných údajoch nevyžaduje zhodu tejto adresy):",
+        "2. Pri vytváraní aplikácie nastavte „Redirect uri“ na adresu nižšie (vyžadované pre PKCE autorizáciu bez tajného kľúča; pri použití Client Secret s kódom zariadenia sa nemusí zhodovať):",
     sys_trakt_setup_step3:
         "3. Po vyplnení polí nižšie kliknite vpravo hore na „Obnoviť autorizáciu” a potvrďte na otvorenej stránke.",
     sys_trakt_setup_copy: "Kopírovať",
@@ -246,8 +246,8 @@ export const sk: typeof zhCN = {
     sys_trakt_id_placeholder: "Nechajte prázdne na zakázanie Trakt",
     sys_trakt_secret: "Client Secret",
     sys_trakt_secret_desc:
-        "Získané po vytvorení aplikácie na trakt.tv — nechajte prázdne na zakázanie",
-    sys_trakt_secret_placeholder: "Nechajte prázdne na zakázanie Trakt",
+        "Voliteľné: pre nové PKCE aplikácie nechajte prázdne; po vyplnení sa použije staršia autorizácia kódom zariadenia",
+    sys_trakt_secret_placeholder: "Voliteľné (prázdne pre PKCE aplikácie)",
     sys_trakt_user: "Používateľské meno",
     sys_trakt_user_desc: "Vaše používateľské meno na Trakt (nie zobrazovaná prezývka)",
     sys_trakt_user_placeholder: "napr. your_trakt_user",
@@ -402,6 +402,10 @@ export const sk: typeof zhCN = {
     ov_update_dismiss: "Ignorovať túto verziu",
     ov_update_downloading: "Sťahovanie aktualizácie…",
     ov_update_failed: "Aktualizácia zlyhala",
+    ov_update_rate_limited:
+        "Bol dosiahnutý limit požiadaviek GitHub. Skúste to znova neskôr alebo prepnite sieťový uzol.",
+    ov_update_checksum_mismatch:
+        "Overenie integrity balíka zlyhalo (nezhoda SHA-256). Inštalácia bola zrušená; skúste to znova.",
     ov_update_extracting: "Rozbaľovanie aktualizácie…",
     ov_update_installing: "Inštaluje sa nová verzia…",
     sys_privacy: "Súkromie",

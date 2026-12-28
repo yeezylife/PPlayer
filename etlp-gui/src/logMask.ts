@@ -147,7 +147,14 @@ function replaceKvIfSecret(line: string, re: RegExp, placeholder: string): strin
 }
 
 const SECRET_KV_RE =
-    /\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|token|x-emby-token|x-mediabrowser-token|x-plex-token|x-plex-client-identifier|client[_-]?identifier|client[_-]?id|auth[_-]?key|signature|sig|sign|client[_-]?secret|trakt-api-key|password|passwd|secret|session[_-]?id)["']?\s*[:=]\s*["']?)([^\s"'&,})<>]+)/gi;
+    /\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|token|x-emby-token|x-mediabrowser-token|x-plex-token|x-plex-client-identifier|client[_-]?identifier|client[_-]?id|auth[_-]?key|signature|sig|sign|client[_-]?secret|code[_-]?verifier|code[_-]?challenge|trakt-api-key|password|passwd|secret|session[_-]?id)["']?\s*[:=]\s*["']?)([^\s"'&,})<>]+)/gi;
+
+// OAuth callback/authorize parameters: bare `code`/`state` are secrets
+// only in query or JSON-key position (TraceLayer logs the full callback
+// uri), mirroring mask.rs. Generic kv would mask harmless `code=502` /
+// `state=playing`; `response_type=code` stays readable.
+const OAUTH_PARAM_RE =
+    /((?:[?&](?:code|state)=|["'](?:code|state)["']\s*:\s*["']))([^\s"'&,})<>]+)/gi;
 
 const COOKIE_PREFIX_RE = /\b(?:set-cookie|cookie)["']?[ \t]*[:=][ \t]*/gi;
 
@@ -315,6 +322,7 @@ export function maskSensitive(line: string): string {
     out = maskValueToEol(out, AUTH_PREFIX_RE);
 
     out = replaceKvIfSecret(out, SECRET_KV_RE, "***");
+    out = replaceKvIfSecret(out, OAUTH_PARAM_RE, "***");
 
     // Bearer / Basic tokens in Authorization headers.
     out = out.replace(

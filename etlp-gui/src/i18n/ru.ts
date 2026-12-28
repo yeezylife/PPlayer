@@ -231,10 +231,10 @@ export const ru: typeof zhCN = {
         "Если выключено, данные просмотров не синхронизируются с Trakt",
     sys_trakt_setup_title: "Настройка",
     sys_trakt_setup_step1:
-        "1. Введите Client ID и Client Secret Trakt — можно использовать совместимые публичные данные приложения или создать своё приложение на Trakt: ",
+        "1. Введите Trakt Client ID (для новых PKCE-приложений оставьте Client Secret пустым; для старых приложений или совместимых публичных учётных данных укажите оба поля) или создайте приложение на Trakt: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
     sys_trakt_setup_step2:
-        "2. При создании собственного приложения укажите адрес ниже в обязательном поле «Redirect uri» (по умолчанию используется авторизация по коду устройства, и при использовании публичных данных совпадение этого адреса не требуется):",
+        "2. При создании приложения укажите в поле «Redirect uri» адрес ниже (обязателен для PKCE-авторизации без секрета; не требуется при входе по коду устройства с Client Secret):",
     sys_trakt_setup_step3:
         "3. После заполнения полей ниже нажмите «Обновить авторизацию» в правом верхнем углу и подтвердите вход на открывшейся странице.",
     sys_trakt_setup_copy: "Копировать",
@@ -246,8 +246,8 @@ export const ru: typeof zhCN = {
     sys_trakt_id_placeholder: "Оставьте пустым, чтобы отключить Trakt",
     sys_trakt_secret: "Client Secret",
     sys_trakt_secret_desc:
-        "Получается после создания приложения на trakt.tv — оставьте пустым для отключения",
-    sys_trakt_secret_placeholder: "Оставьте пустым, чтобы отключить Trakt",
+        "Необязательно: оставьте пустым для новых PKCE-приложений; заполните для входа по коду устройства",
+    sys_trakt_secret_placeholder: "Необязательно (пусто для PKCE-приложений)",
     sys_trakt_user: "Имя пользователя",
     sys_trakt_user_desc: "Ваше имя пользователя Trakt (не отображаемое прозвище)",
     sys_trakt_user_placeholder: "напр. your_trakt_user",
@@ -403,6 +403,10 @@ export const ru: typeof zhCN = {
     ov_update_dismiss: "Пропустить эту версию",
     ov_update_downloading: "Загрузка обновления…",
     ov_update_failed: "Ошибка обновления",
+    ov_update_rate_limited:
+        "Достигнут лимит запросов GitHub. Повторите позже или смените сетевой узел.",
+    ov_update_checksum_mismatch:
+        "Ошибка проверки целостности пакета (несовпадение SHA-256). Установка отменена; повторите попытку.",
     ov_update_extracting: "Распаковка обновления…",
     ov_update_installing: "Установка новой версии…",
     sys_privacy: "Конфиденциальность",

@@ -1646,6 +1646,10 @@ pub async fn edit_config(
 /// frontend maps it to a localized "not configured" message.
 pub const ERR_NOT_CONFIGURED: &str = "NOT_CONFIGURED";
 
+/// Sentinel returned when an action requires the embedded HTTP server to be
+/// running (e.g. Trakt PKCE `/trakt_auth` callback).
+pub const ERR_SERVICE_NOT_RUNNING: &str = "SERVICE_NOT_RUNNING";
+
 /// Refresh-result sentinel: existing credentials are already valid.
 pub const AUTH_VALID: &str = "AUTH_VALID";
 
@@ -1659,15 +1663,16 @@ pub const AUTH_OPENED: &str = "AUTH_OPENED";
 fn build_trakt_api() -> Result<Option<etlp_sync::TraktApi>, String> {
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
     let config = load_or_default_config(&cfg_dir)?;
-    if config.trakt.client_id.is_empty() {
+    let client_id = config.trakt.client_id.trim();
+    if client_id.is_empty() {
         return Ok(None);
     }
     let token_dir = platform::data_dir().ok_or_else(err_no_data_dir)?;
     let _ = std::fs::create_dir_all(&token_dir);
     let token_path = token_dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
     let api = etlp_sync::TraktApi::new(
-        &config.trakt.client_id,
-        &config.trakt.client_secret,
+        client_id,
+        config.trakt.client_secret.trim(),
         &config.trakt.user_name,
         &token_path,
         etlp_sync::TraktApi::DEFAULT_BASE_URL,
@@ -1677,7 +1682,8 @@ fn build_trakt_api() -> Result<Option<etlp_sync::TraktApi>, String> {
             config.dev.proxy_enabled,
         ),
     )
-    .map_err(|e| format!("init trakt client: {e}"))?;
+    .map_err(|e| format!("init trakt client: {e}"))?
+    .with_redirect_uri(config.trakt.redirect_uri.clone());
     Ok(Some(api))
 }
 
@@ -1706,6 +1712,89 @@ fn build_bangumi_api() -> Result<Option<etlp_sync::BangumiApi>, String> {
     Ok(Some(api))
 }
 
+fn trakt_device_activation_url(
+    verification_url: &str,
+    user_code: &str,
+) -> String {
+    let base = verification_url.trim().trim_end_matches('/');
+    if base.is_empty() {
+        format!("{}/{user_code}", etlp_sync::TraktApi::DEFAULT_ACTIVATE_URL)
+    } else {
+        format!("{base}/{user_code}")
+    }
+}
+
+/// Prepare a single-use Trakt PKCE (`S256`) session on the running embedded
+/// HTTP server and build the browser authorization URL.
+fn prepare_trakt_pkce_auth(
+    state: &GuiState,
+    client_id: &str,
+    fallback_port: u32,
+) -> Result<(SharedState, String, String, String), String> {
+    if !state.running.load(Ordering::Acquire) {
+        return Err(format!(
+            "{ERR_SERVICE_NOT_RUNNING}: start the local service before authorizing Trakt"
+        ));
+    }
+    let app_state = {
+        let guard = state
+            .app_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clone()
+    }
+    .ok_or_else(|| {
+        format!(
+            "{ERR_SERVICE_NOT_RUNNING}: start the local service before authorizing Trakt"
+        )
+    })?;
+
+    let running_port = u32::from(state.port.load(Ordering::Acquire));
+    let effective_port = if running_port > 0 {
+        running_port
+    } else {
+        fallback_port
+    };
+    let redirect_uri = etlp_config::trakt_redirect_uri(effective_port);
+    let pkce = etlp_sync::generate_pkce_pair()
+        .map_err(|e| format!("generate trakt PKCE pair: {e}"))?;
+    app_state.register_trakt_pkce(
+        &pkce.state,
+        &pkce.code_verifier,
+        &redirect_uri,
+    );
+    let auth_url = etlp_sync::trakt_pkce_authorize_url(
+        client_id,
+        &redirect_uri,
+        &pkce.state,
+        &pkce.code_challenge,
+    );
+    Ok((app_state, pkce.state, redirect_uri, auth_url))
+}
+
+/// Start the Trakt OAuth Authorization Code + PKCE (`S256`) flow via the
+/// running local `/trakt_auth` callback.
+fn begin_trakt_pkce_flow(
+    app: &tauri::AppHandle,
+    state: &GuiState,
+    client_id: &str,
+    fallback_port: u32,
+) -> Result<String, String> {
+    use tauri_plugin_opener::OpenerExt as _;
+
+    let (app_state, pkce_state, redirect_uri, auth_url) =
+        prepare_trakt_pkce_auth(state, client_id, fallback_port)?;
+    info!(
+        redirect_uri = %redirect_uri,
+        "refresh_trakt_auth: opening PKCE authorize page"
+    );
+    if let Err(e) = app.opener().open_url(&auth_url, None::<&str>) {
+        let _ = app_state.take_trakt_pkce(&pkce_state);
+        return Err(format!("open trakt authorize page: {e}"));
+    }
+    Ok(AUTH_OPENED.to_owned())
+}
+
 /// Start the Trakt OAuth Device Code flow: request a code, open the activation
 /// page, and poll in the background until authorized.
 async fn begin_trakt_device_flow(
@@ -1718,15 +1807,10 @@ async fn begin_trakt_device_flow(
         .request_device_code()
         .await
         .map_err(|e| format!("request trakt device code: {e}"))?;
-    let url = if !code_resp.verification_url.is_empty() {
-        format!(
-            "{}/{}",
-            code_resp.verification_url.trim_end_matches('/'),
-            code_resp.user_code
-        )
-    } else {
-        format!("https://trakt.tv/activate/{}", code_resp.user_code)
-    };
+    let url = trakt_device_activation_url(
+        &code_resp.verification_url,
+        &code_resp.user_code,
+    );
     info!(
         user_code = %code_resp.user_code,
         verification_url = %url,
@@ -1758,42 +1842,76 @@ async fn begin_trakt_device_flow(
 
 /// Refresh the Trakt authorization.
 ///
-/// Loads the saved token and tries to refresh it; if no valid token can be
-/// obtained, initiates the OAuth Device Code flow, opens the activation page
-/// in the user's browser, and polls Trakt in the background until authorized.
+/// Loads the saved token and tries to refresh it; when interactive
+/// authorization is required:
+/// - Empty `client_secret`: opens the RFC 7636 PKCE (`S256`) authorization
+///   page on `https://auth.trakt.tv` and completes token exchange via the
+///   running local `/trakt_auth` callback.
+/// - Non-empty `client_secret`: initiates the Device Code flow on
+///   `https://auth.trakt.tv` and polls in the background until authorized.
 /// Returns [`AUTH_VALID`] or [`AUTH_OPENED`].
 #[tauri::command]
 pub async fn refresh_trakt_auth(
     app: tauri::AppHandle,
+    state: State<'_, GuiState>,
 ) -> Result<String, String> {
-    let Some(mut api) = build_trakt_api()? else {
+    let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
+    let config = load_or_default_config(&cfg_dir)?;
+    let client_id = config.trakt.client_id.trim().to_owned();
+    if client_id.is_empty() {
         return Err(ERR_NOT_CONFIGURED.to_owned());
-    };
+    }
+    let client_secret = config.trakt.client_secret.trim().to_owned();
+    let token_dir = platform::data_dir().ok_or_else(err_no_data_dir)?;
+    let _ = std::fs::create_dir_all(&token_dir);
+    let token_path = token_dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+    let mut api = etlp_sync::TraktApi::new(
+        &client_id,
+        &client_secret,
+        &config.trakt.user_name,
+        &token_path,
+        etlp_sync::TraktApi::DEFAULT_BASE_URL,
+        etlp_sync::SyncProxy::new(
+            config.dev.proxy_http.clone(),
+            config.dev.proxy_https.clone(),
+            config.dev.proxy_enabled,
+        ),
+    )
+    .map_err(|e| format!("init trakt client: {e}"))?
+    .with_redirect_uri(config.trakt.redirect_uri.clone());
 
     let has_token = match api.load_token() {
         Ok(has_token) => has_token,
         Err(e) => return Err(format!("trakt auth failed: {e}")),
     };
-    if !has_token {
-        return begin_trakt_device_flow(&app, api).await;
+    if has_token {
+        match api.ensure_auth().await {
+            Ok(true) => {
+                info!("refresh_trakt_auth: authorization valid");
+                return Ok(AUTH_VALID.to_owned());
+            }
+            Ok(false) => {}
+            Err(etlp_sync::SyncError::InvalidRefreshToken) => {
+                warn!(
+                    "refresh_trakt_auth: refresh token rejected, starting interactive auth"
+                );
+            }
+            Err(e) => {
+                warn!("refresh_trakt_auth: token refresh failed: {e}");
+                return Err(format!("trakt auth failed: {e}"));
+            }
+        }
     }
 
-    match api.ensure_auth().await {
-        Ok(true) => {
-            info!("refresh_trakt_auth: authorization valid");
-            Ok(AUTH_VALID.to_owned())
-        }
-        Ok(false) => begin_trakt_device_flow(&app, api).await,
-        Err(etlp_sync::SyncError::InvalidRefreshToken) => {
-            warn!(
-                "refresh_trakt_auth: refresh token rejected, starting device flow"
-            );
-            begin_trakt_device_flow(&app, api).await
-        }
-        Err(e) => {
-            warn!("refresh_trakt_auth: token refresh failed: {e}");
-            Err(format!("trakt auth failed: {e}"))
-        }
+    if client_secret.is_empty() {
+        begin_trakt_pkce_flow(
+            &app,
+            &state,
+            &client_id,
+            config.server.listen_port,
+        )
+    } else {
+        begin_trakt_device_flow(&app, api).await
     }
 }
 
@@ -2485,21 +2603,22 @@ pub fn get_app_version() -> String {
 }
 
 /// GitHub repository stable releases are checked against, in `owner/repo` form.
-const GITHUB_REPO: &str = "PiliPili-Team/etlp";
+const GITHUB_REPO: &str = "PiliPili-Squad/Kiseki";
 /// GitHub repository nightly pre-releases are checked against, in `owner/repo` form.
-const NIGHTLY_GITHUB_REPO: &str = "PiliPili-Squad/etlp";
+const NIGHTLY_GITHUB_REPO: &str = "PiliPili-Squad/Kiseki";
 const NIGHTLY_TAG: &str = "nightly";
 const BUILD_CHANNEL: &str = env!("ETLP_BUILD_CHANNEL");
 const BUILD_SHA: &str = env!("ETLP_BUILD_SHA");
-const GITHUB_LATEST_RELEASE_API: &str =
-    "https://api.github.com/repos/%s/releases/latest";
-const GITHUB_TAGGED_RELEASE_API: &str =
-    "https://api.github.com/repos/%s/releases/tags/%s";
+const GITHUB_WEB_BASE: &str = "https://github.com";
+const GITHUB_API_BASE: &str = "https://api.github.com";
 const GITHUB_LATEST_RELEASE_PAGE: &str =
     "https://github.com/%s/releases/latest";
 const GITHUB_TAGGED_RELEASE_PAGE: &str =
     "https://github.com/%s/releases/tag/%s";
-const GITHUB_API_RETRY_LIMIT: usize = 5;
+const GITHUB_API_RETRY_LIMIT: usize = 3;
+const GITHUB_RETRY_BASE_DELAY_MS: u64 = 300;
+const ERR_UPDATE_RATE_LIMITED: &str = "github rate limited";
+const ERR_UPDATE_CHECKSUM_MISMATCH: &str = "update checksum mismatch";
 
 /// Result of an update check surfaced to the frontend.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -2574,6 +2693,35 @@ fn version_gt(a: &str, b: &str) -> bool {
     false
 }
 
+/// Whether dotted-numeric versions `a` and `b` are equal, ignoring a
+/// leading `v`/`V` and missing trailing components (`v0.4` == `0.4.0`).
+///
+/// Known residual (recorded 2026-12-28, not fixed): suffix-blind —
+/// `0.4.0-alpha`/`0.4.0+build` compare equal to `0.4.0`, so a nightly
+/// could be offered an alpha stable of the same number. Mitigated by
+/// GitHub `latest` excluding prereleases and the exact-string meta
+/// check; needs a publisher mis-release to trigger. `version_gt`
+/// shares the blindness; fix both with one strict parser if revisited.
+fn version_eq(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        s.trim()
+            .trim_start_matches(['v', 'V'])
+            .split('.')
+            .map(|p| {
+                p.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse::<u64>()
+                    .unwrap_or(0)
+            })
+            .collect::<Vec<_>>()
+    };
+    let (av, bv) = (norm(a), norm(b));
+    (0..av.len().max(bv.len())).all(|i| {
+        av.get(i).copied().unwrap_or(0) == bv.get(i).copied().unwrap_or(0)
+    })
+}
+
 /// Build a HTTP client for outbound GUI requests that honours the saved
 /// proxy settings.
 ///
@@ -2621,16 +2769,6 @@ struct GithubRelease {
 struct GithubReleaseAsset {
     name: String,
     browser_download_url: String,
-}
-
-fn latest_release_api_url_for(repo: &str) -> String {
-    GITHUB_LATEST_RELEASE_API.replace("%s", repo)
-}
-
-fn tagged_release_api_url_for(repo: &str, tag: &str) -> String {
-    GITHUB_TAGGED_RELEASE_API
-        .replacen("%s", repo, 1)
-        .replacen("%s", tag, 1)
 }
 
 fn latest_release_page_url_for(repo: &str) -> String {
@@ -2802,24 +2940,35 @@ fn portable_asset_version(filename: &str) -> Option<&str> {
 }
 
 fn compatible_asset_names(filename: &str) -> Vec<String> {
-    let mut names = vec![filename.to_owned()];
+    let mut names = Vec::new();
 
-    if let Some(version) = portable_asset_version(filename) {
-        if let Some(version_without_v) = version
+    if let Some(rest) = filename.strip_prefix("Genshin") {
+        names.push(format!("Kiseki{rest}"));
+    }
+    names.push(filename.to_owned());
+
+    if let Some(version) = portable_asset_version(filename)
+        && !version.eq_ignore_ascii_case("nightly")
+    {
+        let alt_version = version
             .strip_prefix('v')
             .or_else(|| version.strip_prefix('V'))
-        {
-            names.push(format!("Genshin-portable-x64-{version_without_v}.zip"));
-        } else {
-            names.push(format!("Genshin-portable-x64-v{version}.zip"));
-        }
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("v{version}"));
+        names.push(format!("Kiseki-portable-x64-{alt_version}.zip"));
+        names.push(format!("Genshin-portable-x64-{alt_version}.zip"));
     }
 
-    names.sort();
-    names.dedup();
-    names
+    let mut deduped = Vec::with_capacity(names.len());
+    for name in names {
+        if !deduped.contains(&name) {
+            deduped.push(name);
+        }
+    }
+    deduped
 }
 
+#[cfg(test)]
 fn find_release_asset<'a>(
     release: &'a GithubRelease,
     filename: &str,
@@ -2840,6 +2989,7 @@ fn find_release_asset<'a>(
     })
 }
 
+#[cfg(test)]
 fn available_asset_summary(release: &GithubRelease) -> String {
     const MAX_NAMES: usize = 6;
 
@@ -2864,37 +3014,778 @@ fn available_asset_summary(release: &GithubRelease) -> String {
     }
 }
 
-async fn github_release(api: &str) -> Result<GithubRelease, String> {
-    let client = build_proxied_http_client()?;
+#[derive(Debug, Clone)]
+struct UpdateEndpoints {
+    web_base: String,
+    api_base: String,
+}
+
+impl UpdateEndpoints {
+    fn github() -> Self {
+        Self {
+            web_base: GITHUB_WEB_BASE.to_owned(),
+            api_base: GITHUB_API_BASE.to_owned(),
+        }
+    }
+
+    fn latest_release_page(&self, repo: &str) -> String {
+        format!("{}/{repo}/releases/latest", self.web_base)
+    }
+
+    fn tagged_release_page(&self, repo: &str, tag: &str) -> String {
+        format!("{}/{repo}/releases/tag/{tag}", self.web_base)
+    }
+
+    fn release_download(
+        &self,
+        repo: &str,
+        tag: &str,
+        filename: &str,
+    ) -> String {
+        format!(
+            "{}/{repo}/releases/download/{tag}/{filename}",
+            self.web_base
+        )
+    }
+
+    fn latest_release_api(&self, repo: &str) -> String {
+        format!("{}/repos/{repo}/releases/latest", self.api_base)
+    }
+
+    fn tagged_release_api(&self, repo: &str, tag: &str) -> String {
+        format!("{}/repos/{repo}/releases/tags/{tag}", self.api_base)
+    }
+}
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+struct UpdateMeta {
+    #[serde(default)]
+    schema: u32,
+    #[serde(default)]
+    channel: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    tag: String,
+    #[serde(default)]
+    sha: Option<String>,
+    filename: String,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    size: Option<u64>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GithubLatestWebJson {
+    tag_name: String,
+}
+
+#[derive(Debug, Clone)]
+enum UpdateFetchError {
+    RateLimited { status: u16, url: String },
+    Other(String),
+}
+
+impl UpdateFetchError {
+    fn is_rate_limited(&self) -> bool {
+        matches!(self, Self::RateLimited { .. })
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::RateLimited { status, url } => {
+                format!("{ERR_UPDATE_RATE_LIMITED} (HTTP {status}): {url}")
+            }
+            Self::Other(msg) => msg,
+        }
+    }
+}
+
+fn is_rate_limited_status(status: u16) -> bool {
+    status == 403 || status == 429
+}
+
+fn should_retry_net_error(err: &etlp_net::NetError) -> bool {
+    match err {
+        etlp_net::NetError::Status { status, .. } => *status >= 500,
+        etlp_net::NetError::Request { .. } => true,
+        etlp_net::NetError::Build(_) | etlp_net::NetError::Decode { .. } => {
+            false
+        }
+    }
+}
+
+fn update_meta_filename(target_id: &str) -> String {
+    format!("update-meta-{target_id}.json")
+}
+
+fn is_safe_asset_filename(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && !name.chars().any(char::is_control)
+}
+
+fn normalize_sha256(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+fn tag_from_redirect_location(location: &str) -> Option<String> {
+    let (_, after) = location.split_once("/releases/tag/")?;
+    let trimmed = after
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/')
+        .trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+async fn fetch_json_with_policy<T: serde::de::DeserializeOwned>(
+    client: &HttpClient,
+    url: &str,
+    treat_404_as_none: bool,
+) -> Result<Option<T>, UpdateFetchError> {
     let mut last_error = String::new();
     for attempt in 1..=GITHUB_API_RETRY_LIMIT {
-        match client.get_json(api, &[]).await {
-            Ok(release) => return Ok(release),
+        match client.get_json::<T>(url, &[]).await {
+            Ok(val) => return Ok(Some(val)),
+            Err(etlp_net::NetError::Status { status, url })
+                if is_rate_limited_status(status) =>
+            {
+                warn!(status, url = %url, "github update request rate-limited; stopping retries");
+                return Err(UpdateFetchError::RateLimited { status, url });
+            }
+            Err(etlp_net::NetError::Status { status: 404, .. })
+                if treat_404_as_none =>
+            {
+                return Ok(None);
+            }
             Err(e) => {
+                let retryable = should_retry_net_error(&e);
                 last_error = e.to_string();
                 debug!(
                     attempt,
                     max_attempts = GITHUB_API_RETRY_LIMIT,
-                    api,
+                    url,
+                    retryable,
                     error = %last_error,
-                    "github release request failed; attempt to retry \
-                     {attempt}/{GITHUB_API_RETRY_LIMIT}"
+                    "github update request failed"
                 );
+                if !retryable || attempt == GITHUB_API_RETRY_LIMIT {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(
+                    GITHUB_RETRY_BASE_DELAY_MS * attempt as u64,
+                ))
+                .await;
             }
         }
     }
     warn!(
         attempts = GITHUB_API_RETRY_LIMIT,
-        api,
+        url,
         error = %last_error,
-        "github release request failed"
+        "github update request failed"
     );
-    Err(format!(
-        "github release request failed after {GITHUB_API_RETRY_LIMIT} tries: \
-         {last_error}"
-    ))
+    Err(UpdateFetchError::Other(format!(
+        "github release request failed: {last_error}"
+    )))
 }
 
+async fn github_release_optional_with_client(
+    client: &HttpClient,
+    api: &str,
+) -> Result<Option<GithubRelease>, UpdateFetchError> {
+    fetch_json_with_policy::<GithubRelease>(client, api, true).await
+}
+
+/// What a fetched `update-meta-<target>.json` must agree with before it
+/// may vouch for a download. Every field the producer emits is checked
+/// against the release the client actually asked about, so a stale,
+/// cross-channel, or cross-platform meta cannot redirect the download
+/// to a different asset.
+struct UpdateMetaExpectation<'a> {
+    channel: &'a str,
+    tag: &'a str,
+    /// Expected release version (stable only; nightly meta carries the
+    /// in-development package version, which the client cannot predict).
+    version: Option<&'a str>,
+    /// Expected asset filename for this platform; the meta filename must
+    /// be one of its compatible (Genshin/Kiseki, v-prefix) spellings.
+    expected_filename: Option<&'a str>,
+}
+
+/// Validate update metadata, returning the normalized SHA-256 the
+/// download must match. Fail-closed: unknown schema, channel/tag/version
+/// mismatch, a filename for another platform/version, a zero size, or a
+/// missing/malformed `sha256` all reject — never downgrade to an
+/// unverified download.
+fn validate_update_meta(
+    meta: &UpdateMeta,
+    expected: &UpdateMetaExpectation<'_>,
+) -> Result<String, String> {
+    if meta.schema != 1 {
+        return Err(format!("unsupported update-meta schema {}", meta.schema));
+    }
+    if !meta.channel.trim().eq_ignore_ascii_case(expected.channel) {
+        return Err(format!(
+            "update-meta channel {:?} does not match {:?}",
+            meta.channel, expected.channel
+        ));
+    }
+    if meta.tag.trim() != expected.tag {
+        return Err(format!(
+            "update-meta tag {:?} does not match {:?}",
+            meta.tag, expected.tag
+        ));
+    }
+    let meta_version = meta.version.trim().trim_start_matches(['v', 'V']);
+    if meta_version.is_empty() {
+        return Err("update-meta version is empty".to_owned());
+    }
+    if let Some(version) = expected.version {
+        let expected_version = version.trim().trim_start_matches(['v', 'V']);
+        if meta_version != expected_version {
+            return Err(format!(
+                "update-meta version {:?} does not match {:?}",
+                meta.version, version
+            ));
+        }
+    }
+    let filename = meta.filename.trim();
+    if !is_safe_asset_filename(filename) {
+        return Err(format!("update-meta filename {filename:?} is unsafe"));
+    }
+    if let Some(expected_filename) = expected.expected_filename
+        && !compatible_asset_names(expected_filename)
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(filename))
+    {
+        return Err(format!(
+            "update-meta filename {filename:?} is not a compatible spelling of {expected_filename:?}"
+        ));
+    }
+    if meta.size == Some(0) {
+        return Err("update-meta size is zero".to_owned());
+    }
+    meta.sha256
+        .as_deref()
+        .and_then(normalize_sha256)
+        .ok_or_else(|| "update-meta sha256 is missing or malformed".to_owned())
+}
+
+async fn fetch_update_meta(
+    client: &HttpClient,
+    url: &str,
+    expected: &UpdateMetaExpectation<'_>,
+    invalid_as_none: bool,
+) -> Result<Option<UpdateMeta>, UpdateFetchError> {
+    let Some(meta) =
+        fetch_json_with_policy::<UpdateMeta>(client, url, true).await?
+    else {
+        return Ok(None);
+    };
+    if let Err(reason) = validate_update_meta(&meta, expected) {
+        warn!(url, reason, "rejecting invalid update metadata");
+        // Check side: an invalid meta means "not ready yet" (schema
+        // drift, partially published release), never a hard error and
+        // never an installable update. Download side stays fail-closed
+        // with an explicit refusal.
+        if invalid_as_none {
+            return Ok(None);
+        }
+        return Err(UpdateFetchError::Other(format!(
+            "invalid update metadata: {reason}"
+        )));
+    }
+    Ok(Some(meta))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LatestTagProbe {
+    Found(String),
+    NotFound,
+    Fallback,
+}
+
+async fn probe_latest_stable_tag(
+    client: &HttpClient,
+    endpoints: &UpdateEndpoints,
+    repo: &str,
+) -> Result<LatestTagProbe, UpdateFetchError> {
+    let latest_url = endpoints.latest_release_page(repo);
+    let mut head_not_found = false;
+    match client.head_probe(&latest_url).await {
+        Ok((status, Some(loc))) if (300..400).contains(&status) => {
+            if let Some(tag) = tag_from_redirect_location(&loc) {
+                return Ok(LatestTagProbe::Found(tag));
+            }
+        }
+        Ok((status, _)) if is_rate_limited_status(status) => {
+            warn!(status, url = %latest_url, "github release page probe rate-limited");
+            return Err(UpdateFetchError::RateLimited {
+                status,
+                url: latest_url,
+            });
+        }
+        Ok((404, _)) => {
+            head_not_found = true;
+            debug!(
+                url = %latest_url,
+                "HEAD /releases/latest returned 404; verifying with web JSON"
+            );
+        }
+        Ok((status, _)) => {
+            debug!(
+                status,
+                url = %latest_url,
+                "HEAD /releases/latest did not yield redirect tag; trying web JSON"
+            );
+        }
+        Err(e) => {
+            debug!(
+                url = %latest_url,
+                error = %e,
+                "HEAD /releases/latest failed; trying web JSON"
+            );
+        }
+    }
+
+    // get_json sends `Accept: application/json`, which is what makes
+    // github.com answer this page URL with the web JSON payload
+    // instead of HTML.
+    match fetch_json_with_policy::<GithubLatestWebJson>(
+        client,
+        &latest_url,
+        true,
+    )
+    .await
+    {
+        Ok(Some(web)) => {
+            let tag = web.tag_name.trim();
+            if tag.is_empty() {
+                Ok(LatestTagProbe::Fallback)
+            } else {
+                Ok(LatestTagProbe::Found(tag.to_owned()))
+            }
+        }
+        Ok(None) if head_not_found => Ok(LatestTagProbe::NotFound),
+        Ok(None) => Ok(LatestTagProbe::Fallback),
+        Err(err) if err.is_rate_limited() => Err(err),
+        Err(err) => {
+            debug!(
+                url = %latest_url,
+                error = %err.into_message(),
+                "web JSON /releases/latest failed; falling back to API"
+            );
+            Ok(LatestTagProbe::Fallback)
+        }
+    }
+}
+
+fn resolve_nightly_from_meta(
+    pkg_ver: &str,
+    build_channel: &str,
+    build_sha: &str,
+    meta: &UpdateMeta,
+    page_url: String,
+) -> UpdateInfo {
+    let current = current_version_label(pkg_ver, build_channel, build_sha);
+    let remote_sha = meta
+        .sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| is_hex_sha(s))
+        .map(short_sha);
+    let latest = match &remote_sha {
+        Some(sha) => format!("nightly-{sha}"),
+        None => NIGHTLY_TAG.to_owned(),
+    };
+    let is_running_nightly = build_channel.eq_ignore_ascii_case("nightly");
+    let local_sha = short_sha(build_sha.trim());
+    let has_update = match &remote_sha {
+        Some(sha) => !is_running_nightly || local_sha != *sha,
+        None => !is_running_nightly,
+    };
+    UpdateInfo {
+        current,
+        latest,
+        has_update,
+        url: page_url,
+        channel: "nightly".to_owned(),
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BuildIdentity<'a> {
+    pkg_ver: &'a str,
+    channel: &'a str,
+    sha: &'a str,
+}
+
+async fn check_stable_update_with(
+    client: &HttpClient,
+    endpoints: &UpdateEndpoints,
+    build: BuildIdentity<'_>,
+    target_id: Option<&str>,
+    expected_asset_for_ver: &impl Fn(&str) -> String,
+    allow_equal_from_nightly: bool,
+) -> Result<UpdateInfo, UpdateFetchError> {
+    let current =
+        current_version_label(build.pkg_ver, build.channel, build.sha);
+    let is_running_nightly = build.channel.eq_ignore_ascii_case("nightly");
+
+    match probe_latest_stable_tag(client, endpoints, GITHUB_REPO).await? {
+        LatestTagProbe::Found(tag) => {
+            let latest = tag.trim_start_matches(['v', 'V']).to_owned();
+            let page_url = endpoints.tagged_release_page(GITHUB_REPO, &tag);
+            // A nightly build may move to the stable build of the
+            // *same* version; an older stable release is never offered
+            // as an update (no silent downgrade).
+            let version_qualifies = !latest.is_empty()
+                && (version_gt(&latest, build.pkg_ver)
+                    || (allow_equal_from_nightly
+                        && is_running_nightly
+                        && version_eq(&latest, build.pkg_ver)));
+            if !version_qualifies {
+                return Ok(UpdateInfo {
+                    current,
+                    latest,
+                    has_update: false,
+                    url: page_url,
+                    channel: "stable".to_owned(),
+                });
+            }
+
+            // Asset-ready means a validated update-meta vouches for
+            // this platform's asset (see validate_update_meta); a bare
+            // asset existence probe no longer counts, since downloads
+            // without a meta SHA-256 are refused.
+            let asset_ready = match target_id {
+                None => true,
+                Some(tid) => {
+                    let meta_url = endpoints.release_download(
+                        GITHUB_REPO,
+                        &tag,
+                        &update_meta_filename(tid),
+                    );
+                    let expected_filename = expected_asset_for_ver(&latest);
+                    fetch_update_meta(
+                        client,
+                        &meta_url,
+                        &UpdateMetaExpectation {
+                            channel: "stable",
+                            tag: &tag,
+                            version: Some(&latest),
+                            expected_filename: (!expected_filename.is_empty())
+                                .then_some(expected_filename.as_str()),
+                        },
+                        true,
+                    )
+                    .await?
+                    .is_some()
+                }
+            };
+
+            return Ok(UpdateInfo {
+                current,
+                latest,
+                has_update: asset_ready,
+                url: page_url,
+                channel: "stable".to_owned(),
+            });
+        }
+        LatestTagProbe::NotFound => {
+            debug!(
+                repo = GITHUB_REPO,
+                "stable release probe returned 404; treating as no update available"
+            );
+            return Ok(UpdateInfo {
+                latest: current.clone(),
+                current,
+                has_update: false,
+                url: endpoints.latest_release_page(GITHUB_REPO),
+                channel: "stable".to_owned(),
+            });
+        }
+        LatestTagProbe::Fallback => {}
+    }
+
+    let api = endpoints.latest_release_api(GITHUB_REPO);
+    let Some(release) =
+        github_release_optional_with_client(client, &api).await?
+    else {
+        debug!(
+            repo = GITHUB_REPO,
+            "stable release API returned 404; treating as no update available"
+        );
+        return Ok(UpdateInfo {
+            latest: current.clone(),
+            current,
+            has_update: false,
+            url: endpoints.latest_release_page(GITHUB_REPO),
+            channel: "stable".to_owned(),
+        });
+    };
+    let tag = release.tag_name.clone();
+    let mut info =
+        resolve_stable_update(build.pkg_ver, build.channel, build.sha, release);
+    // Same rule as the probe path: nightly -> stable qualifies only
+    // for a strictly newer version, or the same version when the
+    // caller allows the equal-version channel switch. An older
+    // stable release is never offered (no silent downgrade).
+    if allow_equal_from_nightly
+        && is_running_nightly
+        && version_eq(&info.latest, build.pkg_ver)
+    {
+        info.has_update = true;
+    }
+    // REST fallback must meet the same bar as the probe path and the
+    // download side: no validated update-meta, no installable update.
+    // A legacy/migration release without meta is "not ready", not an
+    // update that only fails when the user clicks install.
+    if info.has_update
+        && let Some(tid) = target_id
+    {
+        let meta_url = endpoints.release_download(
+            GITHUB_REPO,
+            &tag,
+            &update_meta_filename(tid),
+        );
+        let expected_filename = expected_asset_for_ver(&info.latest);
+        info.has_update = fetch_update_meta(
+            client,
+            &meta_url,
+            &UpdateMetaExpectation {
+                channel: "stable",
+                tag: &tag,
+                version: Some(&info.latest),
+                expected_filename: (!expected_filename.is_empty())
+                    .then_some(expected_filename.as_str()),
+            },
+            true,
+        )
+        .await?
+        .is_some();
+    }
+    Ok(info)
+}
+
+async fn check_nightly_only_with(
+    client: &HttpClient,
+    endpoints: &UpdateEndpoints,
+    build: BuildIdentity<'_>,
+    target_id: Option<&str>,
+    expected_asset_for_ver: &impl Fn(&str) -> String,
+) -> Result<UpdateInfo, UpdateFetchError> {
+    let page_url =
+        endpoints.tagged_release_page(NIGHTLY_GITHUB_REPO, NIGHTLY_TAG);
+    if let Some(tid) = target_id {
+        let meta_url = endpoints.release_download(
+            NIGHTLY_GITHUB_REPO,
+            NIGHTLY_TAG,
+            &update_meta_filename(tid),
+        );
+        // Nightly meta must vouch for this platform's nightly asset;
+        // its version is the in-development package version, so it
+        // cannot be pinned exactly, but a stale meta older than the
+        // running build must not report ready.
+        let expected_filename = expected_asset_for_ver(NIGHTLY_TAG);
+        let meta = fetch_update_meta(
+            client,
+            &meta_url,
+            &UpdateMetaExpectation {
+                channel: "nightly",
+                tag: NIGHTLY_TAG,
+                version: None,
+                expected_filename: (!expected_filename.is_empty())
+                    .then_some(expected_filename.as_str()),
+            },
+            true,
+        )
+        .await?;
+        if let Some(meta) = meta {
+            let meta_version =
+                meta.version.trim().trim_start_matches(['v', 'V']);
+            if !version_gt(build.pkg_ver, meta_version) {
+                return Ok(resolve_nightly_from_meta(
+                    build.pkg_ver,
+                    build.channel,
+                    build.sha,
+                    &meta,
+                    page_url,
+                ));
+            }
+            warn!(
+                meta_version,
+                pkg_ver = build.pkg_ver,
+                "stale nightly update metadata; treating as not ready"
+            );
+        }
+        // Known platform but no validated meta: not ready. Do not fall
+        // back to the release API, which would report an update the
+        // download side refuses as unverified.
+        let current =
+            current_version_label(build.pkg_ver, build.channel, build.sha);
+        return Ok(UpdateInfo {
+            latest: current.clone(),
+            current,
+            has_update: false,
+            url: page_url,
+            channel: "nightly".to_owned(),
+        });
+    }
+
+    let api = endpoints.tagged_release_api(NIGHTLY_GITHUB_REPO, NIGHTLY_TAG);
+    let Some(release) =
+        github_release_optional_with_client(client, &api).await?
+    else {
+        debug!(
+            repo = NIGHTLY_GITHUB_REPO,
+            "nightly release API returned 404; treating as no update available"
+        );
+        let current =
+            current_version_label(build.pkg_ver, build.channel, build.sha);
+        return Ok(UpdateInfo {
+            latest: current.clone(),
+            current,
+            has_update: false,
+            url: page_url,
+            channel: "nightly".to_owned(),
+        });
+    };
+    resolve_nightly_update(
+        build.pkg_ver,
+        build.channel,
+        build.sha,
+        Some(release),
+        None,
+    )
+    .ok_or_else(|| {
+        UpdateFetchError::Other("failed to resolve nightly release".to_owned())
+    })
+}
+
+async fn check_nightly_update_with(
+    client: &HttpClient,
+    endpoints: &UpdateEndpoints,
+    build: BuildIdentity<'_>,
+    target_id: Option<&str>,
+    expected_asset_for_ver: &impl Fn(&str) -> String,
+) -> Result<UpdateInfo, UpdateFetchError> {
+    let (nightly_res, stable_res) = tokio::join!(
+        check_nightly_only_with(
+            client,
+            endpoints,
+            build,
+            target_id,
+            expected_asset_for_ver,
+        ),
+        check_stable_update_with(
+            client,
+            endpoints,
+            build,
+            target_id,
+            expected_asset_for_ver,
+            false,
+        ),
+    );
+
+    match (nightly_res, stable_res) {
+        // A validated stable update wins over nightly.
+        (_, Ok(stable)) if stable.has_update => Ok(stable),
+        // Nightly has an update: return it even if the stable
+        // check failed.
+        (Ok(nightly), _) if nightly.has_update => Ok(nightly),
+        // Neither has an update but the stable check failed
+        // (e.g. GitHub 429 / network): surface that error
+        // instead of masquerading as "no update".
+        (Ok(_), Err(stable_err)) => Err(stable_err),
+        (Ok(nightly), Ok(_)) => Ok(nightly),
+        (Err(nightly_err), _) => Err(nightly_err),
+    }
+}
+
+struct DownloadTarget {
+    filename: String,
+    url: String,
+    /// Always present: downloads are only resolved from validated
+    /// update metadata carrying a SHA-256 (fail-closed, no unverified
+    /// direct-asset or API fallback).
+    expected_sha256: String,
+}
+
+async fn resolve_download_target_with(
+    client: &HttpClient,
+    endpoints: &UpdateEndpoints,
+    is_nightly: bool,
+    version: &str,
+    fallback_filename: &str,
+    target_id: Option<&str>,
+) -> Result<DownloadTarget, UpdateFetchError> {
+    let (repo, tag) = if is_nightly {
+        (NIGHTLY_GITHUB_REPO, NIGHTLY_TAG.to_owned())
+    } else {
+        (
+            GITHUB_REPO,
+            format!("v{}", version.trim_start_matches(['v', 'V'])),
+        )
+    };
+
+    let Some(tid) = target_id else {
+        return Err(UpdateFetchError::Other(
+            "automatic update is not supported on this platform".to_owned(),
+        ));
+    };
+    let meta_url =
+        endpoints.release_download(repo, &tag, &update_meta_filename(tid));
+    let expectation = UpdateMetaExpectation {
+        channel: if is_nightly { "nightly" } else { "stable" },
+        tag: &tag,
+        version: (!is_nightly).then_some(version),
+        expected_filename: Some(fallback_filename),
+    };
+    let meta = fetch_update_meta(client, &meta_url, &expectation, false)
+        .await?
+        .ok_or_else(|| {
+            UpdateFetchError::Other(
+                "update metadata not found; refusing unverified download"
+                    .to_owned(),
+            )
+        })?;
+    // fetch_update_meta already validated; re-derive the normalized
+    // digest for the download instead of trusting the raw field.
+    let expected_sha256 = validate_update_meta(&meta, &expectation)
+        .map_err(UpdateFetchError::Other)?;
+    let filename = meta.filename.trim().to_owned();
+    let url = endpoints.release_download(repo, &tag, &filename);
+    Ok(DownloadTarget {
+        filename,
+        url,
+        expected_sha256,
+    })
+}
+
+#[cfg(test)]
 fn release_asset_url(
     release: &GithubRelease,
     filename: &str,
@@ -2927,55 +3818,51 @@ fn reset_update_staging_dir(dir: &std::path::Path) -> Result<(), String> {
 
 /// Check GitHub for the latest release and compare it to the running version.
 ///
-/// Queries the public releases API (no auth needed). Network or parse failures
-/// return an error string the frontend can surface; a malformed/empty tag fails
-/// safe as "no update".
+/// Prefers `github.com` redirect probes and per-platform static metadata assets
+/// so routine checks consume zero unauthenticated `api.github.com` quota, only
+/// falling back to the REST API for legacy releases without static metadata.
 #[tauri::command]
 pub async fn check_update() -> Result<UpdateInfo, String> {
     let pkg_ver = env!("CARGO_PKG_VERSION");
     let channel = configured_update_channel();
+    let client = build_proxied_http_client()?;
+    let endpoints = UpdateEndpoints::github();
+    let target_id = platform_target_id();
+
+    let build = BuildIdentity {
+        pkg_ver,
+        channel: BUILD_CHANNEL,
+        sha: BUILD_SHA,
+    };
 
     let info = match channel {
-        etlp_config::UpdateChannel::Stable => {
-            let release =
-                match github_release(&latest_release_api_url_for(GITHUB_REPO))
-                    .await
-                {
-                    Ok(release) => release,
-                    Err(e) => {
-                        debug!(error = %e, "update check failed");
-                        return Err(format!("check update: {e}"));
-                    }
-                };
-            resolve_stable_update(pkg_ver, BUILD_CHANNEL, BUILD_SHA, release)
-        }
-        etlp_config::UpdateChannel::Nightly => {
-            let nightly_url =
-                tagged_release_api_url_for(NIGHTLY_GITHUB_REPO, NIGHTLY_TAG);
-            let stable_url = latest_release_api_url_for(GITHUB_REPO);
-            let (nightly_res, stable_res) = tokio::join!(
-                github_release(&nightly_url),
-                github_release(&stable_url),
-            );
-            let nightly_err = nightly_res.as_ref().err().cloned();
-            let stable_err = stable_res.as_ref().err().cloned();
-            match resolve_nightly_update(
-                pkg_ver,
-                BUILD_CHANNEL,
-                BUILD_SHA,
-                nightly_res.ok(),
-                stable_res.ok(),
-            ) {
-                Some(info) => info,
-                None => {
-                    let err = nightly_err
-                        .or(stable_err)
-                        .unwrap_or_else(|| "unknown error".to_owned());
-                    debug!(error = %err, "nightly update check failed");
-                    return Err(format!("check update: {err}"));
-                }
-            }
-        }
+        etlp_config::UpdateChannel::Stable => check_stable_update_with(
+            &client,
+            &endpoints,
+            build,
+            target_id,
+            &platform_asset_filename,
+            true,
+        )
+        .await
+        .map_err(|e| {
+            let msg = e.into_message();
+            debug!(error = %msg, "update check failed");
+            format!("check update: {msg}")
+        })?,
+        etlp_config::UpdateChannel::Nightly => check_nightly_update_with(
+            &client,
+            &endpoints,
+            build,
+            target_id,
+            &platform_asset_filename,
+        )
+        .await
+        .map_err(|e| {
+            let msg = e.into_message();
+            debug!(error = %msg, "nightly update check failed");
+            format!("check update: {msg}")
+        })?,
     };
 
     info!(
@@ -2989,6 +3876,43 @@ pub async fn check_update() -> Result<UpdateInfo, String> {
 }
 
 // ── Update download / install ─────────────────────────────────────────────────
+
+/// Stable target identifier used for per-platform `update-meta-<target>.json`.
+fn platform_target_id() -> Option<&'static str> {
+    inner_target_id()
+}
+
+#[cfg(target_os = "macos")]
+fn inner_target_id() -> Option<&'static str> {
+    if cfg!(target_arch = "aarch64") {
+        Some("macos-aarch64")
+    } else {
+        Some("macos-x64")
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn inner_target_id() -> Option<&'static str> {
+    if etlp_server::platform::is_portable() {
+        Some("windows-portable")
+    } else {
+        Some("windows-setup-x64")
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn inner_target_id() -> Option<&'static str> {
+    Some("linux-amd64")
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+)))]
+fn inner_target_id() -> Option<&'static str> {
+    None
+}
 
 /// Asset filename for the current platform and installation mode.
 fn platform_asset_filename(version: &str) -> String {
@@ -3028,23 +3952,26 @@ fn inner_asset_name(_version: &str) -> String {
     String::new()
 }
 
-/// Download `url` to `dest`, creating parent directories as needed.
+/// Stream `url` into `dest` while computing SHA-256 in a single pass.
 ///
-/// Streams the body chunk by chunk so large assets are written incrementally
-/// and `update-progress` events can report live download progress. Emits are
-/// throttled to at most one per `PROGRESS_INTERVAL` to avoid flooding the
-/// event channel on fast connections; the final 100% frame is always sent.
-async fn download_file(
-    app: &tauri::AppHandle,
+/// When `expected_sha256` is provided and does not match the downloaded bytes,
+/// `dest` is closed and removed before returning an error so corrupt or
+/// tampered archives never reach extraction/installation.
+async fn download_to_path_with_sha256<F>(
+    client: &reqwest::Client,
     url: &str,
     dest: &std::path::Path,
-) -> Result<(), String> {
+    expected_sha256: Option<&str>,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64, u64),
+{
+    use sha2::{Digest as _, Sha256};
     use tokio::io::AsyncWriteExt as _;
 
     const PROGRESS_INTERVAL: std::time::Duration =
         std::time::Duration::from_millis(120);
-
-    let client = build_proxied_download_client()?;
 
     let mut resp = client
         .get(url)
@@ -3052,11 +3979,14 @@ async fn download_file(
         .await
         .map_err(|e| format!("download request failed: {e}"))?;
 
-    if !resp.status().is_success() {
+    let status = resp.status().as_u16();
+    if is_rate_limited_status(status) {
         return Err(format!(
-            "download failed: HTTP {}",
-            resp.status().as_u16()
+            "{ERR_UPDATE_RATE_LIMITED} (HTTP {status}): {url}"
         ));
+    }
+    if !resp.status().is_success() {
+        return Err(format!("download failed: HTTP {status}"));
     }
 
     // `Content-Length` is absent for chunked responses; `0` then renders as an
@@ -3072,9 +4002,10 @@ async fn download_file(
         .await
         .map_err(|e| format!("create downloaded file: {e}"))?;
 
+    let mut hasher = Sha256::new();
     let mut received: u64 = 0;
     let mut last_emit = std::time::Instant::now();
-    emit_update_progress(app, "download", 0, total);
+    on_progress(0, total);
 
     while let Some(chunk) = resp
         .chunk()
@@ -3084,9 +4015,10 @@ async fn download_file(
         file.write_all(&chunk)
             .await
             .map_err(|e| format!("write downloaded file: {e}"))?;
+        hasher.update(&chunk);
         received += chunk.len() as u64;
         if last_emit.elapsed() >= PROGRESS_INTERVAL {
-            emit_update_progress(app, "download", received, total);
+            on_progress(received, total);
             last_emit = std::time::Instant::now();
         }
     }
@@ -3094,10 +4026,54 @@ async fn download_file(
     file.flush()
         .await
         .map_err(|e| format!("flush downloaded file: {e}"))?;
+    // Close the file handle before any potential Windows `remove_file`.
+    drop(file);
+
+    if let Some(expected) = expected_sha256 {
+        let actual = sha256_hex(&hasher.finalize());
+        if !actual.eq_ignore_ascii_case(expected) {
+            let _ = tokio::fs::remove_file(dest).await;
+            warn!(
+                expected,
+                actual,
+                dest = %dest.display(),
+                "downloaded update SHA-256 mismatch; removed corrupt file"
+            );
+            return Err(format!(
+                "{ERR_UPDATE_CHECKSUM_MISMATCH}: expected {expected}, got {actual}"
+            ));
+        }
+    }
+
     // Final frame: when the size was unknown, report `received` as the total so
     // the bar still settles at 100%.
-    emit_update_progress(app, "download", received, received.max(total));
+    on_progress(received, received.max(total));
     Ok(())
+}
+
+/// Download `url` to `dest`, creating parent directories as needed.
+///
+/// Streams the body chunk by chunk so large assets are written incrementally
+/// and `update-progress` events can report live download progress. Emits are
+/// throttled to at most one per `PROGRESS_INTERVAL` to avoid flooding the
+/// event channel on fast connections; the final 100% frame is always sent.
+async fn download_file(
+    app: &tauri::AppHandle,
+    url: &str,
+    dest: &std::path::Path,
+    expected_sha256: Option<&str>,
+) -> Result<(), String> {
+    let client = build_proxied_download_client()?;
+    download_to_path_with_sha256(
+        &client,
+        url,
+        dest,
+        expected_sha256,
+        |received, total| {
+            emit_update_progress(app, "download", received, total)
+        },
+    )
+    .await
 }
 
 /// Extract a zip archive to `output_dir`.
@@ -3173,6 +4149,105 @@ fn apply_update_installer(
     apply_installer_inner(app, dest)
 }
 
+#[cfg(any(target_os = "macos", test))]
+const MACOS_UPDATE_SCRIPT: &str = r#"#!/bin/sh
+# ETLP macOS auto-update: wait for the app to quit, atomically replace the
+# installed bundle from the downloaded DMG (supporting cross-name rebrands such
+# as Genshin.app -> Kiseki.app), then relaunch the new version.
+set -e
+PID="$1"
+DMG="$2"
+TARGET="${3%/}"
+UPDATED=0
+NEW=""
+OLD=""
+FINAL_TARGET="$TARGET"
+
+# Wait for the running app to exit so its bundle can be replaced safely.
+while kill -0 "$PID" 2>/dev/null; do sleep 0.3; done
+
+MOUNT=$(mktemp -d /tmp/etlp-update.XXXXXX)
+cleanup() {
+    rc=$?
+    hdiutil detach "$MOUNT" >/dev/null 2>&1 || true
+    rmdir "$MOUNT" 2>/dev/null || true
+    if [ -n "$NEW" ]; then
+        rm -rf "$NEW" 2>/dev/null || true
+    fi
+    if [ "$rc" -ne 0 ] && [ "$UPDATED" -eq 0 ]; then
+        open "$DMG" >/dev/null 2>&1 || open -a "$TARGET" >/dev/null 2>&1 || true
+    fi
+    rm -f "$0"
+}
+trap cleanup EXIT
+
+if ! hdiutil attach "$DMG" -nobrowse -noautoopen -mountpoint "$MOUNT" \
+        >/dev/null 2>&1; then
+    open "$DMG"
+    UPDATED=1
+    exit 0
+fi
+
+SRC=""
+# Only known bundle names may become the new main app (cross-name rebrand
+# Genshin.app -> Kiseki.app, or the currently installed name). An unknown
+# sole .app from a bad package must never replace/delete the installed one;
+# leaving SRC empty exits into the cleanup fallback (open DMG / old app).
+TARGET_NAME=$(basename "$TARGET")
+for wanted in "Kiseki.app" "$TARGET_NAME" "Genshin.app"; do
+    if [ -d "$MOUNT/$wanted" ]; then
+        SRC="$MOUNT/$wanted"
+        break
+    fi
+done
+
+if [ -z "$SRC" ]; then
+    exit 1
+fi
+
+TARGET_DIR=$(dirname "$TARGET")
+SRC_NAME=$(basename "$SRC")
+FINAL_TARGET="${TARGET_DIR}/${SRC_NAME}"
+NEW="${FINAL_TARGET}.new"
+OLD="${FINAL_TARGET}.old"
+
+rm -rf "$NEW" "$OLD"
+ditto "$SRC" "$NEW"
+xattr -dr com.apple.quarantine "$NEW" 2>/dev/null || true
+
+TARGET_LOWER=$(printf '%s' "$TARGET" | tr '[:upper:]' '[:lower:]')
+FINAL_LOWER=$(printf '%s' "$FINAL_TARGET" | tr '[:upper:]' '[:lower:]')
+
+if [ "$FINAL_TARGET" = "$TARGET" ] || [ "$FINAL_LOWER" = "$TARGET_LOWER" ]; then
+    mv "$TARGET" "$OLD"
+    if mv "$NEW" "$FINAL_TARGET"; then
+        rm -rf "$OLD"
+        UPDATED=1
+    else
+        mv "$OLD" "$TARGET" || true
+        exit 1
+    fi
+else
+    HAD_EXISTING_FINAL=0
+    if [ -e "$FINAL_TARGET" ] || [ -L "$FINAL_TARGET" ]; then
+        mv "$FINAL_TARGET" "$OLD"
+        HAD_EXISTING_FINAL=1
+    fi
+    if mv "$NEW" "$FINAL_TARGET"; then
+        rm -rf "$OLD"
+        UPDATED=1
+        rm -rf "$TARGET" 2>/dev/null || true
+    else
+        if [ "$HAD_EXISTING_FINAL" -eq 1 ]; then
+            mv "$OLD" "$FINAL_TARGET" || true
+        fi
+        exit 1
+    fi
+fi
+
+open -a "$FINAL_TARGET"
+"#;
+
 #[cfg(target_os = "macos")]
 fn apply_installer_inner(
     app: &tauri::AppHandle,
@@ -3196,61 +4271,9 @@ fn apply_installer_inner(
     };
 
     let pid = std::process::id();
-    let script = r#"#!/bin/sh
-# ETLP macOS auto-update: wait for the app to quit, atomically replace the
-# installed bundle from the downloaded DMG, then relaunch the new version.
-set -e
-PID="$1"
-DMG="$2"
-TARGET="$3"
-NEW="${TARGET}.new"
-OLD="${TARGET}.old"
-UPDATED=0
-
-# Wait for the running app to exit so its bundle can be replaced safely.
-while kill -0 "$PID" 2>/dev/null; do sleep 0.3; done
-
-MOUNT=$(mktemp -d /tmp/etlp-update.XXXXXX)
-cleanup() {
-    rc=$?
-    hdiutil detach "$MOUNT" >/dev/null 2>&1 || true
-    rmdir "$MOUNT" 2>/dev/null || true
-    rm -rf "$NEW" 2>/dev/null || true
-    if [ "$rc" -ne 0 ] && [ "$UPDATED" -eq 0 ]; then
-        open "$DMG" >/dev/null 2>&1 || open -a "$TARGET" >/dev/null 2>&1 || true
-    fi
-    rm -f "$0"
-}
-trap cleanup EXIT
-
-if ! hdiutil attach "$DMG" -nobrowse -noautoopen -mountpoint "$MOUNT" \
-        >/dev/null 2>&1; then
-    open "$DMG"
-    UPDATED=1
-    exit 0
-fi
-
-SRC=$(ls -d "$MOUNT"/*.app 2>/dev/null | head -n 1)
-if [ -n "$SRC" ]; then
-    rm -rf "$NEW" "$OLD"
-    ditto "$SRC" "$NEW"
-    xattr -dr com.apple.quarantine "$NEW" 2>/dev/null || true
-    mv "$TARGET" "$OLD"
-    if mv "$NEW" "$TARGET"; then
-        rm -rf "$OLD"
-        UPDATED=1
-    else
-        mv "$OLD" "$TARGET" || true
-        exit 1
-    fi
-fi
-
-open -a "$TARGET"
-"#;
-
     let script_path =
         std::env::temp_dir().join(format!("etlp-update-{pid}.sh"));
-    std::fs::write(&script_path, script)
+    std::fs::write(&script_path, MACOS_UPDATE_SCRIPT)
         .map_err(|e| format!("write install script: {e}"))?;
 
     // Spawn detached via `/bin/sh` with positional arguments so arbitrary paths
@@ -3476,14 +4499,23 @@ PID="$1"
 NEW="$2"
 TARGET="$3"
 STAGED="${TARGET}.new"
+UPDATED=0
 
-trap 'rm -f "$0" "$STAGED"' EXIT
+cleanup() {
+    rc=$?
+    rm -f "$0" "$STAGED"
+    if [ "$rc" -ne 0 ] && [ "$UPDATED" -eq 0 ]; then
+        "$TARGET" >/dev/null 2>&1 &
+    fi
+}
+trap cleanup EXIT
 
 while kill -0 "$PID" 2>/dev/null; do sleep 0.3; done
 
 cp -f "$NEW" "$STAGED"
 chmod 0755 "$STAGED"
 mv -f "$STAGED" "$TARGET"
+UPDATED=1
 "$TARGET" &
 "#;
 
@@ -3561,14 +4593,18 @@ pub async fn download_and_apply_update(
         );
     }
 
-    let release_api = if is_nightly {
-        tagged_release_api_url_for(NIGHTLY_GITHUB_REPO, NIGHTLY_TAG)
-    } else {
-        let tag = format!("v{version}");
-        tagged_release_api_url_for(GITHUB_REPO, &tag)
-    };
-    let release = github_release(&release_api).await?;
-    let url = release_asset_url(&release, &filename)?;
+    let client = build_proxied_http_client()?;
+    let endpoints = UpdateEndpoints::github();
+    let target = resolve_download_target_with(
+        &client,
+        &endpoints,
+        is_nightly,
+        &version,
+        &filename,
+        platform_target_id(),
+    )
+    .await
+    .map_err(UpdateFetchError::into_message)?;
 
     // Portable installations stage updates inside the exe directory;
     // installer builds use the system temp directory (auto-cleaned on reboot).
@@ -3582,9 +4618,15 @@ pub async fn download_and_apply_update(
     .await
     .map_err(|e| format!("cleanup update directory task panicked: {e}"))??;
 
-    let dest = dl_dir.join(&filename);
-    info!(url = %url, dest = %dest.display(), "downloading update asset");
-    download_file(&app, &url, &dest).await?;
+    let dest = dl_dir.join(&target.filename);
+    info!(
+        url = %target.url,
+        dest = %dest.display(),
+        has_sha256 = true,
+        "downloading update asset"
+    );
+    download_file(&app, &target.url, &dest, Some(&target.expected_sha256))
+        .await?;
     info!(dest = %dest.display(), "update asset downloaded");
 
     // Windows Portable: extract zip and delegate file-swap to updater.exe.
@@ -4734,6 +5776,25 @@ mod tests {
     }
 
     #[test]
+    fn trakt_device_activation_url_falls_back_to_auth_trakt_tv() {
+        assert_eq!(
+            super::trakt_device_activation_url("", "ABCD-1234"),
+            "https://auth.trakt.tv/activate/ABCD-1234"
+        );
+        assert_eq!(
+            super::trakt_device_activation_url("   ", "ABCD-1234"),
+            "https://auth.trakt.tv/activate/ABCD-1234"
+        );
+        assert_eq!(
+            super::trakt_device_activation_url(
+                "https://auth.trakt.tv/activate/",
+                "ABCD-1234"
+            ),
+            "https://auth.trakt.tv/activate/ABCD-1234"
+        );
+    }
+
+    #[test]
     fn clear_epoch_drops_in_flight_batch_from_memory_and_file() {
         // Local deviation: batch captured before clear resurrects in
         // neither memory nor file; batch after clear lands in both.
@@ -4805,5 +5866,1176 @@ mod tests {
             .unwrap()
         );
         assert_eq!(history.lock().unwrap().front().map(|r| r.id), Some(3));
+    }
+
+    #[test]
+    fn prepare_trakt_pkce_auth_requires_running_service_and_registers_state() {
+        let gui = super::GuiState::default();
+        let err = super::prepare_trakt_pkce_auth(&gui, "cid_1", 58_000)
+            .err()
+            .expect("stopped service must reject PKCE auth");
+        assert!(err.contains(super::ERR_SERVICE_NOT_RUNNING));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg =
+            etlp_config::Config::with_defaults(dir.path().join("config.toml"));
+        let reqwest_client =
+            reqwest::Client::builder().build().expect("client");
+        let dl = etlp_download::DownloadManager::new(
+            dir.path().to_path_buf(),
+            0,
+            etlp_download::DEFAULT_MAX_CONCURRENT,
+            etlp_download::DEFAULT_MAX_PER_DOMAIN,
+            reqwest_client,
+        );
+        let http = etlp_net::HttpClientBuilder::new()
+            .build()
+            .expect("http client");
+        let app_state = std::sync::Arc::new(etlp_server::AppState::new(
+            cfg,
+            dl,
+            http,
+            dir.path().to_path_buf(),
+        ));
+        {
+            let mut slot = gui.app_state.lock().unwrap();
+            *slot = Some(app_state.clone());
+        }
+        gui.port.store(58_123, std::sync::atomic::Ordering::Release);
+        gui.running
+            .store(true, std::sync::atomic::Ordering::Release);
+
+        let (_st, pkce_state, redirect_uri, auth_url) =
+            super::prepare_trakt_pkce_auth(&gui, "cid_1", 58_000)
+                .expect("running service should prepare PKCE auth");
+        assert_eq!(redirect_uri, "http://localhost:58123/trakt_auth");
+        assert!(auth_url.starts_with("https://auth.trakt.tv/oauth/authorize?"));
+        assert!(auth_url.contains("client_id=cid_1"));
+        assert!(auth_url.contains("code_challenge_method=S256"));
+        assert!(auth_url.contains(&format!("state={pkce_state}")));
+
+        let pending = app_state
+            .take_trakt_pkce(&pkce_state)
+            .expect("registered PKCE state must be retrievable");
+        assert_eq!(pending.redirect_uri, "http://localhost:58123/trakt_auth");
+        assert_eq!(pending.code_verifier.len(), 43);
+        assert!(app_state.take_trakt_pkce(&pkce_state).is_none());
+    }
+
+    async fn spawn_mock_http(router: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock listener");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn tag_from_redirect_and_sha256_helpers_validate_inputs() {
+        assert_eq!(
+            super::tag_from_redirect_location(
+                "https://github.com/PiliPili-Team/etlp/releases/tag/v0.4.0?foo=1"
+            )
+            .as_deref(),
+            Some("v0.4.0")
+        );
+        assert_eq!(
+            super::tag_from_redirect_location(
+                "/PiliPili-Team/etlp/releases/tag/v1.2.3/"
+            )
+            .as_deref(),
+            Some("v1.2.3")
+        );
+        assert!(
+            super::tag_from_redirect_location("https://github.com/releases")
+                .is_none()
+        );
+
+        let valid = "A".repeat(64);
+        assert_eq!(
+            super::normalize_sha256(&valid).as_deref(),
+            Some("a".repeat(64).as_str())
+        );
+        assert!(super::normalize_sha256("short").is_none());
+        assert!(super::normalize_sha256(&"g".repeat(64)).is_none());
+
+        assert!(super::is_safe_asset_filename(
+            "Genshin-portable-x64-0.4.0.zip"
+        ));
+        assert!(!super::is_safe_asset_filename("../evil.zip"));
+        assert!(!super::is_safe_asset_filename("dir/file.zip"));
+        assert!(!super::is_safe_asset_filename(""));
+    }
+
+    #[tokio::test]
+    async fn stable_check_uses_head_redirect_without_hitting_api() {
+        let api_hits = Arc::new(AtomicUsize::new(0));
+        let api_hits_c = Arc::clone(&api_hits);
+        let base = spawn_mock_http(
+            axum::Router::new()
+                .route(
+                    "/PiliPili-Squad/Kiseki/releases/latest",
+                    axum::routing::head(|| async {
+                        (
+                            axum::http::StatusCode::FOUND,
+                            [(
+                                axum::http::header::LOCATION,
+                                "https://github.com/PiliPili-Squad/Kiseki/releases/tag/v0.3.1",
+                            )],
+                        )
+                    }),
+                )
+                .route(
+                    "/repos/PiliPili-Squad/Kiseki/releases/latest",
+                    axum::routing::get(move || {
+                        let hits = Arc::clone(&api_hits_c);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let client = etlp_net::HttpClientBuilder::new()
+            .proxy_enabled(false)
+            .build()
+            .expect("http client");
+        let endpoints = super::UpdateEndpoints {
+            web_base: base.clone(),
+            api_base: base,
+        };
+
+        let info = super::check_stable_update_with(
+            &client,
+            &endpoints,
+            super::BuildIdentity {
+                pkg_ver: "0.3.1",
+                channel: "stable",
+                sha: "",
+            },
+            Some("windows-portable"),
+            &|v| format!("Genshin-portable-x64-{v}.zip"),
+            true,
+        )
+        .await
+        .expect("stable check");
+        assert!(!info.has_update);
+        assert_eq!(info.latest, "0.3.1");
+        assert_eq!(api_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn stable_from_nightly_allows_equal_version_never_older() {
+        // allow_equal_from_nightly means exactly that: a nightly
+        // build may switch to the stable build of the same version,
+        // but an older stable release is never offered (no silent
+        // downgrade) on either the probe or the REST fallback path.
+        let client = etlp_net::HttpClientBuilder::new()
+            .proxy_enabled(false)
+            .build()
+            .expect("http client");
+        let build = super::BuildIdentity {
+            pkg_ver: "0.4.0",
+            channel: "nightly",
+            sha: "aaaaaaa",
+        };
+        let asset = |v: &str| format!("Genshin-portable-x64-{v}.zip");
+        let meta = |version: &str| {
+            serde_json::json!({
+                "schema": 1, "channel": "stable", "version": version,
+                "tag": format!("v{version}"),
+                "filename": format!("Kiseki-portable-x64-{version}.zip"),
+                "sha256": "a".repeat(64), "size": 1024
+            })
+            .to_string()
+        };
+
+        // Probe path, older stable v0.3.1: not offered, meta not fetched.
+        let meta_hits = Arc::new(AtomicUsize::new(0));
+        let meta_hits_c = Arc::clone(&meta_hits);
+        let base = spawn_mock_http(
+            axum::Router::new()
+                .route(
+                    "/PiliPili-Squad/Kiseki/releases/latest",
+                    axum::routing::head(|| async {
+                        (
+                            axum::http::StatusCode::FOUND,
+                            [(
+                                axum::http::header::LOCATION,
+                                "https://github.com/PiliPili-Squad/Kiseki/releases/tag/v0.3.1",
+                            )],
+                        )
+                    }),
+                )
+                .route(
+                    "/PiliPili-Squad/Kiseki/releases/download/v0.3.1/update-meta-windows-portable.json",
+                    axum::routing::get(move || {
+                        let hits = Arc::clone(&meta_hits_c);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            axum::http::StatusCode::OK
+                        }
+                    }),
+                ),
+        )
+        .await;
+        let endpoints = super::UpdateEndpoints {
+            web_base: base.clone(),
+            api_base: base,
+        };
+        let info = super::check_stable_update_with(
+            &client,
+            &endpoints,
+            build,
+            Some("windows-portable"),
+            &asset,
+            true,
+        )
+        .await
+        .expect("probe older stable");
+        assert!(!info.has_update, "older stable must not be offered");
+        assert_eq!(info.latest, "0.3.1");
+        assert_eq!(meta_hits.load(Ordering::SeqCst), 0);
+
+        // Probe path, equal stable v0.4.0 with validated meta: offered.
+        let equal_meta = meta("0.4.0");
+        let base = spawn_mock_http(
+            axum::Router::new()
+                .route(
+                    "/PiliPili-Squad/Kiseki/releases/latest",
+                    axum::routing::head(|| async {
+                        (
+                            axum::http::StatusCode::FOUND,
+                            [(
+                                axum::http::header::LOCATION,
+                                "https://github.com/PiliPili-Squad/Kiseki/releases/tag/v0.4.0",
+                            )],
+                        )
+                    }),
+                )
+                .route(
+                    "/PiliPili-Squad/Kiseki/releases/download/v0.4.0/update-meta-windows-portable.json",
+                    axum::routing::get(move || {
+                        let body = equal_meta.clone();
+                        async move { body }
+                    }),
+                ),
+        )
+        .await;
+        let endpoints = super::UpdateEndpoints {
+            web_base: base.clone(),
+            api_base: base,
+        };
+        let info = super::check_stable_update_with(
+            &client,
+            &endpoints,
+            build,
+            Some("windows-portable"),
+            &asset,
+            true,
+        )
+        .await
+        .expect("probe equal stable");
+        assert!(info.has_update, "equal stable switch must be offered");
+        assert_eq!(info.latest, "0.4.0");
+
+        // REST fallback path, equal stable: same rule as probe.
+        let equal_meta = meta("0.4.0");
+        let base = spawn_mock_http(
+            axum::Router::new()
+                .route(
+                    "/PiliPili-Squad/Kiseki/releases/latest",
+                    axum::routing::head(|| async { axum::http::StatusCode::OK })
+                        .get(|| async { "<html>latest</html>" }),
+                )
+                .route(
+                    "/repos/PiliPili-Squad/Kiseki/releases/latest",
+                    axum::routing::get(|| async {
+                        axum::Json(serde_json::json!({
+                            "tag_name": "v0.4.0",
+                            "html_url": "https://example.invalid/v0.4.0",
+                            "assets": []
+                        }))
+                    }),
+                )
+                .route(
+                    "/PiliPili-Squad/Kiseki/releases/download/v0.4.0/update-meta-windows-portable.json",
+                    axum::routing::get(move || {
+                        let body = equal_meta.clone();
+                        async move { body }
+                    }),
+                ),
+        )
+        .await;
+        let endpoints = super::UpdateEndpoints {
+            web_base: base.clone(),
+            api_base: base,
+        };
+        let info = super::check_stable_update_with(
+            &client,
+            &endpoints,
+            build,
+            Some("windows-portable"),
+            &asset,
+            true,
+        )
+        .await
+        .expect("REST equal stable");
+        assert!(info.has_update, "REST equal stable must match probe rule");
+
+        // REST fallback path, older stable: never offered.
+        let base = spawn_mock_http(
+            axum::Router::new()
+                .route(
+                    "/PiliPili-Squad/Kiseki/releases/latest",
+                    axum::routing::head(|| async {
+                        axum::http::StatusCode::OK
+                    })
+                    .get(|| async { "<html>latest</html>" }),
+                )
+                .route(
+                    "/repos/PiliPili-Squad/Kiseki/releases/latest",
+                    axum::routing::get(|| async {
+                        axum::Json(serde_json::json!({
+                            "tag_name": "v0.3.1",
+                            "html_url": "https://example.invalid/v0.3.1",
+                            "assets": []
+                        }))
+                    }),
+                ),
+        )
+        .await;
+        let endpoints = super::UpdateEndpoints {
+            web_base: base.clone(),
+            api_base: base,
+        };
+        let info = super::check_stable_update_with(
+            &client,
+            &endpoints,
+            build,
+            Some("windows-portable"),
+            &asset,
+            true,
+        )
+        .await
+        .expect("REST older stable");
+        assert!(!info.has_update, "REST older stable must not be offered");
+        assert_eq!(info.latest, "0.3.1");
+    }
+
+    #[tokio::test]
+    async fn nightly_check_isolates_per_platform_sha_without_api() {
+        let api_hits = Arc::new(AtomicUsize::new(0));
+        let api_hits_c = Arc::clone(&api_hits);
+        let win_meta = serde_json::json!({
+            "schema": 1,
+            "channel": "nightly",
+            "version": "0.4.0",
+            "tag": "nightly",
+            "sha": "bbbbbbb",
+            "filename": "Kiseki-portable-x64-nightly.zip",
+            "sha256": "a".repeat(64),
+            "size": 1024
+        })
+        .to_string();
+        let mac_meta = serde_json::json!({
+            "schema": 1,
+            "channel": "nightly",
+            "version": "0.4.0",
+            "tag": "nightly",
+            "sha": "aaaaaaa",
+            "filename": "Kiseki_nightly_aarch64.dmg",
+            "sha256": "b".repeat(64),
+            "size": 2048
+        })
+        .to_string();
+
+        let base = spawn_mock_http(
+            axum::Router::new()
+                .route(
+                    "/PiliPili-Squad/Kiseki/releases/latest",
+                    axum::routing::head(|| async {
+                        (
+                            axum::http::StatusCode::FOUND,
+                            [(
+                                axum::http::header::LOCATION,
+                                "https://github.com/PiliPili-Squad/Kiseki/releases/tag/v0.3.1",
+                            )],
+                        )
+                    }),
+                )
+                .route(
+                    "/PiliPili-Squad/Kiseki/releases/download/nightly/update-meta-windows-portable.json",
+                    axum::routing::get(move || {
+                        let body = win_meta.clone();
+                        async move { body }
+                    }),
+                )
+                .route(
+                    "/PiliPili-Squad/Kiseki/releases/download/nightly/update-meta-macos-aarch64.json",
+                    axum::routing::get(move || {
+                        let body = mac_meta.clone();
+                        async move { body }
+                    }),
+                )
+                .route(
+                    "/repos/PiliPili-Squad/Kiseki/releases/tags/nightly",
+                    axum::routing::get(move || {
+                        let hits = Arc::clone(&api_hits_c);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            axum::http::StatusCode::FORBIDDEN
+                        }
+                    }),
+                ),
+        )
+        .await;
+
+        let client = etlp_net::HttpClientBuilder::new()
+            .proxy_enabled(false)
+            .build()
+            .expect("http client");
+        let endpoints = super::UpdateEndpoints {
+            web_base: base.clone(),
+            api_base: base,
+        };
+
+        // Windows sees new commit bbbbbbb immediately.
+        let win_info = super::check_nightly_update_with(
+            &client,
+            &endpoints,
+            super::BuildIdentity {
+                pkg_ver: "0.3.1",
+                channel: "nightly",
+                sha: "aaaaaaa",
+            },
+            Some("windows-portable"),
+            &|v| format!("Genshin-portable-x64-{v}.zip"),
+        )
+        .await
+        .expect("win nightly check");
+        assert!(win_info.has_update);
+        assert_eq!(win_info.latest, "nightly-bbbbbbb");
+
+        // macOS still sees aaaaaaa matching its local build => no false update loop.
+        let mac_info = super::check_nightly_update_with(
+            &client,
+            &endpoints,
+            super::BuildIdentity {
+                pkg_ver: "0.3.1",
+                channel: "nightly",
+                sha: "aaaaaaa",
+            },
+            Some("macos-aarch64"),
+            &|v| format!("Genshin_{v}_aarch64.dmg"),
+        )
+        .await
+        .expect("mac nightly check");
+        assert!(!mac_info.has_update);
+        assert_eq!(mac_info.latest, "nightly-aaaaaaa");
+        assert_eq!(api_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn update_checks_treat_404_as_no_update_during_migration_window() {
+        // Case 1: target repo does not exist yet (all endpoints return 404).
+        let stable_api_hits = Arc::new(AtomicUsize::new(0));
+        let stable_api_hits_c = Arc::clone(&stable_api_hits);
+        let base_404 = spawn_mock_http(
+            axum::Router::new()
+                .route(
+                    "/PiliPili-Squad/Kiseki/releases/latest",
+                    axum::routing::head(|| async {
+                        axum::http::StatusCode::NOT_FOUND
+                    })
+                    .get(|| async { axum::http::StatusCode::NOT_FOUND }),
+                )
+                .route(
+                    "/repos/PiliPili-Squad/Kiseki/releases/latest",
+                    axum::routing::get(move || {
+                        let hits = Arc::clone(&stable_api_hits_c);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            axum::http::StatusCode::NOT_FOUND
+                        }
+                    }),
+                )
+                .route(
+                    "/PiliPili-Squad/Kiseki/releases/download/nightly/update-meta-windows-portable.json",
+                    axum::routing::get(|| async {
+                        axum::http::StatusCode::NOT_FOUND
+                    }),
+                )
+                .route(
+                    "/repos/PiliPili-Squad/Kiseki/releases/tags/nightly",
+                    axum::routing::get(|| async {
+                        axum::http::StatusCode::NOT_FOUND
+                    }),
+                ),
+        )
+        .await;
+
+        let client = etlp_net::HttpClientBuilder::new()
+            .proxy_enabled(false)
+            .build()
+            .expect("http client");
+        let endpoints_404 = super::UpdateEndpoints {
+            web_base: base_404.clone(),
+            api_base: base_404,
+        };
+
+        let stable_info = super::check_stable_update_with(
+            &client,
+            &endpoints_404,
+            super::BuildIdentity {
+                pkg_ver: "0.3.1",
+                channel: "stable",
+                sha: "",
+            },
+            Some("windows-portable"),
+            &|v| format!("Genshin-portable-x64-{v}.zip"),
+            true,
+        )
+        .await
+        .expect("stable 404 must not error");
+        assert!(!stable_info.has_update);
+        assert_eq!(stable_info.latest, "0.3.1");
+        assert_eq!(stable_info.channel, "stable");
+        assert_eq!(
+            stable_api_hits.load(Ordering::SeqCst),
+            0,
+            "double-404 web probe should skip API fallback"
+        );
+
+        let nightly_info = super::check_nightly_update_with(
+            &client,
+            &endpoints_404,
+            super::BuildIdentity {
+                pkg_ver: "0.3.1",
+                channel: "nightly",
+                sha: "1234567",
+            },
+            Some("windows-portable"),
+            &|v| format!("Genshin-portable-x64-{v}.zip"),
+        )
+        .await
+        .expect("nightly 404 must not error");
+        assert!(!nightly_info.has_update);
+        assert_eq!(nightly_info.latest, "0.3.1-nightly+1234567");
+        assert_eq!(nightly_info.channel, "nightly");
+
+        // Case 2: repo exists but has no releases yet (web redirects to
+        // /releases without /tag/, API returns 404).
+        let base_empty_repo = spawn_mock_http(
+            axum::Router::new()
+                .route(
+                    "/PiliPili-Squad/Kiseki/releases/latest",
+                    axum::routing::head(|| async {
+                        (
+                            axum::http::StatusCode::FOUND,
+                            [(
+                                axum::http::header::LOCATION,
+                                "https://github.com/PiliPili-Squad/Kiseki/releases",
+                            )],
+                        )
+                    })
+                    .get(|| async { "<html>no releases</html>" }),
+                )
+                .route(
+                    "/repos/PiliPili-Squad/Kiseki/releases/latest",
+                    axum::routing::get(|| async {
+                        axum::http::StatusCode::NOT_FOUND
+                    }),
+                ),
+        )
+        .await;
+        let endpoints_empty = super::UpdateEndpoints {
+            web_base: base_empty_repo.clone(),
+            api_base: base_empty_repo,
+        };
+        let empty_info = super::check_stable_update_with(
+            &client,
+            &endpoints_empty,
+            super::BuildIdentity {
+                pkg_ver: "0.3.1",
+                channel: "stable",
+                sha: "",
+            },
+            Some("windows-portable"),
+            &|v| format!("Genshin-portable-x64-{v}.zip"),
+            true,
+        )
+        .await
+        .expect("empty repo 404 must not error");
+        assert!(!empty_info.has_update);
+        assert_eq!(empty_info.latest, "0.3.1");
+    }
+
+    #[tokio::test]
+    async fn transitional_resolver_accepts_kiseki_assets_via_meta_and_rejects_unverified()
+     {
+        let meta = serde_json::json!({
+            "schema": 1,
+            "channel": "stable",
+            "version": "0.4.0",
+            "tag": "v0.4.0",
+            "filename": "Kiseki-portable-x64-0.4.0.zip",
+            "sha256": "c".repeat(64),
+            "size": 4096
+        })
+        .to_string();
+
+        let base = spawn_mock_http(
+            axum::Router::new()
+                .route(
+                    "/PiliPili-Squad/Kiseki/releases/download/v0.4.0/update-meta-windows-portable.json",
+                    axum::routing::get(move || {
+                        let body = meta.clone();
+                        async move { body }
+                    }),
+                )
+                .route(
+                    "/PiliPili-Squad/Kiseki/releases/download/v0.4.0/update-meta-macos-aarch64.json",
+                    axum::routing::get(|| async {
+                        axum::http::StatusCode::NOT_FOUND
+                    }),
+                )
+                .route(
+                    "/PiliPili-Squad/Kiseki/releases/download/v0.4.0/Kiseki_0.4.0_aarch64.dmg",
+                    axum::routing::head(|| async { axum::http::StatusCode::OK }),
+                ),
+        )
+        .await;
+
+        let client = etlp_net::HttpClientBuilder::new()
+            .proxy_enabled(false)
+            .build()
+            .expect("http client");
+        let endpoints = super::UpdateEndpoints {
+            web_base: base.clone(),
+            api_base: base,
+        };
+
+        let win_target = super::resolve_download_target_with(
+            &client,
+            &endpoints,
+            false,
+            "0.4.0",
+            "Genshin-portable-x64-0.4.0.zip",
+            Some("windows-portable"),
+        )
+        .await
+        .expect("resolve via meta");
+        assert_eq!(win_target.filename, "Kiseki-portable-x64-0.4.0.zip");
+        assert_eq!(win_target.expected_sha256, "c".repeat(64));
+
+        // No meta for this platform: even though the Kiseki asset itself
+        // exists, an unverified download (no SHA-256) is refused.
+        let mac_err = super::resolve_download_target_with(
+            &client,
+            &endpoints,
+            false,
+            "0.4.0",
+            "Genshin_0.4.0_aarch64.dmg",
+            Some("macos-aarch64"),
+        )
+        .await
+        .expect_err("missing meta must refuse unverified download");
+        assert!(
+            mac_err
+                .into_message()
+                .contains("refusing unverified download")
+        );
+
+        let nightly_names =
+            super::compatible_asset_names("Genshin-portable-x64-nightly.zip");
+        assert_eq!(
+            nightly_names,
+            vec![
+                "Kiseki-portable-x64-nightly.zip".to_owned(),
+                "Genshin-portable-x64-nightly.zip".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn check_side_without_validated_meta_reports_not_ready() {
+        let client = etlp_net::HttpClientBuilder::new()
+            .proxy_enabled(false)
+            .build()
+            .expect("http client");
+        let build = super::BuildIdentity {
+            pkg_ver: "0.3.1",
+            channel: "stable",
+            sha: "",
+        };
+        let asset = |v: &str| format!("Genshin-portable-x64-{v}.zip");
+
+        // Stable probe finds v0.4.0 but meta is invalid (schema drift):
+        // not-ready, not a hard error, not an installable update.
+        let bad_meta = serde_json::json!({
+            "schema": 2, "channel": "stable", "version": "0.4.0",
+            "tag": "v0.4.0", "filename": "Kiseki-portable-x64-0.4.0.zip",
+            "sha256": "a".repeat(64), "size": 1024
+        })
+        .to_string();
+        let base = spawn_mock_http(
+            axum::Router::new()
+                .route(
+                    "/PiliPili-Squad/Kiseki/releases/latest",
+                    axum::routing::head(|| async {
+                        (
+                            axum::http::StatusCode::FOUND,
+                            [(
+                                axum::http::header::LOCATION,
+                                "https://github.com/PiliPili-Squad/Kiseki/releases/tag/v0.4.0",
+                            )],
+                        )
+                    }),
+                )
+                .route(
+                    "/PiliPili-Squad/Kiseki/releases/download/v0.4.0/update-meta-windows-portable.json",
+                    axum::routing::get(move || {
+                        let body = bad_meta.clone();
+                        async move { body }
+                    }),
+                ),
+        )
+        .await;
+        let endpoints = super::UpdateEndpoints {
+            web_base: base.clone(),
+            api_base: base,
+        };
+        let info = super::check_stable_update_with(
+            &client,
+            &endpoints,
+            build,
+            Some("windows-portable"),
+            &asset,
+            true,
+        )
+        .await
+        .expect("invalid meta must not hard-error the check");
+        assert!(!info.has_update);
+        assert_eq!(info.latest, "0.4.0");
+
+        // Stable REST fallback: release exists, meta missing (404).
+        // Must not report an update the download side would refuse.
+        let base = spawn_mock_http(
+            axum::Router::new()
+                .route(
+                    "/PiliPili-Squad/Kiseki/releases/latest",
+                    axum::routing::head(|| async { axum::http::StatusCode::OK })
+                        .get(|| async { "<html>latest</html>" }),
+                )
+                .route(
+                    "/repos/PiliPili-Squad/Kiseki/releases/latest",
+                    axum::routing::get(|| async {
+                        axum::Json(serde_json::json!({
+                            "tag_name": "v0.4.0",
+                            "html_url": "https://example.invalid/v0.4.0",
+                            "assets": []
+                        }))
+                    }),
+                )
+                .route(
+                    "/PiliPili-Squad/Kiseki/releases/download/v0.4.0/update-meta-windows-portable.json",
+                    axum::routing::get(|| async {
+                        axum::http::StatusCode::NOT_FOUND
+                    }),
+                ),
+        )
+        .await;
+        let endpoints = super::UpdateEndpoints {
+            web_base: base.clone(),
+            api_base: base,
+        };
+        let info = super::check_stable_update_with(
+            &client,
+            &endpoints,
+            build,
+            Some("windows-portable"),
+            &asset,
+            true,
+        )
+        .await
+        .expect("REST fallback check");
+        assert!(!info.has_update, "no meta => not installable");
+        assert_eq!(info.latest, "0.4.0");
+
+        // Nightly meta missing: no API fallback for a known platform.
+        let api_hits = Arc::new(AtomicUsize::new(0));
+        let api_hits_c = Arc::clone(&api_hits);
+        let base = spawn_mock_http(
+            axum::Router::new()
+                .route(
+                    "/PiliPili-Squad/Kiseki/releases/latest",
+                    axum::routing::head(|| async {
+                        (
+                            axum::http::StatusCode::FOUND,
+                            [(
+                                axum::http::header::LOCATION,
+                                "https://github.com/PiliPili-Squad/Kiseki/releases/tag/v0.3.1",
+                            )],
+                        )
+                    }),
+                )
+                .route(
+                    "/PiliPili-Squad/Kiseki/releases/download/nightly/update-meta-windows-portable.json",
+                    axum::routing::get(|| async {
+                        axum::http::StatusCode::NOT_FOUND
+                    }),
+                )
+                .route(
+                    "/repos/PiliPili-Squad/Kiseki/releases/tags/nightly",
+                    axum::routing::get(move || {
+                        let hits = Arc::clone(&api_hits_c);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            axum::Json(serde_json::json!({
+                                "tag_name": "nightly",
+                                "name": "Nightly (bbbbbbb)",
+                                "html_url": "https://example.invalid/nightly",
+                                "assets": []
+                            }))
+                        }
+                    }),
+                ),
+        )
+        .await;
+        let endpoints = super::UpdateEndpoints {
+            web_base: base.clone(),
+            api_base: base,
+        };
+        let info = super::check_nightly_update_with(
+            &client,
+            &endpoints,
+            super::BuildIdentity {
+                pkg_ver: "0.3.1",
+                channel: "nightly",
+                sha: "aaaaaaa",
+            },
+            Some("windows-portable"),
+            &asset,
+        )
+        .await
+        .expect("nightly no-meta check");
+        assert!(!info.has_update);
+        assert_eq!(api_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn nightly_check_does_not_swallow_stable_error() {
+        // Stable check rate-limited (403) while nightly succeeds:
+        // with no nightly update the stable error must surface
+        // instead of masquerading as "no update"; with a nightly
+        // update the nightly result wins.
+        let client = etlp_net::HttpClientBuilder::new()
+            .proxy_enabled(false)
+            .build()
+            .expect("http client");
+        let asset = |v: &str| format!("Genshin-portable-x64-{v}.zip");
+        let build = super::BuildIdentity {
+            pkg_ver: "0.3.1",
+            channel: "nightly",
+            sha: "aaaaaaa",
+        };
+
+        for (meta_sha, expect_update) in [("aaaaaaa", false), ("bbbbbbb", true)]
+        {
+            let meta = serde_json::json!({
+                "schema": 1, "channel": "nightly", "version": "0.4.0",
+                "tag": "nightly", "sha": meta_sha,
+                "filename": "Kiseki-portable-x64-nightly.zip",
+                "sha256": "a".repeat(64), "size": 1024
+            })
+            .to_string();
+            let base = spawn_mock_http(
+                axum::Router::new()
+                    .route(
+                        "/PiliPili-Squad/Kiseki/releases/latest",
+                        axum::routing::head(|| async {
+                            axum::http::StatusCode::FORBIDDEN
+                        })
+                        .get(|| async {
+                            axum::http::StatusCode::FORBIDDEN
+                        }),
+                    )
+                    .route(
+                        "/repos/PiliPili-Squad/Kiseki/releases/latest",
+                        axum::routing::get(|| async {
+                            axum::http::StatusCode::FORBIDDEN
+                        }),
+                    )
+                    .route(
+                        "/PiliPili-Squad/Kiseki/releases/download/nightly/update-meta-windows-portable.json",
+                        axum::routing::get(move || {
+                            let body = meta.clone();
+                            async move { body }
+                        }),
+                    ),
+            )
+            .await;
+            let endpoints = super::UpdateEndpoints {
+                web_base: base.clone(),
+                api_base: base,
+            };
+            let result = super::check_nightly_update_with(
+                &client,
+                &endpoints,
+                build,
+                Some("windows-portable"),
+                &asset,
+            )
+            .await;
+            if expect_update {
+                let info = result.expect("nightly update wins");
+                assert!(info.has_update);
+                assert_eq!(info.latest, "nightly-bbbbbbb");
+            } else {
+                assert!(
+                    result.is_err(),
+                    "stable error must not be swallowed as no-update"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn nightly_meta_must_match_platform_and_not_be_stale() {
+        let client = etlp_net::HttpClientBuilder::new()
+            .proxy_enabled(false)
+            .build()
+            .expect("http client");
+        let asset = |v: &str| format!("Genshin-portable-x64-{v}.zip");
+        let build = super::BuildIdentity {
+            pkg_ver: "0.3.1",
+            channel: "nightly",
+            sha: "aaaaaaa",
+        };
+
+        for (version, filename) in [
+            // Cross-platform asset must not vouch for windows-portable.
+            ("0.4.0", "Kiseki_nightly_aarch64.dmg"),
+            // Stale meta older than the running build.
+            ("0.3.0", "Kiseki-portable-x64-nightly.zip"),
+        ] {
+            let meta = serde_json::json!({
+                "schema": 1, "channel": "nightly", "version": version,
+                "tag": "nightly", "sha": "bbbbbbb", "filename": filename,
+                "sha256": "a".repeat(64), "size": 1024
+            })
+            .to_string();
+            let base = spawn_mock_http(
+                axum::Router::new()
+                    .route(
+                        "/PiliPili-Squad/Kiseki/releases/latest",
+                        axum::routing::head(|| async {
+                            (
+                                axum::http::StatusCode::FOUND,
+                                [(
+                                    axum::http::header::LOCATION,
+                                    "https://github.com/PiliPili-Squad/Kiseki/releases/tag/v0.3.1",
+                                )],
+                            )
+                        }),
+                    )
+                    .route(
+                        "/PiliPili-Squad/Kiseki/releases/download/nightly/update-meta-windows-portable.json",
+                        axum::routing::get(move || {
+                            let body = meta.clone();
+                            async move { body }
+                        }),
+                    ),
+            )
+            .await;
+            let endpoints = super::UpdateEndpoints {
+                web_base: base.clone(),
+                api_base: base,
+            };
+            let info = super::check_nightly_update_with(
+                &client,
+                &endpoints,
+                build,
+                Some("windows-portable"),
+                &asset,
+            )
+            .await
+            .expect("nightly meta check must not hard-error");
+            assert!(
+                !info.has_update,
+                "version={version} filename={filename} must not report ready"
+            );
+        }
+    }
+
+    #[test]
+    fn update_meta_validation_is_fail_closed() {
+        let good = super::UpdateMeta {
+            schema: 1,
+            channel: "stable".to_owned(),
+            version: "0.4.0".to_owned(),
+            tag: "v0.4.0".to_owned(),
+            sha: None,
+            filename: "Kiseki-portable-x64-0.4.0.zip".to_owned(),
+            sha256: Some("C".repeat(64)),
+            size: Some(4096),
+        };
+        let expected = super::UpdateMetaExpectation {
+            channel: "stable",
+            tag: "v0.4.0",
+            version: Some("0.4.0"),
+            expected_filename: Some("Genshin-portable-x64-0.4.0.zip"),
+        };
+        assert_eq!(
+            super::validate_update_meta(&good, &expected).unwrap(),
+            "c".repeat(64)
+        );
+
+        let mut bad = good.clone();
+        bad.schema = 2;
+        assert!(super::validate_update_meta(&bad, &expected).is_err());
+        let mut bad = good.clone();
+        bad.channel = "nightly".to_owned();
+        assert!(super::validate_update_meta(&bad, &expected).is_err());
+        let mut bad = good.clone();
+        bad.tag = "v0.3.9".to_owned();
+        assert!(super::validate_update_meta(&bad, &expected).is_err());
+        let mut bad = good.clone();
+        bad.version = "0.3.9".to_owned();
+        assert!(super::validate_update_meta(&bad, &expected).is_err());
+        // Another platform's asset must not vouch for this download.
+        let mut bad = good.clone();
+        bad.filename = "Kiseki_0.4.0_aarch64.dmg".to_owned();
+        assert!(super::validate_update_meta(&bad, &expected).is_err());
+        let mut bad = good.clone();
+        bad.filename = "../evil.zip".to_owned();
+        assert!(super::validate_update_meta(&bad, &expected).is_err());
+        let mut bad = good.clone();
+        bad.size = Some(0);
+        assert!(super::validate_update_meta(&bad, &expected).is_err());
+        // Missing/malformed SHA-256 rejects, never downgrades.
+        let mut bad = good.clone();
+        bad.sha256 = None;
+        assert!(super::validate_update_meta(&bad, &expected).is_err());
+        let mut bad = good;
+        bad.sha256 = Some("not-a-digest".to_owned());
+        assert!(super::validate_update_meta(&bad, &expected).is_err());
+    }
+
+    #[test]
+    fn macos_update_script_handles_cross_name_bundle_replacement() {
+        let script = super::MACOS_UPDATE_SCRIPT;
+        assert!(script.contains("TARGET_DIR=$(dirname \"$TARGET\")"));
+        assert!(script.contains("SRC_NAME=$(basename \"$SRC\")"));
+        assert!(script.contains("FINAL_TARGET=\"${TARGET_DIR}/${SRC_NAME}\""));
+        assert!(script.contains("rm -rf \"$TARGET\" 2>/dev/null || true"));
+        assert!(script.contains("open -a \"$FINAL_TARGET\""));
+        assert!(
+            script.contains(
+                "open \"$DMG\" >/dev/null 2>&1 || open -a \"$TARGET\""
+            )
+        );
+        // Identity gate: only known bundle names may be installed; an
+        // unknown sole .app must not be picked up by a glob.
+        assert!(script.contains(
+            "for wanted in \"Kiseki.app\" \"$TARGET_NAME\" \"Genshin.app\""
+        ));
+        assert!(!script.contains("for candidate in \"$MOUNT\"/*.app"));
+    }
+
+    #[tokio::test]
+    async fn rate_limited_403_and_429_stop_retrying_immediately() {
+        for status_code in [
+            axum::http::StatusCode::FORBIDDEN,
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_c = Arc::clone(&hits);
+            let base = spawn_mock_http(axum::Router::new().route(
+                "/limited",
+                axum::routing::get(move || {
+                    let h = Arc::clone(&hits_c);
+                    async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        status_code
+                    }
+                }),
+            ))
+            .await;
+
+            let client = etlp_net::HttpClientBuilder::new()
+                .proxy_enabled(false)
+                .build()
+                .expect("http client");
+            let err = super::fetch_json_with_policy::<serde_json::Value>(
+                &client,
+                &format!("{base}/limited"),
+                false,
+            )
+            .await
+            .expect_err("rate limit must fail");
+            assert!(err.is_rate_limited());
+            assert!(
+                err.into_message().contains(super::ERR_UPDATE_RATE_LIMITED)
+            );
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "must not retry HTTP {}",
+                status_code.as_u16()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn download_verifies_sha256_and_deletes_corrupt_file_on_mismatch() {
+        use sha2::{Digest as _, Sha256};
+
+        let payload = b"etlp-verified-release-bytes";
+        let expected = super::sha256_hex(&Sha256::digest(payload));
+        let wrong = "0".repeat(64);
+
+        let base = spawn_mock_http(axum::Router::new().route(
+            "/asset.zip",
+            axum::routing::get(|| async { payload.as_slice() }),
+        ))
+        .await;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = reqwest::Client::builder().build().expect("reqwest");
+
+        let ok_path = dir.path().join("ok.zip");
+        super::download_to_path_with_sha256(
+            &client,
+            &format!("{base}/asset.zip"),
+            &ok_path,
+            Some(&expected),
+            |_, _| {},
+        )
+        .await
+        .expect("valid sha256 should pass");
+        assert_eq!(std::fs::read(&ok_path).expect("read ok"), payload);
+
+        let bad_path = dir.path().join("bad.zip");
+        let err = super::download_to_path_with_sha256(
+            &client,
+            &format!("{base}/asset.zip"),
+            &bad_path,
+            Some(&wrong),
+            |_, _| {},
+        )
+        .await
+        .expect_err("mismatched sha256 must fail");
+        assert!(err.contains(super::ERR_UPDATE_CHECKSUM_MISMATCH));
+        assert!(
+            !bad_path.exists(),
+            "corrupt downloaded file must be deleted"
+        );
     }
 }

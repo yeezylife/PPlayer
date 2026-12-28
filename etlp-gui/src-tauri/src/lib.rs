@@ -908,6 +908,9 @@ fn spawn_lightweight_timer(
                     Ok(false) => {
                         let _ = w.destroy();
                         drop(app2.remove_tray_by_id(TRAY_ICON_ID));
+                        // WebView memory is released; ask Windows to
+                        // trim the now-idle working set as well.
+                        trim_idle_working_set();
                     }
                     Ok(true) => {}
                     Err(_) => {
@@ -1078,6 +1081,27 @@ fn show_main_window(app: &tauri::AppHandle) -> bool {
         false
     }
 }
+
+#[cfg(target_os = "windows")]
+fn trim_idle_working_set() {
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, SetProcessWorkingSetSize,
+    };
+
+    // SAFETY: `GetCurrentProcess()` returns the pseudo-handle for the current
+    // process, and passing `usize::MAX` (`(SIZE_T)-1`) for both limits is the
+    // documented Win32 hint asking the memory manager to trim idle pages from
+    // the working set without altering hard quotas.
+    let res = unsafe {
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX)
+    };
+    if let Err(e) = res {
+        tracing::debug!(error = %e, "idle working set trim skipped");
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn trim_idle_working_set() {}
 
 fn show_about_modal(app: &tauri::AppHandle) {
     use tauri::Emitter as _;

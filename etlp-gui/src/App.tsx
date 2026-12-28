@@ -17,6 +17,11 @@ import {
 import Overview from "./pages/Overview";
 import Settings, { type SectionTab } from "./pages/Settings";
 import Logs from "./pages/Logs";
+import {
+    isAutoUpdateCooldownActive,
+    mapUpdateError,
+    runAutoUpdateCheck,
+} from "./updateHelpers";
 
 export type { ThemeMode, LangMode, AccentColor, DisplaySettings } from "./display";
 
@@ -642,19 +647,24 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     // guard ensures the network call happens at most once even if this
     // component mounts more than once.
     useEffect(() => {
-        if (autoUpdateChecked) return;
+        if (autoUpdateChecked || isAutoUpdateCooldownActive()) return;
         let cancelled = false;
         const run = async () => {
             // Claim the once-guard only when the check actually starts, so a
             // mount whose timeout is cancelled (StrictMode's first pass) does
             // not consume the single allowed run.
-            if (autoUpdateChecked) return;
+            if (autoUpdateChecked || isAutoUpdateCooldownActive()) return;
             autoUpdateChecked = true;
             try {
-                const cfg = await invoke<ShellConfig>("get_config");
-                if (!cfg.check_update) return;
-                const info = await invoke<UpdateInfo>("check_update");
-                if (cancelled || !info.has_update) return;
+                // runAutoUpdateCheck records the cooldown only once a
+                // check is actually attempted (success or failure), so
+                // a config-read failure does not suppress the next
+                // launch's check.
+                const info = await runAutoUpdateCheck({
+                    loadConfig: () => invoke<ShellConfig>("get_config"),
+                    check: () => invoke<UpdateInfo>("check_update"),
+                });
+                if (!info || cancelled || !info.has_update) return;
                 // Re-surface whenever the release is strictly newer than the one
                 // the user last dismissed (semver compare, not exact-string
                 // match — an older or differently formatted dismissed tag must
@@ -748,7 +758,7 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
             } catch (e) {
                 const raw = String(e);
                 const alreadyInProgress = raw.includes("update already in progress");
-                const msg = alreadyInProgress ? t("ov_update_in_progress") : raw;
+                const msg = mapUpdateError(e, t) ?? raw;
                 addToast(msg, true);
                 if (!alreadyInProgress) {
                     setUpdateInstallErr(msg);

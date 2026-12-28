@@ -5477,6 +5477,7 @@ async fn sync_trakt(
         allow_duplicate,
         trakt_throttle,
         trakt_proxy,
+        trakt_redirect_uri,
     ) = {
         // Snapshot config only: a mid-settlement account switch in
         // Settings must not redirect this batch.
@@ -5501,6 +5502,7 @@ async fn sync_trakt(
                 cfg.dev.proxy_https.clone(),
                 cfg.dev.proxy_enabled,
             ),
+            cfg.trakt.redirect_uri.clone(),
         )
     };
 
@@ -5521,7 +5523,7 @@ async fn sync_trakt(
     }
 
     let token_path = state.working_dir.join(TraktApi::TOKEN_FILE_NAME);
-    let Ok(mut api) = TraktApi::new(
+    let Ok(api) = TraktApi::new(
         &client_id,
         &client_secret,
         &user_name,
@@ -5531,6 +5533,7 @@ async fn sync_trakt(
     ) else {
         return;
     };
+    let mut api = api.with_redirect_uri(trakt_redirect_uri);
     api.set_snapshot_token(
         snapshot.trakt_token.clone(),
         snapshot.trakt_token_file.clone(),

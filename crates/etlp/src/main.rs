@@ -242,6 +242,40 @@ async fn run_command(
     }
 }
 
+/// Wrap a Device Flow failure with PKCE guidance when the app has no
+/// client secret: Trakt may reject secret-less apps at either the
+/// device-code request or the token poll, and both should point the
+/// user at the GUI PKCE authorization instead of a raw API error.
+fn trakt_device_flow_error<E: std::error::Error + 'static>(
+    e: E,
+    client_secret: &str,
+) -> Box<dyn std::error::Error> {
+    if client_secret.is_empty() {
+        format!(
+            "Trakt Device Flow failed without client_secret ({e}). \
+             For new PKCE-only Trakt apps without a client secret, please \
+             authorize via the GUI (Trakt settings -> Refresh authorization) \
+             while the local service is running."
+        )
+        .into()
+    } else {
+        Box::new(e)
+    }
+}
+
+/// Run one Device Flow step, wrapping a failure with the PKCE
+/// guidance when the app has no client secret. Both steps
+/// (device-code request and token poll) route through here so
+/// neither can regress to a raw API error; the wiring is pinned by
+/// `device_flow_both_steps_route_through_wrapper` below.
+async fn device_flow_step<T, E: std::error::Error + 'static>(
+    step: impl std::future::Future<Output = Result<T, E>>,
+    client_secret: &str,
+) -> Result<T, Box<dyn std::error::Error>> {
+    step.await
+        .map_err(|e| trakt_device_flow_error(e, client_secret))
+}
+
 /// Trigger Trakt Device Flow: display the user_code and poll for the token.
 async fn run_trakt_auth(
     working_dir: &std::path::Path,
@@ -275,11 +309,13 @@ async fn run_trakt_auth(
         .as_ref()
         .map(|c| c.trakt.client_secret.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("TRAKT_CLIENT_SECRET").ok())
-        .ok_or(
-            "trakt client_secret required (set in config [trakt].client_secret \
-             or TRAKT_CLIENT_SECRET env var)",
-        )?;
+        .or_else(|| {
+            std::env::var("TRAKT_CLIENT_SECRET")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
 
     let user_name = config
         .as_ref()
@@ -311,23 +347,31 @@ async fn run_trakt_auth(
         sync_proxy,
     )?;
 
-    let code_resp = api.request_device_code().await?;
+    let code_resp =
+        device_flow_step(api.request_device_code(), &client_secret).await?;
+    let verification_url = if code_resp.verification_url.trim().is_empty() {
+        TraktApi::DEFAULT_ACTIVATE_URL
+    } else {
+        code_resp.verification_url.as_str()
+    };
     println!(
         "Visit {} and enter code: {}",
-        code_resp.verification_url, code_resp.user_code
+        verification_url, code_resp.user_code
     );
 
     // Automatically open the verification URL in the system's default browser.
-    let _ = platform::open_url(&code_resp.verification_url);
+    let _ = platform::open_url(verification_url);
     println!("Waiting for authorization in browser...");
 
-    let token = api
-        .poll_device_token(
+    let token = device_flow_step(
+        api.poll_device_token(
             &code_resp.device_code,
             code_resp.interval,
             code_resp.expires_in,
-        )
-        .await?;
+        ),
+        &client_secret,
+    )
+    .await?;
     api.save_token(&token)?;
     println!(
         "Trakt authentication successful. Token saved to {}",
@@ -373,4 +417,65 @@ async fn run_bgm_mark_played(
     sync_episode_by_bangumi_id(&api, subject_id, &[ep]).await?;
     println!("bgm.tv: episode {ep} of subject {subject_id} marked as watched.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn io_err(msg: &str) -> std::io::Error {
+        std::io::Error::other(msg.to_owned())
+    }
+
+    #[tokio::test]
+    async fn device_flow_step_empty_secret_adds_pkce_guidance() {
+        // Both steps (device-code request, token poll) share this
+        // wrapper; a failure at either must carry the guidance.
+        let err = device_flow_step(
+            async { Err::<(), _>(io_err("401 unauthorized")) },
+            "",
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("401 unauthorized"), "{msg}");
+        assert!(msg.contains("without client_secret"), "{msg}");
+        assert!(msg.contains("authorize via the GUI"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn device_flow_step_with_secret_passes_error_through() {
+        let err = device_flow_step(
+            async { Err::<(), _>(io_err("401 unauthorized")) },
+            "s3cret",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), "401 unauthorized");
+    }
+
+    #[tokio::test]
+    async fn device_flow_step_success_passes_value_through() {
+        let v = device_flow_step(async { Ok::<_, std::io::Error>(42) }, "")
+            .await
+            .unwrap();
+        assert_eq!(v, 42);
+    }
+
+    #[test]
+    fn device_flow_both_steps_route_through_wrapper() {
+        // Wiring pin (v7 review P2): removing the wrapper from either
+        // step in run_trakt_auth must turn this red. Count call sites
+        // in the non-test source: request + poll = 2 (the definition
+        // is generic, so it does not match the call pattern).
+        let src = include_str!("main.rs");
+        let prod = src.split("#[cfg(test)]").next().unwrap();
+        assert_eq!(
+            prod.matches("device_flow_step(").count(),
+            2,
+            "expected both Device Flow steps wrapped"
+        );
+        assert!(prod.contains("device_flow_step(api.request_device_code()"));
+        assert!(prod.contains("api.poll_device_token("));
+    }
 }

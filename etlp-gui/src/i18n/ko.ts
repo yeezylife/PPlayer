@@ -225,10 +225,10 @@ export const ko: typeof zhCN = {
     sys_trakt_enabled_desc: "끄면 시청 데이터가 Trakt로 동기화되지 않습니다",
     sys_trakt_setup_title: "설정",
     sys_trakt_setup_step1:
-        "1. Trakt Client ID와 Secret을 입력합니다. 호환되는 공개 프로젝트 자격 증명을 그대로 사용하거나 Trakt에서 직접 앱을 만들 수 있습니다: ",
+        "1. Trakt Client ID를 입력하세요(새 PKCE 앱은 Client Secret을 비워 두면 됩니다. 기존 앱이나 호환 공개 자격 증명은 둘 다 입력). Trakt에서 앱 만들기: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
     sys_trakt_setup_step2:
-        '2. 앱을 직접 만들 때 필수 항목인 "Redirect uri"에 아래 주소를 입력합니다(기본 기기 코드 인증은 공개 자격 증명 재사용 시 이 주소 일치가 필요하지 않습니다):',
+        '2. 앱을 만들 때 "Redirect uri" 항목에 아래 주소를 입력하세요(시크릿 없는 PKCE 인증에 필요하며, Client Secret을 사용하는 기기 코드 인증에서는 일치할 필요가 없습니다):',
     sys_trakt_setup_step3:
         '3. 아래 설정을 입력한 뒤 오른쪽 상단의 "인증 갱신"을 클릭하고 열리는 페이지에서 승인하면 로그인이 완료됩니다.',
     sys_trakt_setup_copy: "복사",
@@ -238,8 +238,9 @@ export const ko: typeof zhCN = {
     sys_trakt_id_desc: "trakt.tv에서 앱을 만든 후 얻습니다 — 비우면 비활성화됩니다",
     sys_trakt_id_placeholder: "비우면 Trakt가 비활성화됩니다",
     sys_trakt_secret: "클라이언트 시크릿",
-    sys_trakt_secret_desc: "trakt.tv에서 앱을 만든 후 얻습니다 — 비우면 비활성화됩니다",
-    sys_trakt_secret_placeholder: "비우면 Trakt가 비활성화됩니다",
+    sys_trakt_secret_desc:
+        "선택 사항: 새 PKCE 앱은 비워 두세요. 입력하면 기존 기기 코드 인증을 사용합니다",
+    sys_trakt_secret_placeholder: "선택 사항(PKCE 앱은 비워 두기)",
     sys_trakt_user: "사용자 이름",
     sys_trakt_user_desc: "Trakt 사용자 이름 (표시 닉네임 아님)",
     sys_trakt_user_placeholder: "예: your_trakt_user",
@@ -390,6 +391,10 @@ export const ko: typeof zhCN = {
     ov_update_dismiss: "이 버전 무시",
     ov_update_downloading: "업데이트 다운로드 중…",
     ov_update_failed: "업데이트 실패",
+    ov_update_rate_limited:
+        "GitHub 요청 한도에 도달했습니다. 잠시 후 다시 시도하거나 네트워크 노드를 전환하세요.",
+    ov_update_checksum_mismatch:
+        "업데이트 패키지 무결성 확인에 실패했습니다(SHA-256 불일치). 설치가 취소되었습니다. 다시 시도하세요.",
     ov_update_extracting: "업데이트 압축 해제 중…",
     ov_update_installing: "새 버전 설치를 시작합니다…",
     sys_privacy: "개인정보",

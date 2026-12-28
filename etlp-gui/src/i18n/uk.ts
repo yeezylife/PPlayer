@@ -233,10 +233,10 @@ export const uk: typeof zhCN = {
     sys_trakt_enabled_desc: "Якщо вимкнено, дані перегляду не синхронізуються з Trakt",
     sys_trakt_setup_title: "Налаштування",
     sys_trakt_setup_step1:
-        "1. Введіть Client ID і Client Secret Trakt — можна повторно використати сумісні публічні облікові дані або створити власний застосунок на Trakt: ",
+        "1. Введіть Trakt Client ID (для нових PKCE-застосунків залиште Client Secret порожнім; для старих застосунків або сумісних публічних облікових даних заповніть обидва поля) або створіть застосунок на Trakt: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
     sys_trakt_setup_step2:
-        "2. Під час створення власного застосунку вкажіть адресу нижче в обов’язковому полі «Redirect uri» (типово використовується авторизація за кодом пристрою, тому для публічних даних збіг цієї адреси не потрібен):",
+        "2. Під час створення застосунку вкажіть у полі «Redirect uri» адресу нижче (потрібно для PKCE-авторизації без секрету; не потрібно під час авторизації кодом пристрою з Client Secret):",
     sys_trakt_setup_step3:
         "3. Після заповнення полів нижче натисніть «Оновити авторизацію» у правому верхньому куті та підтвердьте вхід на відкритій сторінці.",
     sys_trakt_setup_copy: "Копіювати",
@@ -248,8 +248,8 @@ export const uk: typeof zhCN = {
     sys_trakt_id_placeholder: "Залиште порожнім, щоб вимкнути Trakt",
     sys_trakt_secret: "Client Secret",
     sys_trakt_secret_desc:
-        "Отримується після створення застосунку на trakt.tv — залиште порожнім, щоб вимкнути",
-    sys_trakt_secret_placeholder: "Залиште порожнім, щоб вимкнути Trakt",
+        "Необов'язково: залиште порожнім для нових PKCE-застосунків; заповніть для старої авторизації кодом пристрою",
+    sys_trakt_secret_placeholder: "Необов'язково (порожньо для PKCE-застосунків)",
     sys_trakt_user: "Ім'я користувача",
     sys_trakt_user_desc: "Ваше ім'я користувача Trakt (не відображуване прізвисько)",
     sys_trakt_user_placeholder: "напр. your_trakt_user",
@@ -403,6 +403,10 @@ export const uk: typeof zhCN = {
     ov_update_dismiss: "Пропустити цю версію",
     ov_update_downloading: "Завантаження оновлення…",
     ov_update_failed: "Помилка оновлення",
+    ov_update_rate_limited:
+        "Досягнуто ліміт запитів GitHub. Спробуйте пізніше або змініть мережевий вузол.",
+    ov_update_checksum_mismatch:
+        "Помилка перевірки цілісності пакета (невідповідність SHA-256). Встановлення скасовано; спробуйте ще раз.",
     ov_update_extracting: "Розпакування оновлення…",
     ov_update_installing: "Встановлення нової версії…",
     sys_privacy: "Конфіденційність",

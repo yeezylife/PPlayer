@@ -84,6 +84,16 @@ pub struct TraktToken {
     pub refresh_token: String,
     /// Unix timestamp (seconds) when the token was issued.
     pub created_at: u64,
+    /// Exact `redirect_uri` used at authorization time (PKCE /
+    /// authorization-code flows). Trakt's `/oauth/token` requires
+    /// `redirect_uri` on the refresh grant too and it must match
+    /// the URI registered/used at authorization, so it is
+    /// persisted with the token rather than reconstructed.
+    /// Empty for device-flow tokens and token files written
+    /// before this field existed (`serde(default)`); refresh
+    /// then falls back to the configured redirect URI.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub redirect_uri: String,
 }
 
 impl TraktToken {
@@ -119,6 +129,7 @@ impl TraktToken {
     pub fn normalized(mut self) -> Self {
         self.access_token = self.access_token.trim().to_owned();
         self.refresh_token = self.refresh_token.trim().to_owned();
+        self.redirect_uri = self.redirect_uri.trim().to_owned();
         self
     }
 
@@ -376,6 +387,80 @@ fn is_invalid_grant(status: u16, body: &str) -> bool {
             .unwrap_or(false)
 }
 
+/// Generated RFC 7636 PKCE (`S256`) material paired with a single-use CSRF `state`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PkcePair {
+    /// High-entropy secret verifier kept only in local memory (43 URL-safe chars).
+    pub code_verifier: String,
+    /// `BASE64URL_NOPAD(SHA256(code_verifier))` sent to `/oauth/authorize`.
+    pub code_challenge: String,
+    /// Single-use random CSRF `state` token (32 URL-safe chars).
+    pub state: String,
+}
+
+impl std::fmt::Debug for PkcePair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PkcePair")
+            .field("code_verifier", &"[REDACTED]")
+            .field("code_challenge", &"[REDACTED]")
+            .field("state", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Compute the RFC 7636 `S256` PKCE code challenge:
+/// `BASE64URL_NOPAD(SHA256(code_verifier))`.
+#[must_use]
+pub fn pkce_s256_challenge(code_verifier: &str) -> String {
+    use base64::Engine as _;
+    use sha2::Digest as _;
+
+    let digest = sha2::Sha256::digest(code_verifier.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
+}
+
+/// Generate a cryptographically random RFC 7636 PKCE (`S256`) pair and CSRF `state`.
+pub fn generate_pkce_pair() -> Result<PkcePair> {
+    use base64::Engine as _;
+
+    let mut verifier_bytes = [0u8; 32];
+    getrandom::fill(&mut verifier_bytes)
+        .map_err(|e| SyncError::Io(std::io::Error::other(e.to_string())))?;
+    let code_verifier =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(verifier_bytes);
+
+    let mut state_bytes = [0u8; 24];
+    getrandom::fill(&mut state_bytes)
+        .map_err(|e| SyncError::Io(std::io::Error::other(e.to_string())))?;
+    let state =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(state_bytes);
+
+    let code_challenge = pkce_s256_challenge(&code_verifier);
+    Ok(PkcePair {
+        code_verifier,
+        code_challenge,
+        state,
+    })
+}
+
+/// Build the Trakt OAuth 2.0 Authorization Code + PKCE (`S256`) URL.
+#[must_use]
+pub fn trakt_pkce_authorize_url(
+    client_id: &str,
+    redirect_uri: &str,
+    state: &str,
+    code_challenge: &str,
+) -> String {
+    format!(
+        "{}?response_type=code&client_id={}&redirect_uri={}&state={}&code_challenge={}&code_challenge_method=S256",
+        TraktApi::AUTHORIZE_URL,
+        percent_encode(client_id),
+        percent_encode(redirect_uri),
+        percent_encode(state),
+        percent_encode(code_challenge),
+    )
+}
+
 /// Percent-encode `s` for use in a URL query value (RFC 3986 unreserved set).
 ///
 /// Dependency-free and panic-free; used to assemble the OAuth authorize URL.
@@ -407,6 +492,7 @@ pub struct TraktApi {
     client_secret: String,
     user_id: String,
     base_url: String,
+    auth_base_url: String,
     token_path: PathBuf,
     http: reqwest::Client,
     token: Option<TraktToken>,
@@ -420,6 +506,10 @@ pub struct TraktApi {
     /// content, so a mid-settlement account switch is never
     /// overwritten by the old account's rotated token.
     token_file_snapshot: Option<String>,
+    /// Configured OAuth `redirect_uri`, used only as the refresh
+    /// fallback for tokens that carry no stored authorization
+    /// `redirect_uri` (device flow / pre-field token files).
+    redirect_uri: String,
 }
 
 /// Write `json` to a uniquely named temp sibling of `token_path`
@@ -538,23 +628,82 @@ fn sync_parent_dir(path: &Path) {
     let _ = path;
 }
 
+/// Device-flow polling interval state (RFC 8628 §3.5): starts at
+/// the server-supplied minimum (floored at 1s, never shortened),
+/// and each `slow_down` permanently adds 5s for subsequent polls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DevicePollInterval {
+    current_secs: u64,
+}
+
+impl DevicePollInterval {
+    fn new(server_interval_secs: u64) -> Self {
+        Self {
+            current_secs: server_interval_secs.max(1),
+        }
+    }
+
+    /// Sleep before the next poll after `authorization_pending`,
+    /// capped at the time left until the device-code deadline:
+    /// a malformed huge interval must expire at the deadline
+    /// instead of sleeping past it (RFC 8628 sets a minimum
+    /// interval, it does not require sleeping past expiry, and
+    /// the loop re-checks the deadline before polling again,
+    /// so the cap never causes an early poll).
+    fn pending_sleep(&self, remaining: Duration) -> Duration {
+        Duration::from_secs(self.current_secs).min(remaining)
+    }
+
+    /// Register a `slow_down` and return the sleep before the
+    /// next poll; the +5s increase persists for later polls.
+    /// Capped at the deadline like [`Self::pending_sleep`].
+    fn slow_down_sleep(&mut self, remaining: Duration) -> Duration {
+        self.current_secs = self.current_secs.saturating_add(5);
+        Duration::from_secs(self.current_secs).min(remaining)
+    }
+}
+
 impl TraktApi {
-    /// The official Trakt.tv REST API base URL.
+    /// The official Trakt.tv REST API base URL (data & sync endpoints).
     pub const DEFAULT_BASE_URL: &'static str = "https://api.trakt.tv";
 
+    /// The official Trakt.tv OAuth host base URL (auth & token endpoints).
+    pub const DEFAULT_AUTH_BASE_URL: &'static str = "https://auth.trakt.tv";
+
     /// Base URL of the OAuth authorization page the user opens in a browser.
-    pub const AUTHORIZE_URL: &'static str = "https://trakt.tv/oauth/authorize";
+    pub const AUTHORIZE_URL: &'static str =
+        "https://auth.trakt.tv/oauth/authorize";
+
+    /// Fallback base URL for the device activation page when the API response
+    /// omits `verification_url`.
+    pub const DEFAULT_ACTIVATE_URL: &'static str =
+        "https://auth.trakt.tv/activate";
 
     /// Canonical filename for the persisted OAuth token.
     pub const TOKEN_FILE_NAME: &'static str = "trakt_token.json";
 
-    /// `redirect_uri` used for the refresh-token grant (out-of-band).
+    /// `redirect_uri` used for the legacy refresh-token grant (out-of-band).
     const REFRESH_REDIRECT_URI: &'static str = "urn:ietf:wg:oauth:2.0:oob";
+
+    /// Default configured `redirect_uri` (local `/trakt_auth`
+    /// callback on the default listen port), matching
+    /// `etlp_config::trakt_redirect_uri(DEFAULT_LISTEN_PORT)`.
+    /// NOTE (P1-1, unverified): this localhost callback is the
+    /// upstream etlp/Kiseki design; Trakt's current PKCE docs
+    /// require an HTTPS redirect URI and advise against
+    /// localhost. Whether Trakt actually accepts this URI for
+    /// secret-less PKCE apps has not been verified against a
+    /// real Trakt application; if it does not, PKCE login needs
+    /// an HTTPS callback scheme or Device Flow instead.
+    pub const DEFAULT_REDIRECT_URI: &'static str =
+        "http://localhost:58000/trakt_auth";
 
     /// Create a new client.
     ///
-    /// `base_url` is normally [`Self::DEFAULT_BASE_URL`]. Pass the address of a
-    /// local mock server in tests.
+    /// `base_url` is normally [`Self::DEFAULT_BASE_URL`], in which case OAuth
+    /// endpoints automatically target [`Self::DEFAULT_AUTH_BASE_URL`]. When a
+    /// custom mock server URI is passed in tests, `auth_base_url` follows
+    /// `base_url` unless overridden via [`Self::with_auth_base_url`].
     pub fn new(
         client_id: impl Into<String>,
         client_secret: impl Into<String>,
@@ -565,29 +714,77 @@ impl TraktApi {
     ) -> Result<Self> {
         let http = crate::build_http_client(Duration::from_secs(30), &proxy)
             .map_err(SyncError::Http)?;
+        let base_url = base_url.into();
+        let auth_base_url = if base_url == Self::DEFAULT_BASE_URL {
+            Self::DEFAULT_AUTH_BASE_URL.to_owned()
+        } else {
+            base_url.clone()
+        };
         Ok(Self {
             client_id: client_id.into(),
             client_secret: client_secret.into(),
             user_id: user_id.into(),
-            base_url: base_url.into(),
+            base_url,
+            auth_base_url,
             token_path: token_path.as_ref().to_path_buf(),
             http,
             token: None,
             token_snapshot: false,
             token_file_snapshot: None,
+            redirect_uri: Self::DEFAULT_REDIRECT_URI.to_owned(),
         })
+    }
+
+    /// Override the OAuth host base URL independently from `base_url` (used in
+    /// unit tests to verify strict host separation between auth and API calls).
+    #[must_use]
+    pub fn with_auth_base_url(
+        mut self,
+        auth_base_url: impl Into<String>,
+    ) -> Self {
+        self.auth_base_url = auth_base_url.into();
+        self
+    }
+
+    /// Override the configured OAuth `redirect_uri` (refresh
+    /// fallback for tokens without a stored authorization URI).
+    /// Empty/whitespace keeps the default.
+    #[must_use]
+    pub fn with_redirect_uri(
+        mut self,
+        redirect_uri: impl Into<String>,
+    ) -> Self {
+        let redirect_uri = redirect_uri.into();
+        let trimmed = redirect_uri.trim();
+        if !trimmed.is_empty() {
+            self.redirect_uri = trimmed.to_owned();
+        }
+        self
     }
 
     fn url(&self, path: &str) -> String {
         format!("{}/{}", self.base_url.trim_end_matches('/'), path)
     }
 
+    fn auth_url(&self, path: &str) -> String {
+        format!("{}/{}", self.auth_base_url.trim_end_matches('/'), path)
+    }
+
+    fn trimmed_client_secret(&self) -> Option<&str> {
+        let trimmed = self.client_secret.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+
     /// Build the Trakt OAuth authorization URL the user must open to grant
     /// access. After approval Trakt redirects to `redirect_uri` with a `?code`
     /// that the `/trakt_auth` callback exchanges for a token.
     ///
-    /// Always points at the public `trakt.tv` host (not `base_url`, which may
-    /// be a test mock) because the user opens it in a real browser.
+    /// Always points at the public `auth.trakt.tv` host (not `base_url`, which
+    /// may be a test mock) because the user opens it in a real browser.
     #[must_use]
     pub fn authorize_url(&self, redirect_uri: &str) -> String {
         trakt_authorize_url(&self.client_id, redirect_uri)
@@ -772,7 +969,7 @@ impl TraktApi {
         let body = serde_json::json!({ "client_id": self.client_id });
         let resp = self
             .http
-            .post(self.url("oauth/device/code"))
+            .post(self.auth_url("oauth/device/code"))
             .headers(self.base_headers())
             .json(&body)
             .send()
@@ -789,37 +986,49 @@ impl TraktApi {
     /// expires.
     ///
     /// `interval_secs` is the minimum polling interval supplied by
-    /// [`DeviceCodeResponse::interval`].  Pass `0` in tests to avoid sleeping.
+    /// [`DeviceCodeResponse::interval`]. It is floored at 1s (an
+    /// `interval=0` response must not busy-poll at RTT rate) but
+    /// never shortened below the server-supplied value: RFC 8628
+    /// §3.5 makes the interval a minimum the client must respect,
+    /// and each `slow_down` (HTTP 400 `error=slow_down` or 429)
+    /// permanently adds 5s to the interval for subsequent polls.
+    /// `expires_in` is capped at one hour, and each sleep is
+    /// capped at the time left until that deadline, so a
+    /// malformed huge interval expires on time instead of
+    /// hanging the authorization task (or overflowing the
+    /// timer) — without ever polling early.
     pub async fn poll_device_token(
         &mut self,
         device_code: &str,
         interval_secs: u64,
         expires_in: u64,
     ) -> Result<TraktToken> {
-        let deadline = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-            + expires_in;
+        let mut poll_interval = DevicePollInterval::new(interval_secs);
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_secs(expires_in.min(3600));
 
-        let body = serde_json::json!({
-            "code":          device_code,
-            "client_id":     self.client_id,
-            "client_secret": self.client_secret,
-        });
+        let mut payload = serde_json::Map::new();
+        payload.insert("code".into(), serde_json::json!(device_code));
+        payload.insert("client_id".into(), serde_json::json!(self.client_id));
+        if let Some(secret) = self.trimmed_client_secret() {
+            payload.insert("client_secret".into(), serde_json::json!(secret));
+        }
+        let body = serde_json::Value::Object(payload);
 
         loop {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            if now >= deadline {
+            if tokio::time::Instant::now() >= deadline {
                 return Err(SyncError::DeviceFlowTimeout);
             }
+            // Time left for capping the next sleep, sampled at
+            // sleep time; saturates at zero once the deadline
+            // passes mid-request.
+            let remaining = || {
+                deadline.saturating_duration_since(tokio::time::Instant::now())
+            };
 
             let resp = self
                 .http
-                .post(self.url("oauth/device/token"))
+                .post(self.auth_url("oauth/device/token"))
                 .headers(self.base_headers())
                 .json(&body)
                 .send()
@@ -837,22 +1046,53 @@ impl TraktApi {
                     return Ok(tok);
                 }
                 400 => {
-                    // "authorization_pending" or "slow_down"
+                    // Trakt returns HTTP 400 with an empty body or
+                    // `authorization_pending` / `slow_down` while awaiting
+                    // approval; any other explicit OAuth `error` code (such as
+                    // `invalid_client`) is terminal and fails fast.
                     let text = resp.text().await.unwrap_or_default();
-                    info!("trakt: device flow pending: {}", text);
-                    if interval_secs > 0 {
-                        tokio::time::sleep(Duration::from_secs(interval_secs))
+                    let error_code =
+                        serde_json::from_str::<serde_json::Value>(&text)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("error")
+                                    .and_then(serde_json::Value::as_str)
+                                    .map(str::to_owned)
+                            });
+                    match error_code.as_deref() {
+                        // Empty/unparseable body and
+                        // `authorization_pending`: keep polling at
+                        // the current interval.
+                        None | Some("authorization_pending") => {}
+                        // RFC 8628 §3.5: `slow_down` increases the
+                        // polling interval by 5s, persistently.
+                        Some("slow_down") => {
+                            tokio::time::sleep(
+                                poll_interval.slow_down_sleep(remaining()),
+                            )
                             .await;
+                            continue;
+                        }
+                        Some(_) => {
+                            return Err(SyncError::Api {
+                                status: 400,
+                                body: text,
+                            });
+                        }
                     }
+                    info!("trakt: device flow pending: {}", text);
+                    tokio::time::sleep(
+                        poll_interval.pending_sleep(remaining()),
+                    )
+                    .await;
                 }
                 429 => {
-                    // slow_down: back off an extra second
-                    if interval_secs > 0 {
-                        tokio::time::sleep(Duration::from_secs(
-                            interval_secs + 1,
-                        ))
-                        .await;
-                    }
+                    // Rate limited == slow_down: RFC 8628 §3.5
+                    // persistent +5s interval increase.
+                    tokio::time::sleep(
+                        poll_interval.slow_down_sleep(remaining()),
+                    )
+                    .await;
                 }
                 status => {
                     let body = resp.text().await.unwrap_or_default();
@@ -864,28 +1104,18 @@ impl TraktApi {
 
     // ── OAuth Authorization Code Flow ─────────────────────────────────────────
 
-    /// Exchange an Authorization Code for an access token and persist it.
-    ///
-    /// `redirect_uri` must match the URI registered with Trakt and used when
-    /// initiating the Authorization Code flow (e.g. the `/trakt_auth` callback
-    /// URL). Saves the resulting token to disk and stores it in `self.token`.
-    pub async fn exchange_code(
+    async fn post_oauth_token_exchange(
         &mut self,
-        code: &str,
+        body: &serde_json::Value,
         redirect_uri: &str,
     ) -> Result<TraktToken> {
-        let body = serde_json::json!({
-            "code":          code,
-            "client_id":     self.client_id,
-            "client_secret": self.client_secret,
-            "redirect_uri":  redirect_uri,
-            "grant_type":    "authorization_code",
-        });
+        // Never routed through `send_logged`: this payload may carry a
+        // `client_secret` or PKCE `code_verifier`.
         let resp = self
             .http
-            .post(self.url("oauth/token"))
+            .post(self.auth_url("oauth/token"))
             .headers(self.base_headers())
-            .json(&body)
+            .json(body)
             .send()
             .await?;
         if !resp.status().is_success() {
@@ -893,7 +1123,12 @@ impl TraktApi {
             let body = resp.text().await.unwrap_or_default();
             return Err(SyncError::Api { status, body });
         }
-        let token: TraktToken = resp.json().await?;
+        let mut token: TraktToken = resp.json().await?;
+        // Persist the exact authorization redirect_uri with the
+        // token: the refresh grant must send the same URI
+        // (Trakt /oauth/token requires it), and reconstructing
+        // it later from config/port could silently diverge.
+        token.redirect_uri = redirect_uri.trim().to_owned();
         self.save_token_under_auth_lock(&token).await?;
         self.token = Some(token.clone());
         info!("trakt: authorization code exchanged for token");
@@ -1042,6 +1277,59 @@ impl TraktApi {
         }
     }
 
+    /// Exchange an Authorization Code for an access token and persist it.
+    ///
+    /// `redirect_uri` must match the URI registered with Trakt and used when
+    /// initiating the Authorization Code flow (e.g. the `/trakt_auth` callback
+    /// URL). Saves the resulting token to disk and stores it in `self.token`.
+    pub async fn exchange_code(
+        &mut self,
+        code: &str,
+        redirect_uri: &str,
+    ) -> Result<TraktToken> {
+        let mut payload = serde_json::Map::new();
+        payload.insert("code".into(), serde_json::json!(code));
+        payload.insert("client_id".into(), serde_json::json!(self.client_id));
+        if let Some(secret) = self.trimmed_client_secret() {
+            payload.insert("client_secret".into(), serde_json::json!(secret));
+        }
+        payload.insert("redirect_uri".into(), serde_json::json!(redirect_uri));
+        payload.insert(
+            "grant_type".into(),
+            serde_json::json!("authorization_code"),
+        );
+        let body = serde_json::Value::Object(payload);
+        self.post_oauth_token_exchange(&body, redirect_uri).await
+    }
+
+    /// Exchange an Authorization Code using RFC 7636 PKCE (`code_verifier`)
+    /// and persist the returned token.
+    ///
+    /// Omits `client_secret` when empty so public/desktop PKCE-only Trakt apps
+    /// can authorize without a client secret.
+    pub async fn exchange_code_with_pkce(
+        &mut self,
+        code: &str,
+        redirect_uri: &str,
+        code_verifier: &str,
+    ) -> Result<TraktToken> {
+        let mut payload = serde_json::Map::new();
+        payload.insert("code".into(), serde_json::json!(code));
+        payload.insert("client_id".into(), serde_json::json!(self.client_id));
+        if let Some(secret) = self.trimmed_client_secret() {
+            payload.insert("client_secret".into(), serde_json::json!(secret));
+        }
+        payload.insert("redirect_uri".into(), serde_json::json!(redirect_uri));
+        payload.insert(
+            "grant_type".into(),
+            serde_json::json!("authorization_code"),
+        );
+        payload
+            .insert("code_verifier".into(), serde_json::json!(code_verifier));
+        let body = serde_json::Value::Object(payload);
+        self.post_oauth_token_exchange(&body, redirect_uri).await
+    }
+
     /// Refresh the access token using the saved refresh token.
     ///
     /// Serialized process-wide on [`TRAKT_AUTH_LOCK`] across the
@@ -1059,25 +1347,47 @@ impl TraktApi {
         if self.reconcile_file_token_locked().await? {
             return Ok(());
         }
-        let refresh = self
+        let (refresh, stored_redirect_uri) = self
             .token
             .as_ref()
             .and_then(|t| {
                 if t.refresh_token.is_empty() {
                     None
                 } else {
-                    Some(t.refresh_token.clone())
+                    Some((
+                        t.refresh_token.clone(),
+                        t.redirect_uri.trim().to_owned(),
+                    ))
                 }
             })
             .ok_or(SyncError::InvalidRefreshToken)?;
 
-        let body = serde_json::json!({
-            "refresh_token": refresh,
-            "client_id":     self.client_id,
-            "client_secret": self.client_secret,
-            "redirect_uri":  Self::REFRESH_REDIRECT_URI,
-            "grant_type":    "refresh_token",
-        });
+        let mut payload = serde_json::Map::new();
+        payload.insert("refresh_token".into(), serde_json::json!(refresh));
+        payload.insert("client_id".into(), serde_json::json!(self.client_id));
+        if let Some(secret) = self.trimmed_client_secret() {
+            payload.insert("client_secret".into(), serde_json::json!(secret));
+            payload.insert(
+                "redirect_uri".into(),
+                serde_json::json!(Self::REFRESH_REDIRECT_URI),
+            );
+        } else {
+            // PKCE public client: Trakt /oauth/token requires
+            // `redirect_uri` on the refresh grant and it must be
+            // the exact URI used at authorization. Prefer the
+            // URI stored with the token; device-flow tokens and
+            // pre-field token files fall back to the configured
+            // redirect URI.
+            let redirect_uri = if stored_redirect_uri.is_empty() {
+                self.redirect_uri.as_str()
+            } else {
+                stored_redirect_uri.as_str()
+            };
+            payload
+                .insert("redirect_uri".into(), serde_json::json!(redirect_uri));
+        }
+        payload.insert("grant_type".into(), serde_json::json!("refresh_token"));
+        let body = serde_json::Value::Object(payload);
 
         // Not `send_logged`: this body carries the client secret and must
         // never be logged. Local deviation (P1-3): explicit zero retry
@@ -1088,7 +1398,7 @@ impl TraktApi {
         let resp = crate::curl::send_retrying_with_retries(
             DOMAIN,
             self.http
-                .post(self.url("oauth/token"))
+                .post(self.auth_url("oauth/token"))
                 .headers(self.base_headers())
                 .json(&body),
             NON_IDEMPOTENT_MAX_RETRIES,
@@ -1101,7 +1411,13 @@ impl TraktApi {
             return Err(SyncError::Api { status, body });
         }
 
-        let tok: TraktToken = resp.json().await?;
+        let mut tok: TraktToken = resp.json().await?;
+        // The refresh response carries no redirect_uri; carry
+        // the stored authorization URI across rotation so the
+        // next refresh sends the same value.
+        if tok.redirect_uri.trim().is_empty() {
+            tok.redirect_uri = stored_redirect_uri;
+        }
         self.save_token(&tok)?;
         self.token = Some(tok);
         Ok(())
@@ -1812,6 +2128,7 @@ mod tests {
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_secs(),
+            redirect_uri: String::new(),
         }
     }
 
@@ -1844,6 +2161,7 @@ mod tests {
             expires_in: 0,
             refresh_token: "y".into(),
             created_at: 0,
+            redirect_uri: String::new(),
         };
         assert!(!tok.is_valid());
     }
@@ -1863,6 +2181,7 @@ mod tests {
             expires_in: 86_400,
             refresh_token: "y".into(),
             created_at: now,
+            redirect_uri: String::new(),
         };
         assert!(tok.is_valid());
     }
@@ -1912,13 +2231,497 @@ mod tests {
         let server = MockServer::start().await;
         let api = make_api(&server).await;
         let url = api.authorize_url("http://localhost:58000/trakt_auth");
-        assert!(url.starts_with("https://trakt.tv/oauth/authorize?"));
+        assert!(url.starts_with("https://auth.trakt.tv/oauth/authorize?"));
         assert!(url.contains("response_type=code"));
         assert!(url.contains("client_id=cid"));
         // The redirect URI's reserved characters must be percent-encoded.
         assert!(url.contains(
             "redirect_uri=http%3A%2F%2Flocalhost%3A58000%2Ftrakt_auth"
         ));
+    }
+
+    #[test]
+    fn pkce_s256_matches_rfc7636_appendix_b_vector() {
+        // RFC 7636 Appendix B standard test vector.
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+        assert_eq!(pkce_s256_challenge(verifier), expected);
+    }
+
+    #[test]
+    fn generate_pkce_pair_properties_and_url() {
+        let a = generate_pkce_pair().unwrap();
+        let b = generate_pkce_pair().unwrap();
+        assert_eq!(a.code_verifier.len(), 43);
+        assert_eq!(a.state.len(), 32);
+        assert_eq!(a.code_challenge, pkce_s256_challenge(&a.code_verifier));
+        assert_ne!(a.code_verifier, b.code_verifier);
+        assert_ne!(a.state, b.state);
+        assert!(
+            a.code_verifier
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        );
+
+        let dbg = format!("{a:?}");
+        assert!(!dbg.contains(&a.code_verifier));
+        assert!(!dbg.contains(&a.code_challenge));
+        assert!(!dbg.contains(&a.state));
+
+        let url = trakt_pkce_authorize_url(
+            "cid",
+            "http://localhost:58000/trakt_auth",
+            &a.state,
+            &a.code_challenge,
+        );
+        assert!(url.starts_with("https://auth.trakt.tv/oauth/authorize?"));
+        assert!(url.contains("response_type=code"));
+        assert!(url.contains("client_id=cid"));
+        assert!(url.contains(
+            "redirect_uri=http%3A%2F%2Flocalhost%3A58000%2Ftrakt_auth"
+        ));
+        assert!(url.contains(&format!("state={}", a.state)));
+        assert!(url.contains(&format!("code_challenge={}", a.code_challenge)));
+        assert!(url.contains("code_challenge_method=S256"));
+    }
+
+    #[tokio::test]
+    async fn oauth_and_data_requests_use_separate_hosts() {
+        let tmp = NamedTempFile::new().unwrap();
+        let prod = TraktApi::new(
+            "cid",
+            "",
+            "user1",
+            tmp.path(),
+            TraktApi::DEFAULT_BASE_URL,
+            crate::SyncProxy::default(),
+        )
+        .unwrap();
+        assert_eq!(prod.base_url, "https://api.trakt.tv");
+        assert_eq!(prod.auth_base_url, "https://auth.trakt.tv");
+
+        let api_server = MockServer::start().await;
+        let auth_server = MockServer::start().await;
+
+        let tok = test_token();
+        Mock::given(method("POST"))
+            .and(path("/oauth/device/code"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "device_code":      "dcode",
+                    "user_code":        "ABCD-1234",
+                    "verification_url": "https://auth.trakt.tv/activate",
+                    "expires_in":       600,
+                    "interval":         5,
+                }),
+            ))
+            .expect(1)
+            .mount(&auth_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::to_value(&tok).unwrap()),
+            )
+            .expect(2)
+            .mount(&auth_server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/sync/history"))
+            .respond_with(
+                ResponseTemplate::new(201)
+                    .set_body_json(serde_json::json!({"added": {"movies": 1}})),
+            )
+            .expect(1)
+            .mount(&api_server)
+            .await;
+
+        let mut api = TraktApi::new(
+            "cid",
+            "",
+            "user1",
+            tmp.path(),
+            api_server.uri(),
+            crate::SyncProxy::default(),
+        )
+        .unwrap()
+        .with_auth_base_url(auth_server.uri());
+
+        let _ = api.request_device_code().await.unwrap();
+        let _ = api
+            .exchange_code_with_pkce(
+                "code123",
+                "http://localhost:58000/trakt_auth",
+                "verifier123",
+            )
+            .await
+            .unwrap();
+        api.refresh_token().await.unwrap();
+        let _ = api
+            .add_to_history(&[TraktHistoryItem {
+                kind: TraktItemKind::Movie,
+                ids: TraktIds {
+                    tmdb: Some(1),
+                    ..Default::default()
+                },
+                watched_at: None,
+                episode: None,
+            }])
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn exchange_code_with_pkce_omits_empty_client_secret() {
+        let server = MockServer::start().await;
+        let tok = test_token();
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "code": "auth_code_1",
+                "client_id": "cid",
+                "redirect_uri": "http://localhost:58000/trakt_auth",
+                "grant_type": "authorization_code",
+                "code_verifier": "verifier_abc",
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::to_value(&tok).unwrap()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tmp = NamedTempFile::new().unwrap();
+        let mut api = TraktApi::new(
+            "cid",
+            "   ",
+            "user1",
+            tmp.path(),
+            server.uri(),
+            crate::SyncProxy::default(),
+        )
+        .unwrap();
+        let got = api
+            .exchange_code_with_pkce(
+                "auth_code_1",
+                "http://localhost:58000/trakt_auth",
+                "verifier_abc",
+            )
+            .await
+            .unwrap();
+        assert_eq!(got.access_token, tok.access_token);
+        // The exact authorization redirect_uri is persisted with
+        // the token for the refresh grant.
+        assert_eq!(got.redirect_uri, "http://localhost:58000/trakt_auth");
+        let saved = std::fs::read_to_string(tmp.path()).unwrap();
+        assert!(
+            saved.contains("http://localhost:58000/trakt_auth"),
+            "saved token file must carry redirect_uri: {saved}"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_token_omits_secret_when_empty_and_keeps_legacy_fields_when_present()
+     {
+        let server = MockServer::start().await;
+        let new_tok = TraktToken {
+            access_token: "new_acc".into(),
+            token_type: "Bearer".into(),
+            expires_in: 86_400,
+            refresh_token: "new_ref".into(),
+            created_at: 1_000_000,
+            redirect_uri: String::new(),
+        };
+
+        // 1. Secret-less (PKCE public client) refresh omits
+        // client_secret but must send the exact redirect_uri
+        // stored at authorization time (custom port here, so a
+        // reconstructed default would not match).
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "refresh_token": "ref456",
+                "client_id": "cid",
+                "redirect_uri": "http://localhost:58123/trakt_auth",
+                "grant_type": "refresh_token",
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::to_value(&new_tok).unwrap()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tmp1 = NamedTempFile::new().unwrap();
+        let mut pkce_api = TraktApi::new(
+            "cid",
+            "",
+            "user1",
+            tmp1.path(),
+            server.uri(),
+            crate::SyncProxy::default(),
+        )
+        .unwrap();
+        let mut stored = test_token();
+        stored.redirect_uri = "http://localhost:58123/trakt_auth".into();
+        pkce_api.token = Some(stored);
+        pkce_api.refresh_token().await.unwrap();
+        assert_eq!(pkce_api.token.as_ref().unwrap().access_token, "new_acc");
+        // Stored redirect_uri survives refresh-token rotation.
+        assert_eq!(
+            pkce_api.token.as_ref().unwrap().redirect_uri,
+            "http://localhost:58123/trakt_auth"
+        );
+
+        // 2. Legacy confidential client refresh includes client_secret and oob redirect_uri.
+        let legacy_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "refresh_token": "ref456",
+                "client_id": "cid",
+                "client_secret": "csec",
+                "redirect_uri": "urn:ietf:wg:oauth:2.0:oob",
+                "grant_type": "refresh_token",
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::to_value(&new_tok).unwrap()),
+            )
+            .expect(1)
+            .mount(&legacy_server)
+            .await;
+
+        let mut legacy_api = make_api(&legacy_server).await;
+        legacy_api.token = Some(test_token());
+        legacy_api.refresh_token().await.unwrap();
+        assert_eq!(legacy_api.token.as_ref().unwrap().access_token, "new_acc");
+    }
+
+    #[tokio::test]
+    async fn pkce_refresh_falls_back_to_configured_redirect_uri() {
+        // Token without a stored redirect_uri (device flow or a
+        // token file predating the field): refresh sends the
+        // configured redirect URI instead of omitting it.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "refresh_token": "ref456",
+                "client_id": "cid",
+                "redirect_uri": "http://localhost:59999/trakt_auth",
+                "grant_type": "refresh_token",
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::to_value(test_token()).unwrap()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let tmp = NamedTempFile::new().unwrap();
+        let mut api = TraktApi::new(
+            "cid",
+            "",
+            "user1",
+            tmp.path(),
+            server.uri(),
+            crate::SyncProxy::default(),
+        )
+        .unwrap()
+        .with_redirect_uri("http://localhost:59999/trakt_auth");
+        api.token = Some(test_token());
+        api.refresh_token().await.unwrap();
+    }
+
+    #[test]
+    fn old_token_file_without_redirect_uri_loads() {
+        // Pre-field token files must still parse (serde default).
+        let tmp = NamedTempFile::new().unwrap();
+        std::fs::write(
+            tmp.path(),
+            r#"{"access_token":"a","token_type":"Bearer","expires_in":86400,"refresh_token":"r","created_at":1000000}"#,
+        )
+        .unwrap();
+        let mut api = TraktApi::new(
+            "c",
+            "",
+            "u",
+            tmp.path(),
+            "http://x",
+            crate::SyncProxy::default(),
+        )
+        .unwrap();
+        assert!(api.load_token().unwrap());
+        assert_eq!(api.token.as_ref().unwrap().redirect_uri, "");
+    }
+
+    #[test]
+    fn device_poll_interval_slow_down_is_persistent() {
+        let plenty = Duration::from_secs(3600);
+        // Server interval is a minimum: never shortened.
+        let mut interval = DevicePollInterval::new(120);
+        assert_eq!(interval.pending_sleep(plenty), Duration::from_secs(120));
+        // slow_down adds 5s and the increase persists.
+        assert_eq!(interval.slow_down_sleep(plenty), Duration::from_secs(125));
+        assert_eq!(interval.pending_sleep(plenty), Duration::from_secs(125));
+        assert_eq!(interval.slow_down_sleep(plenty), Duration::from_secs(130));
+        assert_eq!(interval.pending_sleep(plenty), Duration::from_secs(130));
+        // interval=0 floors at 1s instead of busy-polling.
+        assert_eq!(
+            DevicePollInterval::new(0).pending_sleep(plenty),
+            Duration::from_secs(1)
+        );
+        // A malformed huge interval is capped at the time left
+        // until the deadline, on both sleep paths, without
+        // overflowing the +5s slow_down increase.
+        let mut huge = DevicePollInterval::new(u64::MAX);
+        assert_eq!(
+            huge.pending_sleep(Duration::from_secs(7)),
+            Duration::from_secs(7)
+        );
+        assert_eq!(
+            huge.slow_down_sleep(Duration::from_secs(7)),
+            Duration::from_secs(7)
+        );
+        assert_eq!(huge.pending_sleep(Duration::ZERO), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn poll_device_token_huge_interval_expires_at_deadline() {
+        // Malformed interval=u64::MAX with a 1s expiry: the
+        // pending sleep must cap at the deadline and time out
+        // after ~1s with exactly one poll — no hang, no panic,
+        // and no early second poll.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/device/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(
+                serde_json::json!({"error": "authorization_pending"}),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut api = make_api(&server).await;
+        let started = std::time::Instant::now();
+        let err = api
+            .poll_device_token("dcode", u64::MAX, 1)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SyncError::DeviceFlowTimeout));
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "huge interval must expire at the deadline, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_device_token_slow_down_delays_next_poll() {
+        // First poll: 400 slow_down. The next poll must wait
+        // interval+5s (1+5=6s), not the original interval.
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/device/token"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_json(serde_json::json!({"error": "slow_down"})),
+            )
+            .up_to_n_times(1)
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/device/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::to_value(test_token()).unwrap()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let tmp = NamedTempFile::new().unwrap();
+        let mut api = TraktApi::new(
+            "cid",
+            "",
+            "user1",
+            tmp.path(),
+            server.uri(),
+            crate::SyncProxy::default(),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let got = api.poll_device_token("dcode", 1, 600).await.unwrap();
+        assert_eq!(got.access_token, "acc123");
+        assert!(
+            started.elapsed() >= Duration::from_secs(6),
+            "slow_down must delay next poll by interval+5s, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn poll_device_token_omits_client_secret_when_empty() {
+        let server = MockServer::start().await;
+        let tok = test_token();
+        Mock::given(method("POST"))
+            .and(path("/oauth/device/token"))
+            .and(wiremock::matchers::body_json(serde_json::json!({
+                "code": "dcode",
+                "client_id": "cid",
+            })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::to_value(&tok).unwrap()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tmp = NamedTempFile::new().unwrap();
+        let mut api = TraktApi::new(
+            "cid",
+            "",
+            "user1",
+            tmp.path(),
+            server.uri(),
+            crate::SyncProxy::default(),
+        )
+        .unwrap();
+        let got = api.poll_device_token("dcode", 0, 600).await.unwrap();
+        assert_eq!(got.access_token, tok.access_token);
+    }
+
+    #[tokio::test]
+    async fn poll_device_token_fails_fast_on_terminal_400_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/device/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(
+                serde_json::json!({
+                    "error": "invalid_client",
+                    "error_description": "Client authentication failed",
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tmp = NamedTempFile::new().unwrap();
+        let mut api = TraktApi::new(
+            "cid",
+            "",
+            "user1",
+            tmp.path(),
+            server.uri(),
+            crate::SyncProxy::default(),
+        )
+        .unwrap();
+        let err = api.poll_device_token("dcode", 0, 600).await.unwrap_err();
+        assert!(matches!(err, SyncError::Api { status: 400, .. }));
     }
 
     #[test]
@@ -2048,6 +2851,7 @@ mod tests {
             expires_in: 7_776_000,
             refresh_token: "new_ref".into(),
             created_at: 1_000_000,
+            redirect_uri: String::new(),
         };
         Mock::given(method("POST"))
             .and(path("/oauth/token"))
@@ -2110,6 +2914,7 @@ mod tests {
             expires_in: 7_776_000,
             refresh_token: "new_ref".into(),
             created_at: 1_000_000,
+            redirect_uri: String::new(),
         };
         Mock::given(method("POST"))
             .and(path("/oauth/token"))
@@ -3155,6 +3960,7 @@ mod tests {
             expires_in,
             refresh_token: refresh.into(),
             created_at,
+            redirect_uri: String::new(),
         }
     }
 

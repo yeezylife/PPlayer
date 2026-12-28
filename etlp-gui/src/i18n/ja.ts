@@ -225,10 +225,10 @@ export const ja: typeof zhCN = {
     sys_trakt_enabled_desc: "オフにすると、視聴データはTraktへ同期されません",
     sys_trakt_setup_title: "セットアップ",
     sys_trakt_setup_step1:
-        "1. Trakt の Client ID と Client Secret を入力します。互換性のある公開プロジェクトの認証情報をそのまま使うか、Trakt でアプリを作成してください：",
+        "1. Trakt Client ID を入力してください（新しい PKCE アプリでは Client Secret は空欄で可。旧アプリや互換公開認証情報では両方入力）。Trakt でアプリを作成：",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
     sys_trakt_setup_step2:
-        "2. 新規作成時の必須項目「Redirect uri」には以下のアドレスを入力します（デフォルトのデバイスコード認証では、公開認証情報を流用する際にこのアドレスの一致は不要です）：",
+        "2. アプリ作成時、必須項目「Redirect uri」に下のアドレスを設定してください（シークレット不要の PKCE 認証で必要。Client Secret を使うデバイスコード認証では一致不要）：",
     sys_trakt_setup_step3:
         "3. 下の設定を入力後、右上の「認証を更新」をクリックし、開いたページで承認してログインを完了します",
     sys_trakt_setup_copy: "コピー",
@@ -238,8 +238,9 @@ export const ja: typeof zhCN = {
     sys_trakt_id_desc: "trakt.tv でアプリを作成後に取得します — 空で無効になります",
     sys_trakt_id_placeholder: "空にすると Trakt を無効にします",
     sys_trakt_secret: "クライアントシークレット",
-    sys_trakt_secret_desc: "trakt.tv でアプリを作成後に取得します — 空で無効になります",
-    sys_trakt_secret_placeholder: "空にすると Trakt を無効にします",
+    sys_trakt_secret_desc:
+        "任意：新しい PKCE アプリでは空欄のままで可。入力すると旧デバイスコード認証を使用します",
+    sys_trakt_secret_placeholder: "任意（PKCE アプリは空欄）",
     sys_trakt_user: "ユーザー名",
     sys_trakt_user_desc: "Trakt のユーザー名（表示名ではありません）",
     sys_trakt_user_placeholder: "例：your_trakt_user",
@@ -391,6 +392,10 @@ export const ja: typeof zhCN = {
     ov_update_dismiss: "このバージョンを無視",
     ov_update_downloading: "アップデートをダウンロード中…",
     ov_update_failed: "アップデート失敗",
+    ov_update_rate_limited:
+        "GitHub のリクエスト制限に達しました。しばらく待つか、ネットワークノードを切り替えて再試行してください。",
+    ov_update_checksum_mismatch:
+        "更新パッケージの整合性チェックに失敗しました（SHA-256 不一致）。インストールを中止しました。再試行してください。",
     ov_update_extracting: "アップデートを展開中…",
     ov_update_installing: "新しいバージョンをインストール中…",
     sys_privacy: "プライバシー",

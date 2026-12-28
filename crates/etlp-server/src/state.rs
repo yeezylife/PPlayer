@@ -45,6 +45,30 @@ type TraktShowIdsCache = RwLock<
     >,
 >;
 
+/// Lifetime of a pending Trakt PKCE (`S256`) authorization session.
+const TRAKT_PKCE_TTL: Duration = Duration::from_secs(600);
+
+/// Maximum number of concurrent pending Trakt PKCE sessions kept in memory.
+const TRAKT_PKCE_MAX_ENTRIES: usize = 8;
+
+/// Single-use in-memory Trakt PKCE (`S256`) session awaiting `/trakt_auth`.
+#[derive(Clone)]
+pub struct PendingTraktPkce {
+    pub code_verifier: String,
+    pub redirect_uri: String,
+    pub created_at: Instant,
+}
+
+impl std::fmt::Debug for PendingTraktPkce {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingTraktPkce")
+            .field("code_verifier", &"[REDACTED]")
+            .field("redirect_uri", &self.redirect_uri)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
 /// RAII guard for an in-flight watch-history sync slot.
 ///
 /// Acquiring a guard atomically reserves `key` in `AppState::recent_syncs` so
@@ -566,6 +590,9 @@ pub struct AppState {
     /// Optional host channel receiving aggregated Bangumi / Trakt sync batch
     /// outcomes. `None` in headless CLI mode.
     pub sync_notify_tx: RwLock<Option<crate::sync_notify::SyncNotifySender>>,
+    /// Bounded, TTL-scoped map of pending single-use Trakt PKCE (`S256`)
+    /// sessions keyed by CSRF `state`.
+    trakt_pkce_pending: std::sync::Mutex<HashMap<String, PendingTraktPkce>>,
 }
 
 /// The shared handle used by every route handler.
@@ -605,7 +632,87 @@ impl AppState {
             bgm_read_cache: RwLock::new(etlp_sync::new_bgm_read_cache()),
             last_config_reload_error: RwLock::new(None),
             sync_notify_tx: RwLock::new(None),
+            trakt_pkce_pending: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Register a single-use Trakt PKCE session for the given CSRF `state`.
+    ///
+    /// Expired entries are pruned on write and total capacity is capped so
+    /// abandoned browser flows cannot grow memory unboundedly.
+    pub fn register_trakt_pkce(
+        &self,
+        state: impl Into<String>,
+        code_verifier: impl Into<String>,
+        redirect_uri: impl Into<String>,
+    ) {
+        self.register_trakt_pkce_at(
+            state.into(),
+            code_verifier.into(),
+            redirect_uri.into(),
+            Instant::now(),
+        );
+    }
+
+    fn register_trakt_pkce_at(
+        &self,
+        state: String,
+        code_verifier: String,
+        redirect_uri: String,
+        now: Instant,
+    ) {
+        let mut map = self
+            .trakt_pkce_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.retain(|_, v| {
+            now.saturating_duration_since(v.created_at) <= TRAKT_PKCE_TTL
+        });
+        if !map.contains_key(&state) {
+            while map.len() >= TRAKT_PKCE_MAX_ENTRIES {
+                let oldest_key = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.created_at)
+                    .map(|(k, _)| k.clone());
+                let Some(key) = oldest_key else {
+                    break;
+                };
+                let _ = map.remove(&key);
+            }
+        }
+        let _ = map.insert(
+            state,
+            PendingTraktPkce {
+                code_verifier,
+                redirect_uri,
+                created_at: now,
+            },
+        );
+    }
+
+    /// Atomically consume a pending unexpired Trakt PKCE session by `state`.
+    ///
+    /// Returns `None` if the state is unknown, expired, or already consumed.
+    #[must_use]
+    pub fn take_trakt_pkce(&self, state: &str) -> Option<PendingTraktPkce> {
+        self.take_trakt_pkce_at(state, Instant::now())
+    }
+
+    fn take_trakt_pkce_at(
+        &self,
+        state: &str,
+        now: Instant,
+    ) -> Option<PendingTraktPkce> {
+        let mut map = self
+            .trakt_pkce_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.retain(|_, v| {
+            now.saturating_duration_since(v.created_at) <= TRAKT_PKCE_TTL
+        });
+        map.remove(state).filter(|v| {
+            now.saturating_duration_since(v.created_at) <= TRAKT_PKCE_TTL
+        })
     }
 
     /// Install or clear the optional host channel for sync result events.
@@ -1327,6 +1434,73 @@ mod tests {
             Some(true)
         );
         assert_eq!(state.alt_media_sources_supported("emby.c:8096"), None);
+    }
+
+    #[test]
+    fn trakt_pkce_register_take_ttl_and_bound() {
+        let (state, _dir) = test_state();
+        let t0 = std::time::Instant::now();
+
+        state.register_trakt_pkce_at(
+            "st1".into(),
+            "ver1".into(),
+            "http://localhost:58000/trakt_auth".into(),
+            t0,
+        );
+        // Debug representation must never leak code_verifier.
+        let taken =
+            state.take_trakt_pkce_at("st1", t0 + Duration::from_secs(5));
+        let entry = taken.expect("valid state should be taken");
+        assert_eq!(entry.code_verifier, "ver1");
+        assert!(!format!("{entry:?}").contains("ver1"));
+
+        // Replay must fail closed.
+        assert!(
+            state
+                .take_trakt_pkce_at("st1", t0 + Duration::from_secs(6))
+                .is_none()
+        );
+
+        // Expired entry must not be returned.
+        state.register_trakt_pkce_at(
+            "st_exp".into(),
+            "ver_exp".into(),
+            "http://localhost:58000/trakt_auth".into(),
+            t0,
+        );
+        assert!(
+            state
+                .take_trakt_pkce_at(
+                    "st_exp",
+                    t0 + super::TRAKT_PKCE_TTL + Duration::from_secs(1),
+                )
+                .is_none()
+        );
+
+        // Capacity bound evicts the oldest entry.
+        for i in 0..=super::TRAKT_PKCE_MAX_ENTRIES {
+            state.register_trakt_pkce_at(
+                format!("k{i}"),
+                format!("v{i}"),
+                "http://localhost:58000/trakt_auth".into(),
+                t0 + Duration::from_secs(i as u64),
+            );
+        }
+        assert!(
+            state
+                .take_trakt_pkce_at("k0", t0 + Duration::from_secs(20))
+                .is_none(),
+            "oldest entry should have been evicted"
+        );
+        assert!(
+            state
+                .take_trakt_pkce_at(
+                    &format!("k{}", super::TRAKT_PKCE_MAX_ENTRIES),
+                    t0 + Duration::from_secs(20),
+                )
+                .is_some(),
+            "newest entry should be retained"
+        );
     }
 
     #[tokio::test]

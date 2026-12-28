@@ -234,10 +234,10 @@ export const es: typeof zhCN = {
         "Al desactivarlo, no se sincronizan datos de visualización con Trakt",
     sys_trakt_setup_title: "Configuración",
     sys_trakt_setup_step1:
-        "1. Introduce un Client ID y Client Secret de Trakt: puedes reutilizar credenciales públicas compatibles o crear tu propia app en Trakt: ",
+        "1. Introduce un Client ID de Trakt (deja Client Secret vacío para apps PKCE nuevas; rellena ambos para apps antiguas o credenciales públicas compatibles), o crea una app en Trakt: ",
     sys_trakt_setup_link: "trakt.tv/oauth/applications",
     sys_trakt_setup_step2:
-        '2. Al crear tu propia app, introduce la dirección de abajo en el campo obligatorio "Redirect uri" (la autorización por código de dispositivo se usa por defecto y no exige coincidencia al reutilizar credenciales públicas):',
+        '2. Al crear tu app, establece "Redirect uri" con la dirección de abajo (necesaria para autenticación PKCE sin secreto; no es necesaria al usar Client Secret con código de dispositivo):',
     sys_trakt_setup_step3:
         "3. Tras rellenar los campos de abajo, haz clic en «Actualizar autorización» arriba a la derecha y confirma en la página abierta.",
     sys_trakt_setup_copy: "Copiar",
@@ -249,8 +249,8 @@ export const es: typeof zhCN = {
     sys_trakt_id_placeholder: "Déjalo vacío para desactivar Trakt",
     sys_trakt_secret: "Secreto de cliente",
     sys_trakt_secret_desc:
-        "Se obtiene tras crear una app en trakt.tv: déjalo vacío para desactivar",
-    sys_trakt_secret_placeholder: "Déjalo vacío para desactivar Trakt",
+        "Opcional: déjalo vacío para apps PKCE nuevas; rellénalo para usar la autenticación antigua por código de dispositivo",
+    sys_trakt_secret_placeholder: "Opcional (vacío para apps PKCE)",
     sys_trakt_user: "Nombre de usuario",
     sys_trakt_user_desc: "Tu nombre de usuario de Trakt (no el apodo mostrado)",
     sys_trakt_user_placeholder: "p. ej. your_trakt_user",
@@ -409,6 +409,10 @@ export const es: typeof zhCN = {
     ov_update_dismiss: "Descartar esta versión",
     ov_update_downloading: "Descargando actualización…",
     ov_update_failed: "Error al actualizar",
+    ov_update_rate_limited:
+        "Se alcanzó el límite de solicitudes de GitHub. Inténtalo más tarde o cambia de nodo de red.",
+    ov_update_checksum_mismatch:
+        "Error al verificar la integridad del paquete (SHA-256 no coincide). Instalación cancelada; inténtalo de nuevo.",
     ov_update_extracting: "Extrayendo actualización…",
     ov_update_installing: "Instalando la nueva versión…",
     sys_privacy: "Privacidad",

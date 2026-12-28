@@ -43,6 +43,20 @@ const RESUME_CACHE_DAYS: i64 = 7;
 /// Item meta, lists, resume and images keep their long
 /// tiers — only the episode roster ages this fast.
 const EPISODES_CACHE_DAYS: i64 = 1;
+/// Minimum roster-cache age before a tail play (or the
+/// mid-playback tail check) force-refreshes it: replaying
+/// the tail within the hour reuses the roster fetched
+/// moments ago instead of paying one request per play.
+/// A new episode landing inside that hour is picked up
+/// by the next check after it, the detail refresh
+/// button, or the 1-day roster TTL.
+const TAIL_FORCE_MIN_AGE_SEC: f64 = 3600.0;
+
+/// True when a cached roster is old enough for a tail
+/// force-refresh. Negative ages (clock skew) never are.
+fn tail_force_due(age_sec: f64) -> bool {
+    age_sec >= TAIL_FORCE_MIN_AGE_SEC
+}
 /// Short-window coalescing for resume fetches: a foreground
 /// home render reuses a cache fetched this recently instead of
 /// sending another identical request (mark/play/switch
@@ -109,7 +123,7 @@ pub struct LocalCfg {
     pub subtitle_priority: Vec<String>,
 }
 impl LocalCfg {
-    fn from_state(state: &SharedState) -> Self {
+    pub(crate) fn from_state(state: &SharedState) -> Self {
         let cfg = state
             .config
             .read()
@@ -307,6 +321,30 @@ fn clamp_str(s: Option<&str>, lo: i64, hi: i64, fallback: i64) -> i64 {
         fallback,
     )
 }
+/// Entry to take the playback token from after the
+/// payload fetches: the freshly stored entry when it is
+/// still the validated account (a relogin during the
+/// fetches may have refreshed its token), otherwise the
+/// validated entry itself — never the validated uid
+/// paired with another account's token after a switch.
+fn playback_entry_after_refetch(
+    fresh: Option<Value>,
+    validated: Value,
+) -> Value {
+    match fresh {
+        Some(fresh)
+            if id_key(&Value::String(
+                str_field(&fresh, "user_id").to_owned(),
+            )) == id_key(&Value::String(
+                str_field(&validated, "user_id").to_owned(),
+            )) =>
+        {
+            fresh
+        }
+        _ => validated,
+    }
+}
+
 fn str_field<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
@@ -410,6 +448,74 @@ fn episode_is_tail(eps: &[Value], item_id: &str) -> bool {
     } else {
         pos + 1 == eps.len()
     }
+}
+
+/// Explicitly missing/virtual episode entry (the server
+/// lists it but no file exists — e.g. missing-episodes
+/// display for an unaired episode). Shared by the
+/// next-up fallback and the tail new-episode check: a
+/// missing entry is neither playable nor "newly
+/// released", and reporting it would also burn the
+/// toast dedupe key before the real episode lands.
+/// Only explicit markers count; an empty Path alone
+/// does not prove unplayable (remote .strm), so
+/// PlaybackInfo stays the final judge there.
+fn is_missing_episode(ep: &Value) -> bool {
+    ep.get("LocationType")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind == "Virtual")
+        || is_true(ep.get("IsMissing"))
+        || is_true(ep.get("IsVirtualItem"))
+}
+
+/// A roster row that is actually an episode: a Type
+/// present but not Episode (a season entry in a
+/// malformed list) is not playable; a missing Type is
+/// accepted as before.
+fn is_episode_row(ep: &Value) -> bool {
+    match ep.get("Type").and_then(Value::as_str) {
+        Some(kind) => kind == "Episode",
+        None => true,
+    }
+}
+
+/// The next episode past `beyond_index` in a roster: the
+/// smallest IndexNumber greater than it, with a usable
+/// Id, in the same season (when both the watch and the
+/// row carry a season number), and not a missing/virtual
+/// placeholder. Multi-version rows share an index; any
+/// qualifying row counts.
+fn next_episode_beyond(
+    eps: &[Value],
+    beyond_index: i64,
+    season_number: Option<i64>,
+) -> Option<(String, i64)> {
+    eps.iter()
+        .filter(|ep| {
+            is_episode_row(ep)
+                && !is_missing_episode(ep)
+                && has_usable_id(ep)
+                && match (
+                    season_number,
+                    ep.get("ParentIndexNumber").and_then(Value::as_i64),
+                ) {
+                    (Some(want), Some(got)) => want == got,
+                    _ => true,
+                }
+        })
+        .filter_map(|ep| {
+            let index = ep.get("IndexNumber").and_then(Value::as_i64)?;
+            if index <= beyond_index {
+                return None;
+            }
+            let id = match ep.get("Id") {
+                Some(Value::String(s)) if !s.is_empty() => s.clone(),
+                Some(Value::Number(n)) => n.to_string(),
+                _ => return None,
+            };
+            Some((id, index))
+        })
+        .min_by_key(|(_, index)| *index)
 }
 
 pub fn normalize_server_url(text: &str) -> Result<String, String> {
@@ -2438,16 +2544,20 @@ impl LocalClient {
     }
     fn invalidate_after_play(&self) -> LResult<()> {
         let (server, entry) = self.session()?;
+        self.invalidate_after_play_on(&server, &entry);
+        Ok(())
+    }
+
+    fn invalidate_after_play_on(&self, server: &str, entry: &Value) {
         // The pre-play coalesced payload must not answer the
         // next home render either; the background refresh's
         // not_before gate alone would not stop a Home read.
         self.clear_fetch_attempts();
-        let prefix = format!("{}_", Self::prefix(&server, &entry));
+        let prefix = format!("{}_", Self::prefix(server, entry));
         self.delete_files(&self.api_dir(), |n| {
             n.starts_with(&format!("{prefix}resume_"))
                 || n.starts_with(&format!("{prefix}nextup_"))
         });
-        Ok(())
     }
 }
 
@@ -2963,6 +3073,96 @@ impl LocalClient {
             )
             .await?;
         Ok(json!({"items": items_of(&data)}))
+    }
+    /// Mid-playback tail check: is there an episode past
+    /// `beyond_index` (the playing playlist's tail) on the
+    /// server this playback came from? Request discipline:
+    /// a roster cache inside its 1-day TTL that already
+    /// lists the new episode answers with zero requests;
+    /// a cache younger than the 1-hour tail gate without
+    /// one also costs nothing (the gate's accepted blind
+    /// window); otherwise exactly one forced roster
+    /// request, which also refreshes the detail cache.
+    /// Playback that did not come from a stored selector
+    /// server (userscript, Plex) matches no entry and
+    /// costs nothing. The server+user attribution is the
+    /// same strict one cache scrubbing uses
+    /// (resolve_stored_server): a user id that matches no
+    /// stored entry on that host resolves to nothing —
+    /// never another account's token or cache — and a
+    /// path prefix (/jellyfin) distinguishes servers
+    /// sharing a host.
+    ///
+    /// Accepted residual (P2-2, recorded 2026-12-28):
+    /// only the current season's roster is checked, so a
+    /// next-season premiere past this tail is not
+    /// notified. Covering it would cost a seasons-list
+    /// request (plus the new season's roster) on every
+    /// tail check; cross-season premieres are rare and
+    /// the detail page's 1-day seasons TTL surfaces the
+    /// new season on next open.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn check_tail_new_episode(
+        &self,
+        http: &HttpClient,
+        cfg: &LocalCfg,
+        scheme: &str,
+        netloc: &str,
+        user_id: &str,
+        series: &str,
+        season: &str,
+        season_number: Option<i64>,
+        beyond_index: i64,
+    ) -> Option<(String, String, String, i64)> {
+        if series.is_empty() || season.is_empty() {
+            return None;
+        }
+        let (server, entry) =
+            self.resolve_stored_server(scheme, netloc, user_id)?;
+        let uid = str_field(&entry, "user_id").to_owned();
+        let params = p(&[
+            ("UserId", &uid),
+            ("Fields", EPISODE_FIELDS),
+            ("SeasonId", season),
+        ]);
+        let file = self.cache_file(
+            &server,
+            &entry,
+            &episodes_cache_kind(series),
+            &format!("Shows/{series}/Episodes"),
+            &params,
+        );
+        if let Some((fetched, data)) = self.read_cache(&file) {
+            let age = now_epoch() - fetched;
+            if age >= 0.0 && age < Self::tier_ttl(cfg, "episodes") {
+                if let Some((episode_id, index)) = next_episode_beyond(
+                    &items_of(&data),
+                    beyond_index,
+                    season_number,
+                ) {
+                    return Some((server, uid, episode_id, index));
+                }
+                if !tail_force_due(age) {
+                    return None;
+                }
+            }
+        }
+        let v = self
+            .episodes_for(EpisodesRequest {
+                http,
+                cfg,
+                server: &server,
+                entry: &entry,
+                series: Some(series),
+                season: Some(season),
+                force: true,
+            })
+            .await
+            .ok()?;
+        let items = v.get("items").and_then(Value::as_array)?;
+        let (episode_id, index) =
+            next_episode_beyond(items, beyond_index, season_number)?;
+        Some((server, uid, episode_id, index))
     }
     async fn next_up(
         &self,
@@ -3986,13 +4186,28 @@ impl LocalClient {
         &self,
         data: &PlaybackData,
     ) -> Option<(String, Value)> {
-        if data.user_id.is_empty() || data.netloc.is_empty() {
+        self.resolve_stored_server(&data.scheme, &data.netloc, &data.user_id)
+    }
+
+    /// The strict stored-server attribution shared by
+    /// cache scrubbing and the tail new-episode check:
+    /// scheme+netloc (path prefix included, default port
+    /// optional) and user id must both match a stored
+    /// entry; anything else resolves to nothing rather
+    /// than guessing another server or account.
+    fn resolve_stored_server(
+        &self,
+        scheme: &str,
+        netloc: &str,
+        user_id: &str,
+    ) -> Option<(String, Value)> {
+        if user_id.is_empty() || netloc.is_empty() {
             return None;
         }
-        let candidate = format!("{}://{}", data.scheme, data.netloc);
+        let candidate = format!("{scheme}://{netloc}");
         let normalized = normalize_server_url(&candidate).ok()?;
         let candidate_key = strip_default_port(&normalized);
-        let uid = id_key(&Value::String(data.user_id.clone()));
+        let uid = id_key(&Value::String(user_id.to_owned()));
         // Scan the saved servers rather than keying on the
         // candidate string alone: the same server saved
         // without its default port (https://host) and played
@@ -4771,22 +4986,9 @@ fn first_unplayed_episode(data: &Value) -> Option<Value> {
     let mut episodes: Vec<Value> = items_of(data)
         .into_iter()
         .filter(|ep| {
-            // A Type that is present but not Episode (a season
-            // entry in a malformed list) is not playable; a
-            // missing Type is accepted as before.
-            let is_episode = match ep.get("Type").and_then(Value::as_str) {
-                Some(kind) => kind == "Episode",
-                None => true,
-            };
-            let is_missing = ep
-                .get("LocationType")
-                .and_then(Value::as_str)
-                .is_some_and(|kind| kind == "Virtual")
-                || is_true(ep.get("IsMissing"))
-                || is_true(ep.get("IsVirtualItem"));
             has_usable_id(ep)
-                && is_episode
-                && !is_missing
+                && is_episode_row(ep)
+                && !is_missing_episode(ep)
                 && !is_true(ep.pointer("/UserData/Played"))
         })
         .collect();
@@ -5348,6 +5550,24 @@ impl LocalClient {
         body: &Value,
     ) -> LResult<Value> {
         let (server, entry) = self.session()?;
+        self.build_play_payload_on(http, cfg, &server, &entry, body)
+            .await
+    }
+
+    /// Play payload bound to a named stored server instead
+    /// of the active one (new-episode toast click: the
+    /// episode lives on the server playback came from,
+    /// which another tab may since have switched away).
+    async fn build_play_payload_on(
+        &self,
+        http: &HttpClient,
+        cfg: &LocalCfg,
+        server: &str,
+        entry: &Value,
+        body: &Value,
+    ) -> LResult<Value> {
+        let server = server.to_owned();
+        let entry = entry.clone();
         let uid = str_field(&entry, "user_id").to_owned();
         let item_id = valid_id(body.get("item_id"))?;
         let mut media_source_id = parse_media_source_id(body)?;
@@ -5615,11 +5835,12 @@ impl LocalClient {
                 &format!("Shows/{series_id}/Episodes"),
                 &ep_params,
             );
-            let was_cached =
-                self.read_cache(&file).is_some_and(|(fetched, _)| {
-                    let age = now_epoch() - fetched;
-                    age >= 0.0 && age < Self::tier_ttl(cfg, "episodes")
-                });
+            let cache_age = self.read_cache(&file).and_then(|(fetched, _)| {
+                let age = now_epoch() - fetched;
+                (age >= 0.0 && age < Self::tier_ttl(cfg, "episodes"))
+                    .then_some(age)
+            });
+            let was_cached = cache_age.is_some();
             if let Ok(v) = self
                 .episodes_for(EpisodesRequest {
                     http,
@@ -5641,10 +5862,16 @@ impl LocalClient {
                     // landed since), or this is the cached
                     // tail and a new episode may have landed
                     // after it. A roster fetched fresh above
-                    // (was_cached false) needs neither.
-                    let tail = episodes_info
-                        .as_array()
-                        .is_some_and(|eps| episode_is_tail(eps, &item_id));
+                    // (was_cached false) needs neither. The
+                    // tail reason additionally waits out the
+                    // 1-hour age gate so tail replays inside
+                    // the hour cost no request; source-absent
+                    // always refreshes (correctness, not
+                    // freshness).
+                    let tail = cache_age.is_some_and(tail_force_due)
+                        && episodes_info
+                            .as_array()
+                            .is_some_and(|eps| episode_is_tail(eps, &item_id));
                     let source_absent = resolve_playing_source(
                         cfg,
                         &main,
@@ -5756,7 +5983,14 @@ impl LocalClient {
                 eps.drain(..pos);
             }
         }
-        let entry = self.store.entry(&server).unwrap_or(entry);
+        // Re-read the entry for a token refreshed by a
+        // relogin during the fetches above — but only
+        // adopt it when it is still the same account.
+        // An account switch mid-build must not pair the
+        // validated uid with the new account's token;
+        // the validated entry stands in that case.
+        let entry =
+            playback_entry_after_refetch(self.store.entry(&server), entry);
         let mut query: Vec<(String, String)> = vec![
             (
                 "X-Emby-Device-Id".into(),
@@ -6329,19 +6563,46 @@ pub async fn local_api(
                 // costs no server request.
                 "hide_resume" => client.hide_from_resume(&http, &body).await,
                 "play" => {
-                    match client.build_play_payload(&http, &cfg, &body).await {
-                        Ok(payload) => {
-                            let _ = client.invalidate_after_play();
-                            match crate::routes::play::play_local_payload(
-                                &state, payload,
-                            ) {
-                                Ok(()) => Ok(json!({"ok": true})),
-                                Err((status, message)) => {
-                                    Err(LocalError::new(message, status))
+                    // Reserve the single-play gate atomically
+                    // before building the payload: a
+                    // double-click's second request is 409
+                    // here, before it issues any server
+                    // request of its own.
+                    // RAII: dropping the guard releases the
+                    // reservation, so this handler future
+                    // being dropped mid-await (tab closed,
+                    // request cancelled) cannot wedge the
+                    // gate. Disarmed only once the playback
+                    // chain has spawned and owns the count.
+                    match state.try_reserve_play_guard() {
+                        None => Err(LocalError::new(
+                            "播放器正在运行，先关闭当前播放再点播",
+                            409,
+                        )),
+                        Some(mut guard) => {
+                            match client
+                                .build_play_payload(&http, &cfg, &body)
+                                .await
+                            {
+                                Ok(payload) => {
+                                    let _ = client.invalidate_after_play();
+                                    match crate::routes::play::play_local_payload_reserved(
+                                        &state, payload,
+                                    ) {
+                                        Ok(()) => {
+                                            guard.disarm();
+                                            Ok(json!({"ok": true}))
+                                        }
+                                        Err((status, message)) => Err(
+                                            LocalError::new(
+                                                message, status,
+                                            ),
+                                        ),
+                                    }
                                 }
+                                Err(e) => Err(e),
                             }
                         }
-                        Err(e) => Err(e),
                     }
                 }
                 _ => Err(LocalError::new("not found", 404)),
@@ -6359,6 +6620,84 @@ pub async fn local_api(
 /// Delay after playback progress has been written back to the media
 /// server before refreshing continue-watching.
 const RESUME_REFRESH_DELAY_SECS: u64 = 5;
+
+/// Play the episode a new-episode toast click named, on
+/// the stored server and account it came from, through
+/// the same payload builder and 409 single-play gate as
+/// a selector click. The gate is reserved atomically
+/// before the payload fetch, so clicking while the tail
+/// episode is still playing — or double-clicking the
+/// toast — costs zero server requests and cannot start
+/// a second player. Errors are (status, message) for
+/// the host to toast; every failure path releases the
+/// reservation.
+pub async fn play_new_episode(
+    state: &SharedState,
+    target: &crate::sync_notify::NewEpisodePlayTarget,
+) -> Result<(), (u16, String)> {
+    with_play_reservation(state, || play_new_episode_reserved(state, target))
+        .await
+}
+
+/// Reserve the single-play gate as an RAII guard, run
+/// `run`, and disarm only on success (the spawned
+/// playback chain then owns the count). Any failure —
+/// or this future being dropped mid-await — releases
+/// the reservation exactly once via the guard's drop;
+/// `play_local_payload_reserved` deliberately does not
+/// release on its own error, so nothing double-frees.
+async fn with_play_reservation<F, Fut>(
+    state: &SharedState,
+    run: F,
+) -> Result<(), (u16, String)>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), (u16, String)>>,
+{
+    let Some(mut guard) = state.try_reserve_play_guard() else {
+        return Err((409, "播放器正在运行，先关闭当前播放再点播".to_owned()));
+    };
+    let result = run().await;
+    if result.is_ok() {
+        guard.disarm();
+    }
+    result
+}
+
+async fn play_new_episode_reserved(
+    state: &SharedState,
+    target: &crate::sync_notify::NewEpisodePlayTarget,
+) -> Result<(), (u16, String)> {
+    let client = &state.local;
+    let entry = client.store.entry(&target.server).ok_or_else(|| {
+        (404, "该服务器已不在选片页中，无法播放新一集".to_owned())
+    })?;
+    // The toast may have waited in Notification Center
+    // across an account switch on this server: playing
+    // would use the new account's token and write its
+    // progress/sync for an episode found under the old
+    // one. Refuse instead (the failure toast's retry
+    // keeps failing until the account matches again).
+    let entry_uid = str_field(&entry, "user_id");
+    let entry_key = id_key(&Value::String(entry_uid.to_owned()));
+    let target_key = id_key(&Value::String(target.user_id.clone()));
+    // Empty on both sides must not pass as a match:
+    // detection only arms with a real user id, so an
+    // empty target id is never legitimate here.
+    if target_key.is_empty() || entry_key != target_key {
+        return Err((403, "该服务器账号已变更，无法播放新一集".to_owned()));
+    }
+    let _ = state.reload_config_from_disk();
+    let cfg = LocalCfg::from_state(state);
+    let http = state.http_client();
+    let body = json!({ "item_id": target.episode_id });
+    let payload = client
+        .build_play_payload_on(&http, &cfg, &target.server, &entry, &body)
+        .await
+        .map_err(|e| (e.status, e.message))?;
+    client.invalidate_after_play_on(&target.server, &entry);
+    crate::routes::play::play_local_payload_reserved(state, payload)
+}
 
 /// Called once playback progress has been written back to the media
 /// server: refresh continue-watching for the active server after a short
@@ -9271,9 +9610,9 @@ mod tests {
         // carries the new version. This fixture's single
         // episode is also the cached tail, so the tail
         // refresh and the source-absent refresh must merge
-        // into that same one request, and the next play
-        // still pays the tail refresh (3 again): a new
-        // episode may have landed after the tail since.
+        // into that same one request. The next play inside
+        // the 1-hour tail gate pays no tail refresh (item +
+        // PlaybackInfo = 2): the roster was just fetched.
         let body = "{\"Id\":\"285908\",\"SeriesId\":\"100\",\
             \"SeasonId\":\"200\",\"MediaSources\":[\
             {\"Id\":\"mediasource_1\",\"ItemId\":\"1\",\
@@ -9345,13 +9684,13 @@ mod tests {
         );
         assert_eq!(field(elem(eps, 0), "Id").as_str(), Some("2"), "{eps}");
         // Second play: season cache already carries the
-        // encode, but the episode is still the cached
-        // tail, so item + PlaybackInfo + tail refresh.
+        // encode and is younger than the 1-hour tail gate,
+        // so item + PlaybackInfo only, no tail refresh.
         let _ = client
             .build_play_payload(&http, &cfg, &play_body)
             .await
             .unwrap();
-        assert_eq!(lines.lock().unwrap().len(), 6);
+        assert_eq!(lines.lock().unwrap().len(), 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9751,6 +10090,342 @@ mod tests {
             vec![json!({"Id": "e1", "IndexNumber": 1}), json!({"Id": "e2"})];
         assert!(episode_is_tail(&eps, "e2"));
         assert!(!episode_is_tail(&eps, "e1"));
+    }
+
+    #[test]
+    fn tail_force_due_waits_one_hour() {
+        assert!(!tail_force_due(-1.0));
+        assert!(!tail_force_due(0.0));
+        assert!(!tail_force_due(3599.0));
+        assert!(tail_force_due(3600.0));
+        assert!(tail_force_due(86400.0));
+    }
+
+    #[test]
+    fn next_episode_beyond_picks_smallest_new_index() {
+        let eps = vec![
+            json!({"Id": "e12", "IndexNumber": 12}),
+            json!({"Id": "e14", "IndexNumber": 14}),
+            json!({"Id": "e13b", "IndexNumber": 13}),
+            json!({"Id": "e13a", "IndexNumber": 13}),
+            json!({"IndexNumber": 15}),
+            json!({"Id": "e16"}),
+        ];
+        let (id, index) = next_episode_beyond(&eps, 12, Some(1)).unwrap();
+        assert_eq!(index, 13);
+        assert!(id == "e13a" || id == "e13b");
+        assert_eq!(next_episode_beyond(&eps, 14, Some(1)), None);
+        // Missing/virtual placeholders for an unaired
+        // episode are not "newly released", and neither
+        // is a row from another season.
+        let placeholders = vec![
+            json!({"Id": "e13m", "IndexNumber": 13,
+                   "ParentIndexNumber": 1, "IsMissing": true}),
+            json!({"Id": "e13v", "IndexNumber": 13,
+                   "ParentIndexNumber": 1,
+                   "LocationType": "Virtual"}),
+            json!({"Id": "e13x", "IndexNumber": 13,
+                   "ParentIndexNumber": 1, "IsVirtualItem": true}),
+            json!({"Id": "s2e1", "IndexNumber": 13,
+                   "ParentIndexNumber": 2}),
+        ];
+        assert_eq!(next_episode_beyond(&placeholders, 12, Some(1)), None);
+        // The real E13 landing beside its placeholder wins.
+        let mut landed = placeholders.clone();
+        landed.push(json!({"Id": "e13", "IndexNumber": 13,
+                           "ParentIndexNumber": 1}));
+        assert_eq!(
+            next_episode_beyond(&landed, 12, Some(1)),
+            Some(("e13".to_owned(), 13))
+        );
+    }
+
+    #[tokio::test]
+    async fn tail_check_cache_first_then_one_forced_request() {
+        // Roster on the server already has E13.
+        let (addr, requests) = spawn_counting_server(
+            200,
+            "{\"Items\":[{\"Id\":\"e12\",\"IndexNumber\":12},\
+             {\"Id\":\"e13\",\"IndexNumber\":13}]}",
+            0,
+        );
+        let (client, dir) = test_client("tail-check");
+        let server = format!("http://{addr}");
+        let entry = json!({"user_id": "ua", "token": "ta"});
+        client.store.put(&server, entry.clone(), true);
+        let http = HttpClient::new().expect("http client");
+        let cfg = LocalCfg {
+            api_days: 180,
+            ..LocalCfg::default()
+        };
+        let file = client.cache_file(
+            &server,
+            &entry,
+            &episodes_cache_kind("100"),
+            "Shows/100/Episodes",
+            &p(&[
+                ("UserId", "ua"),
+                ("Fields", EPISODE_FIELDS),
+                ("SeasonId", "200"),
+            ]),
+        );
+        let stale_roster = json!({"Items": [{"Id": "e12", "IndexNumber": 12}]});
+        async fn check(
+            client: &LocalClient,
+            http: &HttpClient,
+            cfg: &LocalCfg,
+            netloc: &str,
+        ) -> Option<(String, String, String, i64)> {
+            client
+                .check_tail_new_episode(
+                    http,
+                    cfg,
+                    "http",
+                    netloc,
+                    "ua",
+                    "100",
+                    "200",
+                    Some(1),
+                    12,
+                )
+                .await
+        }
+        let netloc = addr.to_string();
+        // Fresh cache (<1h) without E13: gate holds, 0 requests.
+        client.write_cache(
+            &file,
+            &stale_roster,
+            client.attempt_generation(),
+            now_epoch(),
+        );
+        assert_eq!(check(&client, &http, &cfg, &netloc).await, None);
+        assert_eq!(requests.load(Ordering::Acquire), 0);
+        // Cache aged past the gate: one forced request finds
+        // E13. Age the file directly — write_cache stamps
+        // fetched_at as now by design.
+        let aged = now_epoch() - 7200.0;
+        std::fs::write(
+            &file,
+            json!({"fetched_at": aged, "started_at": aged,
+                   "data": stale_roster})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            check(&client, &http, &cfg, &netloc).await,
+            Some((server.clone(), "ua".to_owned(), "e13".to_owned(), 13))
+        );
+        assert_eq!(requests.load(Ordering::Acquire), 1);
+        // The forced fetch refreshed the cache, so a repeat
+        // check answers from cache with no new request.
+        assert_eq!(
+            check(&client, &http, &cfg, &netloc).await,
+            Some((server.clone(), "ua".to_owned(), "e13".to_owned(), 13))
+        );
+        assert_eq!(requests.load(Ordering::Acquire), 1);
+        // Unknown server (userscript playback): no match, 0.
+        assert_eq!(
+            client
+                .check_tail_new_episode(
+                    &http,
+                    &cfg,
+                    "http",
+                    "elsewhere:8096",
+                    "ua",
+                    "100",
+                    "200",
+                    Some(1),
+                    12,
+                )
+                .await,
+            None
+        );
+        assert_eq!(requests.load(Ordering::Acquire), 1);
+        // Right host, user id matching no stored entry:
+        // no fallback to the stored account, 0 requests.
+        assert_eq!(
+            client
+                .check_tail_new_episode(
+                    &http,
+                    &cfg,
+                    "http",
+                    &netloc,
+                    "ub",
+                    "100",
+                    "200",
+                    Some(1),
+                    12,
+                )
+                .await,
+            None
+        );
+        assert_eq!(requests.load(Ordering::Acquire), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn play_new_episode_gate_and_unknown_server() {
+        let (state, _dir) = crate::state::test_helpers::test_state();
+        let target = crate::sync_notify::NewEpisodePlayTarget {
+            server: "http://elsewhere:8096".to_owned(),
+            user_id: "ua".to_owned(),
+            episode_id: "e13".to_owned(),
+        };
+        // Server no longer stored: 404, no fetch attempted.
+        let err = super::play_new_episode(&state, &target).await.unwrap_err();
+        assert_eq!(err.0, 404);
+        // Failure released the gate reservation.
+        assert_eq!(state.active_players.load(Ordering::Acquire), 0);
+        // Player running: 409 gate wins even before the
+        // server lookup, so a click mid-playback costs
+        // zero server requests.
+        state.active_players.store(1, Ordering::Release);
+        let err = super::play_new_episode(&state, &target).await.unwrap_err();
+        assert_eq!(err.0, 409);
+        // Account switched on the stored server while the
+        // toast waited: refuse rather than play under the
+        // new account, and release the reservation.
+        state.active_players.store(0, Ordering::Release);
+        state.local.store.put(
+            &target.server,
+            json!({"user_id": "ub", "token": "tb"}),
+            true,
+        );
+        let err = super::play_new_episode(&state, &target).await.unwrap_err();
+        assert_eq!(err.0, 403);
+        assert_eq!(state.active_players.load(Ordering::Acquire), 0);
+        // Empty target user id never passes, even against
+        // an entry whose user id is also empty.
+        state.local.store.put(
+            &target.server,
+            json!({"user_id": "", "token": "tb"}),
+            true,
+        );
+        let empty_target = crate::sync_notify::NewEpisodePlayTarget {
+            user_id: String::new(),
+            ..target.clone()
+        };
+        let err = super::play_new_episode(&state, &empty_target)
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, 403);
+        assert_eq!(state.active_players.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn playback_entry_after_refetch_keeps_validated_account() {
+        let validated = json!({"user_id": "ua", "token": "old"});
+        // Same account, refreshed token: adopt fresh.
+        let fresh = json!({"user_id": "UA", "token": "new"});
+        assert_eq!(
+            super::str_field(
+                &super::playback_entry_after_refetch(
+                    Some(fresh),
+                    validated.clone(),
+                ),
+                "token",
+            ),
+            "new"
+        );
+        // Account switched mid-build: validated entry
+        // stands, never old uid + new token.
+        let switched = json!({"user_id": "ub", "token": "tb"});
+        assert_eq!(
+            super::str_field(
+                &super::playback_entry_after_refetch(
+                    Some(switched),
+                    validated.clone(),
+                ),
+                "token",
+            ),
+            "old"
+        );
+        // Entry deleted mid-build: validated stands.
+        assert_eq!(
+            super::str_field(
+                &super::playback_entry_after_refetch(None, validated),
+                "token",
+            ),
+            "old"
+        );
+    }
+
+    #[tokio::test]
+    async fn toast_payload_failure_releases_reservation_exactly_once() {
+        // The toast path's last step is
+        // play_local_payload_reserved; a payload that
+        // fails to deserialize must leave the count at
+        // exactly 0 after the wrapper's single release
+        // (previously both layers released, underflowing
+        // the gate to permanent 409).
+        let (state, _dir) = crate::state::test_helpers::test_state();
+        let err = super::with_play_reservation(&state, || async {
+            crate::routes::play::play_local_payload_reserved(&state, json!("x"))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, 500);
+        assert_eq!(state.active_players.load(Ordering::Acquire), 0);
+        // Gate is usable again, not wedged.
+        assert!(state.try_reserve_play());
+        state.release_play_reservation();
+        assert_eq!(state.active_players.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn resolve_stored_server_never_falls_back_to_other_account() {
+        // Same host, two accounts, plus a path-prefix
+        // server: attribution must pick the exact
+        // server+user or nothing — never the first
+        // candidate on the host.
+        let (client, dir) = test_client("resolve-strict");
+        client.store.put(
+            "https://host",
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        client.store.put(
+            "https://host/jellyfin",
+            json!({"user_id": "ub", "token": "tb"}),
+            false,
+        );
+        let root = client.resolve_stored_server("https", "host", "ua").unwrap();
+        assert_eq!(root.0, "https://host");
+        // Default-port spelling of the same server+user.
+        assert_eq!(
+            client
+                .resolve_stored_server("https", "host:443", "ua")
+                .unwrap()
+                .0,
+            "https://host"
+        );
+        // Path prefix distinguishes the second server.
+        assert_eq!(
+            client
+                .resolve_stored_server("https", "host/jellyfin", "ub")
+                .unwrap()
+                .0,
+            "https://host/jellyfin"
+        );
+        // Right host, wrong user: no fallback to ua.
+        assert!(
+            client
+                .resolve_stored_server("https", "host", "ub")
+                .is_none()
+        );
+        assert!(
+            client
+                .resolve_stored_server("https", "host/jellyfin", "ua")
+                .is_none()
+        );
+        // Unknown user and empty user resolve to nothing.
+        assert!(
+            client
+                .resolve_stored_server("https", "host", "nobody")
+                .is_none()
+        );
+        assert!(client.resolve_stored_server("https", "host", "").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

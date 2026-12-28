@@ -688,6 +688,61 @@ pub async fn start_server(
     Ok(port)
 }
 
+/// Return the running server's state, starting the local
+/// service first when it is stopped. Idempotent: an
+/// already-running service is returned as-is, and
+/// concurrent callers serialize on the lifecycle lock so
+/// the service starts at most once. Used by the
+/// new-episode toast click, whose retry must restart the
+/// service before it can play.
+pub(crate) async fn ensure_server_running(
+    app: &tauri::AppHandle,
+    state: &GuiState,
+) -> Result<SharedState, String> {
+    let current = |state: &GuiState| {
+        state.app_state.lock().ok().and_then(|slot| slot.clone())
+    };
+    // Fast path only for a genuinely running service: a
+    // state left behind by a failed start (app_state
+    // written, then a later step errored before `running`
+    // was set) must not be handed out as if serving.
+    if state.running.load(Ordering::Acquire)
+        && let Some(app_state) = current(state)
+    {
+        return Ok(app_state);
+    }
+    let _guard = state.lifecycle_lock.lock().await;
+    if state.running.load(Ordering::Acquire) {
+        if let Some(app_state) = current(state) {
+            return Ok(app_state);
+        }
+        // Running flag set but no state (inconsistent
+        // half-stopped service): reset before starting,
+        // otherwise start_server_locked would no-op and
+        // leave the state missing.
+        stop_server_locked(state).await?;
+    } else if current(state).is_some() {
+        // Orphan state from a failed start: stop_server_locked
+        // no-ops while `running` is false, so clear the
+        // slots manually (signalling any serve task that
+        // did spawn) before starting fresh.
+        if let Ok(mut slot) = state.app_state.lock() {
+            *slot = None;
+        }
+        let tx = state
+            .shutdown_tx
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(tx) = tx {
+            let _ = tx.send(());
+        }
+    }
+    start_server_locked(state).await?;
+    crate::write_server_state(app, true);
+    current(state).ok_or_else(|| "service started without state".to_owned())
+}
+
 async fn start_server_locked(state: &GuiState) -> Result<u16, String> {
     if state.running.load(Ordering::Acquire) {
         return Ok(state.port.load(Ordering::Acquire));

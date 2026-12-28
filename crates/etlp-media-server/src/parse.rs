@@ -789,6 +789,7 @@ pub async fn parse_received_data_emby(
         item_type: main_ep.item_type.clone().unwrap_or_default(),
         provider_ids: main_ep.provider_ids.clone(),
         series_id: main_ep.series_id.clone().unwrap_or_default(),
+        season_id: main_ep.season_id.clone().unwrap_or_default(),
         series_name: main_ep.series_name.clone().unwrap_or_default(),
         original_title: main_ep.original_title.clone().unwrap_or_default(),
         item_name: main_ep.name.clone().unwrap_or_default(),
@@ -884,6 +885,19 @@ mod tests {
             .expect("rt");
         rt.block_on(parse_received_data_emby(received, &config, &http, &cache))
             .expect("parse")
+    }
+
+    #[test]
+    fn parse_carries_season_id_from_main_episode() {
+        // Load-bearing for the tail new-episode watch,
+        // which arms on data.season_id: dropping the
+        // parse.rs fill must fail here, not silently
+        // disable the feature.
+        let received: ReceivedData =
+            serde_json::from_str(SAMPLE).expect("payload");
+        let data = parse_sample(&received);
+        assert_eq!(data.season_id, "s1");
+        assert_eq!(data.series_name, "Show");
     }
 
     #[test]

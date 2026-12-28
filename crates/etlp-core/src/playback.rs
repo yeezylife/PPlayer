@@ -128,6 +128,11 @@ pub struct PlaybackData {
     /// Emby/Jellyfin series ID — needed by Bangumi sync to correlate subjects.
     #[serde(default)]
     pub series_id: String,
+    /// Emby/Jellyfin season ID; lets the mid-playback tail
+    /// check refresh the same roster cache the detail page
+    /// reads. Empty for movies / Plex / old sessions.
+    #[serde(default)]
+    pub season_id: String,
     /// Series display name (e.g. "Re:Zero"). Bangumi title-search keyword.
     #[serde(default)]
     pub series_name: String,

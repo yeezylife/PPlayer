@@ -376,8 +376,26 @@ pub fn parse_episode_item(
         },
         item_type: item.item_type.clone().unwrap_or_default(),
         provider_ids: item.provider_ids.clone(),
-        series_id: item.series_id.clone().unwrap_or_default(),
-        series_name: item.series_name.clone().unwrap_or_default(),
+        // Identity fields fall back to the base (playing)
+        // context when the fetched item omits them: an
+        // empty overwrite would lose the season identity
+        // the tail watch arms on, even though the roster
+        // is season-scoped by construction.
+        series_id: item
+            .series_id
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| base.series_id.clone()),
+        season_id: item
+            .season_id
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| base.season_id.clone()),
+        series_name: item
+            .series_name
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| base.series_name.clone()),
         original_title: item.original_title.clone().unwrap_or_default(),
         item_name: item.name.clone().unwrap_or_default(),
         season_number: item.parent_index_number,

@@ -1,6 +1,6 @@
 //! Shared application state threaded through axum route handlers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, OnceLock, RwLock};
@@ -590,9 +590,42 @@ pub struct AppState {
     /// Optional host channel receiving aggregated Bangumi / Trakt sync batch
     /// outcomes. `None` in headless CLI mode.
     pub sync_notify_tx: RwLock<Option<crate::sync_notify::SyncNotifySender>>,
+    /// New-episode toasts already shown, keyed by
+    /// `server|user_id|series_id|episode_id`: the mid-playback tail
+    /// check notifies once per episode per process, even
+    /// across sessions that reach the same tail again.
+    tail_notify_seen: std::sync::Mutex<VecDeque<String>>,
     /// Bounded, TTL-scoped map of pending single-use Trakt PKCE (`S256`)
     /// sessions keyed by CSRF `state`.
     trakt_pkce_pending: std::sync::Mutex<HashMap<String, PendingTraktPkce>>,
+}
+
+/// RAII owner of a single-play gate reservation (see
+/// [`AppState::try_reserve_play_guard`]). Holds only a
+/// weak reference so a leaked guard never extends the
+/// state's lifetime.
+pub struct PlayReservationGuard {
+    state: std::sync::Weak<AppState>,
+    armed: bool,
+}
+
+impl PlayReservationGuard {
+    /// Hand the count to the spawned playback chain,
+    /// which decrements it at player exit; dropping the
+    /// guard afterwards releases nothing.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PlayReservationGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Some(state) = self.state.upgrade()
+        {
+            state.release_play_reservation();
+        }
+    }
 }
 
 /// The shared handle used by every route handler.
@@ -632,6 +665,7 @@ impl AppState {
             bgm_read_cache: RwLock::new(etlp_sync::new_bgm_read_cache()),
             last_config_reload_error: RwLock::new(None),
             sync_notify_tx: RwLock::new(None),
+            tail_notify_seen: std::sync::Mutex::new(VecDeque::new()),
             trakt_pkce_pending: std::sync::Mutex::new(HashMap::new()),
         }
     }
@@ -758,6 +792,129 @@ impl AppState {
                     outcome,
                 });
         }
+    }
+
+    /// Emit a silent new-episode toast to the host, at most
+    /// once per `dedupe_key` per process (the seen set is
+    /// capped; only the oldest keys are evicted). Returns
+    /// whether the toast was actually handed to the host
+    /// channel: headless mode (no sender) and a closed
+    /// channel claim nothing, so a later call with a live
+    /// host can still notify.
+    pub fn emit_new_episode_available(
+        &self,
+        dedupe_key: &str,
+        series_name: String,
+        season_number: Option<i64>,
+        episode_index: i64,
+        play_target: crate::sync_notify::NewEpisodePlayTarget,
+    ) -> bool {
+        // Sender first: claiming the key with nowhere to
+        // deliver would burn the once-per-process slot.
+        let tx = {
+            let Ok(slot) = self.sync_notify_tx.read() else {
+                return false;
+            };
+            let Some(tx) = slot.as_ref() else {
+                return false;
+            };
+            tx.clone()
+        };
+        {
+            let mut seen = self
+                .tail_notify_seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if seen.iter().any(|k| k == dedupe_key) {
+                return false;
+            }
+            while seen.len() >= 256 {
+                seen.pop_front();
+            }
+            seen.push_back(dedupe_key.to_owned());
+        }
+        if tx
+            .send(crate::sync_notify::HostEvent::NewEpisodeAvailable {
+                series_name,
+                season_number,
+                episode_index,
+                play_target,
+            })
+            .is_err()
+        {
+            // Channel closed between the check and the
+            // send: roll the claim back.
+            let mut seen = self
+                .tail_notify_seen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            seen.retain(|k| k != dedupe_key);
+            return false;
+        }
+        true
+    }
+
+    /// Atomically reserve the single-play gate: CAS
+    /// `active_players` 0 -> 1 before any payload fetch,
+    /// so a double-click (selector or toast, or one of
+    /// each) cannot both pass the gate and issue two
+    /// play requests while the first payload is still
+    /// being built. The reservation is the count the
+    /// playback chain decrements at player exit.
+    /// Production callers should prefer
+    /// [`Self::try_reserve_play_guard`], whose RAII
+    /// guard releases on drop (including handler
+    /// cancellation); direct users of this raw form
+    /// must release a failed reservation themselves
+    /// via [`Self::release_play_reservation`].
+    pub fn try_reserve_play(&self) -> bool {
+        self.active_players
+            .compare_exchange(
+                0,
+                1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Release a reservation from [`Self::try_reserve_play`]
+    /// that never reached the playback chain. Saturating
+    /// as a backstop: a double release must never underflow
+    /// the count and wedge the gate at 409 until restart
+    /// (single ownership at the call sites is the primary
+    /// guarantee; this only bounds the damage).
+    pub fn release_play_reservation(&self) {
+        let mut current = self
+            .active_players
+            .load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            match self.active_players.compare_exchange_weak(
+                current,
+                current.saturating_sub(1),
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Reserve the single-play gate as an RAII guard:
+    /// dropping it releases the reservation (saturating),
+    /// so a handler future dropped mid-await — browser
+    /// tab closed, request cancelled, panic — cannot
+    /// wedge the gate at 409 until restart. Call
+    /// [`PlayReservationGuard::disarm`] once the playback
+    /// chain has spawned and owns the count.
+    pub fn try_reserve_play_guard(
+        self: &SharedState,
+    ) -> Option<PlayReservationGuard> {
+        self.try_reserve_play().then(|| PlayReservationGuard {
+            state: std::sync::Arc::downgrade(self),
+            armed: true,
+        })
     }
 
     /// Clone the current upstream HTTP client.
@@ -1339,6 +1496,94 @@ mod tests {
         // Explicit invalidation clears active entries immediately.
         state.clear_bangumi_unmatched();
         assert!(!state.is_bangumi_unmatched_at("bangumi:movie:h:1", t0));
+    }
+
+    #[test]
+    fn play_reservation_guard_releases_on_drop_until_disarmed() {
+        use std::sync::atomic::Ordering;
+        let (state, _dir) = test_state();
+        // Dropped armed (handler cancelled mid-await):
+        // the gate frees itself.
+        let guard = state.try_reserve_play_guard().expect("reserve");
+        assert!(state.try_reserve_play_guard().is_none());
+        drop(guard);
+        assert_eq!(state.active_players.load(Ordering::Acquire), 0);
+        // Disarmed (chain spawned and owns the count):
+        // drop releases nothing.
+        let mut guard = state.try_reserve_play_guard().expect("reserve");
+        guard.disarm();
+        drop(guard);
+        assert_eq!(state.active_players.load(Ordering::Acquire), 1);
+        state.release_play_reservation();
+    }
+
+    #[test]
+    fn new_episode_dedupe_claims_only_on_delivery() {
+        let (state, _dir) = test_state();
+        let target = crate::sync_notify::NewEpisodePlayTarget {
+            server: "http://h".into(),
+            user_id: "ua".into(),
+            episode_id: "e13".into(),
+        };
+        // Headless: nothing delivered, key not burned.
+        assert!(!state.emit_new_episode_available(
+            "k1",
+            "Show".into(),
+            Some(1),
+            13,
+            target.clone(),
+        ));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        *state.sync_notify_tx.write().expect("tx slot") = Some(tx);
+        // Same key now delivers; second call dedupes.
+        assert!(state.emit_new_episode_available(
+            "k1",
+            "Show".into(),
+            Some(1),
+            13,
+            target.clone(),
+        ));
+        assert!(rx.try_recv().is_ok());
+        assert!(!state.emit_new_episode_available(
+            "k1",
+            "Show".into(),
+            Some(1),
+            13,
+            target,
+        ));
+    }
+
+    #[test]
+    fn new_episode_send_failure_rolls_back_claim() {
+        let (state, _dir) = test_state();
+        let target = crate::sync_notify::NewEpisodePlayTarget {
+            server: "http://h".into(),
+            user_id: "ua".into(),
+            episode_id: "e13".into(),
+        };
+        // Sender installed but receiver already gone:
+        // the send fails and must not burn the key.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        *state.sync_notify_tx.write().expect("tx slot") = Some(tx);
+        assert!(!state.emit_new_episode_available(
+            "k1",
+            "Show".into(),
+            Some(1),
+            13,
+            target.clone(),
+        ));
+        // A later live host can still deliver the same key.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        *state.sync_notify_tx.write().expect("tx slot") = Some(tx);
+        assert!(state.emit_new_episode_available(
+            "k1",
+            "Show".into(),
+            Some(1),
+            13,
+            target,
+        ));
+        assert!(rx.try_recv().is_ok());
     }
 
     #[test]

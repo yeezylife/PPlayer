@@ -4,7 +4,7 @@
 //! entry points called by the Tampermonkey userscript. Both respond with
 //! HTTP 200 immediately and then drive the full play chain in a spawned task.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::extract::State;
@@ -1041,6 +1041,23 @@ async fn run_player_chain(
         });
         mgr.start_loops(http.clone(), Some(cancel_tx));
     }
+    // Mid-playback tail watch (mpv only: the completion
+    // loop is what tracks the active episode).
+    let tail_done = std::sync::Arc::new(AtomicBool::new(false));
+    let _tail_done_guard = TailDoneGuard(tail_done.clone());
+    if !player_exited_early
+        && matches!(mgr.handle, PlayerHandle::Mpv(_))
+        && let Some(watch) =
+            tail_watch_target(&data, &episode_list, &ordered_episodes)
+    {
+        spawn_tail_new_episode_watcher(
+            state.clone(),
+            mgr.active_episode_handle(),
+            tail_done.clone(),
+            data.clone(),
+            watch,
+        );
+    }
     mgr.collect_stop_times().await;
     // Local deviation (P2-4): player exited — free the pipe half
     // for the next play while writeback/settlement finish.
@@ -1070,10 +1087,216 @@ async fn run_player_chain(
     metrics.total_ms = Some(chain_start.elapsed().as_millis());
     metrics.report();
     spawn_playback_settlement(state, owned, session_id);
+    // Release the held new-episode notification only now
+    // (the guard drops at function end): settlement spawn
+    // decremented active_players, so the 409 gate is open
+    // and clicking the toast plays at once instead of
+    // eating a refusal while progress writeback ran.
 }
 
 /// Attempt to reconnect to orphaned player sessions that were still running when
 /// the previous etlp server process exited (e.g. during an application update).
+/// Armed mid-playback tail watch: playback started before
+/// the playlist tail, and the playlist window reaches the
+/// roster end, so reaching the tail is the moment a newer
+/// episode may exist that this playlist cannot include.
+struct TailWatch {
+    tail_titles: Vec<String>,
+    beyond_index: i64,
+    series_name: String,
+    season_number: Option<i64>,
+    /// Season identity for the roster check, backfilled
+    /// from the roster when the playing payload omitted
+    /// it (userscript mainEpInfo without SeasonId).
+    season_id: String,
+}
+
+/// Decide whether to arm the tail watch. Never armed when
+/// playback starts at the tail (a new episode found then
+/// is already in the playlist via the tail-play refresh),
+/// when the playlist window is truncated by the limit
+/// (episodes past it are known, not new), or without the
+/// series/season identity the roster check needs.
+fn tail_watch_target(
+    data: &PlaybackData,
+    episode_list: &[PlaybackData],
+    ordered: &[PlaybackData],
+) -> Option<TailWatch> {
+    if ordered.len() < 2
+        || !data.server.is_emby_like()
+        || data.series_id.is_empty()
+    {
+        return None;
+    }
+    // Season identity: the playing payload's own, else
+    // backfilled from the roster (the playing episode's
+    // row first, then the window tail, then any roster
+    // row — the roster is season-scoped by construction).
+    // Without it the roster check cannot be addressed.
+    let season_id = [
+        Some(data.season_id.as_str()),
+        episode_list
+            .iter()
+            .find(|e| e.item_id == data.item_id)
+            .map(|e| e.season_id.as_str()),
+        ordered.last().map(|e| e.season_id.as_str()),
+        episode_list.first().map(|e| e.season_id.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|s| !s.is_empty())?
+    .to_owned();
+    let roster_tail = episode_list.last()?;
+    let window_tail = ordered.last()?;
+    if roster_tail.item_id != window_tail.item_id {
+        return None;
+    }
+    let beyond_index = ordered.iter().filter_map(|e| e.index).max()?;
+    // The window tail itself must hold that index: a
+    // tail row without IndexNumber would otherwise arm
+    // on an earlier row's index and report the tail
+    // episode already in the playlist as "new".
+    if window_tail.index != Some(beyond_index) {
+        return None;
+    }
+    let start_index = data.index?;
+    if start_index >= beyond_index {
+        return None;
+    }
+    let tail_titles: Vec<String> = ordered
+        .iter()
+        .filter(|e| e.index == Some(beyond_index))
+        .map(|e| e.media_title.clone())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tail_titles.is_empty() || tail_titles.contains(&data.media_title) {
+        return None;
+    }
+    let series_name =
+        [data.series_name.as_str(), window_tail.series_name.as_str()]
+            .into_iter()
+            .find(|s| !s.trim().is_empty())?
+            .to_owned();
+    Some(TailWatch {
+        tail_titles,
+        beyond_index,
+        series_name,
+        season_number: data.season_number.or(window_tail.season_number),
+        season_id,
+    })
+}
+
+/// Wait until the player exits and progress writeback
+/// finished (`done` is set by the playback chain after
+/// `spawn_playback_settlement`, which releases the 409
+/// play gate). Returns immediately when that already
+/// happened, e.g. the roster check finished after a
+/// quick exit.
+async fn wait_for_player_exit(done: &AtomicBool) {
+    while !done.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Sets the tail watcher's `done` flag on drop, so a
+/// playback chain that panics or is aborted after the
+/// watcher spawned still releases it instead of leaking
+/// its polling loops for the process lifetime. Held by
+/// the chain until settlement spawn (the normal release
+/// point, after progress writeback and gate release).
+struct TailDoneGuard(std::sync::Arc<AtomicBool>);
+
+impl Drop for TailDoneGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Watch the live active episode; the first time playback
+/// reaches the playlist tail, check the roster once
+/// (cache-first, at most one request, 1-hour gate). A
+/// newer episode past the playlist is notified silently
+/// only after the player exits, so the toast never
+/// disturbs viewing the tail episode; click-to-play then
+/// normally faces no running player. Fires at most once
+/// per session; the host emit additionally dedupes per
+/// episode per process. `done` is set after player exit
+/// plus progress writeback, once the play gate is open.
+fn spawn_tail_new_episode_watcher(
+    state: SharedState,
+    active: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    done: std::sync::Arc<AtomicBool>,
+    data: PlaybackData,
+    watch: TailWatch,
+) {
+    tokio::spawn(async move {
+        loop {
+            // Reached is checked before `done` so a tail
+            // reached just before a quick exit still gets
+            // its check (and post-exit notification).
+            let reached = active
+                .lock()
+                .ok()
+                .and_then(|a| a.clone())
+                .is_some_and(|t| watch.tail_titles.contains(&t));
+            if reached {
+                break;
+            }
+            if done.load(Ordering::Acquire) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        // No early return on `done` here: exiting while
+        // the check is in flight must not lose the
+        // notification; delivery below waits for exit,
+        // which is already satisfied in that case.
+        let cfg = crate::routes::local::LocalCfg::from_state(&state);
+        let http = state.http_client();
+        let found = state
+            .local
+            .check_tail_new_episode(
+                &http,
+                &cfg,
+                &data.scheme,
+                &data.netloc,
+                &data.user_id,
+                &data.series_id,
+                &watch.season_id,
+                watch.season_number,
+                watch.beyond_index,
+            )
+            .await;
+        if let Some((server, user_id, episode_id, index)) = found {
+            // Hold the pending notification until mpv
+            // exits; the check itself already ran at tail
+            // reach so the roster cache is warm either way.
+            wait_for_player_exit(&done).await;
+            let key = format!(
+                "{}|{}|{}|{}",
+                server, user_id, data.series_id, episode_id
+            );
+            if state.emit_new_episode_available(
+                &key,
+                watch.series_name,
+                watch.season_number,
+                index,
+                crate::sync_notify::NewEpisodePlayTarget {
+                    server,
+                    user_id,
+                    episode_id,
+                },
+            ) {
+                info!(
+                    series_id = %data.series_id,
+                    episode_index = index,
+                    "new episode past playlist tail; notified after player exit"
+                );
+            }
+        }
+    });
+}
+
 pub async fn recover_active_sessions(state: SharedState) {
     // Local deviation: replay settlements persisted before a crash
     // / restart first; independent of orphaned-player recovery
@@ -1190,6 +1413,12 @@ pub async fn recover_active_sessions(state: SharedState) {
         }
 
         let is_emby_like = session.data.server.is_emby_like();
+        let tail_watch = tail_watch_target(
+            &session.data,
+            &session.episode_list,
+            &session.ordered_episodes,
+        );
+        let tail_data = session.data.clone();
         let state_clone = state.clone();
         tokio::spawn(async move {
             // Held until this manager hands settlement off below,
@@ -1207,6 +1436,17 @@ pub async fn recover_active_sessions(state: SharedState) {
 
             let http = state_clone.http_client();
             mgr.start_loops(http.clone(), Some(cancel_tx));
+            let tail_done = std::sync::Arc::new(AtomicBool::new(false));
+            let _tail_done_guard = TailDoneGuard(tail_done.clone());
+            if let Some(watch) = tail_watch {
+                spawn_tail_new_episode_watcher(
+                    state_clone.clone(),
+                    mgr.active_episode_handle(),
+                    tail_done.clone(),
+                    tail_data,
+                    watch,
+                );
+            }
             mgr.collect_stop_times().await;
             live_claim.release_ipc();
             mgr.write_progress(&http).await;
@@ -1218,6 +1458,9 @@ pub async fn recover_active_sessions(state: SharedState) {
             crate::routes::local::apply_played_marks(&state_clone, &entries);
             let owned = own_sync_entries(&entries);
             spawn_playback_settlement(state_clone, owned, session_id);
+            // As in the normal chain: the guard drops at
+            // closure end, notifying only after the
+            // settlement spawn released the 409 gate.
         });
     }
 }
@@ -1227,6 +1470,20 @@ pub async fn recover_active_sessions(state: SharedState) {
 pub(crate) async fn start_emby_play(
     state: SharedState,
     received: ReceivedData,
+) {
+    start_emby_play_inner(state, received, false).await;
+}
+
+/// `reserved`: the caller already CAS-reserved the
+/// single-play gate (`try_reserve_play`) before building
+/// the payload, so this chain must not increment
+/// `active_players` again — and must release the
+/// reservation on every early return before the player
+/// chain takes ownership of the count.
+async fn start_emby_play_inner(
+    state: SharedState,
+    received: ReceivedData,
+    reserved: bool,
 ) {
     let session_id = next_session_id(&state);
     debug!(
@@ -1243,6 +1500,9 @@ pub(crate) async fn start_emby_play(
             Ok(c) => c,
             Err(e) => {
                 warn!("config read lock poisoned: {e}");
+                if reserved {
+                    state.release_play_reservation();
+                }
                 return;
             }
         };
@@ -1269,6 +1529,9 @@ pub(crate) async fn start_emby_play(
         Err(e) => {
             warn!("parse_received_data_emby: {e}");
             let _ = parse_span.finish();
+            if reserved {
+                state.release_play_reservation();
+            }
             return;
         }
     };
@@ -1281,7 +1544,9 @@ pub(crate) async fn start_emby_play(
         data.device_id = state.device_id.clone();
     }
 
-    state.active_players.fetch_add(1, Ordering::AcqRel);
+    if !reserved {
+        state.active_players.fetch_add(1, Ordering::AcqRel);
+    }
     info!(
         session_id,
         "starting play: server={} item_id={} file={:?}",
@@ -8496,18 +8761,27 @@ fn host_enabled(netloc: &str, enable_host: &str) -> bool {
     keywords.iter().any(|&k| netloc.contains(k))
 }
 
-/// Local selection page play entry: synthesized ReceivedData payload.
-pub(crate) fn play_local_payload(
+/// Local selection page / toast play entry with the
+/// single-play gate already CAS-reserved by the caller
+/// (`try_reserve_play`, before any payload fetch, so a
+/// double-click cannot issue two play requests). This
+/// function never releases the reservation: on error
+/// the caller's RAII guard releases it on drop; on
+/// success the caller disarms the guard and the
+/// playback chain owns the count, decrementing it at
+/// player exit.
+pub(crate) fn play_local_payload_reserved(
     state: &SharedState,
     payload: serde_json::Value,
 ) -> Result<(), (u16, String)> {
-    if state.active_players.load(Ordering::Acquire) > 0 {
-        return Err((409, "播放器正在运行，先关闭当前播放再点播".to_owned()));
-    }
-    let received: ReceivedData = serde_json::from_value(payload)
-        .map_err(|e| (500, format!("播放启动失败，看本地日志: {e}")))?;
+    let received: ReceivedData = match serde_json::from_value(payload) {
+        Ok(r) => r,
+        Err(e) => {
+            return Err((500, format!("播放启动失败，看本地日志: {e}")));
+        }
+    };
     let _ = state.reload_config_from_disk();
-    tokio::spawn(start_emby_play(state.clone(), received));
+    tokio::spawn(start_emby_play_inner(state.clone(), received, true));
     Ok(())
 }
 
@@ -8580,10 +8854,9 @@ mod tests {
         state.active_players.store(1, Ordering::Release);
         save_test_session(&state, 41);
 
-        // Player still running: gate holds.
-        let err = super::play_local_payload(&state, serde_json::json!("x"))
-            .expect_err("gate must reject while player runs");
-        assert_eq!(err.0, 409);
+        // Player still running: gate holds — a second
+        // click cannot reserve it.
+        assert!(!state.try_reserve_play());
 
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let handle = super::spawn_settlement(state.clone(), 41, async move {
@@ -8593,9 +8866,21 @@ mod tests {
         // Player exited, sync blocked: gate released (payload parse
         // error now surfaces instead of 409), session still present.
         assert_eq!(state.active_players.load(Ordering::Acquire), 0);
-        let err = super::play_local_payload(&state, serde_json::json!("x"))
-            .expect_err("invalid payload still rejected");
+        assert!(state.try_reserve_play());
+        // Double-click: the second reservation fails while
+        // the first payload is still being built.
+        assert!(!state.try_reserve_play());
+        let err =
+            super::play_local_payload_reserved(&state, serde_json::json!("x"))
+                .expect_err("invalid payload still rejected");
         assert_eq!(err.0, 500);
+        // Single ownership: the payload entry does not
+        // release on error — the caller does, exactly
+        // once. (Releasing in both places double-freed
+        // the count on the toast path.)
+        assert_eq!(state.active_players.load(Ordering::Acquire), 1);
+        state.release_play_reservation();
+        assert_eq!(state.active_players.load(Ordering::Acquire), 0);
         assert!(session_present(&state, 41));
 
         tx.send(()).expect("release sync");
@@ -10033,6 +10318,122 @@ mod tests {
             media_path: format!("http://emby/videos/{id}/original.mkv"),
             ..PlaybackData::default()
         }
+    }
+
+    #[test]
+    fn tail_watch_arms_only_before_roster_tail() {
+        let eps: Vec<PlaybackData> = (10..=12)
+            .map(|i| {
+                let mut ep = make_ep(&format!("id-{i}"), i);
+                ep.series_id = "s100".into();
+                ep.season_id = "s200".into();
+                ep.series_name = "Show".into();
+                ep.season_number = Some(1);
+                ep
+            })
+            .collect();
+        let first = eps.first().expect("first");
+        let last = eps.last().expect("last");
+        // Start before tail, window reaches roster end: armed.
+        let watch = super::tail_watch_target(first, &eps, &eps).expect("armed");
+        assert_eq!(watch.beyond_index, 12);
+        assert_eq!(watch.tail_titles, vec!["Ep 12".to_owned()]);
+        assert_eq!(watch.series_name, "Show");
+        // Start at tail: new episode would already be in
+        // the playlist, never armed. (Full window, so
+        // this exercises start_index >= beyond_index,
+        // not the short-window branch.)
+        assert!(super::tail_watch_target(last, &eps, &eps).is_none());
+        // Multi-version tail rows share the tail index:
+        // starting on either version is starting at the
+        // tail; starting before arms with both titles.
+        let mut multi = eps.clone();
+        let mut alt = last.clone();
+        alt.item_id = "id-12b".into();
+        alt.media_title = "Ep 12 alt".into();
+        multi.push(alt);
+        let alt = multi.last().expect("alt");
+        assert!(super::tail_watch_target(alt, &multi, &multi).is_none());
+        let watch =
+            super::tail_watch_target(first, &multi, &multi).expect("armed");
+        assert_eq!(
+            watch.tail_titles,
+            vec!["Ep 12".to_owned(), "Ep 12 alt".to_owned()]
+        );
+        // Tail row without IndexNumber: the max index
+        // belongs to an earlier row, so arming would
+        // report the in-playlist tail itself as new.
+        let mut no_tail_index = eps.clone();
+        no_tail_index.last_mut().expect("last").index = None;
+        assert!(
+            super::tail_watch_target(first, &no_tail_index, &no_tail_index)
+                .is_none()
+        );
+        // Window truncated by playlist limit: episodes past
+        // it are known, not new; never armed.
+        let truncated = eps.get(..2).expect("window");
+        assert!(super::tail_watch_target(first, &eps, truncated).is_none());
+        // Playing payload without SeasonId (userscript
+        // shape): backfilled from the roster and armed.
+        let mut no_season = first.clone();
+        no_season.season_id.clear();
+        let watch =
+            super::tail_watch_target(&no_season, &eps, &eps).expect("armed");
+        assert_eq!(watch.season_id, "s200");
+        // No season identity anywhere: no roster check
+        // possible, never armed.
+        let bare: Vec<PlaybackData> = eps
+            .iter()
+            .map(|e| PlaybackData {
+                season_id: String::new(),
+                ..e.clone()
+            })
+            .collect();
+        assert!(super::tail_watch_target(&no_season, &bare, &bare).is_none());
+    }
+
+    #[tokio::test]
+    async fn tail_notify_held_until_player_exit() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Already exited (check finished after a quick
+        // exit): delivery proceeds immediately.
+        let done = Arc::new(AtomicBool::new(true));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            super::wait_for_player_exit(&done),
+        )
+        .await
+        .expect("already-exited must not block");
+
+        // Still playing: held until the exit flag flips.
+        let done = Arc::new(AtomicBool::new(false));
+        let waiter = {
+            let done = Arc::clone(&done);
+            tokio::spawn(async move {
+                super::wait_for_player_exit(&done).await;
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "must hold while playing");
+        done.store(true, Ordering::Release);
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .expect("released on exit")
+            .expect("waiter task");
+    }
+
+    #[test]
+    fn tail_done_guard_sets_done_on_drop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let done = Arc::new(AtomicBool::new(false));
+        let guard = super::TailDoneGuard(Arc::clone(&done));
+        assert!(!done.load(Ordering::Acquire));
+        drop(guard);
+        assert!(done.load(Ordering::Acquire));
     }
 
     #[test]

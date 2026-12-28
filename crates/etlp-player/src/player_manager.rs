@@ -829,6 +829,15 @@ impl PlayerManager {
         self.ordered_playlist = list;
     }
 
+    /// Shared handle to the live active-episode title,
+    /// updated by the playlist completion loop. Lets the
+    /// caller watch for playback reaching a given entry
+    /// (e.g. the playlist tail) without IPC polling.
+    #[must_use]
+    pub fn active_episode_handle(&self) -> Arc<Mutex<Option<String>>> {
+        self.active_episode.clone()
+    }
+
     /// Register playlist episode data for progress tracking.
     ///
     /// The key should be `media_title` (or `basename` for players that report
@@ -5357,6 +5366,7 @@ mod tests {
             item_type: String::new(),
             provider_ids: BTreeMap::new(),
             series_id: String::new(),
+            season_id: String::new(),
             series_name: String::new(),
             original_title: String::new(),
             item_name: String::new(),
@@ -5368,6 +5378,18 @@ mod tests {
 
     fn make_mgr(data: PlaybackData) -> PlayerManager {
         PlayerManager::new(PlayerHandle::Stub, data)
+    }
+
+    #[test]
+    fn active_episode_handle_shares_the_live_cell() {
+        // Load-bearing for the tail new-episode watcher,
+        // which polls this handle: returning a fresh Arc
+        // would silently freeze it at the initial title.
+        let mgr = make_mgr(PlaybackData::default());
+        let handle = mgr.active_episode_handle();
+        assert!(std::sync::Arc::ptr_eq(&handle, &mgr.active_episode));
+        *mgr.active_episode.lock().unwrap() = Some("Ep 12".into());
+        assert_eq!(handle.lock().unwrap().as_deref(), Some("Ep 12"));
     }
 
     // ── collect_stop_times (unit logic, no real player) ──────────────────────

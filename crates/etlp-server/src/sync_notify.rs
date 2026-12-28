@@ -78,8 +78,9 @@ impl PlaybackLaunchOutcome {
 }
 
 /// Events emitted to an optional GUI host: sync batches (history +
-/// sync-mode-gated toast) and playback launch failures (generic
-/// toast, never persisted to sync history).
+/// sync-mode-gated toast), playback launch failures (generic
+/// toast, never persisted to sync history), and a new episode
+/// found past the playing playlist's tail (silent toast).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostEvent {
     SyncBatch(SyncBatchSummary),
@@ -87,6 +88,105 @@ pub enum HostEvent {
         media_title: String,
         outcome: PlaybackLaunchOutcome,
     },
+    /// Playback reached the cached tail and a newer episode
+    /// exists on the server that the already-assembled
+    /// playlist cannot include. Held until the player
+    /// exits so it never disturbs viewing, and shown
+    /// silently (no sound).
+    NewEpisodeAvailable {
+        series_name: String,
+        season_number: Option<i64>,
+        episode_index: i64,
+        /// Click-to-play identity: stored server key,
+        /// account user id, and episode item id — never
+        /// credentials. The host re-resolves the stored
+        /// entry on click and refuses if the account
+        /// changed while the toast waited.
+        play_target: NewEpisodePlayTarget,
+    },
+}
+
+/// Identity a new-episode toast click plays: the stored
+/// server key (as in the selector store), the account
+/// user id the episode was found under, and the episode
+/// item id on that server. The user id is an identifier,
+/// not a credential — no token rides in the toast — and
+/// the play path validates it against the stored entry
+/// so an account switch while the toast sat in
+/// Notification Center cannot play (or write progress /
+/// sync) under the new account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewEpisodePlayTarget {
+    pub server: String,
+    pub user_id: String,
+    pub episode_id: String,
+}
+
+impl HostEvent {
+    /// User-visible (title, body) for the new-episode toast,
+    /// naming the series and the new episode number.
+    #[must_use]
+    pub fn new_episode_notification(
+        series_name: &str,
+        season_number: Option<i64>,
+        episode_index: i64,
+        chinese: bool,
+    ) -> (String, String) {
+        let name = series_name.trim();
+        // Intentional localization difference: Chinese
+        // hides season 1 (第N集 alone reads naturally),
+        // English keeps the conventional S1E5 form.
+        if chinese {
+            let season = match season_number {
+                Some(s) if s > 1 => format!("第{s}季"),
+                _ => String::new(),
+            };
+            (
+                format!("《{name}》{season}第{episode_index}集已更新"),
+                "点击播放".to_owned(),
+            )
+        } else {
+            let season = match season_number {
+                Some(s) if s > 0 => format!(" S{s}"),
+                _ => String::new(),
+            };
+            (
+                format!("{name}{season} E{episode_index} is out"),
+                "Click to play".to_owned(),
+            )
+        }
+    }
+}
+
+/// User-visible (title, body) for a failed click-to-play
+/// attempt on a new-episode toast. The failure toast
+/// carries the same play target, so its click retries;
+/// when the local service itself could not be (re)started
+/// the body says so plainly — retry then means starting
+/// the service first, then playing — without parentheses
+/// around the retry hint. Other failures keep their
+/// reason with a parenthesized hint.
+#[must_use]
+pub fn new_episode_play_failure_notification(
+    chinese: bool,
+    service_not_running: bool,
+    message: &str,
+) -> (String, String) {
+    if chinese {
+        let body = if service_not_running {
+            "服务未运行，播放失败，点击重试".to_owned()
+        } else {
+            format!("{message}（点击重试）")
+        };
+        ("播放启动失败".to_owned(), body)
+    } else {
+        let body = if service_not_running {
+            "Service not running, playback failed, click to retry".to_owned()
+        } else {
+            format!("{message} (click to retry)")
+        };
+        ("Playback failed to start".to_owned(), body)
+    }
 }
 
 /// Channel sender used by `etlp-server` to emit host events to an
@@ -1849,6 +1949,59 @@ mod tests {
             let (title_en, _) = outcome.notification("Show", false);
             assert_eq!(title_en, "Playback failed to start");
         }
+    }
+
+    #[test]
+    fn new_episode_notification_names_series_and_episode() {
+        let (title, body) = HostEvent::new_episode_notification(
+            "药屋少女的呢喃",
+            Some(1),
+            13,
+            true,
+        );
+        assert_eq!(title, "《药屋少女的呢喃》第13集已更新");
+        assert_eq!(body, "点击播放");
+        let (title, body) =
+            HostEvent::new_episode_notification("Show", Some(2), 5, true);
+        assert_eq!(title, "《Show》第2季第5集已更新");
+        assert_eq!(body, "点击播放");
+        let (title, body) =
+            HostEvent::new_episode_notification("Show", Some(2), 5, false);
+        assert_eq!(title, "Show S2 E5 is out");
+        assert_eq!(body, "Click to play");
+    }
+
+    #[test]
+    fn new_episode_play_failure_notification_text() {
+        // Service-not-running: plain body, no parentheses
+        // around the retry hint, reason not interpolated.
+        let (title, body) = new_episode_play_failure_notification(
+            true,
+            true,
+            "bind 127.0.0.1:58000: address in use",
+        );
+        assert_eq!(title, "播放启动失败");
+        assert_eq!(body, "服务未运行，播放失败，点击重试");
+        let (title, body) =
+            new_episode_play_failure_notification(false, true, "bind");
+        assert_eq!(title, "Playback failed to start");
+        assert_eq!(
+            body,
+            "Service not running, playback failed, click to retry"
+        );
+        // Other failures keep their reason + parenthesized hint.
+        let (_, body) = new_episode_play_failure_notification(
+            true,
+            false,
+            "播放器正在运行",
+        );
+        assert_eq!(body, "播放器正在运行（点击重试）");
+        let (_, body) = new_episode_play_failure_notification(
+            false,
+            false,
+            "player is running",
+        );
+        assert_eq!(body, "player is running (click to retry)");
     }
 
     fn mk_succeeded(

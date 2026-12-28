@@ -388,6 +388,11 @@ fn current_sync_notify_mode(
 
 /// Maximum number of active WinRT toast handles retained in memory so clicks
 /// in Windows Notification Center remain responsive without unbounded growth.
+/// Accepted residual (P2-4, recorded 2026-12-28): at the cap the oldest
+/// toast is evicted and its click goes dead — including a new-episode
+/// toast waiting in Notification Center, whose dedupe key is already
+/// claimed. Ten is a reasonable bound (more would be unreadable anyway)
+/// and sync toasts default to failure-only, so eviction is rare.
 #[cfg(target_os = "windows")]
 const MAX_ACTIVE_TOASTS: usize = 10;
 
@@ -534,26 +539,41 @@ enum ToastSendOutcome {
     ShowFailed,
 }
 
+/// What a toast click does. Only the WinRT path can
+/// deliver clicks; the notification-plugin fallback (and
+/// non-Windows) has no click callback, so there the
+/// toast is display-only — same as before.
+#[derive(Clone)]
+enum ToastClick {
+    MainWindow,
+    Overview,
+    PlayNewEpisode(etlp_server::sync_notify::NewEpisodePlayTarget),
+}
+
 // Click handling is deliberately in-process only (local deviation /
 // accepted residual): the `Activated` handler below lives in this
 // process, with no COM activator or launch-activation registration.
 // While the app runs, banner and Notification Center clicks work; after
 // the app exits, clicking a leftover Notification Center entry does
-// nothing (it cannot relaunch the app). Building a COM activator to
+// nothing (it cannot relaunch the app) — including a
+// new-episode toast, whose click-to-play therefore only
+// works while the app runs. Building a COM activator to
 // fix that is explicitly out of scope.
 #[cfg(target_os = "windows")]
 fn send_windows_clickable_toast(
     app: &tauri::AppHandle,
     title: &str,
     body: &str,
-    open_overview_on_click: bool,
+    click: ToastClick,
+    silent: bool,
 ) -> ToastSendOutcome {
     let show_attempted = std::cell::Cell::new(false);
     match send_windows_clickable_toast_inner(
         app,
         title,
         body,
-        open_overview_on_click,
+        click,
+        silent,
         &show_attempted,
     ) {
         Ok(()) => ToastSendOutcome::Sent,
@@ -572,7 +592,8 @@ fn send_windows_clickable_toast_inner(
     app: &tauri::AppHandle,
     title: &str,
     body: &str,
-    open_overview_on_click: bool,
+    click: ToastClick,
+    silent: bool,
     show_attempted: &std::cell::Cell<bool>,
 ) -> windows::core::Result<()> {
     use windows::Data::Xml::Dom::XmlDocument;
@@ -586,8 +607,15 @@ fn send_windows_clickable_toast_inner(
     ensure_mta_alive();
     let _ro_guard = RoInitGuard::init_mta()?;
 
+    // Silent toasts (new-episode notice mid-playback) carry
+    // an explicit silent audio element; no sound at all.
+    let audio = if silent {
+        "<audio silent=\"true\"/>"
+    } else {
+        ""
+    };
     let xml = format!(
-        "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+        "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual>{audio}</toast>",
         escape_toast_xml(title),
         escape_toast_xml(body),
     );
@@ -598,23 +626,41 @@ fn send_windows_clickable_toast_inner(
     let toast_id = next_toast_id();
 
     let app_for_activate = app.clone();
+    // One-shot: the first click consumes the action, so a
+    // repeated Activated (banner + center) cannot replay.
+    let click = std::sync::Mutex::new(Some(click));
     let activate_handler =
         TypedEventHandler::<ToastNotification, IInspectable>::new(
             move |_, _| {
                 // Keep the toast alive until the handler returns; COM release
                 // also happens outside the mutex.
                 let _keep = remove_active_toast(toast_id);
-                let app_on_main = app_for_activate.clone();
-                let _ = app_for_activate.run_on_main_thread(move || {
-                    // Only sync-result toasts jump to Overview; generic
-                    // notifications (service failure, autostart) just
-                    // bring the window forward.
-                    if open_overview_on_click {
-                        show_overview_page(&app_on_main);
-                    } else {
-                        show_main_window(&app_on_main);
+                let click = click
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take())
+                    .unwrap_or(ToastClick::MainWindow);
+                match click {
+                    ToastClick::PlayNewEpisode(target) => {
+                        play_new_episode_from_toast(&app_for_activate, target);
                     }
-                });
+                    ToastClick::Overview | ToastClick::MainWindow => {
+                        let app_on_main = app_for_activate.clone();
+                        let overview = matches!(click, ToastClick::Overview);
+                        let _ =
+                            app_for_activate.run_on_main_thread(move || {
+                                // Only sync-result toasts jump to
+                                // Overview; generic notifications
+                                // (service failure, autostart) just
+                                // bring the window forward.
+                                if overview {
+                                    show_overview_page(&app_on_main);
+                                } else {
+                                    show_main_window(&app_on_main);
+                                }
+                            });
+                    }
+                }
                 Ok(())
             },
         );
@@ -658,6 +704,67 @@ fn send_windows_clickable_toast_inner(
     Ok(())
 }
 
+/// Toast click on a new-episode notice: play that
+/// episode through the server's selector pipeline
+/// (409 single-play gate included). When the local
+/// service is stopped the click first (re)starts it —
+/// retrying the play alone could never succeed — then
+/// plays. A refusal — player still running, server
+/// removed, fetch failed, service would not start —
+/// comes back as a failure toast that carries the same
+/// play target, so clicking it retries the whole
+/// start-then-play sequence (the common case is the
+/// 409 while the tail episode is still playing: close
+/// the player, then click the failure toast). Success
+/// needs no toast; the player window is the feedback.
+fn play_new_episode_from_toast(
+    app: &tauri::AppHandle,
+    target: etlp_server::sync_notify::NewEpisodePlayTarget,
+) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // Ok: played. Err((service_not_running, message)):
+        // service_not_running means even starting the
+        // local service failed, so the failure toast
+        // names that instead of the raw start error
+        // (kept in the log).
+        let result: Result<(), (bool, String)> = async {
+            let state = {
+                let gui = app.state::<commands::GuiState>();
+                commands::ensure_server_running(&app, &gui)
+                    .await
+                    .map_err(|e| (true, e))?
+            };
+            etlp_server::routes::local::play_new_episode(&state, &target)
+                .await
+                .map_err(|(_, message)| (false, message))
+        }
+        .await;
+        if let Err((service_not_running, message)) = result {
+            if service_not_running {
+                tracing::warn!(
+                    "new-episode toast: service start failed: {message}"
+                );
+            }
+            let (title, body) =
+                etlp_server::sync_notify::new_episode_play_failure_notification(
+                    sys_is_chinese(),
+                    service_not_running,
+                    &message,
+                );
+            let app_handle = app.clone();
+            // The original toast's click was one-shot and is
+            // already consumed; hand the target to the
+            // failure toast so its click retries the play
+            // instead of just raising the window.
+            let retry = ToastClick::PlayNewEpisode(target.clone());
+            drop(tauri::async_runtime::spawn_blocking(move || {
+                show_notification(&app_handle, &title, &body, retry, false);
+            }));
+        }
+    });
+}
+
 /// Show a best-effort system notification. The caller has already decided
 /// this notification should display (sync mode gating happens in
 /// `format_notification`), so the portable AUMID is always ensured first —
@@ -668,21 +775,30 @@ fn show_notification(
     app: &tauri::AppHandle,
     title: &str,
     body: &str,
-    open_overview_on_click: bool,
+    click: ToastClick,
+    silent: bool,
 ) {
     ensure_portable_aumid(app);
     #[cfg(target_os = "windows")]
-    match send_windows_clickable_toast(app, title, body, open_overview_on_click)
-    {
+    match send_windows_clickable_toast(app, title, body, click, silent) {
         // ShowFailed: the toast may already be enqueued; a plugin
         // fallback would show a duplicate, so stop here.
         ToastSendOutcome::Sent | ToastSendOutcome::ShowFailed => return,
         ToastSendOutcome::FailedBeforeShow => {}
     }
+    // Accepted residual (Windows is the supported
+    // path): the plugin fallback has no click callback,
+    // and its silent() may not silence desktop toasts
+    // outside iOS, so a fallback new-episode toast can
+    // be audible and non-actionable there.
     #[cfg(not(target_os = "windows"))]
-    let _ = open_overview_on_click;
+    let _ = click;
     use tauri_plugin_notification::NotificationExt as _;
-    let _ = app.notification().builder().title(title).body(body).show();
+    let mut builder = app.notification().builder().title(title).body(body);
+    if silent {
+        builder = builder.silent();
+    }
+    let _ = builder.show();
 }
 
 /// Show a best-effort generic system notification (service failure,
@@ -690,7 +806,7 @@ fn show_notification(
 /// not jump to Overview. Failures (e.g. permissions denied) are ignored
 /// so notification problems never affect the app.
 fn notify(app: &tauri::AppHandle, title: &str, body: &str) {
-    show_notification(app, title, body, false);
+    show_notification(app, title, body, ToastClick::MainWindow, false);
 }
 
 /// On Windows, re-register the autostart entry to keep the exe path and
@@ -1567,7 +1683,45 @@ pub fn run() {
                             drop(tauri::async_runtime::spawn_blocking(
                                 move || {
                                     show_notification(
-                                        &app_handle, &title, &body, false,
+                                        &app_handle,
+                                        &title,
+                                        &body,
+                                        ToastClick::MainWindow,
+                                        false,
+                                    );
+                                },
+                            ));
+                            continue;
+                        }
+                        // New episode past the playlist tail:
+                        // silent toast, held server-side until
+                        // the player exited and writeback
+                        // finished; not sync-mode gated, never
+                        // persisted.
+                        etlp_server::HostEvent::NewEpisodeAvailable {
+                            series_name,
+                            season_number,
+                            episode_index,
+                            play_target,
+                        } => {
+                            let (title, body) =
+                                etlp_server::HostEvent::new_episode_notification(
+                                    &series_name,
+                                    season_number,
+                                    episode_index,
+                                    sys_is_chinese(),
+                                );
+                            let app_handle = notify_app.clone();
+                            drop(tauri::async_runtime::spawn_blocking(
+                                move || {
+                                    show_notification(
+                                        &app_handle,
+                                        &title,
+                                        &body,
+                                        ToastClick::PlayNewEpisode(
+                                            play_target,
+                                        ),
+                                        true,
                                     );
                                 },
                             ));
@@ -1626,7 +1780,8 @@ pub fn run() {
                                 &app_handle,
                                 &formatted.title,
                                 &formatted.body,
-                                true,
+                                ToastClick::Overview,
+                                false,
                             );
                         }));
                     }

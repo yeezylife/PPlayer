@@ -7,17 +7,15 @@ pub mod elevated_fs;
 
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{
-    LogicalSize, Manager, PhysicalPosition, PhysicalSize, WindowEvent,
-};
+use tauri::{Manager, PhysicalPosition, PhysicalSize, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 
 use commands::GuiState;
 
 const MAIN_WINDOW_LABEL: &str = "main";
 const WINDOW_TITLE: &str = "Genshin";
-const DEFAULT_WINDOW_WIDTH: f64 = 1120.0;
-const DEFAULT_WINDOW_HEIGHT: f64 = 700.0;
+const DEFAULT_WINDOW_WIDTH: f64 = 1400.0;
+const DEFAULT_WINDOW_HEIGHT: f64 = 900.0;
 const MIN_WINDOW_WIDTH: f64 = 900.0;
 const MIN_WINDOW_HEIGHT: f64 = 650.0;
 const UPDATE_DEFER_POLL: std::time::Duration =
@@ -32,12 +30,19 @@ struct ServerState {
     running: bool,
 }
 
-#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 struct WindowState {
     width: u32,
     height: u32,
     x: Option<i32>,
     y: Option<i32>,
+    /// Whether the window was maximized. `width`/`height`/`x`/`y` always
+    /// hold the last *normal* (unmaximized) bounds so unmaximizing after a
+    /// restart returns to a sane window instead of a screen-sized one.
+    /// `None` marks a legacy state file written before this field existed;
+    /// restore migrates it (see `migrate_legacy_maximized`).
+    #[serde(default)]
+    maximized: Option<bool>,
 }
 
 // ── Language helpers ──────────────────────────────────────────────────────────
@@ -1081,6 +1086,7 @@ fn create_main_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
     .title(WINDOW_TITLE)
     .inner_size(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT)
     .min_inner_size(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
+    .center()
     .visible(false)
     .transparent(false);
     #[cfg(target_os = "macos")]
@@ -1336,58 +1342,346 @@ pub(crate) fn write_server_state(app: &tauri::AppHandle, running: bool) {
     }
 }
 
-fn restore_window_state(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
-    let Some(state) = read_window_state(app) else {
-        let _ = window.set_size(LogicalSize::new(
-            DEFAULT_WINDOW_WIDTH,
-            DEFAULT_WINDOW_HEIGHT,
-        ));
-        return;
+/// Default normal bounds: 1400x900 logical, centered in the given work
+/// area and clamped to fit smaller displays. On a 1920x1080 screen at
+/// 100% scaling with a 40px taskbar (1920x1040 work area) this is
+/// exactly 1400x900 at (260, 70).
+fn centered_default_bounds(
+    monitor_x: i32,
+    monitor_y: i32,
+    monitor_width: u32,
+    monitor_height: u32,
+    scale_factor: f64,
+) -> WindowState {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
     };
-
-    let width = state.width.max(900);
-    let height = state.height.max(650);
-    let _ = window.set_size(PhysicalSize::new(width, height));
-
-    if let (Some(x), Some(y)) = (state.x, state.y)
-        && saved_position_is_visible(window, x, y)
-    {
-        let _ = window.set_position(PhysicalPosition::new(x, y));
+    let width = ((DEFAULT_WINDOW_WIDTH * scale).round() as u32)
+        .clamp(1, monitor_width.max(1));
+    let height = ((DEFAULT_WINDOW_HEIGHT * scale).round() as u32)
+        .clamp(1, monitor_height.max(1));
+    WindowState {
+        width,
+        height,
+        x: Some(
+            monitor_x.saturating_add_unsigned(
+                monitor_width.saturating_sub(width) / 2,
+            ),
+        ),
+        y: Some(monitor_y.saturating_add_unsigned(
+            monitor_height.saturating_sub(height) / 2,
+        )),
+        maximized: Some(false),
     }
 }
 
-fn saved_position_is_visible(
-    window: &tauri::WebviewWindow,
-    x: i32,
-    y: i32,
-) -> bool {
-    window
-        .available_monitors()
-        .map(|monitors| {
-            monitors.iter().any(|monitor| {
-                let position = monitor.position();
-                let size = monitor.size();
-                let right = position.x.saturating_add_unsigned(size.width);
-                let bottom = position.y.saturating_add_unsigned(size.height);
-                x >= position.x && x < right && y >= position.y && y < bottom
-            })
+/// Physical-pixel minimum size for a display scale factor. The
+/// `MIN_WINDOW_*` constants are logical pixels (as passed to
+/// `min_inner_size`); persisted bounds are physical, so comparisons must
+/// scale first. Rounded down: the OS may enforce a physical minimum one
+/// pixel below the exact product (650 * 1.25 = 812.5, OS minimum 812),
+/// and persist must not reject that legitimate smallest window; on
+/// restore the OS clamps back up to the logical minimum anyway.
+/// Invalid scale factors fall back to 100%. A tiny but valid positive
+/// scale must still yield at least 1px per dimension, or a 0x0 window
+/// would pass the persist gate.
+fn physical_min_size(scale_factor: f64) -> (u32, u32) {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    (
+        ((MIN_WINDOW_WIDTH * scale).floor() as u32).max(1),
+        ((MIN_WINDOW_HEIGHT * scale).floor() as u32).max(1),
+    )
+}
+
+/// Migrate a legacy state file (no `maximized` field). The old code saved
+/// the live bounds even while maximized, so a legacy size covering the
+/// whole work area almost certainly means "was maximized", not a normal
+/// window that large. Migrate to maximized with centered default normal
+/// bounds. A legacy window merely close to full-screen is left alone.
+/// Recorded residuals: the 16px tolerance assumes the frameless Windows
+/// shape (inner size ~= work area while maximized); a framed platform
+/// whose maximized inner height is a title bar short of the work area
+/// can miss migration. Conversely a legacy normal window covering the
+/// work area in both dimensions is migrated and its normal bounds reset
+/// to defaults — accepted, consequence is bounded.
+fn migrate_legacy_maximized(
+    state: &WindowState,
+    work_x: i32,
+    work_y: i32,
+    work_width: u32,
+    work_height: u32,
+    scale_factor: f64,
+) -> Option<WindowState> {
+    if state.maximized.is_some()
+        || state.width < work_width.saturating_sub(16)
+        || state.height < work_height.saturating_sub(16)
+    {
+        return None;
+    }
+    let mut migrated = centered_default_bounds(
+        work_x,
+        work_y,
+        work_width,
+        work_height,
+        scale_factor,
+    );
+    migrated.maximized = Some(true);
+    Some(migrated)
+}
+
+fn default_bounds_from_monitor(
+    monitor: Option<&tauri::Monitor>,
+) -> WindowState {
+    if let Some(monitor) = monitor {
+        // Center in the work area, not the full resolution, so the
+        // default window never sits under the taskbar/Dock.
+        let work = monitor.work_area();
+        return centered_default_bounds(
+            work.position.x,
+            work.position.y,
+            work.size.width,
+            work.size.height,
+            monitor.scale_factor(),
+        );
+    }
+    WindowState {
+        width: DEFAULT_WINDOW_WIDTH as u32,
+        height: DEFAULT_WINDOW_HEIGHT as u32,
+        x: None,
+        y: None,
+        maximized: Some(false),
+    }
+}
+
+fn primary_default_bounds(window: &tauri::WebviewWindow) -> WindowState {
+    default_bounds_from_monitor(
+        window.primary_monitor().ok().flatten().as_ref(),
+    )
+}
+
+fn restore_window_state(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    let mut state = read_window_state(app)
+        .unwrap_or_else(|| primary_default_bounds(window));
+
+    // Target the monitor holding the saved top-left corner, else the
+    // primary monitor. Recorded residuals: a window deliberately spanning
+    // two monitors is clamped back into one, and top-left matching can
+    // pick the neighbouring monitor for an edge-snapped window (invisible
+    // border offsets); both are acceptable on a single display.
+    let monitors = window.available_monitors().unwrap_or_default();
+    let saved_position = state.x.zip(state.y);
+    let containing = saved_position.and_then(|(x, y)| {
+        monitors.iter().find(|monitor| {
+            let position = monitor.position();
+            let size = monitor.size();
+            x >= position.x
+                && x < position.x.saturating_add_unsigned(size.width)
+                && y >= position.y
+                && y < position.y.saturating_add_unsigned(size.height)
         })
-        .unwrap_or(true)
+    });
+    // A saved position on no current monitor (display unplugged, stale
+    // coordinates) is invalid: fall back to centered on the primary
+    // monitor instead of clamping to a screen edge.
+    let position_valid = containing.is_some();
+    let target = containing.or_else(|| {
+        window
+            .primary_monitor()
+            .ok()
+            .flatten()
+            .and_then(|primary| {
+                monitors.iter().find(|m| {
+                    m.position() == primary.position()
+                        && m.size() == primary.size()
+                })
+            })
+            .or_else(|| monitors.first())
+    });
+
+    // One-time migration of legacy state (see migrate_legacy_maximized);
+    // written back so later persists read the migrated form.
+    if let Some(monitor) = target {
+        let work = monitor.work_area();
+        if let Some(migrated) = migrate_legacy_maximized(
+            &state,
+            work.position.x,
+            work.position.y,
+            work.size.width,
+            work.size.height,
+            monitor.scale_factor(),
+        ) {
+            state = migrated;
+            write_window_state(app, &state);
+        }
+    }
+
+    let (width, height, x, y) = match target {
+        Some(monitor) => {
+            // Clamp into the work area so the window never hides under
+            // the taskbar/Dock; minimums are physical pixels for this
+            // monitor's scale factor.
+            let work = monitor.work_area();
+            let (min_width, min_height) =
+                physical_min_size(monitor.scale_factor());
+            let width = state
+                .width
+                .max(min_width)
+                .min(work.size.width.max(min_width));
+            let height = state
+                .height
+                .max(min_height)
+                .min(work.size.height.max(min_height));
+            // No valid saved position (first run, invalid stale
+            // position, or maximized before any normal bounds existed):
+            // center the normal bounds in the work area.
+            let centered_x = work.position.x.saturating_add_unsigned(
+                work.size.width.saturating_sub(width) / 2,
+            );
+            let centered_y = work.position.y.saturating_add_unsigned(
+                work.size.height.saturating_sub(height) / 2,
+            );
+            let (x, y) = if position_valid {
+                (state.x.unwrap_or(centered_x), state.y.unwrap_or(centered_y))
+            } else {
+                (centered_x, centered_y)
+            };
+            let max_x = work
+                .position
+                .x
+                .saturating_add_unsigned(work.size.width.saturating_sub(width));
+            let max_y = work.position.y.saturating_add_unsigned(
+                work.size.height.saturating_sub(height),
+            );
+            (
+                width,
+                height,
+                x.clamp(work.position.x, max_x.max(work.position.x)),
+                y.clamp(work.position.y, max_y.max(work.position.y)),
+            )
+        }
+        // Recorded residual: with no monitors reported (not a desktop
+        // Windows shape) the saved bounds are applied unvalidated and
+        // legacy migration above is skipped, so a later persist can
+        // fossilize full-screen bounds as Some(false).
+        None => {
+            let (min_width, min_height) =
+                physical_min_size(window.scale_factor().unwrap_or(1.0));
+            (
+                state.width.max(min_width),
+                state.height.max(min_height),
+                state.x.unwrap_or(0),
+                state.y.unwrap_or(0),
+            )
+        }
+    };
+    let _ = window.set_size(PhysicalSize::new(width, height));
+    let _ = window.set_position(PhysicalPosition::new(x, y));
+
+    if state.maximized == Some(true) {
+        // Recorded residual: maximizing a still-hidden window can flash
+        // one blank frame on some platforms; the caller shows the
+        // window right after restore, so this is barely observable.
+        let _ = window.maximize();
+    }
+}
+
+/// Merge a live window observation into the persisted state. While
+/// maximized, the live size/position describe the full screen, so only
+/// the flag flips and the last normal bounds survive; otherwise the live
+/// bounds become the new normal bounds. Returns `None` when there is
+/// nothing worth persisting (e.g. a minimized window's degenerate size).
+fn merged_window_state(
+    existing: Option<WindowState>,
+    // Lazy: only consulted when maximized with no usable existing
+    // state, so high-frequency move/resize events never query the
+    // platform for it.
+    default_bounds: impl FnOnce() -> WindowState,
+    width: u32,
+    height: u32,
+    x: Option<i32>,
+    y: Option<i32>,
+    maximized: bool,
+    // Physical-pixel minimums for the window's current scale factor.
+    min_width: u32,
+    min_height: u32,
+) -> Option<WindowState> {
+    if maximized {
+        // A legacy state that restore did not migrate (maximized ==
+        // None) may still hold live full-screen bounds saved by the
+        // old code while maximized; there is no way here to tell
+        // those from legitimate large normal bounds. Keeping them
+        // would fossilize the abnormal geometry as the normal bounds
+        // under Some(true), so fall back to centered defaults. The
+        // bounded cost: a legacy normal window maximized before any
+        // unmaximized persist unmaximizes to the defaults once.
+        let mut state = match existing {
+            Some(state) if state.maximized.is_some() => state,
+            _ => default_bounds(),
+        };
+        state.maximized = Some(true);
+        return Some(state);
+    }
+    // Unmaximized, the live bounds are authoritative and recorded
+    // as-is, legacy or not: they are the window the user is actually
+    // looking at, so persisting them cannot fossilize geometry the
+    // user never saw as a normal window.
+    if width < min_width || height < min_height {
+        return None;
+    }
+    Some(WindowState {
+        width,
+        height,
+        x,
+        y,
+        maximized: Some(false),
+    })
 }
 
 fn persist_window_state(window: &tauri::Window) {
+    // The window is created hidden and restore_window_state resizes/moves
+    // it before first show; those Resized/Moved events must not overwrite
+    // the saved state with builder defaults. Only user-visible geometry
+    // is worth persisting. Minimized windows report degenerate geometry
+    // (e.g. position -32000 on Windows) and are likewise skipped.
+    if !window.is_visible().unwrap_or(false)
+        || window.is_minimized().unwrap_or(false)
+    {
+        return;
+    }
     let Ok(size) = window.inner_size() else {
         return;
     };
-    if size.width < 900 || size.height < 650 {
-        return;
-    }
+    let maximized = window.is_maximized().unwrap_or(false);
     let position = window.outer_position().ok();
-    let state = WindowState {
-        width: size.width,
-        height: size.height,
-        x: position.map(|p| p.x),
-        y: position.map(|p| p.y),
+    let existing = if maximized {
+        read_window_state(window.app_handle())
+    } else {
+        None
+    };
+    let (min_width, min_height) =
+        physical_min_size(window.scale_factor().unwrap_or(1.0));
+    let Some(state) = merged_window_state(
+        existing,
+        || {
+            default_bounds_from_monitor(
+                window.primary_monitor().ok().flatten().as_ref(),
+            )
+        },
+        size.width,
+        size.height,
+        position.map(|p| p.x),
+        position.map(|p| p.y),
+        maximized,
+        min_width,
+        min_height,
+    ) else {
+        return;
     };
     write_window_state(window.app_handle(), &state);
 }
@@ -1951,5 +2245,301 @@ pub fn run() {
     if let Err(e) = result {
         eprintln!("[etlp] fatal: failed to run application: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod window_state_tests {
+    use super::*;
+
+    fn normal() -> WindowState {
+        WindowState {
+            width: 1120,
+            height: 700,
+            x: Some(100),
+            y: Some(80),
+            maximized: Some(false),
+        }
+    }
+
+    fn defaults() -> WindowState {
+        centered_default_bounds(0, 0, 1920, 1080, 1.0)
+    }
+
+    #[test]
+    fn maximized_keeps_last_normal_bounds() {
+        let state = merged_window_state(
+            Some(normal()),
+            defaults,
+            2560,
+            1440,
+            Some(-8),
+            Some(-8),
+            true,
+            900,
+            650,
+        )
+        .expect("state");
+        assert_eq!(state.maximized, Some(true));
+        assert_eq!((state.width, state.height), (1120, 700));
+        assert_eq!((state.x, state.y), (Some(100), Some(80)));
+    }
+
+    #[test]
+    fn maximized_without_existing_uses_defaults() {
+        let state = merged_window_state(
+            None,
+            defaults,
+            2560,
+            1440,
+            Some(0),
+            Some(0),
+            true,
+            900,
+            650,
+        )
+        .expect("state");
+        assert_eq!(state.maximized, Some(true));
+        assert_eq!((state.width, state.height), (1400, 900));
+        assert_eq!((state.x, state.y), (Some(260), Some(90)));
+    }
+
+    #[test]
+    fn maximized_with_unmigrated_legacy_uses_defaults() {
+        // Legacy state restore could not migrate (no maximized
+        // field) may hold full-screen bounds; maximizing must not
+        // fossilize them as the normal bounds under Some(true).
+        let legacy: WindowState = serde_json::from_str(
+            r#"{"width":1920,"height":1010,"x":-8,"y":-8}"#,
+        )
+        .expect("legacy state");
+        assert_eq!(legacy.maximized, None);
+        let state = merged_window_state(
+            Some(legacy),
+            defaults,
+            1920,
+            1040,
+            Some(-8),
+            Some(-8),
+            true,
+            900,
+            650,
+        )
+        .expect("state");
+        assert_eq!(state.maximized, Some(true));
+        assert_eq!((state.width, state.height), (1400, 900));
+        assert_eq!((state.x, state.y), (Some(260), Some(90)));
+    }
+
+    #[test]
+    fn unmaximized_records_live_bounds_and_clears_flag() {
+        let mut existing = normal();
+        existing.maximized = Some(true);
+        let state = merged_window_state(
+            Some(existing),
+            defaults,
+            1280,
+            800,
+            Some(40),
+            Some(30),
+            false,
+            900,
+            650,
+        )
+        .expect("state");
+        assert_eq!(state.maximized, Some(false));
+        assert_eq!((state.width, state.height), (1280, 800));
+        assert_eq!((state.x, state.y), (Some(40), Some(30)));
+    }
+
+    #[test]
+    fn degenerate_unmaximized_size_is_not_persisted() {
+        assert!(
+            merged_window_state(
+                None, defaults, 0, 0, None, None, false, 900, 650
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn physical_minimum_rejects_below_logical_minimum_at_high_dpi() {
+        // 150% scaling: 1000 physical px is only ~667 logical, below the
+        // 900 logical minimum, so it must not be persisted as normal.
+        let (min_width, min_height) = physical_min_size(1.5);
+        assert_eq!((min_width, min_height), (1350, 975));
+        assert!(
+            merged_window_state(
+                None,
+                defaults,
+                1000,
+                800,
+                Some(0),
+                Some(0),
+                false,
+                min_width,
+                min_height
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn physical_min_size_invalid_scale_falls_back_to_100_percent() {
+        for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(physical_min_size(scale), (900, 650), "scale {scale}");
+        }
+        // Rounded down so the OS-enforced physical minimum (812 at
+        // 125%) is never rejected by persist.
+        assert_eq!(physical_min_size(1.25), (1125, 812));
+        // A tiny but valid positive scale floors to 0; the minimum
+        // must stay at least 1px so 0x0 never passes the gate.
+        assert_eq!(physical_min_size(0.0001), (1, 1));
+    }
+
+    #[test]
+    fn default_bounds_closure_not_called_when_unused() {
+        // Maximized with existing state and unmaximized both must not
+        // consult default_bounds (the lazy primary_monitor query).
+        let state = merged_window_state(
+            Some(normal()),
+            || panic!("default_bounds must stay lazy"),
+            2560,
+            1440,
+            Some(-8),
+            Some(-8),
+            true,
+            900,
+            650,
+        )
+        .expect("state");
+        assert_eq!(state.maximized, Some(true));
+        let state = merged_window_state(
+            None,
+            || panic!("default_bounds must stay lazy"),
+            1280,
+            800,
+            Some(40),
+            Some(30),
+            false,
+            900,
+            650,
+        )
+        .expect("state");
+        assert_eq!(state.maximized, Some(false));
+    }
+
+    #[test]
+    fn default_bounds_centered_on_1080p() {
+        let state = centered_default_bounds(0, 0, 1920, 1080, 1.0);
+        assert_eq!((state.width, state.height), (1400, 900));
+        assert_eq!((state.x, state.y), (Some(260), Some(90)));
+        assert_eq!(state.maximized, Some(false));
+    }
+
+    #[test]
+    fn default_bounds_clamped_to_smaller_monitor() {
+        let state = centered_default_bounds(0, 0, 1280, 720, 1.0);
+        assert_eq!((state.width, state.height), (1280, 720));
+        assert_eq!((state.x, state.y), (Some(0), Some(0)));
+    }
+
+    #[test]
+    fn default_bounds_scale_with_dpi_and_offset_monitor() {
+        // 125% scaling on a secondary 1920x1080 monitor at x=1920:
+        // 1400x900 logical is 1750x1125 physical, height clamped.
+        let state = centered_default_bounds(1920, 0, 1920, 1080, 1.25);
+        assert_eq!((state.width, state.height), (1750, 1080));
+        assert_eq!((state.x, state.y), (Some(1920 + 85), Some(0)));
+    }
+
+    #[test]
+    fn default_bounds_invalid_scale_falls_back_to_100_percent() {
+        for scale in [0.0, -1.0, f64::NAN] {
+            let state = centered_default_bounds(0, 0, 1920, 1080, scale);
+            assert_eq!(
+                (state.width, state.height),
+                (1400, 900),
+                "scale {scale}"
+            );
+            assert_eq!((state.x, state.y), (Some(260), Some(90)));
+        }
+    }
+
+    #[test]
+    fn legacy_state_file_without_maximized_still_parses() {
+        let state: WindowState = serde_json::from_str(
+            r#"{"width":1120,"height":700,"x":10,"y":20}"#,
+        )
+        .expect("legacy state");
+        assert_eq!(state.maximized, None);
+        assert_eq!(state.width, 1120);
+    }
+
+    #[test]
+    fn legacy_fullscreen_state_migrates_to_maximized() {
+        // Old code saved live bounds while maximized: inner size covers
+        // the work area (1920x1040 with taskbar), position at (-8, -8).
+        let legacy: WindowState = serde_json::from_str(
+            r#"{"width":1920,"height":1040,"x":-8,"y":-8}"#,
+        )
+        .expect("legacy state");
+        let migrated = migrate_legacy_maximized(&legacy, 0, 0, 1920, 1040, 1.0)
+            .expect("migrated");
+        assert_eq!(migrated.maximized, Some(true));
+        // Normal bounds reset to centered defaults in the work area.
+        assert_eq!((migrated.width, migrated.height), (1400, 900));
+        assert_eq!((migrated.x, migrated.y), (Some(260), Some(70)));
+    }
+
+    #[test]
+    fn legacy_near_fullscreen_normal_window_is_not_migrated() {
+        let legacy: WindowState = serde_json::from_str(
+            r#"{"width":1800,"height":1000,"x":60,"y":20}"#,
+        )
+        .expect("legacy state");
+        assert!(
+            migrate_legacy_maximized(&legacy, 0, 0, 1920, 1040, 1.0).is_none()
+        );
+    }
+
+    #[test]
+    fn legacy_migration_tolerance_boundary() {
+        // Work area 1920x1040, tolerance 16px: 1904x1024 is the
+        // smallest legacy size that migrates; one pixel less in either
+        // dimension does not.
+        let at_boundary: WindowState =
+            serde_json::from_str(r#"{"width":1904,"height":1024,"x":0,"y":0}"#)
+                .expect("legacy state");
+        assert!(
+            migrate_legacy_maximized(&at_boundary, 0, 0, 1920, 1040, 1.0)
+                .is_some()
+        );
+        for json in [
+            r#"{"width":1903,"height":1024,"x":0,"y":0}"#,
+            r#"{"width":1904,"height":1023,"x":0,"y":0}"#,
+        ] {
+            let below: WindowState =
+                serde_json::from_str(json).expect("legacy state");
+            assert!(
+                migrate_legacy_maximized(&below, 0, 0, 1920, 1040, 1.0)
+                    .is_none(),
+                "{json}"
+            );
+        }
+    }
+
+    #[test]
+    fn current_state_is_never_migrated() {
+        let mut state = normal();
+        state.width = 1920;
+        state.height = 1040;
+        assert!(
+            migrate_legacy_maximized(&state, 0, 0, 1920, 1040, 1.0).is_none()
+        );
+        state.maximized = Some(true);
+        assert!(
+            migrate_legacy_maximized(&state, 0, 0, 1920, 1040, 1.0).is_none()
+        );
     }
 }

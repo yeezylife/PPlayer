@@ -37,6 +37,12 @@ const SEARCH_HISTORY_LIMIT: usize = 10;
 const SEARCH_HISTORY_TERM_MAX_CHARS: usize = 200;
 const LIST_CACHE_DAYS: i64 = 30;
 const RESUME_CACHE_DAYS: i64 = 7;
+/// Seasons/episode lists only: a newly released episode
+/// must surface within a day even without the detail
+/// page's manual refresh or tail-play force refresh.
+/// Item meta, lists, resume and images keep their long
+/// tiers — only the episode roster ages this fast.
+const EPISODES_CACHE_DAYS: i64 = 1;
 /// Short-window coalescing for resume fetches: a foreground
 /// home render reuses a cache fetched this recently instead of
 /// sending another identical request (mark/play/switch
@@ -358,6 +364,52 @@ fn id_key(v: &Value) -> String {
 fn episodes_cache_kind(series_id: &str) -> String {
     let key = id_key(&Value::String(series_id.to_owned()));
     format!("episodes_{}", &sha_hex(&key)[..16])
+}
+
+/// True when `item_id` is the last entry of a cached
+/// episode list (matched by episode Id or by a media
+/// source's ItemId, the alternate-version spelling).
+/// Playing the cached tail is the one moment a stale
+/// roster can strand the viewer: the next episode may
+/// have landed on the server since the list was cached,
+/// so the play path force-refreshes the list once
+/// before assembling the playlist. Mid-list plays keep
+/// the cached roster — the tail refresh fires when
+/// playback reaches it.
+fn episode_is_tail(eps: &[Value], item_id: &str) -> bool {
+    let want = id_key(&Value::String(item_id.to_owned()));
+    if want.is_empty() {
+        return false;
+    }
+    let pos = eps.iter().rposition(|ep| {
+        ep.get("Id").is_some_and(|id| id_key(id) == want)
+            || ep
+                .get("MediaSources")
+                .and_then(Value::as_array)
+                .is_some_and(|sources| {
+                    sources.iter().any(|src| {
+                        src.get("ItemId").is_some_and(|id| id_key(id) == want)
+                    })
+                })
+    });
+    let Some(pos) = pos else {
+        return false;
+    };
+    // Multi-version rosters list the same episode as
+    // several rows (e12a, e12b): every row of the final
+    // episode is the tail, not just the last row, so
+    // compare IndexNumber against the roster maximum.
+    // Rows without an IndexNumber fall back to position.
+    let index_of = |ep: &Value| ep.get("IndexNumber").and_then(Value::as_i64);
+    // The maximum is only trustworthy when every row
+    // carries an IndexNumber; a partial roster falls
+    // back to position rather than crowning a mid-list
+    // episode whose successors lack numbers.
+    if eps.iter().all(|ep| index_of(ep).is_some()) {
+        eps.iter().filter_map(index_of).max() == eps.get(pos).and_then(index_of)
+    } else {
+        pos + 1 == eps.len()
+    }
 }
 
 pub fn normalize_server_url(text: &str) -> Result<String, String> {
@@ -1835,6 +1887,7 @@ impl LocalClient {
         let days = match tier {
             "list" => LIST_CACHE_DAYS.min(cfg.api_days),
             "resume" => RESUME_CACHE_DAYS.min(cfg.api_days),
+            "episodes" => EPISODES_CACHE_DAYS.min(cfg.api_days),
             _ => cfg.api_days,
         };
         days as f64 * 86400.0
@@ -2824,6 +2877,7 @@ impl LocalClient {
         http: &HttpClient,
         cfg: &LocalCfg,
         id: Option<&str>,
+        force: bool,
         server: Option<&str>,
     ) -> LResult<Value> {
         let (server, entry) = self.resolve_named_server(server)?;
@@ -2837,10 +2891,10 @@ impl LocalClient {
                 &server,
                 &entry,
                 "seasons",
-                "meta",
+                "episodes",
                 &format!("Shows/{id}/Seasons"),
                 &params,
-                false,
+                force,
             )
             .await?;
         Ok(json!({"items": items_of(&data), "server": server}))
@@ -2902,7 +2956,7 @@ impl LocalClient {
                 server,
                 entry,
                 &kind,
-                "meta",
+                "episodes",
                 &format!("Shows/{series}/Episodes"),
                 &params,
                 force,
@@ -5537,7 +5591,9 @@ impl LocalClient {
                 subtitle = -1;
             }
         }
-        // episodes_info (meta cached; refresh if playing source absent)
+        // episodes_info (episodes-tier cached; one forced
+        // refresh if the playing source is absent or this
+        // is the cached tail)
         let mut episodes_info = json!([]);
         let id_str = |key: &str| match main.get(key) {
             Some(Value::String(v)) => v.clone(),
@@ -5562,7 +5618,7 @@ impl LocalClient {
             let was_cached =
                 self.read_cache(&file).is_some_and(|(fetched, _)| {
                     let age = now_epoch() - fetched;
-                    age >= 0.0 && age < Self::tier_ttl(cfg, "meta")
+                    age >= 0.0 && age < Self::tier_ttl(cfg, "episodes")
                 });
             if let Ok(v) = self
                 .episodes_for(EpisodesRequest {
@@ -5578,46 +5634,64 @@ impl LocalClient {
             {
                 episodes_info =
                     v.get("items").cloned().unwrap_or_else(|| json!([]));
-                if was_cached
-                    && let Some(chosen) = resolve_playing_source(
+                if was_cached {
+                    // One forced refresh at most, for either
+                    // reason: the playing source is absent
+                    // from the cached roster (a newer version
+                    // landed since), or this is the cached
+                    // tail and a new episode may have landed
+                    // after it. A roster fetched fresh above
+                    // (was_cached false) needs neither.
+                    let tail = episodes_info
+                        .as_array()
+                        .is_some_and(|eps| episode_is_tail(eps, &item_id));
+                    let source_absent = resolve_playing_source(
                         cfg,
                         &main,
                         media_source_id.as_deref(),
                     )
-                {
-                    let chosen_key =
-                        chosen.get("Id").map(id_key).unwrap_or_default();
-                    let mut found = false;
-                    if let Some(eps) = episodes_info.as_array() {
-                        for ep in eps {
-                            let ep_match = ep.get("Id").is_some_and(|id| {
-                                id_key(id)
-                                    == id_key(&Value::String(item_id.clone()))
-                            });
-                            if let Some(sources) =
-                                ep.get("MediaSources").and_then(Value::as_array)
-                            {
-                                for s in sources {
-                                    let item_match =
-                                        s.get("ItemId").is_some_and(|id| {
+                    .is_some_and(|chosen| {
+                        let chosen_key =
+                            chosen.get("Id").map(id_key).unwrap_or_default();
+                        !chosen_key.is_empty()
+                            && !episodes_info.as_array().is_some_and(|eps| {
+                                eps.iter().any(|ep| {
+                                    let ep_match =
+                                        ep.get("Id").is_some_and(|id| {
                                             id_key(id)
                                                 == id_key(&Value::String(
                                                     item_id.clone(),
                                                 ))
                                         });
-                                    if (ep_match || item_match)
-                                        && s.get("Id").is_some_and(|id| {
-                                            id_key(id) == chosen_key
+                                    ep.get("MediaSources")
+                                        .and_then(Value::as_array)
+                                        .is_some_and(|sources| {
+                                            sources.iter().any(|src| {
+                                                let item_match = src
+                                                    .get("ItemId")
+                                                    .is_some_and(|id| {
+                                                        id_key(id)
+                                                            == id_key(
+                                                                &Value::String(
+                                                                    item_id
+                                                                        .clone(
+                                                                        ),
+                                                                ),
+                                                            )
+                                                    });
+                                                (ep_match || item_match)
+                                                    && src
+                                                        .get("Id")
+                                                        .is_some_and(|id| {
+                                                            id_key(id)
+                                                                == chosen_key
+                                                        })
+                                            })
                                         })
-                                    {
-                                        found = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if !found
-                        && !chosen_key.is_empty()
+                                })
+                            })
+                    });
+                    if (tail || source_absent)
                         && let Ok(v) = self
                             .episodes_for(EpisodesRequest {
                                 http,
@@ -6071,6 +6145,7 @@ pub async fn local_api(
                         &http,
                         &cfg,
                         q.get("id").map(String::as_str),
+                        force_param(&q),
                         q.get("server").map(String::as_str),
                     )
                     .await
@@ -6082,7 +6157,7 @@ pub async fn local_api(
                         &cfg,
                         q.get("series_id").map(String::as_str),
                         q.get("season_id").map(String::as_str),
-                        false,
+                        force_param(&q),
                         q.get("server").map(String::as_str),
                     )
                     .await
@@ -7912,7 +7987,7 @@ mod tests {
             .unwrap();
         assert_eq!(str_field(&detail, "server"), server_b);
         let seasons = client
-            .seasons(&http, &cfg, Some("x1"), Some(&server_b))
+            .seasons(&http, &cfg, Some("x1"), false, Some(&server_b))
             .await
             .unwrap();
         assert_eq!(str_field(&seasons, "server"), server_b);
@@ -9193,8 +9268,12 @@ mod tests {
         // upgrades to a version the cached season list
         // predates pays one forced season refresh (item +
         // PlaybackInfo + episodes = 3), so the playlist
-        // carries the new version; the refreshed cache
-        // makes the next play the usual two requests.
+        // carries the new version. This fixture's single
+        // episode is also the cached tail, so the tail
+        // refresh and the source-absent refresh must merge
+        // into that same one request, and the next play
+        // still pays the tail refresh (3 again): a new
+        // episode may have landed after the tail since.
         let body = "{\"Id\":\"285908\",\"SeriesId\":\"100\",\
             \"SeasonId\":\"200\",\"MediaSources\":[\
             {\"Id\":\"mediasource_1\",\"ItemId\":\"1\",\
@@ -9266,12 +9345,13 @@ mod tests {
         );
         assert_eq!(field(elem(eps, 0), "Id").as_str(), Some("2"), "{eps}");
         // Second play: season cache already carries the
-        // encode, back to item + PlaybackInfo.
+        // encode, but the episode is still the cached
+        // tail, so item + PlaybackInfo + tail refresh.
         let _ = client
             .build_play_payload(&http, &cfg, &play_body)
             .await
             .unwrap();
-        assert_eq!(lines.lock().unwrap().len(), 5);
+        assert_eq!(lines.lock().unwrap().len(), 6);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9611,6 +9691,109 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(requests.load(Ordering::Acquire), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn episodes_tier_ttl_is_one_day_others_stay_long() {
+        // Only the season/episode roster ages in a day so
+        // a new episode surfaces; item meta, lists and
+        // resume keep their long tiers, and a smaller
+        // configured api_days still caps every tier.
+        let cfg = LocalCfg {
+            api_days: 180,
+            ..Default::default()
+        };
+        assert_eq!(LocalClient::tier_ttl(&cfg, "episodes"), 86400.0);
+        assert_eq!(LocalClient::tier_ttl(&cfg, "meta"), 180.0 * 86400.0);
+        assert_eq!(LocalClient::tier_ttl(&cfg, "list"), 30.0 * 86400.0);
+        assert_eq!(LocalClient::tier_ttl(&cfg, "resume"), 7.0 * 86400.0);
+        let cfg = LocalCfg {
+            api_days: 0,
+            ..Default::default()
+        };
+        assert_eq!(LocalClient::tier_ttl(&cfg, "episodes"), 0.0);
+    }
+
+    #[test]
+    fn episode_is_tail_matches_last_by_id_or_source_item() {
+        let eps = vec![
+            json!({"Id": "e1"}),
+            json!({"Id": "e2", "MediaSources": [{"ItemId": "alt2"}]}),
+        ];
+        assert!(episode_is_tail(&eps, "e2"));
+        assert!(episode_is_tail(&eps, "alt2"));
+        assert!(!episode_is_tail(&eps, "e1"));
+        assert!(!episode_is_tail(&eps, "missing"));
+        assert!(!episode_is_tail(&[], "e1"));
+        assert!(!episode_is_tail(&eps, ""));
+    }
+
+    #[test]
+    fn episode_is_tail_multi_version_rows_share_max_index() {
+        // The final episode listed as two version rows:
+        // both are the tail, so playing the non-last row
+        // still force-refreshes for a just-landed next
+        // episode.
+        let eps = vec![
+            json!({"Id": "e11", "IndexNumber": 11}),
+            json!({"Id": "e12a", "IndexNumber": 12}),
+            json!({"Id": "e12b", "IndexNumber": 12}),
+        ];
+        assert!(episode_is_tail(&eps, "e12a"));
+        assert!(episode_is_tail(&eps, "e12b"));
+        assert!(!episode_is_tail(&eps, "e11"));
+        // Any row missing IndexNumber makes the maximum
+        // untrustworthy, so the whole roster
+        // conservatively falls back to last-row position
+        // judgment.
+        let eps =
+            vec![json!({"Id": "e1", "IndexNumber": 1}), json!({"Id": "e2"})];
+        assert!(episode_is_tail(&eps, "e2"));
+        assert!(!episode_is_tail(&eps, "e1"));
+    }
+
+    #[tokio::test]
+    async fn detail_roster_repeat_open_zero_button_two_requests() {
+        // Within the episodes-tier TTL a repeat detail
+        // open (seasons + episodes) costs no server
+        // request; the detail refresh button forces
+        // exactly those two, item meta and images
+        // untouched.
+        let (addr, requests) =
+            spawn_counting_server(200, "{\"Items\":[{\"Id\":\"e1\"}]}", 0);
+        let (client, dir) = test_client("detail-roster-refresh");
+        let server = format!("http://{addr}");
+        client.store.put(
+            &server,
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        let http = HttpClient::new().expect("http client");
+        let cfg = LocalCfg {
+            api_days: 180,
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            client
+                .seasons(&http, &cfg, Some("s1"), false, None)
+                .await
+                .unwrap();
+            client
+                .episodes(&http, &cfg, Some("s1"), Some("season1"), false, None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(requests.load(Ordering::Acquire), 2);
+        client
+            .seasons(&http, &cfg, Some("s1"), true, None)
+            .await
+            .unwrap();
+        client
+            .episodes(&http, &cfg, Some("s1"), Some("season1"), true, None)
+            .await
+            .unwrap();
+        assert_eq!(requests.load(Ordering::Acquire), 4);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

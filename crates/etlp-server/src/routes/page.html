@@ -842,6 +842,11 @@ let playedVersion = null;
 // so a poll refresh can refetch exactly the list on screen
 // and drop its result if navigation superseded it.
 let detailEpisodesCtx = null;
+// Series identity of the open detail page (series or
+// episode detail), for the top refresh button: on a
+// detail page it refreshes only this series' season/
+// episode roster, never the image cache or item meta.
+let detailSeriesCtx = null;
 // Monotonic refresh token: two playback sessions ending in
 // quick succession can race their re-reads (the first may
 // take the network refetch path while the second hits the
@@ -1577,6 +1582,7 @@ async function renderFavorites() {
   showBrowse();
   setSideActive("fav");
   currentPage = "favorites";
+  updateTopRefreshTitle();
   const seq = ++renderSeq;
   $("content").innerHTML =
     `<div class="row-title">我的收藏</div>
@@ -1599,6 +1605,7 @@ async function renderAggregateFavorites() {
   showBrowse();
   setSideActive("agg-fav");
   currentPage = "aggregate-favorites";
+  updateTopRefreshTitle();
   const seq = ++renderSeq;
   $("content").innerHTML =
     `<div class="row-title">聚合收藏</div>
@@ -1916,6 +1923,13 @@ function renderDetail(item, defaults = {},
   }
   // Series detail and episode detail both carry season/episode lists.
   const seriesId = isSeries ? item.Id : item.SeriesId;
+  detailSeriesCtx = seriesId ? {
+    seriesId: String(seriesId),
+    currentEpisodeId: isSeries ? null : item.Id,
+    currentSeasonId: isSeries ? null : item.SeasonId,
+    server: detailServer, toggleMark,
+  } : null;
+  updateTopRefreshTitle();
   if (seriesId)
     renderSeasons(seriesId, isSeries ? null : item.Id,
                   isSeries ? null : item.SeasonId, toggleMark,
@@ -1926,7 +1940,8 @@ function renderDetail(item, defaults = {},
 async function renderSeasons(seriesId, currentEpisodeId,
                              currentSeasonId,
                              detailToggleMark = playedToggleSeq,
-                             detailServer = null) {
+                             detailServer = null,
+                             force = false) {
   const area = $("seriesArea");
   const seq = renderSeq;
   // The detail's own server: seasons/episodes bind to it
@@ -1937,9 +1952,10 @@ async function renderSeasons(seriesId, currentEpisodeId,
     (state && state.server) || null;
   try {
     const {items} = await api("seasons?id=" +
-      encodeURIComponent(seriesId) + serverQuery(seasonsServer));
-    if (seq !== renderSeq) return;
-    if (!items.length) { area.innerHTML = '<p class="muted">没有季信息</p>'; return; }
+      encodeURIComponent(seriesId) + (force ? "&force=1" : "") +
+      serverQuery(seasonsServer));
+    if (seq !== renderSeq) return false;
+    if (!items.length) { area.innerHTML = '<p class="muted">没有季信息</p>'; return true; }
     let activeSeason = items.findIndex(s => s.Id === currentSeasonId);
     // Default to the first regular season, not a specials
     // tab the server listed first.
@@ -1955,13 +1971,15 @@ async function renderSeasons(seriesId, currentEpisodeId,
         data-series-id="${esc(seriesId)}"
         data-server="${esc(seasonsServer || "")}"></div>`;
     let loadSeq = 0;
-    const load = async seasonId => {
+    const load = async (seasonId, forceEpisodes = false) => {
       const mySeq = ++loadSeq;
       const toggleMark = playedToggleSeq;
       const loadPlayedVersion = playedVersion;
       const {items: eps} = await api("episodes?series_id=" +
         encodeURIComponent(seriesId) + "&season_id=" +
-        encodeURIComponent(seasonId) + serverQuery(seasonsServer));
+        encodeURIComponent(seasonId) +
+        (forceEpisodes ? "&force=1" : "") +
+        serverQuery(seasonsServer));
       if (seq !== renderSeq || mySeq !== loadSeq) return;
       $("episodeList").innerHTML = eps.map(ep => {
         const url = imgUrl(ep, "Primary", seasonsServer) ||
@@ -2006,8 +2024,41 @@ async function renderSeasons(seriesId, currentEpisodeId,
           .forEach(b => b.classList.toggle("active", b === btn));
         load(btn.dataset.id).catch(e => toast(e.message));
       }));
-    await load(items[activeSeason].Id);
-  } catch (e) { toast(e.message); }
+    await load(items[activeSeason].Id, force);
+    return true;
+  } catch (e) { toast(e.message); return false; }
+}
+
+// Top refresh button title follows the page: home/list
+// clears the browse cache, a series detail refreshes
+// only its season/episode roster (2 requests, image
+// cache and item meta untouched, thumbnails reused).
+function updateTopRefreshTitle() {
+  const btn = $("topRefreshBtn");
+  if (!btn) return;
+  const detail = currentPage === "detail" && detailSeriesCtx;
+  const label = detail
+    ? "刷新剧集列表（图片缓存保留）" : "刷新数据（清缓存）";
+  btn.title = label;
+  btn.setAttribute("aria-label", label);
+}
+async function refreshDetailEpisodes() {
+  const ctx = detailSeriesCtx;
+  if (currentPage !== "detail" || !ctx) return;
+  // Keep the season tab the user is looking at.
+  const seasonId = detailEpisodesCtx &&
+      detailEpisodesCtx.seriesId === ctx.seriesId &&
+      (detailEpisodesCtx.server || null) ===
+        (ctx.server || null)
+    ? detailEpisodesCtx.seasonId : ctx.currentSeasonId;
+  const btn = $("topRefreshBtn");
+  btn.disabled = true;
+  try {
+    const ok = await renderSeasons(ctx.seriesId,
+      ctx.currentEpisodeId, seasonId, ctx.toggleMark,
+      ctx.server, true);
+    if (ok) toast("剧集列表已刷新");
+  } finally { btn.disabled = false; }
 }
 
 // Two extra poster rows under 最新上映: libraries named 新番 first,
@@ -2343,6 +2394,7 @@ async function renderHome(seq, keepExisting = false,
 async function renderList(append = false) {
   currentPage = "list";
   const seq = renderSeq;
+  updateTopRefreshTitle();
   if (!append) { listStart = 0;
     if (listSearch) { setSideActive(null); clearViewActive(); }
     const libBtn = document.querySelector(
@@ -2397,6 +2449,7 @@ async function showView(viewId, pushNav = true, keepExisting = false,
   const seq = ++renderSeq;
   currentView = viewId;
   currentPage = viewId === null ? "home" : "list";
+  updateTopRefreshTitle();
   listParent = viewId; listSearch = null;
   document.querySelectorAll("#viewTabs button").forEach(b => {
     const on = (b.dataset.id || null) === viewId;
@@ -2701,9 +2754,15 @@ for (const id of ["homeBtn", "brandBtn"])
 $("sideAddBtn").addEventListener("click", () => $("addServerBtn").click());
 $("sideSortBtn").addEventListener("click", () => $("sortServersBtn").click());
 $("sideRefreshBtn").addEventListener("click", () => $("refreshBtn").click());
-$("topRefreshBtn").addEventListener("click", () => $("refreshBtn").click());
+$("topRefreshBtn").addEventListener("click", () => {
+  if (currentPage === "detail" && detailSeriesCtx)
+    refreshDetailEpisodes();
+  else
+    $("refreshBtn").click();
+});
 function showEditPanel() {
   currentPage = "panel";
+  updateTopRefreshTitle();
   $("editName").value = state.custom_name || "";
   $("editName").placeholder = state.name || "";
   $("editServer").value = state.server || "";
@@ -2738,6 +2797,7 @@ $("editSaveBtn").addEventListener("click", async () => {
 });
 function showAddPanel() {
   currentPage = "panel";
+  updateTopRefreshTitle();
   $("cancelAddBtn").classList.remove("hidden");
   hidePanels();
   $("browse").classList.add("hidden");
@@ -2785,6 +2845,7 @@ function renderSortList() {
 }
 function showSortPanel() {
   currentPage = "panel";
+  updateTopRefreshTitle();
   sortOrder = (state.servers || []).map(s => s.server);
   renderSortList();
   hidePanels();
@@ -2812,6 +2873,7 @@ $("sortSaveBtn").addEventListener("click", async () => {
 });
 function showAggregatePanel() {
   currentPage = "panel";
+  updateTopRefreshTitle();
   const picked = new Set(state.aggregate_servers || []);
   $("aggregateList").innerHTML = (state.servers || []).map(sv => `
     <label class="agg-row">
@@ -2852,6 +2914,7 @@ async function renderAggregate(term) {
   currentDetailId = null;
   detailPlayedSync = null;
   currentPage = "aggregate";
+  updateTopRefreshTitle();
   setSideActive(null);
   clearViewActive();
   const seq = ++renderSeq;

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Bangumi / Trakt 未匹配或同步错标反馈 (Sync Mismatch)
+    url: https://github.com/PiliPili-Squad/Kiseki/discussions/categories/sync-mismatch
+    about: 某部番剧未命中、拆季标错或集数偏移？请到这里按模板提交元数据与脱敏日志。
+  - name: 使用咨询与交流 (Discussions)
+    url: https://github.com/PiliPili-Squad/Kiseki/discussions
+    about: 配置疑问、mpv 搭配技巧、疑难番剧 subject_map 分享与日常讨论。

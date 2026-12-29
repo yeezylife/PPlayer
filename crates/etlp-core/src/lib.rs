@@ -12,7 +12,7 @@ mod playback;
 mod player;
 
 pub use agent::{
-    CLIENT_NAME, CLIENT_VERSION, UA_DOWNLOAD, UA_ETLP, UA_PREFETCH,
+    CLIENT_NAME, CLIENT_VERSION, UA_DOWNLOAD, UA_KISEKI, UA_PREFETCH,
     auth_headers, device_name, wire_device_id,
 };
 pub use error::{CoreError, Result};

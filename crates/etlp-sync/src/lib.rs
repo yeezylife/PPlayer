@@ -96,7 +96,7 @@ pub(crate) fn build_http_client(
     proxy: &SyncProxy,
 ) -> reqwest::Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
-        .user_agent(etlp_core::UA_ETLP)
+        .user_agent(etlp_core::UA_KISEKI)
         .timeout(timeout);
 
     if proxy.enabled {

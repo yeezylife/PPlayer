@@ -5417,7 +5417,10 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/me"))
-            .and(wiremock::matchers::header("user-agent", etlp_core::UA_ETLP))
+            .and(wiremock::matchers::header(
+                "user-agent",
+                etlp_core::UA_KISEKI,
+            ))
             .respond_with(ResponseTemplate::new(200))
             .mount(&server)
             .await;

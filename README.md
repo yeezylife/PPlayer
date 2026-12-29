@@ -28,36 +28,41 @@ English · [简体中文](README.zh-CN.md)
 
 ## Features
 
-- Resolves Bangumi split-cour seasons, mislabeled scraper IDs, and same-day releases automatically, with Emby history backfill, manual overrides, and one-click search.
-- Pushes watched episodes, movies, and resume points to Trakt, with unified post-play desktop summaries and direct Overview links for both Bangumi and Trakt.
-- Launches mpv immediately on the selected episode while queuing the rest of the season in your chosen release, preserving direct .strm playback and ASS subtitles.
-- Mounts all Emby external subtitles with native titles, carries manual subtitle switches across episodes, and injects Emby chapters.
-- Tracks episodes by identity so reordering or removing items in the mpv playlist never mis-marks progress, and reconnects over IPC if Kiseki restarts mid-playback.
+- Resolves Bangumi split cours and same-day releases, with Emby history backfill.
+- Syncs Trakt episodes, movies, and progress, with shared Bangumi/Trakt summaries & links.
+- Launches mpv immediately and queues the season by chosen release with preference fallback.
+- Loads all Emby external subtitles with original titles, sticky choices, and Emby chapters.
+- Tracks episodes by identity across playlist edits; reconnects to mpv if Kiseki restarts.
 
 <details>
 <summary>Under the hood: Bangumi matching &amp; season-wide release lock</summary>
 
-- **Bangumi resolution**: Checks manual `subject_map` first → filters non-anime via Emby/TMDB genres (built-in read-only TMDB fallback key) → searches with Emby/TMDB dual air dates (`±2d` → `±15d` → text) and CJK aliases (`JP / CN / TW / HK`) → traverses `Prequel` / `Sequel` and franchise / spin-off relations with 30-day causal pruning → disambiguates same-day episodes with `±1` week drift protection → commits batched `PATCH` updates (handles transient `429`/`5xx` retries with legacy search failover on `503`).
-- **Season-wide release lock**: Auto-detects `AlternateMediaSources` and falls back through parameterized episode naming templates, raw derivations, release fingerprints, and built-in priority tags, with per-episode `PlaySessionId` and 302 pre-resolution.
+- **Bangumi resolution**: Checks manual `subject_map` first → filters non-anime via Emby/TMDB genres (built-in read-only TMDB fallback key) → searches with Emby/TMDB dual air dates (`±2d` → `±15d` → text) and CJK aliases (`JP / CN / TW / HK`) → traverses `Prequel` / `Sequel` and franchise / spin-off relations with 30-day causal pruning → validates episode air dates within `±2d` with same-day disambiguation and `±1`-week drift protection → commits batched `PATCH` updates (handles transient `429`/`5xx` retries with legacy search failover on `503`).
+- **Season-wide release lock**: Auto-detects `AlternateMediaSources` on newer servers and falls back through parameterized episode naming templates, raw derivations, release fingerprints, and built-in priority tags, with per-episode `PlaySessionId` and 302 pre-resolution.
+
+Ran into an unmatched anime or wrong season? Report it in [Sync Mismatch](https://github.com/PiliPili-Squad/Kiseki/discussions/categories/sync-mismatch).
 
 </details>
 
-## Positioning
+## Who It's For
 
-- Drives your existing local mpv over JSON IPC, keeping your own `mpv.conf`, shaders, and scripts intact instead of bundling a closed player.
-- Runs locally from the browser with zero server-side setup — no admin access, plugins, or per-server webhooks required (supports browser-accessible Emby servers; Jellyfin support is experimental).
-- Triggers progress write-back and watch-history sync on desktop playback; if you mainly watch on mobile or TV devices, a server-side webhook sync tool is a better fit.
+- If you watch Emby with your own `mpv` config, shaders, and scripts;
+- If you pick a preferred release and subtitles once and hate redoing it every episode;
+- If you scrobble to Bangumi or Trakt and want truly hands-off sync without rechecking;
+- If you watch mostly on desktop and prefer not to keep a separate sync service running.
+
+Occasional mobile or TV plays still backfill automatically; if you mainly watch on phones or TVs, a self-hosted sync service fits you better.
 
 ## Quick Start
 
-**Requirements:** a local player (`mpv` recommended, or `IINA` on macOS) and a userscript manager (Tampermonkey or Violentmonkey).
+Requirements: a local player (e.g. `mpv` / macOS `IINA`) and Tampermonkey / Violentmonkey.
 
-1. **Install Kiseki** — Download for Windows, macOS, or Linux from [Releases](https://github.com/PiliPili-Squad/Kiseki/releases).
-2. **Add the userscript** — Install **Kiseki** from [Greasy Fork](https://greasyfork.org/scripts/613472-kiseki) (or install [`kiseki.user.js`](https://raw.githubusercontent.com/PiliPili-Squad/Kiseki/main/assets/userscripts/kiseki.user.js) directly from this repo).
+1. Download Kiseki for Windows, macOS, or Linux from [Releases](https://github.com/PiliPili-Squad/Kiseki/releases).
+2. Install the userscript from [Greasy Fork](https://greasyfork.org/scripts/613472-kiseki), or directly via [`kiseki.user.js`](https://raw.githubusercontent.com/PiliPili-Squad/Kiseki/main/assets/userscripts/kiseki.user.js).
    > Upgrading from etlp? Uninstall the old **etlp** userscript first — the renamed Kiseki script is treated as a separate script, and running both can double-fire playback requests.
-3. **Configure once, then play** — Open Kiseki to pick your player (and optionally connect Bangumi or Trakt), then play as usual in the Emby or Jellyfin web UI. Closing the window leaves Kiseki running in the tray.
+3. Open Kiseki, pick your player (optional Bangumi/Trakt), then play in Emby/Jellyfin web UI.
 
-The local bridge listens only on `127.0.0.1:58000`, with secret redaction in logs enabled by default.
+Closing the window leaves Kiseki running in the tray (`127.0.0.1:58000`, with log redaction on by default).
 
 <details>
 <summary>First launch blocked by macOS or Windows?</summary>
@@ -74,11 +79,13 @@ Release builds are currently unsigned:
 
 ## Compatibility
 
-| Combination | Support |
-| --- | --- |
-| **Emby** + **mpv** (Windows, macOS, Linux) or **IINA** (macOS) | **Full** — live progress, async season queue, external subtitles & chapters |
-| **Jellyfin** + **mpv** or **IINA** | **Experimental** — playback and write-back work; some server features vary |
-| **PotPlayer · VLC · MPC-HC · DandanPlay** | **Basic** — launch and on-exit progress write-back |
+| Combination | Support | Details |
+| --- | --- | --- |
+| Emby + mpv / IINA | Full | Live progress, async season queue, external subtitles & chapters |
+| Jellyfin + mpv / IINA | Experimental | Playback and write-back work; some server features vary |
+| PotPlayer · VLC · MPC-HC · DandanPlay | Basic | Launch and on-exit progress write-back |
+
+`mpv`: Windows, macOS, Linux · `IINA`: macOS.
 
 <details>
 <summary>Headless CLI, config paths &amp; building from source</summary>

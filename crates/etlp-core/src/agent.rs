@@ -7,7 +7,7 @@
 //! Policy: every server-facing request presents the same fixed Tsukimi
 //! identity. [`UA_PREFETCH`] and [`UA_DOWNLOAD`] are retained as separate
 //! constants only to preserve the call-site interface; they hold the same
-//! value as [`UA_ETLP`] and deliberately offer a server no way to
+//! value as [`UA_KISEKI`] and deliberately offer a server no way to
 //! distinguish prefetch or download traffic.
 
 /// Default `User-Agent` for all server-facing requests, including
@@ -15,17 +15,17 @@
 /// `dev.user_agent` no longer overrides it (the config field is retained
 /// but inert). Local player-control clients (VLC / MPC / DanDan) still use
 /// their HTTP library's default agent, but they only talk to 127.0.0.1.
-pub const UA_ETLP: &str = "Tsukimi/26.11.1 - linux";
+pub const UA_KISEKI: &str = "Tsukimi/27.1.1 - windows";
 
 /// `User-Agent` for prefetch background downloads (not user-configurable).
-pub const UA_PREFETCH: &str = "Tsukimi/26.11.1 - linux";
+pub const UA_PREFETCH: &str = "Tsukimi/27.1.1 - windows";
 
 /// `User-Agent` for active media downloads (not user-configurable).
-pub const UA_DOWNLOAD: &str = "Tsukimi/26.11.1 - linux";
+pub const UA_DOWNLOAD: &str = "Tsukimi/27.1.1 - windows";
 
 /// Emby-facing client identity (Tsukimi-compatible).
 pub const CLIENT_NAME: &str = "Tsukimi";
-pub const CLIENT_VERSION: &str = "26.11.1";
+pub const CLIENT_VERSION: &str = "27.1.1";
 
 /// 32-hex device ids are hyphenated 8-4-4-4-12 lowercase; else passthrough.
 #[must_use]
@@ -101,9 +101,9 @@ mod tests {
 
     #[test]
     fn agents_follow_product_version_form() {
-        assert_eq!(UA_ETLP, "Tsukimi/26.11.1 - linux");
-        assert_eq!(UA_PREFETCH, UA_ETLP);
-        assert_eq!(UA_DOWNLOAD, UA_ETLP);
+        assert_eq!(UA_KISEKI, "Tsukimi/27.1.1 - windows");
+        assert_eq!(UA_PREFETCH, UA_KISEKI);
+        assert_eq!(UA_DOWNLOAD, UA_KISEKI);
     }
 
     // Identity shape guards: if an upstream merge reverts the client
@@ -111,7 +111,7 @@ mod tests {
     #[test]
     fn client_identity_is_tsukimi() {
         assert_eq!(CLIENT_NAME, "Tsukimi");
-        assert_eq!(CLIENT_VERSION, "26.11.1");
+        assert_eq!(CLIENT_VERSION, "27.1.1");
     }
 
     #[test]
@@ -155,7 +155,7 @@ mod tests {
         assert!(
             auth.contains(
                 ",DeviceId=01234567-89ab-cdef-0123-456789abcdef,\
-                 Version=26.11.1,UserId=user1"
+                 Version=27.1.1,UserId=user1"
             ),
             "{auth}"
         );

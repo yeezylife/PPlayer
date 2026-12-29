@@ -5,7 +5,7 @@ resolver = "3"
 
 [package]
 name = "etlp-gui"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.89"
 license = "GPL-3.0-or-later"
@@ -15,6 +15,10 @@ description = "GUI desktop app for Kiseki powered by Tauri v2"
 [lib]
 name = "etlp_gui_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "Kiseki"
+path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

@@ -1,0 +1,44 @@
+title: "[Sync Mismatch] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前简短说明：`S0` 特别篇、`E0` 集数、非动画流派（`genres`）及 Bangumi 未收录条目默认不自动同步，可直接在「设置 → Bangumi → 手动映射」配置 `subject_map`；其余未命中、拆季标错或集数偏移欢迎反馈。
+
+  - type: input
+    id: title_and_ep
+    attributes:
+      label: 剧名与季集号 / Title & Episode
+      placeholder: "例如：葬送的芙莉莲 S02E01（电影填片名即可）"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: symptom
+    attributes:
+      label: 实际表现 / Observed Result
+      options:
+        - 未匹配到条目（Unmatched）
+        - 标错到其他条目或错误季
+        - 条目正确，但集数偏移 / 漏标
+        - Emby 历史回补异常
+        - 其他
+    validations:
+      required: true
+
+  - type: input
+    id: expected_bgm
+    attributes:
+      label: 预期 Bangumi 条目链接（选填）/ Expected Bangumi URL (optional)
+      placeholder: "例如：https://bgm.tv/subject/xxxxx（顺手填即可，不确定可留空）"
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: kiseki.log 日志片段 / Sanitized Logs
+      description: 贴出触发同步前后包含 `bangumi:` 的日志即可（日志默认已自动脱敏；如方便可先在设置切为 DEBUG 级别再复现一次，无需手查 TMDB ID 与日期）。
+      render: text
+    validations:
+      required: true

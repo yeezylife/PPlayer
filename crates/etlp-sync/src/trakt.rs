@@ -2762,7 +2762,10 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/oauth/device/code"))
-            .and(wiremock::matchers::header("user-agent", etlp_core::UA_ETLP))
+            .and(wiremock::matchers::header(
+                "user-agent",
+                etlp_core::UA_KISEKI,
+            ))
             .respond_with(ResponseTemplate::new(200).set_body_json(
                 serde_json::json!({
                     "device_code":      "d",

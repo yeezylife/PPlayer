@@ -2781,7 +2781,7 @@ fn version_eq(a: &str, b: &str) -> bool {
 /// proxy settings.
 ///
 /// The config is read on every call, so toggling the proxy switch takes effect
-/// immediately without restarting the app. The standard [`etlp_core::UA_ETLP`]
+/// immediately without restarting the app. The standard [`etlp_core::UA_KISEKI`]
 /// user agent is always used — callers must not hand-craft one.
 fn build_proxied_http_client() -> Result<HttpClient, String> {
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
@@ -4230,7 +4230,7 @@ FINAL_TARGET="$TARGET"
 # Wait for the running app to exit so its bundle can be replaced safely.
 while kill -0 "$PID" 2>/dev/null; do sleep 0.3; done
 
-MOUNT=$(mktemp -d /tmp/etlp-update.XXXXXX)
+MOUNT=$(mktemp -d /tmp/kiseki-update.XXXXXX)
 cleanup() {
     rc=$?
     hdiutil detach "$MOUNT" >/dev/null 2>&1 || true
@@ -4336,7 +4336,7 @@ fn apply_installer_inner(
 
     let pid = std::process::id();
     let script_path =
-        std::env::temp_dir().join(format!("etlp-update-{pid}.sh"));
+        std::env::temp_dir().join(format!("kiseki-update-{pid}.sh"));
     std::fs::write(&script_path, MACOS_UPDATE_SCRIPT)
         .map_err(|e| format!("write install script: {e}"))?;
 
@@ -4542,7 +4542,7 @@ while kill -0 "$PID" 2>/dev/null; do sleep 0.3; done
 "$NEW" &
 "#;
         let script_path =
-            std::env::temp_dir().join(format!("etlp-update-launch-{pid}.sh"));
+            std::env::temp_dir().join(format!("kiseki-update-launch-{pid}.sh"));
         std::fs::write(&script_path, script)
             .map_err(|e| format!("write launch script: {e}"))?;
         std::process::Command::new("/bin/sh")
@@ -4591,7 +4591,7 @@ UPDATED=1
 "#;
 
     let script_path =
-        std::env::temp_dir().join(format!("etlp-update-{pid}.sh"));
+        std::env::temp_dir().join(format!("kiseki-update-{pid}.sh"));
     std::fs::write(&script_path, script)
         .map_err(|e| format!("write install script: {e}"))?;
     std::process::Command::new("/bin/sh")
@@ -4680,7 +4680,7 @@ pub async fn download_and_apply_update(
     // Portable installations stage updates inside the exe directory;
     // installer builds use the system temp directory (auto-cleaned on reboot).
     let dl_dir = etlp_server::platform::portable_update_dir()
-        .unwrap_or_else(|| std::env::temp_dir().join("etlp-update"));
+        .unwrap_or_else(|| std::env::temp_dir().join("kiseki-update"));
 
     let dl_dir_c = dl_dir.clone();
     tauri::async_runtime::spawn_blocking(move || {

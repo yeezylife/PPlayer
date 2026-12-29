@@ -6029,7 +6029,7 @@ impl LocalClient {
                 "playlistInfo": [],
                 "gmInfo": {"script": {"version": version},
                            "scriptHandler": "localBrowser", "version": version},
-                "userAgent": etlp_core::UA_ETLP,
+                "userAgent": etlp_core::UA_KISEKI,
             },
         }))
     }

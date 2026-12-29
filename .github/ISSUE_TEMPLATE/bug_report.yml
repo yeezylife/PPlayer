@@ -1,0 +1,58 @@
+name: Bug Report / 问题反馈
+description: Report a bug or unexpected behavior in Kiseki / 反馈程序异常、崩溃或播放与同步故障
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        如果是 **Bangumi / Trakt 某部番剧未匹配或标错季/集**，请直接前往 [Discussions → Sync Mismatch](https://github.com/PiliPili-Squad/Kiseki/discussions/categories/sync-mismatch) 反馈，方便按条目归档与排查。
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: 操作系统 / OS
+      options:
+        - Windows 11 / 10 (NSIS 安装版)
+        - Windows 11 / 10 (便携版 Portable)
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x64)
+        - Linux (AppImage)
+        - CLI 无界面版
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Kiseki 版本 / Version
+      placeholder: "例如：v0.4.0 或 nightly-xxxxxxx"
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: 播放器与媒体服务器 / Player & Media Server
+      placeholder: "例如：mpv 0.39 + Emby 4.8 + Tampermonkey"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述与复现步骤 / Description & Steps to Reproduce
+      placeholder: |
+        1. 做了什么操作
+        2. 预期行为是什么
+        3. 实际发生了什么（可附截图）
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志 / Logs (kiseki.log)
+      description: 日志默认已自动脱敏；复现前可在设置中将日志级别切为 DEBUG 以获取完整上下文。
+      render: text
+    validations:
+      required: false

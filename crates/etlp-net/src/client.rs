@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use crate::UA_ETLP;
+use crate::UA_KISEKI;
 use crate::url_tools::safe_url;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, LOCATION, USER_AGENT};
 use reqwest::redirect::Policy;
@@ -95,7 +95,7 @@ pub struct HttpClientBuilder {
     cert_verify: bool,
     timeout: Option<Duration>,
     retry: u32,
-    /// User-Agent for normal requests. `None` → [`UA_ETLP`].
+    /// User-Agent for normal requests. `None` → [`UA_KISEKI`].
     user_agent: Option<String>,
 }
 
@@ -156,7 +156,7 @@ impl HttpClientBuilder {
 
     /// Override the User-Agent for normal requests.
     ///
-    /// Empty strings fall back to [`UA_ETLP`].
+    /// Empty strings fall back to [`UA_KISEKI`].
     #[must_use]
     pub fn user_agent(mut self, ua: Option<String>) -> Self {
         self.user_agent = ua.filter(|s| !s.is_empty());
@@ -175,7 +175,7 @@ impl HttpClientBuilder {
         let follow = build_inner(&proxies, self.cert_verify, timeout, true)?;
         let no_follow =
             build_inner(&proxies, self.cert_verify, timeout, false)?;
-        let ua = self.user_agent.unwrap_or_else(|| UA_ETLP.to_owned());
+        let ua = self.user_agent.unwrap_or_else(|| UA_KISEKI.to_owned());
         Ok(HttpClient {
             follow,
             no_follow,
@@ -821,7 +821,7 @@ mod tests {
             .build()
             .expect("client");
         // Verify the effective UA is the built-in default, not empty.
-        assert_eq!(client.user_agent, UA_ETLP);
+        assert_eq!(client.user_agent, UA_KISEKI);
     }
 
     #[tokio::test]

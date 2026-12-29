@@ -914,7 +914,7 @@ const DEFAULT_CONFIG_TOML: &str = "\
 # log_max_files = 7      # number of rotated log files to keep (1–14)
 # kill_process_at_start = true
 # pretty_title = true
-# user_agent = \"etlp\"   # inert: identity is fixed to Tsukimi, this no longer takes effect
+# user_agent = \"Kiseki\"   # inert: identity is fixed to Tsukimi, this no longer takes effect
 ";
 
 #[cfg(test)]

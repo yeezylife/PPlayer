@@ -346,7 +346,7 @@ pub fn build_args(args: &LaunchArgs, ipc: &IpcPath) -> Vec<String> {
     }
     // Fixed Tsukimi UA so stream/subtitle fetches present the same
     // client as the API identity; do not drop or make configurable.
-    cmd.push(format!("--user-agent={}", etlp_core::UA_ETLP));
+    cmd.push(format!("--user-agent={}", etlp_core::UA_KISEKI));
     if let Some(sub) = &args.sub.external
         && !is_iina
         && !is_mpvnet

@@ -1,0 +1,19 @@
+name: Feature Request / 功能建议
+description: Suggest an enhancement or improvement / 提出体验优化或新功能建议
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景与痛点 / Use Case & Problem
+      description: 请先描述你在真实观影或追番场景中遇到的具体不便。
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望的行为或方案 / Proposed Behavior
+      description: 你希望 Kiseki 如何处理？如有参考实现或边界条件也欢迎补充。
+    validations:
+      required: true

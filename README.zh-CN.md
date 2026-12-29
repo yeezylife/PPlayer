@@ -28,36 +28,41 @@
 
 ## 核心特性
 
-- 自动解析 Bangumi 多季拆条目、错标 ID 与同日多更，并自动回补 Emby 历史已看记录。
-- 支持 Trakt 剧集、电影与续播点推送，并与 Bangumi 统一呈现播后桌面汇总及概览页直达链接。
-- 点播当前集立刻拉起 mpv，后台按选定压制/字幕组补全整季队列，保留 .strm 直链与 ASS 特效字幕。
-- 挂载全量 Emby 外挂字幕并保留原始标题，切集延续手动切换的字幕轨，并自动注入章节标记。
-- 按剧集身份追踪精确进度，播放列表内调序或移除剧集不错标，重启 Kiseki 后自动重连运行中的 mpv。
+- 自动解析 Bangumi 多季拆分条目与同日多更，并支持 Emby 历史已看回补。
+- 支持 Trakt 剧集、电影与续播点同步，并与 Bangumi 统一呈现播后桌面汇总及概览页直达链接。
+- 点播当前集立刻拉起 mpv，后台按选定版本与偏好回退补全整季队列。
+- 加载全量 Emby 外挂字幕并保留原始标题，切集延续手动切换的字幕轨，并导入 Emby 章节标记。
+- 按剧集身份追踪进度，调整播放列表不错标，重启 Kiseki 后自动重连运行中的 mpv。
 
 <details>
 <summary>实现机制：Bangumi 匹配链路与整季锁定同一发行组</summary>
 
-- **Bangumi 匹配**：优先命中手动 `subject_map` → 通过 Emby/TMDB 流派过滤非动画（内置只读 TMDB 兜底 Key）→ 融合 Emby/TMDB 双源首播日与日 / 简 / 繁 / 港别名三级检索（`±2 天` → `±15 天` → 纯文本）→ 沿「前传 / 续集」及跨世界观关系图谱遍历并做 30 天因果剪枝 → 同日多集消歧与 `±1` 周漂移保护 → 分批 `PATCH` 提交（覆盖 `429`/`5xx` 瞬态重试，v0 搜索返回 `503` 时自动切换旧版接口兜底）。
-- **整季锁定同一发行组**：自动探测服务端 `AlternateMediaSources`，依次通过参数化剧集命名模板、Raw 原档衍生、版本指纹与内置偏好标签逐级回退；为各集分配独立 `PlaySessionId` 防 403，并预解析 302 重定向。
+- **Bangumi 匹配**：优先命中手动 `subject_map` → 通过 Emby/TMDB 流派过滤非动画（内置只读 TMDB 兜底 Key）→ 融合 Emby/TMDB 双源首播日与日 / 简 / 繁 / 港别名三级检索（`±2 天` → `±15 天` → 纯文本）→ 沿「前传 / 续集」及跨世界观关系图谱遍历并做 30 天因果剪枝 → 校验候选条目含 `±2 天` 内播出集并按容差匹配、同日多集消歧与 `±1` 周漂移保护 → 分批 `PATCH` 提交（覆盖 `429`/`5xx` 瞬态重试，v0 搜索返回 `503` 时自动切换旧版接口兜底）。
+- **整季锁定同一发行组**：自动探测新版服务端 `AlternateMediaSources`，依次通过参数化剧集命名模板、Raw 原档衍生、版本指纹与内置偏好标签逐级回退；为各集分配独立 `PlaySessionId` 防 403，并预解析 302 重定向。
+
+遇到番剧未匹配或拆季标错，欢迎到 [Sync Mismatch](https://github.com/PiliPili-Squad/Kiseki/discussions/categories/sync-mismatch) 提交反馈。
 
 </details>
 
-## 定位与边界
+## 适合谁
 
-- 通过 JSON IPC 接入你本地既有的 mpv，完整保留 `mpv.conf`、着色器与脚本，而非打包封闭播放器。
-- 在浏览器端本地拦截起播与匹配，无需媒体服务器管理员权限，也无需逐服配置插件或 Webhook（适用于允许网页端访问的 Emby，Jellyfin 为实验性支持）。
-- 进度回写与追番同步在电脑播放时触发；如果你主要在手机、电视等多端观看，服务端同步类工具会更合适。
+- 如果你也在 Emby 追剧，习惯沿用自己调顺手的 `mpv` 配置、着色器与脚本；
+- 如果你也习惯挑好偏好的版本与字幕，希望整季无缝延续、不想每切一集都重新折腾；
+- 如果你也在用 Bangumi 或 Trakt 记录打卡，想要真正省心的自动同步，不必在追完后反复核对与补改；
+- 如果你也主要在电脑前观看，不想为了同步再去常驻一套独立服务。
+
+偶尔在手机或电视看过的集数，回到电脑时也会自动回补；如果长期以手机或电视为主，独立部署的同步服务会更适合你。
 
 ## 快速开始
 
-**前置准备：** 本地播放器（推荐 `mpv`，macOS 也可用 `IINA`）与浏览器脚本管理器（Tampermonkey 或 Violentmonkey）。
+前置准备：本地播放器（推荐 `mpv`，macOS 可用 `IINA`）与 Tampermonkey / Violentmonkey。
 
-1. **安装 Kiseki** — 前往 [发布页](https://github.com/PiliPili-Squad/Kiseki/releases) 下载对应平台版本。
-2. **安装油猴脚本** — 前往 [Greasy Fork](https://greasyfork.org/zh-CN/scripts/613472-kiseki) 安装 **Kiseki**（或直接一键安装仓库内的 [`kiseki.user.js`](https://raw.githubusercontent.com/PiliPili-Squad/Kiseki/main/assets/userscripts/kiseki.user.js)）。
+1. 前往 [发布页](https://github.com/PiliPili-Squad/Kiseki/releases) 下载对应平台版本的 Kiseki。
+2. 前往 [Greasy Fork](https://greasyfork.org/zh-CN/scripts/613472-kiseki) 安装 Kiseki 油猴脚本，或直接安装 [`kiseki.user.js`](https://raw.githubusercontent.com/PiliPili-Squad/Kiseki/main/assets/userscripts/kiseki.user.js)。
    > 从 etlp 升级？请先卸载旧的 **etlp** 油猴脚本——改名后的 Kiseki 脚本会被视为独立脚本，两者并存可能重复发出播放请求。
-3. **首次配置并点播** — 打开 Kiseki 选好播放器（按需配置 Bangumi / Trakt），之后在 Emby / Jellyfin 网页端正常点播即可；关闭窗口后留在系统托盘运行。
+3. 打开 Kiseki 选好播放器（按需连接 Bangumi / Trakt），之后在 Emby / Jellyfin 网页端正常点播即可。
 
-Kiseki 仅在本地监听 `127.0.0.1:58000`，日志默认自动脱敏。
+关闭窗口后留在系统托盘运行（仅监听本地 `127.0.0.1:58000`，日志默认自动脱敏）。
 
 <details>
 <summary>首次启动被 macOS 或 Windows 拦截？</summary>
@@ -74,11 +79,13 @@ Kiseki 仅在本地监听 `127.0.0.1:58000`，日志默认自动脱敏。
 
 ## 兼容说明
 
-| 组合 | 支持程度 |
-| --- | --- |
-| **Emby** + **mpv**（Windows / macOS / Linux）或 **IINA**（macOS） | **完整支持** — 实时进度、异步整季队列、全量外挂字幕与章节 |
-| **Jellyfin** + **mpv** 或 **IINA** | **实验性支持** — 基础播放与进度回写可用，部分服务端特性有差异 |
-| **PotPlayer · VLC · MPC-HC · DandanPlay** | **基础支持** — 拉起播放与退出时回写进度 |
+| 组合 | 支持程度 | 说明 |
+| --- | --- | --- |
+| Emby + mpv / IINA | 完整支持 | 实时进度、异步整季队列、全量外挂字幕与章节 |
+| Jellyfin + mpv / IINA | 实验性支持 | 基础播放与进度回写可用，部分服务端特性有差异 |
+| PotPlayer · VLC · MPC-HC · DandanPlay | 基础支持 | 拉起播放与退出时回写进度 |
+
+`mpv`：Windows / macOS / Linux · `IINA`：macOS。
 
 <details>
 <summary>无界面 CLI、配置路径与源码构建</summary>

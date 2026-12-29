@@ -1,95 +1,32 @@
 # Kiseki Userscript
 
-[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](../../LICENSE)
-[![Linux](https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black)](https://github.com/PiliPili-Squad/Kiseki/releases)
-[![macOS](https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=white)](https://github.com/PiliPili-Squad/Kiseki/releases)
-[![Windows](https://img.shields.io/badge/Windows-0078D4?logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9Ii0yIC0yIDI4IDI4IiBmaWxsPSJ3aGl0ZSI%2BPHBhdGggZD0iTTAgMy40NDkgOS43NSAyLjF2OS40NTFIMG0xMC45NDktOS42MDJMMjQgMHYxMS40SDEwLjk0OU0wIDEyLjZoOS43NXY5LjQ1MUwwIDIwLjY5OU0xMC45NDkgMTIuNkgyNFYyNGwtMTIuOS0xLjgwMSIvPjwvc3ZnPg==&logoColor=white)](https://github.com/PiliPili-Squad/Kiseki/releases)
+Companion browser script for [Kiseki](https://github.com/PiliPili-Squad/Kiseki): hands off Emby (and experimental Jellyfin) web playback to your local `mpv` / `IINA` setup, with automatic Bangumi & Trakt watch-history sync.
 
-GitHub: <https://github.com/PiliPili-Squad/Kiseki>
+> Requires the desktop [Kiseki](https://github.com/PiliPili-Squad/Kiseki/releases) app running locally (`127.0.0.1:58000`). Your existing `mpv.conf`, shaders, and scripts stay untouched.
 
-Userscript file: [`kiseki.user.js`](./kiseki.user.js)
+## Features
 
-**Kiseki** is a media-player bridge primarily built for Emby, Jellyfin, and Plex.
-It runs a lightweight local HTTP service that receives playback requests from a
-browser userscript and dispatches them to a local media player, handling
-playlist construction, progress write-back, and optional watch-history sync.
+- Resolves Bangumi split cours and same-day releases, with Emby history backfill.
+- Syncs Trakt episodes, movies, and progress, with shared Bangumi/Trakt summaries & links.
+- Launches `mpv` immediately and queues the season by chosen release with preference fallback.
+- Loads all Emby external subtitles with original titles, sticky choices, and Emby chapters.
+- Migrates legacy `etlp` settings automatically; change the local port in the script menu.
 
-## Key Features
+## Quick Start
 
-- Supports **mpv · iina · vlc · mpc-hc · potplayer · dandanplay**
-- Playlist management with version/subtitle preference filtering
-- Progress write-back to Emby (Jellyfin: **experimental, untested**)
-- Trakt.tv and Bangumi.tv watch-history sync
-- Concurrent download manager with pause / resume and rate limiting
-- Native GUI for macOS and Windows (Tauri, vibrancy on macOS)
+1. Download Kiseki for Windows, macOS, or Linux from [GitHub Releases](https://github.com/PiliPili-Squad/Kiseki/releases).
+2. Install this userscript via Tampermonkey or Violentmonkey.
+3. Open Kiseki to pick your player (and optionally connect Bangumi or Trakt), then play from the Emby or Jellyfin web UI.
 
-## Userscript Features
+## First-Launch Note
 
-- Uses `/kiseki` first, then falls back to `/etlp` and legacy `/embyToLocalPlayer`.
-- Keeps Plex compatible through `/plexToLocalPlayer`.
-- Lets you configure the local service port from the userscript menu.
-- Shows localized in-page notifications instead of browser alerts.
-- Avoids the Emby incompatible-stream flicker by intercepting playback early.
-- Preserves existing userscript settings automatically when upgrading from `etlp`.
+Release builds are currently unsigned:
 
-## Install the Companion App
+- **macOS** ("Kiseki is damaged and can't be opened"): run `sudo xattr -dr com.apple.quarantine /Applications/Kiseki.app` once.
+- **Windows**: choose **More info → Run anyway** in SmartScreen; extract portable builds outside `C:\Program Files\` so local `config/` and `data/` folders stay writable.
 
-1. Open the release page:
-   <https://github.com/PiliPili-Squad/Kiseki/releases>
-2. Download the package for your platform.
-3. Install and start the app.
-4. Keep the userscript port the same as the app service port.
+## Links & Feedback
 
-Recommended packages:
-
-- macOS: download the `.dmg`, then drag the app into `Applications`.
-- Windows: download the `.msi` or `.exe`, then run the installer.
-- Windows Portable: download the `.zip`, extract it, then run `Kiseki.exe`.
-
-The default service port is `58000`.
-
-## First-Launch Security Prompts
-
-The release builds are not code-signed with paid Apple/Microsoft certificates,
-so macOS or Windows may show generic security prompts on first launch. This is
-expected for unsigned builds.
-
-### macOS: app is damaged or cannot be opened
-
-If macOS says `Kiseki` is damaged or cannot be opened, remove the quarantine
-attribute once and reopen the app:
-
-```bash
-sudo xattr -dr com.apple.quarantine /Applications/Kiseki.app
-```
-
-### Windows: Defender, firewall, or antivirus prompt
-
-Allow the app through Windows Firewall and add it to your antivirus allow-list
-if needed. For SmartScreen, choose **More info** and then **Run anyway**.
-
-### Windows Portable: cannot run from `C:\` or `Program Files`
-
-The portable build stores `config/` and `data/` next to the executable. Drive
-roots, `C:\Program Files\`, and folders with restrictive NTFS permissions may
-require administrator rights. Prefer a user-writable directory such as:
-
-```text
-C:\Users\<you>\Apps\kiseki\
-```
-
-If the app asks for UAC elevation, allow it or move the portable folder to a
-location where your user account has write permission.
-
-## Acknowledgements
-
-- Earlier versions and migration compatibility build on
-  [`PiliPili-Team/etlp`](https://github.com/PiliPili-Team/etlp).
-- The browser communication protocol was inspired by
-  [`kjtsune/embyToLocalPlayer`](https://github.com/kjtsune/embyToLocalPlayer).
-
-## More Guidance
-
-For full troubleshooting, read the main README:
-
-<https://github.com/PiliPili-Squad/Kiseki/blob/main/README.md>
+- Repository: [PiliPili-Squad/Kiseki](https://github.com/PiliPili-Squad/Kiseki)
+- Sync mismatch reports (Bangumi / Trakt): [Discussions · Sync Mismatch](https://github.com/PiliPili-Squad/Kiseki/discussions/categories/sync-mismatch)
+- Bug reports: [Issues](https://github.com/PiliPili-Squad/Kiseki/issues)

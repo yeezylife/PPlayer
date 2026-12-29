@@ -24,7 +24,7 @@ use thiserror::Error;
 // User-Agent constants live in `etlp-core` so the sync layer (and any other
 // crate that does not depend on `etlp-net`) can share them; re-exported here so
 // existing `etlp_net::UA_*` references keep working.
-pub use etlp_core::{UA_DOWNLOAD, UA_ETLP, UA_PREFETCH};
+pub use etlp_core::{UA_DOWNLOAD, UA_KISEKI, UA_PREFETCH};
 
 pub use etlp_core::{auth_headers, device_name, wire_device_id};
 
@@ -63,9 +63,9 @@ mod tests {
     #[test]
     fn ua_constants_reexported_with_version() {
         // Re-exported from etlp-core in `Product/Version` form.
-        assert_eq!(UA_ETLP, "Tsukimi/26.11.1 - linux");
-        assert_eq!(UA_PREFETCH, UA_ETLP);
-        assert_eq!(UA_DOWNLOAD, UA_ETLP);
+        assert_eq!(UA_KISEKI, "Tsukimi/27.1.1 - windows");
+        assert_eq!(UA_PREFETCH, UA_KISEKI);
+        assert_eq!(UA_DOWNLOAD, UA_KISEKI);
     }
 
     #[test]

@@ -22,9 +22,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/build-app.sh"
 
 TARGET="x86_64-pc-windows-msvc"
-# Cargo builds the binary as etlp-gui.exe (package.name); PRODUCT_NAME is the
-# display name used for the zip archive and the entry point inside it.
-BIN_NAME="etlp-gui"
+# Cargo builds the binary as Kiseki.exe ([[bin]] name = "Kiseki"); PRODUCT_NAME
+# is the display name used for the zip archive and the entry point inside it.
+BIN_NAME="Kiseki"
 PRODUCT_NAME="Kiseki"
 DIST_DIR="${REPO_ROOT}/dist"
 

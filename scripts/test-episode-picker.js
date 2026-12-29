@@ -206,4 +206,57 @@ assert.ok(fetchAt >= 0 && replaceAt > fetchAt,
 assert.ok(openSrc.includes("replaceHistory({kind: \"detail\""),
   "replace writes a detail history entry");
 
+// --- legacy duplicate rows: hand-pick signal ---
+// One episode number listed per version: choosing a
+// duplicate row/tile (or right-click playing it) is a
+// hand pick, so later episodes follow that version
+// instead of re-applying version_prefer. Derived from
+// the loaded roster only.
+const dupEps = [
+  {Id: "a1", ParentIndexNumber: 1, IndexNumber: 1},
+  {Id: "b1", ParentIndexNumber: 1, IndexNumber: 1},
+  {Id: "a2", ParentIndexNumber: 1, IndexNumber: 2},
+  {Id: "s2e1", ParentIndexNumber: 2, IndexNumber: 1},
+  {Id: "miss", ParentIndexNumber: 1, IndexNumber: 2,
+   IsMissing: true},
+  {Id: "noidx", ParentIndexNumber: 1},
+  {Id: "noidx2", ParentIndexNumber: 1},
+];
+assert.deepStrictEqual(
+  [...episodeDuplicateIds(dupEps)].sort(), ["a1", "b1"],
+  "only same-season same-number variants are duplicates");
+assert.deepStrictEqual([...episodeDuplicateIds([])], []);
+assert.deepStrictEqual([...episodeDuplicateIds(null)], []);
+const dupTiles = episodePickerTilesHtml(
+  episodePickerPlayable(dupEps), new Map(), "",
+  episodeDuplicateIds(dupEps));
+assert.ok(/data-id="a1" data-duplicate="1"/.test(dupTiles) &&
+          /data-id="b1" data-duplicate="1"/.test(dupTiles),
+  "duplicate tiles carry the hand-pick mark");
+assert.ok(!/data-id="a2" data-duplicate/.test(dupTiles),
+  "unique episode tile is not marked");
+// Signal plumbing (source-level): row click, tile click
+// and context-menu play all forward the duplicate mark;
+// openItem keeps it in history and hands it to
+// renderDetail; play sends it in the body.
+assert.ok(/el\.dataset\.duplicate === "1"/.test(html),
+  "episode row click forwards duplicate hand pick");
+assert.ok(/tile\.dataset\.duplicate === "1"/.test(html),
+  "picker tile click forwards duplicate hand pick");
+assert.ok(/ctxCard\.dataset\.duplicate === "1"/.test(html),
+  "context-menu play forwards duplicate hand pick");
+assert.ok(html.includes("handPicked: !!handPicked"),
+  "detail history entry keeps the hand pick");
+assert.ok(/openItem\(nav\.id, null, false, nav\.server \|\| null,\s*!!nav\.handPicked\)/
+  .test(html), "popstate replay restores the hand pick");
+assert.ok(html.includes("handPicked === undefined ? null : !!handPicked"),
+  "play forwards the three-state hand-pick signal");
+assert.ok(/play\(next\.Id,[\s\S]{0,120}undefined, false\)/.test(html),
+  "series NextUp sends explicit default-start false");
+assert.ok(html.includes("c.handPicked ? true : undefined"),
+  "detail play leaves unknown entries to backend duplicate detection");
+assert.ok(html.includes(
+  "handPicked: entryHandPicked || versionTouched"),
+  "detail choice merges entry and picker hand picks");
+
 console.log("episode picker tests passed");

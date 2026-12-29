@@ -160,7 +160,9 @@ pub struct DevSection {
     pub stream_prefix: Vec<String>,
     /// Path prefixes that force read-from-disk mode.
     pub force_disk_mode_path: Vec<String>,
-    /// Ordered keywords for multi-version preference (first wins).
+    /// Ordered `version_prefer` rules (first wins): case-insensitive
+    /// regexes over version names — plain keywords match as
+    /// substrings, alternation/anchors work; empty rules ignored.
     pub version_prefer: Vec<String>,
     /// Ordered keywords for subtitle selection.
     pub subtitle_priority: Vec<String>,

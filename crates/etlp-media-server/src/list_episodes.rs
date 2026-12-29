@@ -38,6 +38,10 @@ pub struct ListContext<'a> {
     pub playlist: bool,
     /// Resolved configuration.
     pub config: &'a EmbyParseConfig,
+    /// The starting version was hand-picked: later episodes
+    /// follow it instead of re-applying `version_prefer`
+    /// per episode.
+    pub version_hand_picked: bool,
 }
 
 /// Whether any fetched episode is missing a path or runtime (the Python
@@ -145,6 +149,7 @@ pub fn assemble_episodes(
             media_source_id: &base.media_source_id,
             version_prefer: &ctx.config.version_prefer,
             version_prefer_enabled: ctx.config.version_prefer_for_playlist,
+            version_hand_picked: ctx.version_hand_picked,
         };
         // Summarise config sizes only; the full filter regex and prefer list
         // are static and would dump hundreds of characters on every playback.
@@ -355,6 +360,7 @@ mod tests {
             season_id: "s1",
             playlist: false,
             config: &cfg,
+            version_hand_picked: false,
         };
         let fetched = vec![
             episode("100", 1, "/m/s01e01.mkv"),
@@ -382,6 +388,7 @@ mod tests {
             season_id: "s1",
             playlist: false,
             config: &cfg,
+            version_hand_picked: false,
         };
         // Deliver episodes out of order from the API.
         let fetched = vec![
@@ -418,6 +425,7 @@ mod tests {
             season_id: "s1",
             playlist: false,
             config: &cfg,
+            version_hand_picked: false,
         };
         // The current source has no Path -> playlist disabled to [base].
         let mut broken = episode("100", 1, "/m/s01e01.mkv");
@@ -447,6 +455,7 @@ mod tests {
             season_id: "s1",
             playlist: false,
             config: &cfg,
+            version_hand_picked: false,
         };
         let fetched = vec![episode("100", 1, "/m/s01e01.mkv")];
         let res = assemble_episodes(&ctx, &fetched);
@@ -474,6 +483,7 @@ mod tests {
             season_id: "s1",
             playlist: false,
             config: &cfg,
+            version_hand_picked: false,
         };
         let mut ep1 = episode("100", 1, "/m/s01e01.strm");
         ep1.name = Some("Ep1".to_owned());
@@ -522,6 +532,7 @@ mod tests {
             season_id: "s1",
             playlist: false,
             config: &cfg,
+            version_hand_picked: false,
         };
         let res = finalize_playlist(
             &ctx,
@@ -541,6 +552,7 @@ mod tests {
             season_id: "s1",
             playlist: false,
             config: &cfg,
+            version_hand_picked: false,
         };
         let res = finalize_playlist(
             &ctx,

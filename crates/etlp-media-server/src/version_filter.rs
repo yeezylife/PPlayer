@@ -20,6 +20,7 @@ use tracing::debug;
 
 use crate::dto::Item;
 use crate::prefer::version_prefer_for_playlist;
+use crate::version::pick_by_prefer_rules;
 
 /// The playlist key `"{ParentIndexNumber}-{IndexNumber}"`, or `None` when either
 /// index is missing (the Python `ep_to_key` would `KeyError`).
@@ -106,10 +107,13 @@ pub struct VersionFilterInput<'a> {
     pub version_filter_re: &'a str,
     /// The played item's media source id (fallback to locate the current ep).
     pub media_source_id: &'a str,
-    /// `dev.version_prefer` keywords.
+    /// `dev.version_prefer` regex rules (keywords match as substrings).
     pub version_prefer: &'a [String],
     /// Whether `dev.version_prefer_for_playlist` is enabled.
     pub version_prefer_enabled: bool,
+    /// Starting version hand-picked: later episodes follow
+    /// it; otherwise each re-applies `version_prefer`.
+    pub version_hand_picked: bool,
 }
 
 /// Whether an item's path contains `rule`.
@@ -477,6 +481,88 @@ pub(crate) fn extract_filter_tokens(
     Some(tokens)
 }
 
+/// Per-key follow-current selections from every legacy heuristic:
+/// episode template, `version_filter` fingerprint tokens (unique
+/// per key, plus the in-sequence run), the builtin official/clean
+/// pass, and raw-name derivation. This is the `ep_success_map`
+/// `version_prefer` falls back to for episodes no prefer rule
+/// matches, so a prefer-first playlist keeps following the current
+/// version wherever any heuristic can identify it instead of
+/// degrading to the first version. Earlier heuristics win per key.
+/// Recorded/accepted: this priority (template first, token
+/// unique-only) and running builtin/raw-name on the no-regex path
+/// differ from the old per-path maps; treated as an improvement,
+/// historical version_filter tests cover the merge paths.
+fn follow_current_success_map(
+    input: &VersionFilterInput,
+    episodes: &[Item],
+    ep_current: &Item,
+    seq_keys: &[String],
+    cut_keys: &[String],
+    eps_after: &[Item],
+) -> Vec<(String, Item)> {
+    let mut success_map: Vec<(String, Item)> = Vec::new();
+    let mut add = |items: Vec<Item>| {
+        for item in items {
+            if let Some(k) = episode_key(&item)
+                && !success_map.iter().any(|(e, _)| e == &k)
+            {
+                success_map.push((k, item));
+            }
+        }
+    };
+    if let Some(matched) =
+        template_match(episodes, ep_current, seq_keys, input.file_path)
+    {
+        add(match matched {
+            TemplateMatch::Full(items) | TemplateMatch::Partial(items) => items,
+        });
+    }
+    let ver_re = input.version_filter_re.trim().trim_matches('|');
+    if !ver_re.is_empty()
+        && let Some(tokens) = extract_filter_tokens(ver_re, input.file_path)
+        && !tokens.is_empty()
+    {
+        let ep_data: Vec<Item> = episodes
+            .iter()
+            .filter(|ep| {
+                let path = ep.path.as_deref().unwrap_or("").to_lowercase();
+                tokens.iter().all(|t| path.contains(t.as_str()))
+            })
+            .cloned()
+            .collect();
+        // Unique token match per key first, then the contiguous
+        // sequence from the current episode.
+        let mut unique: Vec<Item> = Vec::new();
+        for key in seq_keys {
+            let mut matched = ep_data
+                .iter()
+                .filter(|ep| episode_key(ep).as_deref() == Some(key.as_str()));
+            if let Some(first) = matched.next()
+                && matched.next().is_none()
+            {
+                unique.push(first.clone());
+            }
+        }
+        add(unique);
+        add(sequence_from_current(&ep_data, ep_current, cut_keys));
+    }
+    let rules = name_rules(input.file_path);
+    match builtin_pass(
+        episodes,
+        eps_after,
+        ep_current,
+        seq_keys,
+        cut_keys,
+        (rules.0, rules.1),
+    ) {
+        Ok(full) => add(full),
+        Err(seq) => add(seq),
+    }
+    add(filter_by_raw_name(episodes));
+    success_map
+}
+
 /// Filter a season's episodes down to one file per episode for the playlist.
 ///
 /// Ports `data_parser.version_filter`. Every branch degrades safely: when the
@@ -589,6 +675,66 @@ pub fn version_filter(
         .cloned()
         .collect();
 
+    // version_prefer first: when enabled, the start was not
+    // hand-picked, and a rule matches some non-current episode
+    // (shared per-basename regex semantics, so this gate and the
+    // actual pick can never disagree), every non-current episode
+    // follows version_prefer rather than the version the playlist
+    // started on (episode 1 only had B, episode 2 has preferred
+    // A -> play A). A hand-picked start skips this branch
+    // entirely, so the legacy heuristics below follow the hand
+    // pick. Episodes no rule matches fall back to following the
+    // current version via every legacy heuristic
+    // (`follow_current_success_map`). When no rule matches
+    // anywhere, the legacy heuristics below run unchanged.
+    if input.version_prefer_enabled
+        && !input.version_hand_picked
+        && !input.version_prefer.is_empty()
+    {
+        let any_rule_match = seq_keys
+            .iter()
+            .filter(|key| key.as_str() != current_key)
+            .any(|key| {
+                let candidates: Vec<Vec<String>> = episodes
+                    .iter()
+                    .filter(|ep| {
+                        episode_key(ep).as_deref() == Some(key.as_str())
+                    })
+                    .map(|ep| {
+                        vec![
+                            basename(ep.path.as_deref().unwrap_or(""))
+                                .to_lowercase(),
+                        ]
+                    })
+                    .collect();
+                pick_by_prefer_rules(&candidates, input.version_prefer)
+                    .is_some()
+            });
+        if any_rule_match {
+            let success_map = follow_current_success_map(
+                input, episodes, ep_current, &seq_keys, &cut_keys, &eps_after,
+            );
+            if let Some(selected) = version_prefer_for_playlist(
+                &keys,
+                episodes,
+                &success_map,
+                &current_key,
+                input.file_path,
+                input.version_prefer,
+                input.version_prefer_enabled,
+                input.version_hand_picked,
+            ) && !selected.is_empty()
+            {
+                debug!(
+                    "version_filter: [DECISION] version_prefer-first selected {} episodes: {}",
+                    selected.len(),
+                    summarize_paths(&selected)
+                );
+                return selected;
+            }
+        }
+    }
+
     // Files derived from a raw original (S01E01.mkv -> S01E01 - ver.mkv).
     if curr_count > 1 {
         let group = episodes.get(curr_raw_index..curr_raw_index + curr_count);
@@ -646,10 +792,9 @@ pub fn version_filter(
             current_key,
             template_partial.len()
         );
-        let success_map: Vec<(String, Item)> = template_partial
-            .iter()
-            .filter_map(|i| episode_key(i).map(|k| (k, i.clone())))
-            .collect();
+        let success_map = follow_current_success_map(
+            input, episodes, ep_current, &seq_keys, &cut_keys, &eps_after,
+        );
         let prefer = version_prefer_for_playlist(
             &keys,
             episodes,
@@ -658,6 +803,7 @@ pub fn version_filter(
             input.file_path,
             input.version_prefer,
             input.version_prefer_enabled,
+            input.version_hand_picked,
         );
         return match prefer {
             Some(ref p) if !p.is_empty() => {
@@ -761,19 +907,9 @@ pub fn version_filter(
         return ep_data;
     }
 
-    let mut success_map: Vec<(String, Item)> = ep_data
-        .iter()
-        .filter_map(|i| episode_key(i).map(|k| (k, i.clone())))
-        .collect();
-    if !template_partial.is_empty() {
-        for item in &template_partial {
-            if let Some(k) = episode_key(item)
-                && !success_map.iter().any(|(existing, _)| existing == &k)
-            {
-                success_map.push((k, item.clone()));
-            }
-        }
-    }
+    let success_map = follow_current_success_map(
+        input, episodes, ep_current, &seq_keys, &cut_keys, &eps_after,
+    );
     let prefer = version_prefer_for_playlist(
         &keys,
         episodes,
@@ -782,6 +918,7 @@ pub fn version_filter(
         input.file_path,
         input.version_prefer,
         input.version_prefer_enabled,
+        input.version_hand_picked,
     );
     let has_prefer = prefer.as_ref().is_some_and(|p| !p.is_empty());
     debug!(
@@ -1124,6 +1261,7 @@ mod tests {
             media_source_id: "",
             version_prefer: &[],
             version_prefer_enabled: false,
+            version_hand_picked: false,
         }
     }
 
@@ -1306,10 +1444,11 @@ mod tests {
             media_source_id: "",
             version_prefer: &prefer,
             version_prefer_enabled: true,
+            version_hand_picked: false,
         };
         let res = version_filter(&vf_in, &eps);
         let ids: Vec<&str> = res.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, vec!["e1_plain", "e2_plain"]);
+        assert_eq!(ids, vec!["e1_chd", "e2_plain"]);
     }
 
     #[test]
@@ -1356,9 +1495,123 @@ mod tests {
             media_source_id: "",
             version_prefer: &prefer,
             version_prefer_enabled: true,
+            version_hand_picked: false,
         };
         let res = version_filter(&vf_in, &eps);
         let ids: Vec<&str> = res.iter().map(|e| e.id.as_str()).collect();
-        assert_eq!(ids, vec!["e1_plain", "e2_chd", "e3_plain"]);
+        assert_eq!(ids, vec!["e1_chd", "e2_chd", "e3_plain"]);
+    }
+    #[test]
+    fn prefer_first_next_episode_upgrades_from_only_available_version() {
+        // User scenario, legacy one-item-per-version shape: prefer
+        // VersionA then VersionB; episode 1 only has B, episode 2 has
+        // both. Episode 2 must play A, not follow B via template match.
+        let eps = vec![
+            ep("e1_b", 1, 1, "/m/Show - S01E01 - VersionB.mkv"),
+            ep("e2_b", 1, 2, "/m/Show - S01E02 - VersionB.mkv"),
+            ep("e2_a", 1, 2, "/m/Show - S01E02 - VersionA.mkv"),
+        ];
+        let prefer = vec!["VersionA".to_owned(), "VersionB".to_owned()];
+        let vf_in = VersionFilterInput {
+            file_path: "/m/Show - S01E01 - VersionB.mkv",
+            playlist: false,
+            version_filter_re: "",
+            media_source_id: "",
+            version_prefer: &prefer,
+            version_prefer_enabled: true,
+            version_hand_picked: false,
+        };
+        let res = version_filter(&vf_in, &eps);
+        let ids: Vec<&str> = res.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["e1_b", "e2_a"]);
+    }
+
+    #[test]
+    fn hand_picked_start_followed_in_legacy_shape() {
+        // Same versions, but B on episode 1 was hand-picked
+        // (A preferred and available): episode 2 follows B.
+        let eps = vec![
+            ep("e1_a", 1, 1, "/m/Show - S01E01 - VersionA.mkv"),
+            ep("e1_b", 1, 1, "/m/Show - S01E01 - VersionB.mkv"),
+            ep("e2_b", 1, 2, "/m/Show - S01E02 - VersionB.mkv"),
+            ep("e2_a", 1, 2, "/m/Show - S01E02 - VersionA.mkv"),
+        ];
+        let prefer = vec!["VersionA".to_owned(), "VersionB".to_owned()];
+        let vf_in = VersionFilterInput {
+            file_path: "/m/Show - S01E01 - VersionB.mkv",
+            playlist: false,
+            version_filter_re: "",
+            media_source_id: "",
+            version_prefer: &prefer,
+            version_prefer_enabled: true,
+            version_hand_picked: true,
+        };
+        let res = version_filter(&vf_in, &eps);
+        let ids: Vec<&str> = res.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["e1_b", "e2_b"]);
+    }
+
+    #[test]
+    fn prefer_first_keeps_builtin_heuristic_for_unmatched_episode() {
+        // No template (no episode markers) and no fingerprint
+        // regex: only the builtin official-rule pass can follow
+        // VersionB. Episode 2 matches the prefer rule and plays
+        // A; episode 3 matches no rule and must follow B via the
+        // builtin pass, not degrade to its first version X.
+        let eps = vec![
+            ep("e1_b", 1, 1, "/m/alpha - VersionB.mkv"),
+            ep("e2_a", 1, 2, "/m/beta VersionA.mkv"),
+            ep("e2_b", 1, 2, "/m/gamma - VersionB.mkv"),
+            ep("e3_x", 1, 3, "/m/delta VersionX.mkv"),
+            ep("e3_b", 1, 3, "/m/epsilon - VersionB.mkv"),
+        ];
+        let prefer = vec!["VersionA".to_owned()];
+        let vf_in = VersionFilterInput {
+            file_path: "/m/alpha - VersionB.mkv",
+            playlist: false,
+            version_filter_re: "",
+            media_source_id: "",
+            version_prefer: &prefer,
+            version_prefer_enabled: true,
+            version_hand_picked: false,
+        };
+        let res = version_filter(&vf_in, &eps);
+        let ids: Vec<&str> = res.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["e1_b", "e2_a", "e3_b"]);
+    }
+
+    #[test]
+    fn prefer_first_anchored_rule_and_empty_rule_gate() {
+        // Anchored rule: gate and pick share per-basename regex
+        // semantics, so episode 2 upgrades to A.
+        let eps = vec![
+            ep("e1_b", 1, 1, "/m/Show S01E01 VersionB.mkv"),
+            ep("e2_b", 1, 2, "/m/Show S01E02 VersionB.mkv"),
+            ep("e2_a", 1, 2, "/m/Show S01E02 VersionA.mkv"),
+        ];
+        let prefer = vec![r"^.*VersionA\.mkv$".to_owned()];
+        let vf_in = VersionFilterInput {
+            file_path: "/m/Show S01E01 VersionB.mkv",
+            playlist: false,
+            version_filter_re: "",
+            media_source_id: "",
+            version_prefer: &prefer,
+            version_prefer_enabled: true,
+            version_hand_picked: false,
+        };
+        let res = version_filter(&vf_in, &eps);
+        let ids: Vec<&str> = res.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["e1_b", "e2_a"]);
+
+        // Empty rule alone: never triggers prefer-first; the
+        // legacy template follow-current path decides (B).
+        let prefer = vec![String::new()];
+        let vf_in = VersionFilterInput {
+            version_prefer: &prefer,
+            ..vf_in
+        };
+        let res = version_filter(&vf_in, &eps);
+        let ids: Vec<&str> = res.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["e1_b", "e2_b"]);
     }
 }

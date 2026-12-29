@@ -1642,6 +1642,12 @@ async fn build_emby_playlist(
         season_id: season_id.unwrap_or(""),
         playlist: !received.extra_data.playlist_info.is_empty(),
         config: parse_cfg,
+        // Unknown (userscript) keeps follow-current; the
+        // local selector always says explicitly.
+        version_hand_picked: received
+            .extra_data
+            .version_hand_picked
+            .unwrap_or(true),
     };
     // Local page already fetched (and cache-validated) the season
     // list; re-fetching it here would be a duplicate server request.
@@ -10570,6 +10576,172 @@ mod tests {
         assert_eq!(plain_hits.load(Ordering::SeqCst), 2);
 
         server_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn build_emby_playlist_version_prefer_end_to_end_both_shapes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Local-selector payload (versionHandPicked in extraData)
+        // through build_emby_playlist, caller roster path (no
+        // network): default start re-applies version_prefer per
+        // episode, hand-picked start is followed — in both the
+        // legacy one-item-per-version shape and the collapsed
+        // AlternateMediaSources shape.
+        let (state, _dir) = test_state();
+        let parse_cfg = etlp_media_server::EmbyParseConfig {
+            version_prefer: vec!["VersionA".into(), "VersionB".into()],
+            version_prefer_for_playlist: true,
+            ..etlp_media_server::EmbyParseConfig::default()
+        };
+        let legacy_ep = |id: &str, idx: i64, label: &str| {
+            serde_json::json!({
+                "Id": id, "Name": format!("Ep {idx}"),
+                "IndexNumber": idx, "ParentIndexNumber": 1,
+                "Path": format!("/media/Show S01E0{idx} {label}.mkv"),
+                "RunTimeTicks": 12_000_000_000_i64,
+                "MediaSources": [{
+                    "Id": format!("src_{id}"), "ItemId": id,
+                    "Name": label,
+                    "Path": format!("/media/Show S01E0{idx} {label}.mkv"),
+                    "Container": "mkv", "MediaStreams": []
+                }]
+            })
+        };
+        let alt_ep = |id: &str, idx: i64, versions: &[(&str, &str)]| {
+            serde_json::json!({
+                "Id": id, "Name": format!("Ep {idx}"),
+                "IndexNumber": idx, "ParentIndexNumber": 1,
+                "Path": format!("/media/Show S01E0{idx}.strm"),
+                "RunTimeTicks": 12_000_000_000_i64,
+                "MediaSources": versions.iter().map(|(item, label)| {
+                    serde_json::json!({
+                        "Id": format!("src_{item}"), "ItemId": item,
+                        "Name": label,
+                        "Path": format!(
+                            "/media/Show S01E0{idx} {label}.mkv"),
+                        "Container": "mkv", "MediaStreams": []
+                    })
+                }).collect::<Vec<_>>()
+            })
+        };
+        let run = |episodes: serde_json::Value,
+                   item_id: &'static str,
+                   source_id: &'static str,
+                   file_path: &'static str,
+                   hand_picked: bool| {
+            let state = state.clone();
+            let parse_cfg = parse_cfg.clone();
+            async move {
+                let data = PlaybackData {
+                    server: Server::Emby,
+                    scheme: "http".into(),
+                    netloc: "127.0.0.1:9".into(),
+                    api_key: "k".into(),
+                    user_id: "u1".into(),
+                    item_id: item_id.into(),
+                    media_source_id: source_id.into(),
+                    file_path: file_path.into(),
+                    ..PlaybackData::default()
+                };
+                let received: etlp_media_server::ReceivedData =
+                    serde_json::from_value(serde_json::json!({
+                        "playbackUrl":
+                            "http://127.0.0.1:9/emby/Items/x/PlaybackInfo",
+                        "ApiClient": {
+                            "_serverAddress": "http://127.0.0.1:9",
+                            "_serverVersion": "4.9.5.0"
+                        },
+                        "extraData": {
+                            "mainEpInfo": {
+                                "SeriesId": "show1",
+                                "SeasonId": "season1",
+                                "IndexNumber": 1
+                            },
+                            "episodesInfo": episodes,
+                            "gmInfo": {"scriptHandler": "localBrowser"},
+                            "versionHandPicked": hand_picked
+                        }
+                    }))
+                    .expect("received payload");
+                let list = super::build_emby_playlist(
+                    &state, &received, &data, &parse_cfg,
+                )
+                .await
+                .expect("playlist");
+                list.iter().map(|e| e.item_id.clone()).collect::<Vec<_>>()
+            }
+        };
+
+        // Legacy, default: E1 only B -> E2 plays preferred A.
+        let ids = run(
+            serde_json::json!([
+                legacy_ep("e1_b", 1, "VersionB"),
+                legacy_ep("e2_b", 2, "VersionB"),
+                legacy_ep("e2_a", 2, "VersionA"),
+            ]),
+            "e1_b",
+            "src_e1_b",
+            "/media/Show S01E01 VersionB.mkv",
+            false,
+        )
+        .await;
+        assert_eq!(ids, vec!["e1_b", "e2_a"]);
+        // Legacy, hand-picked B -> E2 follows B.
+        let ids = run(
+            serde_json::json!([
+                legacy_ep("e1_a", 1, "VersionA"),
+                legacy_ep("e1_b", 1, "VersionB"),
+                legacy_ep("e2_b", 2, "VersionB"),
+                legacy_ep("e2_a", 2, "VersionA"),
+            ]),
+            "e1_b",
+            "src_e1_b",
+            "/media/Show S01E01 VersionB.mkv",
+            true,
+        )
+        .await;
+        assert_eq!(ids, vec!["e1_b", "e2_b"]);
+        // Alternate, default: E1 only B -> E2 plays preferred A.
+        let ids =
+            run(
+                serde_json::json!([
+                    alt_ep("ep1", 1, &[("e1_b", "VersionB")]),
+                    alt_ep(
+                        "ep2",
+                        2,
+                        &[("e2_b", "VersionB"), ("e2_a", "VersionA")],
+                    ),
+                ]),
+                "ep1",
+                "src_e1_b",
+                "/media/Show S01E01 VersionB.mkv",
+                false,
+            )
+            .await;
+        assert_eq!(ids, vec!["e1_b", "e2_a"]);
+        // Alternate, hand-picked B -> E2 follows B.
+        let ids =
+            run(
+                serde_json::json!([
+                    alt_ep(
+                        "ep1",
+                        1,
+                        &[("e1_a", "VersionA"), ("e1_b", "VersionB")],
+                    ),
+                    alt_ep(
+                        "ep2",
+                        2,
+                        &[("e2_b", "VersionB"), ("e2_a", "VersionA")],
+                    ),
+                ]),
+                "ep1",
+                "src_e1_b",
+                "/media/Show S01E01 VersionB.mkv",
+                true,
+            )
+            .await;
+        assert_eq!(ids, vec!["e1_b", "e2_b"]);
         Ok(())
     }
 

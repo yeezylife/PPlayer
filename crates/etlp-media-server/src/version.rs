@@ -1,38 +1,81 @@
 //! Version selection and comparison.
 //!
-//! * [`select_version_index`] reproduces `version_prefer_emby`: given the
-//!   per-source file names and the user's ordered preference keywords, pick the
-//!   index of the source matching the highest-priority keyword.
+//! * [`pick_by_prefer_rules`] is the shared `version_prefer` matcher:
+//!   ordered case-insensitive regex rules (plain keywords match as
+//!   substrings) over per-candidate names; [`select_version_index`]
+//!   wraps it with a first-source fallback for the initial pick.
 //! * [`match_version_range`] reproduces `match_version_range`: whether a dotted
 //!   version string falls within an inclusive `min-max` range.
 
-/// Separator used to join source names before keyword search, matching the
-/// Python `'_|_'.join(...)`.
-const JOIN: &str = "_|_";
-
-/// Pick the source index preferred by the ordered `rules` keywords.
-///
-/// `names` are the per-source basenames, already lowercased. Each rule is
-/// matched (case-insensitively) against the joined names; the first rule that
-/// appears wins, and its source index is the count of separators before its
-/// first occurrence. Returns `0` when `rules` is empty or nothing matches.
+/// A version label/basename with season/episode markers removed,
+/// lowercased: one release's identity across episodes (`S03E03`
+/// and `S03E04` names of the same version normalise equal). The
+/// hand-pick follow fallback in both playlist shapes matches on
+/// this when template/token heuristics fail on a renamed file.
 #[must_use]
-pub fn select_version_index(names: &[String], rules: &[String]) -> usize {
-    if rules.is_empty() || names.is_empty() {
-        return 0;
+pub(crate) fn normalized_version_label(text: &str) -> String {
+    let mut out = text.to_lowercase();
+    for pattern in [r"s\d+[-_ ]*e\d+", r"ep?\d+", r"第?\s*\d+\s*[话話集期]"]
+    {
+        if let Ok(re) = regex::RegexBuilder::new(pattern)
+            .case_insensitive(true)
+            .build()
+        {
+            out = re.replace_all(&out, "").into_owned();
+        }
     }
-    let joined = names.join(JOIN);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Pick the candidate preferred by the ordered `version_prefer` rules.
+///
+/// This is the one matching semantics every version-preference path
+/// shares (initial source pick, legacy playlist, alternate playlist,
+/// local selector preselection): each rule is a case-insensitive
+/// regular expression — a plain keyword matches as a substring, and
+/// alternation/anchors work as written — tested against each
+/// candidate's names (basename and/or release label) individually,
+/// never against a joined string, so `^.*VersionA\.mkv$` can match.
+/// Recorded/accepted: rules are regexes on every path now, so a
+/// legacy literal keyword containing metacharacters (`[VCB]`,
+/// `v2.0`) changes meaning; plain keywords are unaffected and the
+/// config comment documents regex semantics.
+/// Empty and invalid rules are skipped (an empty rule must not match
+/// everything). The first rule with a match wins; within a rule the
+/// first matching candidate wins. `None` when no rule matches.
+#[must_use]
+pub fn pick_by_prefer_rules(
+    candidates: &[Vec<String>],
+    rules: &[String],
+) -> Option<usize> {
     for rule in rules {
-        let needle = rule.to_lowercase();
-        if needle.is_empty() {
+        if rule.is_empty() {
             continue;
         }
-        if let Some(pos) = joined.find(&needle) {
-            let prefix = joined.get(..pos).unwrap_or("");
-            return prefix.matches(JOIN).count();
+        let Ok(re) = regex::RegexBuilder::new(rule)
+            .case_insensitive(true)
+            .build()
+        else {
+            continue;
+        };
+        if let Some(index) = candidates
+            .iter()
+            .position(|names| names.iter().any(|name| re.is_match(name)))
+        {
+            return Some(index);
         }
     }
-    0
+    None
+}
+
+/// Pick the source index preferred by the ordered `rules`, falling
+/// back to `0` when `rules` is empty or nothing matches. `names` are
+/// the per-source basenames; matching is [`pick_by_prefer_rules`].
+#[must_use]
+pub fn select_version_index(names: &[String], rules: &[String]) -> usize {
+    let candidates: Vec<Vec<String>> =
+        names.iter().map(|name| vec![name.clone()]).collect();
+    pick_by_prefer_rules(&candidates, rules).unwrap_or(0)
 }
 
 /// Parse a dotted version into numeric components, ignoring non-numeric parts.
@@ -108,6 +151,31 @@ mod tests {
         let n = names(&["ep.Baha.mkv", "ep.VCB.mkv"]);
         let r = rules(&["vcb", "baha"]);
         assert_eq!(select_version_index(&n, &r), 1);
+    }
+
+    #[test]
+    fn anchored_and_alternation_rules_match_per_name() {
+        let n = names(&["ep01.VersionB.mkv", "ep01.VersionA.mkv"]);
+        // Anchors apply to a single basename, not a joined string.
+        assert_eq!(
+            select_version_index(&n, &rules(&[r"^.*VersionA\.mkv$"])),
+            1
+        );
+        // Alternation is a regex, not a literal keyword.
+        let n = names(&["ep01.Baha.mkv", "ep01.MWeb.mkv"]);
+        assert_eq!(select_version_index(&n, &rules(&["CHDWEB|MWeb"])), 1);
+    }
+
+    #[test]
+    fn empty_and_invalid_rules_are_skipped() {
+        let n = names(&["ep01.VersionB.mkv", "ep01.VersionA.mkv"]);
+        // An empty rule must not match everything (first source);
+        // it is skipped and the next rule decides.
+        assert_eq!(select_version_index(&n, &rules(&["", "VersionA"])), 1);
+        assert_eq!(select_version_index(&n, &rules(&["", "("])), 0);
+        let candidates: Vec<Vec<String>> =
+            n.iter().map(|name| vec![name.clone()]).collect();
+        assert_eq!(pick_by_prefer_rules(&candidates, &rules(&[""])), None);
     }
 
     #[test]

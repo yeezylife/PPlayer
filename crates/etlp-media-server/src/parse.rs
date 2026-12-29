@@ -71,7 +71,8 @@ pub struct EmbyParseConfig {
     pub force_disk_prefixes: Vec<String>,
     /// `[src]`/`[dst]` path-translation pairs.
     pub path_pairs: Vec<(String, String)>,
-    /// `dev.version_prefer` — ordered multi-version preference keywords.
+    /// `dev.version_prefer` — ordered preference regex rules
+    /// (plain keywords match as substrings).
     pub version_prefer: Vec<String>,
     /// `dev.subtitle_priority` — ordered subtitle preference keywords.
     pub subtitle_priority: Vec<String>,

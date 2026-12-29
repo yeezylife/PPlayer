@@ -96,6 +96,15 @@ pub struct ExtraData {
     pub playlist_info: Vec<serde_json::Value>,
     #[serde(rename = "userAgent", default)]
     pub user_agent: Option<String>,
+    /// Whether the starting version was hand-picked in the
+    /// local selector. `Some(true)`: later episodes follow
+    /// that version. `Some(false)`: the start came from
+    /// `version_prefer` (or no pin), so every later episode
+    /// is picked by `version_prefer` again. `None` (the
+    /// userscript does not say) keeps the historical
+    /// follow-the-current-version behavior.
+    #[serde(rename = "versionHandPicked", default)]
+    pub version_hand_picked: Option<bool>,
     #[serde(rename = "gmInfo", default, deserialize_with = "null_as_default")]
     pub gm_info: GmInfo,
 }
@@ -212,6 +221,18 @@ mod tests {
         assert!(!data.mount_disk_mode());
         assert!(data.playback_url.is_empty());
         assert!(data.extra_data.episodes_info.is_empty());
+        // Absent hand-pick mark stays unknown (userscript).
+        assert_eq!(data.extra_data.version_hand_picked, None);
+        let data: ReceivedData = serde_json::from_str(
+            r#"{"extraData": {"versionHandPicked": true}}"#,
+        )
+        .expect("parse hand-picked mark");
+        assert_eq!(data.extra_data.version_hand_picked, Some(true));
+        let data: ReceivedData = serde_json::from_str(
+            r#"{"extraData": {"versionHandPicked": false}}"#,
+        )
+        .expect("parse default mark");
+        assert_eq!(data.extra_data.version_hand_picked, Some(false));
     }
 
     #[test]

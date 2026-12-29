@@ -902,11 +902,34 @@ function episodePickerPlayable(eps) {
     ep.LocationType !== "Virtual" && !ep.IsMissing &&
     !ep.IsVirtualItem && (!ep.Type || ep.Type === "Episode"));
 }
-function episodePickerTilesHtml(playable, rowPlayed, currentId) {
+// Legacy multi-item shape: one episode number listed
+// several times, once per version. Choosing one of those
+// rows/tiles is a hand pick of that version even though
+// the detail page then shows a single (disabled) source,
+// so the roster itself must carry the signal — computed
+// from the already-loaded list, no extra request.
+function episodeDuplicateIds(eps) {
+  const groups = new Map();
+  for (const ep of episodePickerPlayable(eps || [])) {
+    if (ep.IndexNumber == null) continue;
+    const key = String(ep.ParentIndexNumber ?? "") + ":" +
+      String(ep.IndexNumber);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(String(ep.Id));
+  }
+  const dup = new Set();
+  for (const ids of groups.values())
+    if (ids.length > 1) ids.forEach(id => dup.add(id));
+  return dup;
+}
+function episodePickerTilesHtml(playable, rowPlayed, currentId,
+                                duplicateIds = new Set()) {
   return playable.map((ep, i) => {
     const n = ep.IndexNumber != null ? ep.IndexNumber : i + 1;
     const played = episodePickerPlayed(ep, rowPlayed);
-    return `<button data-id="${esc(ep.Id)}"
+    return `<button data-id="${esc(ep.Id)}"${
+      duplicateIds.has(String(ep.Id))
+        ? ' data-duplicate="1"' : ""}
       class="${String(ep.Id) === currentId ? "current" : ""}${
         played ? " played" : ""}"
       title="${esc(ep.Name || ("第" + n + "集"))}"
@@ -1416,7 +1439,14 @@ async function playSeries(id) {
     if (stale()) return;
     if (switched()) { toast("服务器已切换，请重试"); return; }
     const next = (items || []).find(ep => ep.Id);
-    if (next) { await play(next.Id); return; }
+    // Explicit false: NextUp chose the episode, not the user,
+    // so later episodes re-apply version_prefer (the backend
+    // must not read the duplicate-group item as a hand pick).
+    if (next) {
+      await play(next.Id, undefined, undefined, undefined,
+                 undefined, undefined, undefined, false);
+      return;
+    }
     // Already on this series' detail page: stay put and let
     // the user pick an episode instead of reloading it.
     if (currentDetailId != null &&
@@ -1432,8 +1462,10 @@ async function playSeries(id) {
   }
 }
 
-async function playCard(id, type) {
-  if (type !== "Series") return play(id);
+async function playCard(id, type, handPicked = undefined) {
+  if (type !== "Series")
+    return play(id, undefined, undefined, undefined,
+                undefined, undefined, undefined, handPicked);
   return playSeries(id);
 }
 
@@ -1446,12 +1478,12 @@ async function playCard(id, type) {
 // after the switch settles, so the last click wins and
 // the active server ends up as its server.
 let playChain = Promise.resolve();
-function playFromCard(id, type, server) {
+function playFromCard(id, type, server, handPicked = undefined) {
   const intent = ++playIntent;
   const run = async () => {
     if (intent !== playIntent) return;
     if (await ensureServer(server) && intent === playIntent)
-      playCard(id, type);
+      playCard(id, type, handPicked);
   };
   playChain = playChain.then(run, run);
   return playChain;
@@ -1537,8 +1569,12 @@ document.addEventListener("keydown", e => {
 $("ctxPlay").addEventListener("click", () => {
   hideCtxMenu();
   if (ctxCard)
+    // Right-clicking a duplicate episode row plays that
+    // version by hand: later episodes follow it instead
+    // of re-applying version_prefer.
     playFromCard(ctxCard.dataset.id, ctxCard.dataset.type,
-                 ctxCard.dataset.server);
+                 ctxCard.dataset.server,
+                 ctxCard.dataset.duplicate === "1" ? true : undefined);
 });
 $("ctxPlayed").addEventListener("click", async () => {
   hideCtxMenu();
@@ -1734,7 +1770,7 @@ $("aggFavBtn").addEventListener("click", () => {
 
 async function play(itemId, mediaSourceId, startTicks,
                     audioIndex, subtitleIndex, sourceIsDefault,
-                    subtitleDeliveryUrl) {
+                    subtitleDeliveryUrl, handPicked = undefined) {
   // Any direct play supersedes a series still resolving its
   // next-up episode (the series path itself lands here last).
   ++playIntent;
@@ -1762,6 +1798,16 @@ async function play(itemId, mediaSourceId, startTicks,
       // backend matches it in PlaybackInfo instead of
       // trusting the position the index was minted from.
       subtitle_delivery_url: subtitleDeliveryUrl || null,
+      // Hand-pick signal, three-state: true = explicit pick
+      // the pin alone cannot express (a duplicate episode
+      // row/tile in the legacy multi-item shape, whose detail
+      // source list has one entry so the pin looks like a
+      // default preselect, or a version-picker change);
+      // false = explicit default start (series NextUp);
+      // null = entry point cannot tell (cards, poster-entered
+      // detail) and the backend decides from the roster.
+      version_hand_picked:
+        handPicked === undefined ? null : !!handPicked,
     }});
     toast("已交给 mpv 播放");
   } catch (e) { toast(e.message); }
@@ -1783,7 +1829,8 @@ function serverQuery(server, first = false) {
 // entries and Back exits the detail pages in one step to
 // wherever the detail was entered from (home/list/search);
 // false is popstate replay, which must not touch history.
-async function openItem(id, type, pushNav = true, serverHint = null) {
+async function openItem(id, type, pushNav = true, serverHint = null,
+                        handPicked = false) {
   // The item's own server when the entry point knows it
   // (poster dataset, episode list), else the active one.
   // Named in the request and confirmed by the response's
@@ -1793,7 +1840,8 @@ async function openItem(id, type, pushNav = true, serverHint = null) {
   const fetchServer = serverHint ||
     (state && state.server) || null;
   if (pushNav === true)
-    pushHistory({kind: "detail", id, server: fetchServer});
+    pushHistory({kind: "detail", id, server: fetchServer,
+                 handPicked: !!handPicked});
   const seq = ++renderSeq;
   // Toggles landing while this fetch is in flight may not
   // be reflected in its response; renderDetail replays
@@ -1807,9 +1855,10 @@ async function openItem(id, type, pushNav = true, serverHint = null) {
     // failed fetch keeps the current detail entry intact
     // instead of pointing history at an unopened episode.
     if (pushNav === "replace")
-      replaceHistory({kind: "detail", id, server: fetchServer});
+      replaceHistory({kind: "detail", id, server: fetchServer,
+                      handPicked: !!handPicked});
     renderDetail(data.item, data, toggleMark,
-                 data.server || fetchServer);
+                 data.server || fetchServer, !!handPicked);
   } catch (e) { toast(e.message); }
 }
 
@@ -1835,7 +1884,8 @@ function streamLabel(stream) {
 
 function renderDetail(item, defaults = {},
                       toggleMark = playedToggleSeq,
-                      detailServer = (state && state.server) || null) {
+                      detailServer = (state && state.server) || null,
+                      entryHandPicked = false) {
   // A detail without a picker (movie) must not keep the
   // previous detail's refresh closure alive.
   episodePickerRefresh = null;
@@ -1954,6 +2004,11 @@ function renderDetail(item, defaults = {},
     return {
       source: $("versionSelect") ? $("versionSelect").value : null,
       sourceDefault: !!$("versionSelect") && !versionTouched,
+      // Entry via a duplicate row/tile is a hand pick of
+      // this version; it stays separate from versionTouched
+      // so an untouched preselection can still upgrade to
+      // a newer preferred source within this item.
+      handPicked: entryHandPicked || versionTouched,
       audio: $("audioSelect") ? Number($("audioSelect").value) : null,
       subtitle: subSel ? Number(subSel.value) : null,
       subtitleDeliveryUrl:
@@ -2001,7 +2056,8 @@ function renderDetail(item, defaults = {},
       // keep the user's place across a played-state refresh.
       const scrollTop = panel.scrollTop;
       panel.innerHTML = `<div class="ep-picker-grid">${
-        episodePickerTilesHtml(playable, rowPlayed, currentId)
+        episodePickerTilesHtml(playable, rowPlayed, currentId,
+                               episodeDuplicateIds(ctx.eps))
         }</div>`;
       panel.scrollTop = scrollTop;
       panel.querySelectorAll("button").forEach(tile =>
@@ -2012,7 +2068,8 @@ function renderDetail(item, defaults = {},
           // ctx.server, the roster's own server), not play.
           // "replace": no per-episode history stacking.
           openItem(tile.dataset.id, "Episode", "replace",
-                   ctx.server);
+                   ctx.server,
+                   tile.dataset.duplicate === "1");
         }));
       return true;
     };
@@ -2045,13 +2102,15 @@ function renderDetail(item, defaults = {},
   if ($("playBtn")) $("playBtn").addEventListener("click", () => {
     const c = choice();
     play(item.Id, c.source, undefined, c.audio, c.subtitle,
-         c.sourceDefault, c.subtitleDeliveryUrl);
+         c.sourceDefault, c.subtitleDeliveryUrl,
+         c.handPicked ? true : undefined);
   });
   if ($("playFromStartBtn"))
     $("playFromStartBtn").addEventListener("click", () => {
       const c = choice();
       play(item.Id, c.source, 0, c.audio, c.subtitle,
-           c.sourceDefault, c.subtitleDeliveryUrl);
+           c.sourceDefault, c.subtitleDeliveryUrl,
+         c.handPicked ? true : undefined);
     });
   // Register this detail's mark-button sync so a toggle
   // landing from any entry point (this button, a context
@@ -2193,12 +2252,13 @@ async function renderSeasons(seriesId, currentEpisodeId,
         (forceEpisodes ? "&force=1" : "") +
         serverQuery(seasonsServer));
       if (seq !== renderSeq || mySeq !== loadSeq) return;
+      const duplicateIds = episodeDuplicateIds(eps);
       $("episodeList").innerHTML = eps.map(ep => {
         const url = imgUrl(ep, "Primary", seasonsServer) ||
           imgUrl(ep, "Thumb", seasonsServer);
         const ud = ep.UserData || {};
         const current = ep.Id === currentEpisodeId;
-        return `<div class="episode" data-id="${esc(ep.Id)}" data-type="Episode" data-series="${esc(seriesId)}" data-server="${esc(seasonsServer || "")}" data-played="${ud.Played ? "1" : ""}"
+        return `<div class="episode" data-id="${esc(ep.Id)}" data-type="Episode" data-series="${esc(seriesId)}" data-server="${esc(seasonsServer || "")}" data-played="${ud.Played ? "1" : ""}"${duplicateIds.has(String(ep.Id)) ? ' data-duplicate="1"' : ""}
           ${current ? 'style="border-color:var(--accent)"' : ""}>
           ${url ? `<img loading="lazy" src="${esc(url)}" alt="">` : ""}
           <div style="flex:1"><div>${esc(ep.IndexNumber != null ? ep.IndexNumber + ". " : "")}${
@@ -2228,7 +2288,8 @@ async function renderSeasons(seriesId, currentEpisodeId,
           // the current detail history entry instead of
           // stacking, so Back exits detail in one step.
           () => openItem(el.dataset.id, "Episode", "replace",
-                         el.dataset.server || seasonsServer)));
+                         el.dataset.server || seasonsServer,
+                         el.dataset.duplicate === "1")));
       applyPlayedToggles(rows, seriesId, toggleMark, seasonsServer);
       // Second detail replay now that rows exist: the one in
       // renderDetail ran before this list rendered, so an
@@ -2875,7 +2936,8 @@ window.addEventListener("popstate", async e => {
   $("browse").classList.remove("hidden");
   try {
     if (nav.kind === "detail" && nav.id) {
-      await openItem(nav.id, null, false, nav.server || null);
+      await openItem(nav.id, null, false, nav.server || null,
+                     !!nav.handPicked);
     } else if (nav.kind === "list" && nav.view) {
       await showView(nav.view, false);
     } else if (nav.kind === "search" && nav.term) {

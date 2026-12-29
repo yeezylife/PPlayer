@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 
 use etlp_config::matching::{PriorityRules, cmp_priority_orders};
 use etlp_core::PlaybackData;
-use etlp_media_server::SYNTHETIC_SUBTITLE_INDEX_BASE;
+use etlp_media_server::{SYNTHETIC_SUBTITLE_INDEX_BASE, pick_by_prefer_rules};
 use etlp_net::{HttpClient, RawRequest, auth_headers, wire_device_id};
 use etlp_player::SyncEntry;
 
@@ -5342,24 +5342,101 @@ fn version_prefer_source<'a>(
     if sources.len() == 1 {
         return sources.first().copied();
     }
-    for rule in &cfg.version_prefer {
-        if rule.is_empty() {
-            continue;
-        }
-        let rule = rule.to_lowercase();
-        for source in sources {
+    // Shared version_prefer semantics (ordered case-insensitive
+    // regexes, empty rules skipped), same as playlist assembly.
+    let candidates: Vec<Vec<String>> = sources
+        .iter()
+        .map(|source| {
             let path = str_field(source, "Path");
             let name = if path.starts_with("http") {
                 str_field(source, "Name")
             } else {
                 path.rsplit(['/', '\\']).next().unwrap_or(path)
             };
-            if name.to_lowercase().contains(&rule) {
-                return Some(source);
-            }
+            vec![
+                name.to_lowercase(),
+                str_field(source, "Name").to_lowercase(),
+            ]
+        })
+        .collect();
+    pick_by_prefer_rules(&candidates, &cfg.version_prefer)
+        .and_then(|index| sources.get(index).copied())
+        .or_else(|| sources.first().copied())
+}
+
+/// Whether the playing item belongs to a legacy duplicate group
+/// in the already-fetched season roster: another playable row
+/// shares its season/episode number under a different item id.
+/// In that shape the item identity itself is a version choice, so
+/// entry points that cannot mark a hand pick (home/continue/
+/// search cards, poster-entered detail) still count as one.
+/// The collapsed alternate shape has one row per episode and
+/// never triggers this. No extra request: the roster is the one
+/// the play payload already fetched for `episodesInfo`.
+fn legacy_duplicate_group(
+    episodes_info: &Value,
+    main: &Value,
+    item_id: &str,
+) -> bool {
+    let Some(index) = main.get("IndexNumber").and_then(Value::as_i64) else {
+        return false;
+    };
+    let Some(eps) = episodes_info.as_array() else {
+        return false;
+    };
+    let want = id_key(&Value::String(item_id.to_owned()));
+    // Playable rows sharing the episode number, with their season.
+    let rows: Vec<(bool, Option<i64>)> = eps
+        .iter()
+        .filter(|ep| is_episode_row(ep) && !is_missing_episode(ep))
+        .filter(|ep| {
+            ep.get("IndexNumber").and_then(Value::as_i64) == Some(index)
+        })
+        .filter_map(|ep| {
+            let key = ep.get("Id").map(id_key).unwrap_or_default();
+            (!key.is_empty()).then(|| {
+                (
+                    key == want,
+                    ep.get("ParentIndexNumber").and_then(Value::as_i64),
+                )
+            })
+        })
+        .collect();
+    // Effective season: the item's own, else its roster row's.
+    // A missing ParentIndexNumber must not let another season's
+    // same-numbered episode count as a duplicate version; but a
+    // single-season roster that omits it everywhere (or agrees on
+    // one season) is a legitimate duplicate group.
+    let parent = main
+        .get("ParentIndexNumber")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            rows.iter()
+                .find(|(is_self, _)| *is_self)
+                .and_then(|(_, parent)| *parent)
+        });
+    let seasons: Vec<i64> =
+        rows.iter().filter_map(|(_, parent)| *parent).collect();
+    let in_season = |row_parent: Option<i64>| match (parent, row_parent) {
+        (Some(want_parent), Some(got_parent)) => want_parent == got_parent,
+        // Season known, row's unknown: count it only when no
+        // other-season row makes its season ambiguous.
+        (Some(want_parent), None) => {
+            seasons.iter().all(|season| *season == want_parent)
         }
-    }
-    sources.first().copied()
+        // Season unknown everywhere it matters: count rows only
+        // when they agree on at most one season.
+        (None, _) => seasons
+            .iter()
+            .all(|season| Some(*season) == seasons.first().copied()),
+    };
+    let seen_self = rows
+        .iter()
+        .any(|(is_self, row_parent)| *is_self && in_season(*row_parent));
+    let seen_other = rows
+        .iter()
+        .any(|(is_self, row_parent)| !*is_self && in_season(*row_parent));
+    seen_self && seen_other
 }
 fn playback_defaults(cfg: &LocalCfg, item: &Value) -> (Value, Value) {
     let sources: Vec<&Value> = item
@@ -5580,6 +5657,20 @@ impl LocalClient {
             .get("media_source_is_default")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        // Hand-pick signal, three-state: `true` is an explicit
+        // pick the pin cannot express (a duplicate episode
+        // row/tile in the legacy multi-item shape, whose detail
+        // page shows a single disabled source whose pin reads
+        // as an untouched preselection); `false` is an explicit
+        // default start (series NextUp: the server chose the
+        // episode, so later episodes re-apply version_prefer);
+        // absent/null means the entry point cannot tell (home/
+        // continue/search cards, poster-entered detail), and
+        // the backend decides from the season roster below —
+        // a legacy duplicate-group item is a version choice by
+        // identity. No extra request either way.
+        let explicit_hand_picked =
+            body.get("version_hand_picked").and_then(Value::as_bool);
         // Synthetic indexes (<= -1000) are explicit picks of
         // DeliveryUrl-only tracks, resolved to the exact
         // stream after the PlaybackInfo fetch below; other
@@ -5939,6 +6030,10 @@ impl LocalClient {
                 }
             }
         }
+        // Before the trim below can drain duplicate siblings:
+        // is this item one version of a legacy duplicate group?
+        let duplicate_group =
+            legacy_duplicate_group(&episodes_info, &main, &item_id);
         if let Some(msid) = &media_source_id {
             // Manually chosen alternate version carries its own
             // ItemId. Align the selected episode's Id to it so the
@@ -6029,6 +6124,26 @@ impl LocalClient {
                 "playlistInfo": [],
                 "gmInfo": {"script": {"version": version},
                            "scriptHandler": "localBrowser", "version": version},
+                // Hand pick: later episodes follow it.
+                // Default/no pin (incl. a dropped pin):
+                // every later episode re-applies
+                // version_prefer. A dropped/upgraded pin
+                // also cancels an explicit hand pick: the
+                // version that actually plays is then the
+                // default, not the one picked.
+                // Explicit false is absolute (NextUp / new-
+                // episode toast: server chose the episode);
+                // only an absent signal lets duplicate-group
+                // detection or a non-default pin imply a pick.
+                "versionHandPicked": !pin_dropped
+                    && match explicit_hand_picked {
+                        Some(picked) => picked,
+                        None => {
+                            duplicate_group
+                                || (media_source_id.is_some()
+                                    && !source_is_default)
+                        }
+                    },
                 "userAgent": etlp_core::UA_KISEKI,
             },
         }))
@@ -6690,7 +6805,11 @@ async fn play_new_episode_reserved(
     let _ = state.reload_config_from_disk();
     let cfg = LocalCfg::from_state(state);
     let http = state.http_client();
-    let body = json!({ "item_id": target.episode_id });
+    // Server/notification chose this episode, like NextUp:
+    // explicit default start, so later episodes re-apply
+    // version_prefer instead of following this version.
+    let body = json!({ "item_id": target.episode_id,
+                       "version_hand_picked": false });
     let payload = client
         .build_play_payload_on(&http, &cfg, &target.server, &entry, &body)
         .await
@@ -9289,6 +9408,11 @@ mod tests {
             .unwrap();
         let url = field(&payload, "playbackUrl").as_str().unwrap();
         assert!(url.contains("MediaSourceId=mediasource_2"), "{url}");
+        // Default start: later episodes re-apply version_prefer.
+        assert_eq!(
+            field(field(&payload, "extraData"), "versionHandPicked"),
+            &json!(false)
+        );
         assert!(!url.contains("AudioStreamIndex="), "{url}");
         assert!(url.contains("SubtitleStreamIndex=-1"), "{url}");
         assert_eq!(lines.lock().unwrap().len(), 2);
@@ -9333,6 +9457,11 @@ mod tests {
             .unwrap();
         let url = field(&payload, "playbackUrl").as_str().unwrap();
         assert!(url.contains("MediaSourceId=mediasource_1"), "{url}");
+        // Hand pick: later episodes follow it.
+        assert_eq!(
+            field(field(&payload, "extraData"), "versionHandPicked"),
+            &json!(true)
+        );
         assert!(url.contains("AudioStreamIndex=1"), "{url}");
         assert!(url.contains("SubtitleStreamIndex=2"), "{url}");
         assert_eq!(lines.lock().unwrap().len(), 4);
@@ -9355,6 +9484,244 @@ mod tests {
         assert!(url.contains("AudioStreamIndex=1"), "{url}");
         assert!(url.contains("SubtitleStreamIndex=2"), "{url}");
         assert_eq!(lines.lock().unwrap().len(), 6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn legacy_duplicate_row_hand_pick_reaches_payload() {
+        // Legacy multi-item shape: episode 1 exists as
+        // separate A/B items; the B item's detail page has
+        // one disabled source, so its pin reads as an
+        // untouched preselection. The page marks the
+        // duplicate-row choice explicitly, and that mark
+        // alone must make later episodes follow B. Without
+        // it the same play is a default start. Two
+        // requests per play either way: no extra fetch.
+        let body = "{\"Id\":\"b1\",\"MediaSources\":[\
+            {\"Id\":\"mediasource_b\",\"ItemId\":\"b1\",\
+             \"Path\":\"/a/[B] ep1.mkv\"}]}";
+        let (addr, lines) = spawn_recording_server(body, body, body);
+        let (client, dir) = test_client("legacy-duplicate-hand-pick");
+        let server = format!("http://{addr}");
+        client.store.put(
+            &server,
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        let http = HttpClient::new().expect("http client");
+        let cfg = LocalCfg {
+            api_days: 180,
+            version_prefer: vec!["A".into(), "B".into()],
+            ..LocalCfg::default()
+        };
+        let hand_picked = |payload: &Value| {
+            field(field(payload, "extraData"), "versionHandPicked").clone()
+        };
+        // Duplicate row -> detail -> play: default-looking
+        // pin plus the explicit mark.
+        let payload = client
+            .build_play_payload(
+                &http,
+                &cfg,
+                &json!({"item_id": "b1",
+                        "media_source_id": "mediasource_b",
+                        "media_source_is_default": true,
+                        "version_hand_picked": true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hand_picked(&payload), json!(true));
+        assert_eq!(lines.lock().unwrap().len(), 2);
+        // Right-click play on the duplicate row: no pin,
+        // explicit mark only.
+        let payload = client
+            .build_play_payload(
+                &http,
+                &cfg,
+                &json!({"item_id": "b1",
+                        "version_hand_picked": true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hand_picked(&payload), json!(true));
+        assert_eq!(lines.lock().unwrap().len(), 4);
+        // Same plays without the mark stay default starts:
+        // later episodes re-apply version_prefer.
+        let payload = client
+            .build_play_payload(
+                &http,
+                &cfg,
+                &json!({"item_id": "b1",
+                        "media_source_id": "mediasource_b",
+                        "media_source_is_default": true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hand_picked(&payload), json!(false));
+        let payload = client
+            .build_play_payload(&http, &cfg, &json!({"item_id": "b1"}))
+            .await
+            .unwrap();
+        assert_eq!(hand_picked(&payload), json!(false));
+        assert_eq!(lines.lock().unwrap().len(), 8);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_duplicate_group_detection() {
+        let main = json!({"Id": "b1", "ParentIndexNumber": 1,
+                          "IndexNumber": 1});
+        let roster = json!([
+            {"Id": "a1", "ParentIndexNumber": 1, "IndexNumber": 1},
+            {"Id": "b1", "ParentIndexNumber": 1, "IndexNumber": 1},
+            {"Id": "a2", "ParentIndexNumber": 1, "IndexNumber": 2},
+        ]);
+        assert!(legacy_duplicate_group(&roster, &main, "b1"));
+        // Single-version episode: no sibling, no hand pick.
+        let main2 = json!({"Id": "a2", "ParentIndexNumber": 1,
+                           "IndexNumber": 2});
+        assert!(!legacy_duplicate_group(&roster, &main2, "a2"));
+        // Collapsed alternate shape: one row per episode.
+        let collapsed = json!([
+            {"Id": "ep1", "ParentIndexNumber": 1, "IndexNumber": 1},
+            {"Id": "ep2", "ParentIndexNumber": 1, "IndexNumber": 2},
+        ]);
+        let main3 = json!({"Id": "ep1", "ParentIndexNumber": 1,
+                           "IndexNumber": 1});
+        assert!(!legacy_duplicate_group(&collapsed, &main3, "ep1"));
+        // Missing/virtual sibling does not count; other season
+        // does not count; unknown item does not count.
+        let virtual_roster = json!([
+            {"Id": "a1", "ParentIndexNumber": 1, "IndexNumber": 1,
+             "LocationType": "Virtual"},
+            {"Id": "b1", "ParentIndexNumber": 1, "IndexNumber": 1},
+            {"Id": "c1", "ParentIndexNumber": 2, "IndexNumber": 1},
+        ]);
+        assert!(!legacy_duplicate_group(&virtual_roster, &main, "b1"));
+        assert!(!legacy_duplicate_group(&roster, &main, "zz"));
+        // Parent missing on main: another season's same-numbered
+        // row must not count (self row season resolves it), and
+        // with no season anywhere a multi-season roster is
+        // ambiguous, while a single-season no-parent roster is a
+        // legitimate duplicate group.
+        let main_no_parent = json!({"Id": "b1", "IndexNumber": 1});
+        let cross_season = json!([
+            {"Id": "b1", "ParentIndexNumber": 1, "IndexNumber": 1},
+            {"Id": "c1", "ParentIndexNumber": 2, "IndexNumber": 1},
+        ]);
+        assert!(!legacy_duplicate_group(
+            &cross_season,
+            &main_no_parent,
+            "b1"
+        ));
+        let ambiguous = json!([
+            {"Id": "b1", "IndexNumber": 1},
+            {"Id": "a1", "ParentIndexNumber": 1, "IndexNumber": 1},
+            {"Id": "c1", "ParentIndexNumber": 2, "IndexNumber": 1},
+        ]);
+        assert!(!legacy_duplicate_group(&ambiguous, &main_no_parent, "b1"));
+        let no_parent = json!([
+            {"Id": "a1", "IndexNumber": 1},
+            {"Id": "b1", "IndexNumber": 1},
+        ]);
+        assert!(legacy_duplicate_group(&no_parent, &main_no_parent, "b1"));
+        let one_season = json!([
+            {"Id": "a1", "ParentIndexNumber": 1, "IndexNumber": 1},
+            {"Id": "b1", "IndexNumber": 1},
+        ]);
+        assert!(legacy_duplicate_group(&one_season, &main_no_parent, "b1"));
+    }
+
+    #[tokio::test]
+    async fn backend_duplicate_group_marks_card_entry_hand_picked() {
+        // Legacy shape, entry points that cannot mark a hand
+        // pick: a card play (no pin, no mark) and a
+        // poster-entered detail play (default-looking pin, no
+        // mark) both play the B item, whose identity is the
+        // version choice — later episodes follow B. An explicit
+        // false (series NextUp) stays a default start. The
+        // roster is the one already fetched for episodesInfo:
+        // first play 3 requests, cached roster after that.
+        let item = "{\"Id\":\"b1\",\"SeriesId\":\"s1\",\
+            \"SeasonId\":\"se1\",\"ParentIndexNumber\":1,\
+            \"IndexNumber\":1,\"MediaSources\":[{\
+            \"Id\":\"mediasource_b\",\"ItemId\":\"b1\",\
+            \"Path\":\"/a/[B] ep1.mkv\"}]}";
+        let episodes = "{\"Items\":[\
+            {\"Id\":\"a1\",\"ParentIndexNumber\":1,\"IndexNumber\":1,\
+             \"MediaSources\":[{\"Id\":\"mediasource_a\",\
+             \"ItemId\":\"a1\",\"Path\":\"/a/[A] ep1.mkv\"}]},\
+            {\"Id\":\"b1\",\"ParentIndexNumber\":1,\"IndexNumber\":1,\
+             \"MediaSources\":[{\"Id\":\"mediasource_b\",\
+             \"ItemId\":\"b1\",\"Path\":\"/a/[B] ep1.mkv\"}]},\
+            {\"Id\":\"a2\",\"ParentIndexNumber\":1,\"IndexNumber\":2,\
+             \"MediaSources\":[{\"Id\":\"mediasource_a2\",\
+             \"ItemId\":\"a2\",\"Path\":\"/a/[A] ep2.mkv\"}]},\
+            {\"Id\":\"b2\",\"ParentIndexNumber\":1,\"IndexNumber\":2,\
+             \"MediaSources\":[{\"Id\":\"mediasource_b2\",\
+             \"ItemId\":\"b2\",\"Path\":\"/a/[B] ep2.mkv\"}]}]}";
+        let (addr, lines) = spawn_recording_server(item, item, episodes);
+        let (client, dir) = test_client("backend-duplicate-hand-pick");
+        let server = format!("http://{addr}");
+        client.store.put(
+            &server,
+            json!({"user_id": "ua", "token": "ta"}),
+            true,
+        );
+        let http = HttpClient::new().expect("http client");
+        let cfg = LocalCfg {
+            api_days: 180,
+            version_prefer: vec!["A".into(), "B".into()],
+            ..LocalCfg::default()
+        };
+        let hand_picked = |payload: &Value| {
+            field(field(payload, "extraData"), "versionHandPicked").clone()
+        };
+        // Card right-click play: no pin, no mark.
+        let payload = client
+            .build_play_payload(&http, &cfg, &json!({"item_id": "b1"}))
+            .await
+            .unwrap();
+        assert_eq!(hand_picked(&payload), json!(true));
+        assert_eq!(lines.lock().unwrap().len(), 3);
+        // Poster-entered detail: default-looking pin, no mark.
+        let payload = client
+            .build_play_payload(
+                &http,
+                &cfg,
+                &json!({"item_id": "b1",
+                        "media_source_id": "mediasource_b",
+                        "media_source_is_default": true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hand_picked(&payload), json!(true));
+        // Series NextUp: explicit false wins over duplicate
+        // detection; later episodes re-apply version_prefer.
+        let payload = client
+            .build_play_payload(
+                &http,
+                &cfg,
+                &json!({"item_id": "b1",
+                        "version_hand_picked": false}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hand_picked(&payload), json!(false));
+        // Explicit false is absolute: even with a non-default
+        // pin it stays a default start.
+        let payload = client
+            .build_play_payload(
+                &http,
+                &cfg,
+                &json!({"item_id": "b1",
+                        "media_source_id": "mediasource_b",
+                        "media_source_is_default": false,
+                        "version_hand_picked": false}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hand_picked(&payload), json!(false));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

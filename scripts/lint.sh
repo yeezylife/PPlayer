@@ -148,6 +148,8 @@ suite_web() {
         node "${SCRIPT_DIR}/test-search-history.js" || rc=1
     _step "played toggle (page)" \
         node "${SCRIPT_DIR}/test-played-toggle.js" || rc=1
+    _step "episode picker (page)" \
+        node "${SCRIPT_DIR}/test-episode-picker.js" || rc=1
     return "${rc}"
 }
 

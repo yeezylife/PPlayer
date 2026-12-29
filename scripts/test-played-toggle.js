@@ -410,8 +410,9 @@ eq((seasonsSrc.match(/serverQuery\(seasonsServer\)/g) || []).length, 2,
 eq(seasonsSrc.includes('data-server="${esc(seasonsServer || "")}"') &&
    (seasonsSrc.match(/data-server=/g) || []).length === 2,
    true, "episode list and rows both carry data-server");
-eq(seasonsSrc.includes('openItem(el.dataset.id, "Episode", true,'),
-   true, "episode rows open detail on the row server");
+eq(seasonsSrc.includes(
+     'openItem(el.dataset.id, "Episode", "replace",'),
+   true, "episode rows replace detail entry on row server");
 eq(seasonsSrc.includes("el.dataset.server || seasonsServer"),
    true, "episode row click prefers its own data-server");
 eq(detailSrc.includes('imgUrl(item, "Primary", detailServer)'), true,

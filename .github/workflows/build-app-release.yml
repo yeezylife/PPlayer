@@ -48,7 +48,7 @@ jobs:
             platform: windows
             arch: amd64
             script: "bash scripts/build-windows-portable.sh"
-            asset_glob: "dist/Genshin-portable-x64-*.zip"
+            asset_glob: "dist/Kiseki-portable-x64-*.zip"
 
     steps:
       - uses: actions/checkout@v5
@@ -128,9 +128,9 @@ jobs:
           cd artifacts
           find . -type f \( -name "*.dmg" -o -name "*.AppImage" \
                          -o -name "*.exe" -o -name "*.zip" \) \
-            -exec sha512sum {} + > ../etlp-gui.sha512sum
+            -exec sha512sum {} + > ../kiseki-gui.sha512sum
           echo "Checksums:"
-          cat ../etlp-gui.sha512sum
+          cat ../kiseki-gui.sha512sum
 
       - name: Generate changelog
         id: changelog
@@ -145,7 +145,7 @@ jobs:
       # Release packages + checksum kept 60 days
       - uses: ncipollo/release-action@v1
         with:
-          artifacts: "artifacts/**/*.dmg,artifacts/**/*.AppImage,artifacts/**/*.exe,artifacts/**/*.zip,etlp-gui.sha512sum"
+          artifacts: "artifacts/**/*.dmg,artifacts/**/*.AppImage,artifacts/**/*.exe,artifacts/**/*.zip,kiseki-gui.sha512sum"
           token: ${{ secrets.GITHUB_TOKEN }}
           allowUpdates: true
           bodyFile: release_body.md

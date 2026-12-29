@@ -2,21 +2,24 @@
 """Generate a macOS-style rounded (squircle) .icns from the source artwork.
 
 macOS shows a third-party app's `.icns` content verbatim — it applies no
-rounding of its own. The shipped `icon.icns` is a full-bleed square, so it
-renders with hard corners. This script bakes the macOS "squircle" (a
-superellipse, not a plain rounded rectangle) plus the standard ~10% transparent
-margin into a separate `icon-macos-rounded.icns`, used only by the macOS x86
-build so it matches Apple's icon grid.
+rounding of its own. This script bakes the macOS "squircle" (a superellipse,
+not a plain rounded rectangle) plus the standard ~10% transparent margin into
+`icon-macos-rounded.icns` (and `icon.icns`), used by both macOS arm64 and amd64
+builds so they match Apple's icon grid.
 
 Usage:
     python3 scripts/gen-macos-rounded-icns.py
 
 Output:
     etlp-gui/src-tauri/icons/icon-macos-rounded.icns
+    etlp-gui/src-tauri/icons/icon.icns
 """
 
 from __future__ import annotations
 
+import io
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -80,6 +83,35 @@ def build_master(source: Path) -> Image.Image:
     return canvas
 
 
+def write_icns_portable(master: Image.Image, out_path: Path) -> None:
+    """Write a standard PNG-chunk .icns file without requiring macOS iconutil."""
+    chunks_spec = [
+        (b"icp4", 16),
+        (b"icp5", 32),
+        (b"icp6", 64),
+        (b"ic07", 128),
+        (b"ic08", 256),
+        (b"ic09", 512),
+        (b"ic10", 1024),
+        (b"ic11", 32),
+        (b"ic12", 64),
+        (b"ic13", 256),
+        (b"ic14", 512),
+    ]
+    png_cache: dict[int, bytes] = {}
+    body_bytes = bytearray()
+    for tag, size in chunks_spec:
+        if size not in png_cache:
+            bio = io.BytesIO()
+            master.resize((size, size), Image.LANCZOS).save(bio, format="PNG")
+            png_cache[size] = bio.getvalue()
+        data = png_cache[size]
+        body_bytes += tag + struct.pack(">I", len(data) + 8) + data
+    total_len = 8 + len(body_bytes)
+    with open(out_path, "wb") as fp:
+        fp.write(b"icns" + struct.pack(">I", total_len) + body_bytes)
+
+
 def main() -> int:
     root = repo_root()
     icons = root / "etlp-gui" / "src-tauri" / "icons"
@@ -89,18 +121,26 @@ def main() -> int:
         return 1
 
     master = build_master(source)
+    out = icons / "icon-macos-rounded.icns"
+    out_default = icons / "icon.icns"
 
-    with tempfile.TemporaryDirectory() as tmp:
-        iconset = Path(tmp) / "icon.iconset"
-        iconset.mkdir()
-        for name, size in ICONSET:
-            master.resize((size, size), Image.LANCZOS).save(iconset / name)
-        out = icons / "icon-macos-rounded.icns"
-        subprocess.run(
-            ["iconutil", "-c", "icns", str(iconset), "-o", str(out)],
-            check=True,
-        )
-        print(f"wrote {out}")
+    if shutil.which("iconutil"):
+        with tempfile.TemporaryDirectory() as tmp:
+            iconset = Path(tmp) / "icon.iconset"
+            iconset.mkdir()
+            for name, size in ICONSET:
+                master.resize((size, size), Image.LANCZOS).save(iconset / name)
+            subprocess.run(
+                ["iconutil", "-c", "icns", str(iconset), "-o", str(out)],
+                check=True,
+            )
+        shutil.copy2(out, out_default)
+    else:
+        write_icns_portable(master, out)
+        shutil.copy2(out, out_default)
+
+    print(f"wrote {out}")
+    print(f"wrote {out_default}")
     return 0
 
 

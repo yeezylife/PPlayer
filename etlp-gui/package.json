@@ -5,6 +5,8 @@
   "engines": {
     "node": ">=22.18"
   },
+  "description": "Kiseki desktop GUI (Tauri v2)",
+  "license": "GPL-3.0-or-later",
   "type": "module",
   "scripts": {
     "dev": "vite",

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 #
 # build-windows-portable.sh
-# Build the Windows Portable zip distribution for etlp-gui.
+# Build the Kiseki Windows Portable zip distribution (etlp-gui Tauri app).
 #
-# Produces: dist/Genshin-portable-x64-<version>.zip
+# Produces: dist/Kiseki-portable-x64-<version>.zip
 # Structure inside the zip:
-#   Genshin.exe
+#   Kiseki.exe
 #   updater.exe
 #   portable.bin
 #   config/   (empty marker directory)
@@ -25,7 +25,7 @@ TARGET="x86_64-pc-windows-msvc"
 # Cargo builds the binary as etlp-gui.exe (package.name); PRODUCT_NAME is the
 # display name used for the zip archive and the entry point inside it.
 BIN_NAME="etlp-gui"
-PRODUCT_NAME="Genshin"
+PRODUCT_NAME="Kiseki"
 DIST_DIR="${REPO_ROOT}/dist"
 
 # ---------------------------------------------------------------------------
@@ -34,7 +34,7 @@ DIST_DIR="${REPO_ROOT}/dist"
 
 show_help() {
     cat <<'EOF'
-build-windows-portable.sh — Build etlp-gui Windows Portable zip
+build-windows-portable.sh — Build Kiseki Windows Portable zip (etlp-gui)
 
 USAGE
     bash scripts/build-windows-portable.sh [OPTIONS]
@@ -47,7 +47,7 @@ REQUIREMENTS
     Windows with MSVC build tools, Node.js, Rust, and PowerShell (for zip).
 
 OUTPUT
-    dist/Genshin-portable-x64-<version>.zip
+    dist/Kiseki-portable-x64-<version>.zip
 EOF
 }
 
@@ -90,7 +90,7 @@ build_main_app() {
 
 package_portable() {
     local version="$1"
-    local zip_name="Genshin-portable-x64-${version}.zip"
+    local zip_name="Kiseki-portable-x64-${version}.zip"
     local stage_dir="${DIST_DIR}/.portable-stage"
     local zip_path="${DIST_DIR}/${zip_name}"
 

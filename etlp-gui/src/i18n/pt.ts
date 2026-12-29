@@ -25,7 +25,7 @@ export const pt: typeof zhCN = {
     sys_sync_notify_all: "Todos os resultados",
 
     // App
-    app_name: "Genshin",
+    app_name: "Kiseki",
 
     // Nav
     nav_overview: "Visão geral",

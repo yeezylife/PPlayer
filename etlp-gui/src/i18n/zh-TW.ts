@@ -24,7 +24,7 @@ export const zhTW: typeof zhCN = {
     sys_sync_notify_all: "全部結果",
 
     // App
-    app_name: "原神",
+    app_name: "Kiseki",
 
     // Nav
     nav_overview: "總覽",

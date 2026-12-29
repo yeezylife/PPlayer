@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # build-linux-app.sh
-# Build the etlp-gui Tauri v2 app for Linux (x86_64, AppImage).
+# Build the Kiseki Tauri v2 app (etlp-gui) for Linux (x86_64, AppImage).
 #
 # Usage: bash scripts/build-linux-app.sh [--arch amd64] [--dry-run] [--help]
 
@@ -16,7 +16,7 @@ ARCH="amd64"
 
 show_help() {
     cat <<'EOF'
-build-linux-app.sh — Build etlp-gui Tauri app for Linux (x86_64, AppImage)
+build-linux-app.sh — Build Kiseki Tauri app (etlp-gui) for Linux (x86_64, AppImage)
 
 USAGE
     bash scripts/build-linux-app.sh [OPTIONS]

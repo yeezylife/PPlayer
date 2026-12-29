@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # build.sh
-# Main build entry point for etlp.
+# Main build entry point for Kiseki.
 # Detects the current platform and delegates to the appropriate build script.
 #
 # Usage: bash scripts/build.sh [--mode binary|app] [--arch amd64|arm64|all]
@@ -35,7 +35,7 @@ DRY_ARGS=()
 
 show_help() {
     cat <<'EOF'
-build.sh — etlp build entry point
+build.sh — Kiseki build entry point
 
 USAGE
     bash scripts/build.sh [OPTIONS]

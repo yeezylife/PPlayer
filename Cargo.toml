@@ -7,8 +7,9 @@ version = "0.3.1"
 edition = "2024"
 rust-version = "1.89"
 license = "GPL-3.0-or-later"
-authors = ["PiliPili Team"]
+authors = ["PiliPili-Squad", "PiliPili Team"]
 repository = "https://github.com/yeezylife/PPlayer"
+description = "Kiseki — Emby/Jellyfin/Plex local player bridge with Bangumi and Trakt sync"
 
 # Shared dependency versions so member crates stay in lockstep.
 [workspace.dependencies]

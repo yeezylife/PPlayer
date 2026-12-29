@@ -1,5 +1,5 @@
 ' run-silent.vbs
-' Launch etlp.exe without a console window on Windows.
+' Launch the Kiseki CLI binary (kiseki.exe) without a console window on Windows.
 '
 ' Place this file in the Windows Startup folder for autostart:
 '   %APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\
@@ -10,7 +10,7 @@
 
 Option Explicit
 
-Const BINARY_PATH = "C:\Program Files\etlp\etlp.exe"
+Const BINARY_PATH = "C:\Program Files\Kiseki\kiseki.exe"
 
 Dim oWS, sArgs, i
 Set oWS = WScript.CreateObject("WScript.Shell")

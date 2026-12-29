@@ -33,6 +33,6 @@ jobs:
         with:
           name: binary-windows-amd64
           path: |
-            dist/binaries/etlp-windows-amd64.zip
+            dist/binaries/kiseki-windows-amd64.zip
             dist/Player.exe
           retention-days: 7

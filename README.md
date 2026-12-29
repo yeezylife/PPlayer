@@ -1,219 +1,104 @@
-# etlp
+<div align="center">
 
-[![CI Rust](https://github.com/yeezylife/PPlayer/actions/workflows/ci-rust.yml/badge.svg)](https://github.com/yeezylife/PPlayer/actions/workflows/ci-rust.yml)
-[![CI App](https://github.com/yeezylife/PPlayer/actions/workflows/ci-app.yml/badge.svg)](https://github.com/yeezylife/PPlayer/actions/workflows/ci-app.yml)
-[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
-[![Linux](https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black)](https://github.com/yeezylife/PPlayer/releases)
-[![macOS](https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=white)](https://github.com/yeezylife/PPlayer/releases)
-[![Windows](https://img.shields.io/badge/Windows-0078D4?logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9Ii0yIC0yIDI4IDI4IiBmaWxsPSJ3aGl0ZSI%2BPHBhdGggZD0iTTAgMy40NDkgOS43NSAyLjF2OS40NTFIMG0xMC45NDktOS42MDJMMjQgMHYxMS40SDEwLjk0OU0wIDEyLjZoOS43NXY5LjQ1MUwwIDIwLjY5OU0xMC45NDkgMTIuNkgyNFYyNGwtMTIuOS0xLjgwMSIvPjwvc3ZnPg==&logoColor=white)](https://github.com/yeezylife/PPlayer/releases)
+<img src="assets/branding/kiseki-icon-rounded.svg" width="76" height="76" alt="Kiseki" />
 
-**etlp** is a Genshin-powered media-player bridge, primarily for Emby.
-It runs a lightweight local HTTP service that receives playback requests from a
-browser userscript and dispatches them to a local media player — handling
-playlist construction, progress write-back, and optional watch-history sync.
+# Kiseki
 
-**Key features**
+<p>
+  <strong>Emby &amp; Jellyfin to mpv, with seamless Bangumi &amp; Trakt sync.</strong><br />
+  Keeps your own mpv setup intact — with release-locked season queues, sticky subtitles, and zero server-side plugins.
+</p>
 
-- Supports **mpv · iina · vlc · mpc-hc · potplayer · dandanplay**
-- Playlist management with version/subtitle preference filtering
-- Progress write-back to Emby (Jellyfin: **experimental, untested**)
-- Trakt.tv and Bangumi.tv watch-history sync
-- Concurrent download manager with pause / resume and rate limiting
-- Native GUI for macOS and Windows (Tauri, vibrancy on macOS)
+[![Release](https://img.shields.io/github/v/release/PiliPili-Squad/Kiseki?style=flat-square&label=release&color=4c9f85)](https://github.com/PiliPili-Squad/Kiseki/releases)
+[![Userscript](https://img.shields.io/badge/userscript-Greasy%20Fork-3b434f?style=flat-square&logo=greasyfork&logoColor=white)](https://greasyfork.org/scripts/613472-kiseki)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%C2%B7%20macOS%20%C2%B7%20Linux-5c6370?style=flat-square)](https://github.com/PiliPili-Squad/Kiseki/releases)
+[![CI](https://img.shields.io/github/actions/workflow/status/PiliPili-Squad/Kiseki/ci-rust.yml?style=flat-square&label=build)](https://github.com/PiliPili-Squad/Kiseki/actions/workflows/ci-rust.yml)
+[![License](https://img.shields.io/badge/license-GPL--3.0-5c6370?style=flat-square)](LICENSE)
 
-> [!IMPORTANT]
-> The Genshin-themed icon is copyrighted by miHoYo. It is used only because
-> we love the work. If this usage infringes any rights, it will be removed
-> immediately.
+English · [简体中文](README.zh-CN.md)
 
----
+<br />
 
-## App preview
+<p>
+  <img src="assets/branding/workflow-dark-en.svg#gh-dark-mode-only" alt="Kiseki local workflow: Emby or Jellyfin through Kiseki and local mpv to Bangumi and Trakt" width="840" />
+  <img src="assets/branding/workflow-light-en.svg#gh-light-mode-only" alt="Kiseki local workflow: Emby or Jellyfin through Kiseki and local mpv to Bangumi and Trakt" width="840" />
+</p>
 
-Native desktop UI with macOS vibrancy, an accent-color theme, and full
-English / 简体中文 / 繁體中文 localization. Thumbnails below — click to
-enlarge.
+</div>
 
-<table>
-  <tr>
-    <td align="center" width="33%"><a href="assets/images/01.png"><img src="assets/images/01.png" width="260" alt="Overview"/></a><br/><sub><b>Overview</b> · local service status</sub></td>
-    <td align="center" width="33%"><a href="assets/images/02.png"><img src="assets/images/02.png" width="260" alt="Player"/></a><br/><sub><b>Player</b> · type, path & launch options</sub></td>
-    <td align="center" width="33%"><a href="assets/images/03.png"><img src="assets/images/03.png" width="260" alt="Version preference"/></a><br/><sub><b>Version</b> · priority & subtitle filtering</sub></td>
-  </tr>
-  <tr>
-    <td align="center" width="33%"><a href="assets/images/04.png"><img src="assets/images/04.png" width="260" alt="Bangumi tracking"/></a><br/><sub><b>Bangumi</b> · watch-history sync</sub></td>
-    <td align="center" width="33%"><a href="assets/images/05.png"><img src="assets/images/05.png" width="260" alt="Trakt scrobbling"/></a><br/><sub><b>Trakt</b> · scrobbling setup</sub></td>
-    <td align="center" width="33%"><a href="assets/images/06.png"><img src="assets/images/06.png" width="260" alt="Logs"/></a><br/><sub><b>Logs</b> · live, masked output</sub></td>
-  </tr>
-  <tr>
-    <td align="center" width="33%"><a href="assets/images/07.png"><img src="assets/images/07.png" width="260" alt="Network"/></a><br/><sub><b>Network</b> · proxy & redirect probing</sub></td>
-    <td align="center" width="33%"><a href="assets/images/08.png"><img src="assets/images/08.png" width="260" alt="Config"/></a><br/><sub><b>Config</b> · backup, restore & reset</sub></td>
-    <td align="center" width="33%"><a href="assets/images/09.png"><img src="assets/images/09.png" width="260" alt="System"/></a><br/><sub><b>System</b> · appearance & startup</sub></td>
-  </tr>
-</table>
+## Features
 
----
+- Resolves Bangumi split-cour seasons, mislabeled scraper IDs, and same-day releases automatically, with Emby history backfill, manual overrides, and one-click search.
+- Pushes watched episodes, movies, and resume points to Trakt, with unified post-play desktop summaries and direct Overview links for both Bangumi and Trakt.
+- Launches mpv immediately on the selected episode while queuing the rest of the season in your chosen release, preserving direct .strm playback and ASS subtitles.
+- Mounts all Emby external subtitles with native titles, carries manual subtitle switches across episodes, and injects Emby chapters.
+- Tracks episodes by identity so reordering or removing items in the mpv playlist never mis-marks progress, and reconnects over IPC if Kiseki restarts mid-playback.
 
-## Requirements
+<details>
+<summary>Under the hood: Bangumi matching &amp; season-wide release lock</summary>
 
-| Component    | Minimum                                                           |
-| ------------ | ----------------------------------------------------------------- |
-| Media player | one of: **mpv** · iina · vlc · mpc-hc · potplayer · dandanplay   |
-| OS           | Linux · macOS · Windows                                           |
-| Rust (build) | **1.89** (see `rust-toolchain.toml`)                              |
+- **Bangumi resolution**: Checks manual `subject_map` first → filters non-anime via Emby/TMDB genres (built-in read-only TMDB fallback key) → searches with Emby/TMDB dual air dates (`±2d` → `±15d` → text) and CJK aliases (`JP / CN / TW / HK`) → traverses `Prequel` / `Sequel` and franchise / spin-off relations with 30-day causal pruning → disambiguates same-day episodes with `±1` week drift protection → commits batched `PATCH` updates (handles transient `429`/`5xx` retries with legacy search failover on `503`).
+- **Season-wide release lock**: Auto-detects `AlternateMediaSources` and falls back through parameterized episode naming templates, raw derivations, release fingerprints, and built-in priority tags, with per-episode `PlaySessionId` and 302 pre-resolution.
 
-Release binaries are fully statically linked on Linux (musl) and have no
-extra system dependencies on macOS and Windows.
+</details>
 
----
+## Positioning
 
-## Installation
+- Drives your existing local mpv over JSON IPC, keeping your own `mpv.conf`, shaders, and scripts intact instead of bundling a closed player.
+- Runs locally from the browser with zero server-side setup — no admin access, plugins, or per-server webhooks required (supports browser-accessible Emby servers; Jellyfin support is experimental).
+- Triggers progress write-back and watch-history sync on desktop playback; if you mainly watch on mobile or TV devices, a server-side webhook sync tool is a better fit.
 
-### Desktop app (GUI)
+## Quick Start
 
-Download the installer for your platform from the
-[Releases](https://github.com/yeezylife/PPlayer/releases) page:
+**Requirements:** a local player (`mpv` recommended, or `IINA` on macOS) and a userscript manager (Tampermonkey or Violentmonkey).
 
-- **macOS** — `.dmg`, drag the app into `Applications`
-- **Windows** — `.msi` / `.exe`, run the installer
-- **Windows Portable** — `.zip`, extract anywhere, run `Genshin.exe`
+1. **Install Kiseki** — Download for Windows, macOS, or Linux from [Releases](https://github.com/PiliPili-Squad/Kiseki/releases).
+2. **Add the userscript** — Install **Kiseki** from [Greasy Fork](https://greasyfork.org/scripts/613472-kiseki) (or install [`kiseki.user.js`](https://raw.githubusercontent.com/PiliPili-Squad/Kiseki/main/assets/userscripts/kiseki.user.js) directly from this repo).
+   > Upgrading from etlp? Uninstall the old **etlp** userscript first — the renamed Kiseki script is treated as a separate script, and running both can double-fire playback requests.
+3. **Configure once, then play** — Open Kiseki to pick your player (and optionally connect Bangumi or Trakt), then play as usual in the Emby or Jellyfin web UI. Closing the window leaves Kiseki running in the tray.
 
-The desktop app embeds the server and exposes every setting shown in the
-[preview](#app-preview) above.
+The local bridge listens only on `127.0.0.1:58000`, with secret redaction in logs enabled by default.
 
-#### Windows Portable — write permissions
+<details>
+<summary>First launch blocked by macOS or Windows?</summary>
 
-The portable build stores its `config/` and `data/` directories **next to the
-executable**. On first launch the app automatically detects if it cannot write
-there and shows a UAC prompt to re-launch with administrator privileges. If you
-dismiss UAC the app falls back to your user-profile directories (`%APPDATA%\etlp`
-and `%LOCALAPPDATA%\etlp`) instead of crashing.
+Release builds are currently unsigned:
 
-Common locations that require administrator rights:
-
-| Location | Why |
-| -------- | --- |
-| `C:\` (drive root) | Protected even for Administrators without elevation |
-| `C:\Program Files\` | System-protected, always requires UAC |
-| Any NTFS path with custom deny ACLs | Depends on folder permissions |
-
-If you prefer not to run as administrator, place the portable folder in a
-user-writable location such as `C:\Users\<you>\Apps\etlp\` or any directory
-on a non-system drive, where normal user accounts have full write access.
-
-#### First-launch security prompts (unsigned builds)
-
-These builds are **not** code-signed with a paid Apple/Microsoft developer
-certificate, so the OS shows a generic warning on first launch. The app is
-**not** actually damaged and contains **no** malware — the prompts are purely a
-consequence of the missing certificate.
-
-- **macOS — "Genshin" is damaged and can't be opened:**
-  the quarantine attribute the browser attaches to downloaded apps trips
-  Gatekeeper. Remove it once, then reopen the app:
-
+- **macOS** ("Kiseki is damaged and can't be opened"): clear the quarantine flag once:
   ```bash
-  sudo xattr -dr com.apple.quarantine /Applications/Genshin.app
+  sudo xattr -dr com.apple.quarantine /Applications/Kiseki.app
   ```
+- **Windows**: choose **More info → Run anyway** in SmartScreen. Extract portable builds outside `C:\Program Files\` so local `config/` and `data/` folders stay writable.
 
-- **Windows — Defender / firewall / antivirus flags the app:**
-  allow it through and add it to your antivirus allow-list (whitelist). For the
-  Windows Firewall prompt, tick **Allow access**; for SmartScreen, choose
-  **More info → Run anyway**.
+</details>
 
-### Pre-built binary (CLI)
+## Compatibility
 
-Prefer a headless server? Download the archive for your platform from the
-[Releases](https://github.com/yeezylife/PPlayer/releases) page, extract it,
-and place the `etlp` binary somewhere on your `PATH`.
+| Combination | Support |
+| --- | --- |
+| **Emby** + **mpv** (Windows, macOS, Linux) or **IINA** (macOS) | **Full** — live progress, async season queue, external subtitles & chapters |
+| **Jellyfin** + **mpv** or **IINA** | **Experimental** — playback and write-back work; some server features vary |
+| **PotPlayer · VLC · MPC-HC · DandanPlay** | **Basic** — launch and on-exit progress write-back |
 
-### Build from source
-
-```bash
-git clone https://github.com/yeezylife/PPlayer
-cd etlp
-cargo build --release
-# binary: target/release/etlp
-```
-
----
-
-## Quick start
+<details>
+<summary>Headless CLI, config paths &amp; building from source</summary>
 
 ```bash
-# Start the HTTP server (default: http://127.0.0.1:58000)
-./etlp
-
-# One-time Trakt device-flow authentication
-./etlp trakt-auth
-
-# Mark a Bangumi episode as watched
-./etlp bgm-mark-played <subject_id> <episode_sort>
+./kiseki                                                 # Start local bridge on 127.0.0.1:58000
+./kiseki trakt-auth                                      # Trakt Device Code auth (requires TRAKT_CLIENT_ID or [trakt].client_id)
+./kiseki bgm-mark-played --subject-id <id> --ep <ep>     # Manually mark a Bangumi episode watched
 ```
 
-Install the companion browser userscript from
-[Greasy Fork](https://greasyfork.org/zh-CN/scripts/584775-etlp). It is the
-recommended userscript for etlp and supports the current `/etlp` route while
-remaining compatible with legacy routes.
+- Config & data: `~/.config/kiseki` & `~/.local/share/kiseki` (macOS/Linux), `%APPDATA%\kiseki` & `%LOCALAPPDATA%\kiseki` (Windows; portable builds use `config/` and `data/` beside the executable). Logs: `<data-dir>/log/kiseki.log`.
+- Build from source: `cargo build --release` builds the CLI (Rust `1.89+`); the desktop GUI builds from `etlp-gui/` (Node.js + Tauri v2).
 
-Configuration is read from `config.toml` in the working directory.
-See the [Wiki](https://github.com/yeezylife/PPlayer/wiki) for the full
-configuration reference and advanced settings.
-
----
-
-## Platform support
-
-| Platform | Architecture          | Notes                                          |
-| -------- | --------------------- | ---------------------------------------------- |
-| Linux    | x86-64 · aarch64      | Static musl binary, no system deps             |
-| macOS    | x86-64 · aarch64 (AS) | mpv / iina must be in PATH                     |
-| Windows  | x86-64                | mpc-hc / potplayer / dandanplay supported      |
-
----
-
-## Development
-
-```bash
-# Format
-cargo fmt --all
-
-# Lint (warnings are errors)
-cargo clippy --workspace --all-targets --frozen -- -D warnings
-
-# Test (323 tests across 22 suites)
-cargo test --workspace --frozen
-```
-
----
-
-## Workspace layout
-
-| Crate              | Responsibility                                               |
-| ------------------ | ------------------------------------------------------------ |
-| `etlp-core`        | Domain types (`PlaybackData`, `Server`, `PlayerKind`) and trait contracts |
-| `etlp-config`      | TOML config loading, hot-reload, string-match rules          |
-| `etlp-logging`     | `tracing` setup, secret masking, 10 MB rotating file output  |
-| `etlp-metrics`     | Lightweight timing (`Span`) and per-session play-chain telemetry (`PlayMetrics`) |
-| `etlp-net`         | `reqwest`/`rustls` HTTP client, redirect cache, progress write-back |
-| `etlp-media-server`| Emby/Jellyfin API clients, payload parsing, version selection |
-| `etlp-player`      | mpv JSON IPC, VLC/MPC/PotPlayer/DandanPlay launchers, playlist management |
-| `etlp-download`    | Concurrent download manager with file locking and resume     |
-| `etlp-sync`        | Trakt OAuth (device flow + auth code) and Bangumi API        |
-| `etlp-server`      | axum HTTP server, `AppState`, all route handlers             |
-| `etlp`             | Binary entry point and `clap` CLI                            |
-
----
+</details>
 
 ## Acknowledgements
 
-This project was inspired by
-[embyToLocalPlayer](https://github.com/kjtsune/embyToLocalPlayer) by
-[@kjtsune](https://github.com/kjtsune). The browser userscript and the
-Emby/Jellyfin communication protocol originate from that project.
-
----
+- [PiliPili-Team/etlp](https://github.com/PiliPili-Team/etlp) — Upstream predecessor from which Kiseki evolved.
+- [@kjtsune/embyToLocalPlayer](https://github.com/kjtsune/embyToLocalPlayer) — Original inspiration and browser bridge protocol.
 
 ## License
 
-[GNU General Public License v3.0](LICENSE)
+[GNU General Public License v3.0](LICENSE) (`GPL-3.0-or-later`).

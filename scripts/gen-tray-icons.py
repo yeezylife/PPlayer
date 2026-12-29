@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Generate the macOS and Linux tray icons from the Liyue emblem artwork.
+"""Generate the macOS and Linux tray icons from the Kiseki monochrome artwork.
 
-The shared source is a square, transparent-background PNG of the emblem in
-white (`tray-source.png`). Two platform variants are produced from it:
+The shared source is a square, transparent-background PNG of the Kiseki orbits
+and star in white (`tray-source.png`). Two platform variants are produced from it:
 
 * macOS (`tray-icon.png`): a *template* image — pure black pixels carrying the
   emblem's alpha. macOS recolours template images to match the light/dark menu

@@ -1,4 +1,4 @@
-//! Binary entry point for `etlp`.
+//! Binary entry point for `kiseki`.
 //!
 //! Startup sequence:
 //! 1. Parse CLI args.
@@ -34,6 +34,10 @@ use cli::{Cli, Commands};
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
+
+    // Losslessly migrate legacy non-portable `etlp` config/data directories
+    // into `kiseki` before any directory creation, config load, or log open.
+    platform::migrate_legacy_etlp_dirs();
 
     // Data directory priority: --data-dir flag > XDG / platform default > cwd.
     let data_dir = cli
@@ -81,12 +85,12 @@ async fn main() {
     platform::migrate_layout(&data_dir);
     let log_dir = platform::log_dir_in(&data_dir);
     let _ = std::fs::create_dir_all(&log_dir);
-    // Use the configured log file, or default to log/etlp.log.
+    // Use the configured log file, or default to log/kiseki.log.
     let log_file = config
         .dev
         .log_file
         .clone()
-        .or_else(|| Some(log_dir.join("etlp.log")));
+        .or_else(|| Some(log_dir.join("kiseki.log")));
 
     let rotation = LogRotation::from_mb(
         config.dev.log_max_size_mb,
@@ -102,7 +106,7 @@ async fn main() {
     let _ = init_logging(masker, &log_level, log_file.as_deref(), rotation);
 
     info!(
-        "etlp {} starting (config={})",
+        "kiseki {} starting (config={})",
         env!("CARGO_PKG_VERSION"),
         config.path().display(),
     );

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # build-macos-binary.sh
-# Build the etlp binary for macOS.
+# Build the Kiseki CLI binary (kiseki) for macOS.
 #
 # Usage: bash scripts/build-macos-binary.sh [--arch amd64|arm64|all] [--dry-run] [--help]
 
@@ -15,7 +15,7 @@ ARCH="native"
 
 show_help() {
     cat <<'EOF'
-build-macos-binary.sh — Build etlp binary for macOS
+build-macos-binary.sh — Build Kiseki CLI binary (kiseki) for macOS
 
 USAGE
     bash scripts/build-macos-binary.sh [OPTIONS]
@@ -26,7 +26,7 @@ OPTIONS
     --help, -h               Show this message
 
 OUTPUT
-    dist/binaries/etlp-macos-{amd64,arm64}.tar.gz
+    dist/binaries/kiseki-macos-{amd64,arm64}.tar.gz
 EOF
 }
 
@@ -40,8 +40,8 @@ _native_arch() {
 _build_one() {
     local arch="$1" target asset
     case "${arch}" in
-        amd64) target="x86_64-apple-darwin";  asset="etlp-macos-amd64.tar.gz" ;;
-        arm64) target="aarch64-apple-darwin";  asset="etlp-macos-arm64.tar.gz" ;;
+        amd64) target="x86_64-apple-darwin";  asset="kiseki-macos-amd64.tar.gz" ;;
+        arm64) target="aarch64-apple-darwin";  asset="kiseki-macos-arm64.tar.gz" ;;
         *)     _log_err "unknown arch: ${arch}"; exit 1 ;;
     esac
     add_rust_target "${target}"

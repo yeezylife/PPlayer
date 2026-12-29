@@ -14,7 +14,7 @@ use tracing::{debug, error, info, warn};
 
 use etlp_config::Config;
 
-pub const APP_LOG_FILE: &str = "etlp.log";
+pub const APP_LOG_FILE: &str = "kiseki.log";
 pub const MPV_LOG_FILE: &str = "mpv.log";
 use etlp_download::{
     DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_PER_DOMAIN, DownloadManager,
@@ -272,7 +272,7 @@ pub struct GuiState {
         Arc<Mutex<std::collections::VecDeque<etlp_server::SyncRecord>>>,
     /// Append-only JSONL store backing `sync_history` (dual-file rotation,
     /// 10 MiB total cap) in the platform data directory — `<exe_dir>\data`
-    /// on Windows Portable, `%LOCALAPPDATA%\etlp` installed.
+    /// on Windows Portable, `%LOCALAPPDATA%\kiseki` installed.
     pub sync_history_store: Arc<Mutex<etlp_server::SyncHistoryStore>>,
     /// Reusable channel sender attached to each newly created `AppState`.
     pub sync_notify_tx: Mutex<Option<etlp_server::SyncNotifySender>>,
@@ -2404,7 +2404,7 @@ pub fn path_exists(path: String) -> bool {
 /// The frontend maps this to a localized "stop the service first" message.
 pub const ERR_SERVICE_RUNNING: &str = "SERVICE_RUNNING";
 
-/// Log files that count as clearable cache: the app log (`etlp.log`) and the
+/// Log files that count as clearable cache: the app log (`kiseki.log`) and the
 /// mpv log (`mpv.log`), both written under the `log/` sub-directory.
 fn cache_log_paths(state: &GuiState) -> Result<Vec<PathBuf>, String> {
     let app_log = state
@@ -2988,14 +2988,21 @@ fn configured_update_channel() -> etlp_config::UpdateChannel {
 }
 
 fn portable_asset_version(filename: &str) -> Option<&str> {
-    const PREFIX: &str = "Genshin-portable-x64-";
     const SUFFIX: &str = ".zip";
 
-    filename.strip_prefix(PREFIX)?.strip_suffix(SUFFIX)
+    filename
+        .strip_prefix("Kiseki-portable-x64-")
+        .or_else(|| filename.strip_prefix("Genshin-portable-x64-"))?
+        .strip_suffix(SUFFIX)
 }
 
+// Residual (accepted): aliasing is one-way Genshin* -> Kiseki*. A
+// transition release still publishing only Genshin*-named assets/meta
+// would be refused fail-closed by a Kiseki client; normal releases
+// already publish Kiseki* names, so this is not widened.
 fn compatible_asset_names(filename: &str) -> Vec<String> {
     let mut names = Vec::new();
+    let is_legacy_genshin = filename.starts_with("Genshin");
 
     if let Some(rest) = filename.strip_prefix("Genshin") {
         names.push(format!("Kiseki{rest}"));
@@ -3011,7 +3018,9 @@ fn compatible_asset_names(filename: &str) -> Vec<String> {
             .map(str::to_owned)
             .unwrap_or_else(|| format!("v{version}"));
         names.push(format!("Kiseki-portable-x64-{alt_version}.zip"));
-        names.push(format!("Genshin-portable-x64-{alt_version}.zip"));
+        if is_legacy_genshin {
+            names.push(format!("Genshin-portable-x64-{alt_version}.zip"));
+        }
     }
 
     let mut deduped = Vec::with_capacity(names.len());
@@ -3981,21 +3990,21 @@ fn inner_asset_name(version: &str) -> String {
     } else {
         "x64"
     };
-    format!("Genshin_{version}_{arch}.dmg")
+    format!("Kiseki_{version}_{arch}.dmg")
 }
 
 #[cfg(target_os = "windows")]
 fn inner_asset_name(version: &str) -> String {
     if etlp_server::platform::is_portable() {
-        format!("Genshin-portable-x64-{version}.zip")
+        format!("Kiseki-portable-x64-{version}.zip")
     } else {
-        format!("Genshin_{version}_x64-setup.exe")
+        format!("Kiseki_{version}_x64-setup.exe")
     }
 }
 
 #[cfg(target_os = "linux")]
 fn inner_asset_name(version: &str) -> String {
-    format!("Genshin_{version}_amd64.AppImage")
+    format!("Kiseki_{version}_amd64.AppImage")
 }
 
 #[cfg(not(any(
@@ -4442,13 +4451,20 @@ fn should_retry_with_elevation(error: &std::io::Error) -> bool {
 }
 
 #[cfg(target_os = "windows")]
+fn windows_silent_install_args() -> Vec<String> {
+    vec![String::from("/S"), String::from("/R")]
+}
+
+#[cfg(target_os = "windows")]
 fn apply_installer_inner(
     app: &tauri::AppHandle,
     dest: &std::path::Path,
 ) -> Result<bool, String> {
-    // Silent NSIS install. Exit the app immediately so the installer can
-    // replace the locked executable without a file-lock conflict.
-    shell_execute_runas(dest, &[String::from("/S")])?;
+    // Silent NSIS install with `/R` so Tauri's `.onInstSuccess` relaunches
+    // the updated app as the desktop user once file replacement finishes.
+    // Exit immediately so the installer can replace the locked executable
+    // without a file-lock conflict.
+    shell_execute_runas(dest, &windows_silent_install_args())?;
 
     app.exit(0);
     Ok(true)
@@ -5379,21 +5395,21 @@ mod tests {
     #[test]
     fn release_asset_url_uses_github_asset_metadata() {
         let release = GithubRelease {
-            tag_name: "v0.0.18".to_owned(),
+            tag_name: "v0.4.0".to_owned(),
             name: None,
             target_commitish: None,
             html_url: None,
             assets: vec![
                 GithubReleaseAsset {
-                    name: "Genshin_0.0.18_x64-setup.exe".to_owned(),
+                    name: "Kiseki_0.4.0_x64-setup.exe".to_owned(),
                     browser_download_url: "https://download/setup".to_owned(),
                 },
                 GithubReleaseAsset {
-                    name: "Genshin_0.0.18_aarch64.dmg".to_owned(),
+                    name: "Kiseki_0.4.0_aarch64.dmg".to_owned(),
                     browser_download_url: "https://download/dmg".to_owned(),
                 },
                 GithubReleaseAsset {
-                    name: "Genshin-portable-x64-v0.0.18.zip".to_owned(),
+                    name: "Kiseki-portable-x64-v0.4.0.zip".to_owned(),
                     browser_download_url: "https://download/portable"
                         .to_owned(),
                 },
@@ -5401,12 +5417,12 @@ mod tests {
         };
 
         assert_eq!(
-            release_asset_url(&release, "Genshin_0.0.18_aarch64.dmg")
+            release_asset_url(&release, "Kiseki_0.4.0_aarch64.dmg")
                 .expect("asset"),
             "https://download/dmg"
         );
         assert_eq!(
-            release_asset_url(&release, "Genshin-portable-x64-0.0.18.zip")
+            release_asset_url(&release, "Kiseki-portable-x64-0.4.0.zip")
                 .expect("portable asset"),
             "https://download/portable"
         );
@@ -5570,6 +5586,94 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn update_resolution_gates_on_platform_asset_and_per_asset_sha() {
+        // Stable release without the current platform's asset must not offer
+        // an update yet (prevents 404 while slower runners are still building).
+        let stable_pending = GithubRelease {
+            tag_name: "v0.1.9".to_owned(),
+            name: None,
+            target_commitish: None,
+            html_url: Some("https://stable/0.1.9".to_owned()),
+            assets: vec![],
+        };
+        let info =
+            resolve_stable_update("0.1.7", "stable", "abcdef1", stable_pending);
+        assert!(!info.has_update);
+
+        // Nightly release title moved to new commit `2222222`, but the current
+        // platform's asset still carries `nightly-1111111` (e.g. macOS queued):
+        // must not prompt a reinstall loop.
+        let nightly_partial = GithubRelease {
+            tag_name: "nightly".to_owned(),
+            name: Some("Nightly (2222222)".to_owned()),
+            target_commitish: Some("2222222".to_owned()),
+            html_url: Some("https://nightly/release".to_owned()),
+            assets: current_platform_asset("nightly", Some("nightly-1111111")),
+        };
+        let stable_pending_for_nightly = GithubRelease {
+            tag_name: "v0.1.9".to_owned(),
+            name: None,
+            target_commitish: None,
+            html_url: Some("https://stable/0.1.9".to_owned()),
+            assets: vec![],
+        };
+        let info = resolve_nightly_update(
+            "0.1.7",
+            "nightly",
+            "1111111",
+            Some(nightly_partial),
+            Some(stable_pending_for_nightly),
+        )
+        .expect("update info");
+        assert!(!info.has_update);
+        assert_eq!(info.channel, "nightly");
+        assert_eq!(info.latest, "nightly-1111111");
+
+        // Once the current platform's asset label updates to include the new
+        // commit SHA (e.g. `<filename> (2222222)`), the client detects the
+        // update.
+        let nightly_updated = GithubRelease {
+            tag_name: "nightly".to_owned(),
+            name: Some("Nightly (2222222)".to_owned()),
+            target_commitish: Some("2222222".to_owned()),
+            html_url: Some("https://nightly/release".to_owned()),
+            assets: current_platform_asset(
+                "nightly",
+                Some("Kiseki-portable-x64-nightly.zip (2222222)"),
+            ),
+        };
+        let info = resolve_nightly_update(
+            "0.1.7",
+            "nightly",
+            "1111111",
+            Some(nightly_updated),
+            None,
+        )
+        .expect("update info");
+        assert!(info.has_update);
+        assert_eq!(info.latest, "nightly-2222222");
+
+        // Nightly release missing the current platform's asset must not offer
+        // an update.
+        let nightly_missing_asset = GithubRelease {
+            tag_name: "nightly".to_owned(),
+            name: Some("Nightly (2222222)".to_owned()),
+            target_commitish: Some("2222222".to_owned()),
+            html_url: None,
+            assets: vec![],
+        };
+        let info = resolve_nightly_update(
+            "0.1.7",
+            "nightly",
+            "1111111",
+            Some(nightly_missing_asset),
+            None,
+        )
+        .expect("update info");
+        assert!(!info.has_update);
     }
 
     fn write_tmp(content: &str) -> tempfile::NamedTempFile {
@@ -6018,7 +6122,7 @@ mod tests {
         assert!(super::normalize_sha256(&"g".repeat(64)).is_none());
 
         assert!(super::is_safe_asset_filename(
-            "Genshin-portable-x64-0.4.0.zip"
+            "Kiseki-portable-x64-0.4.0.zip"
         ));
         assert!(!super::is_safe_asset_filename("../evil.zip"));
         assert!(!super::is_safe_asset_filename("dir/file.zip"));
@@ -6074,7 +6178,7 @@ mod tests {
                 sha: "",
             },
             Some("windows-portable"),
-            &|v| format!("Genshin-portable-x64-{v}.zip"),
+            &|v| format!("Kiseki-portable-x64-{v}.zip"),
             true,
         )
         .await
@@ -6370,7 +6474,7 @@ mod tests {
                 sha: "aaaaaaa",
             },
             Some("windows-portable"),
-            &|v| format!("Genshin-portable-x64-{v}.zip"),
+            &|v| format!("Kiseki-portable-x64-{v}.zip"),
         )
         .await
         .expect("win nightly check");
@@ -6387,7 +6491,7 @@ mod tests {
                 sha: "aaaaaaa",
             },
             Some("macos-aarch64"),
-            &|v| format!("Genshin_{v}_aarch64.dmg"),
+            &|v| format!("Kiseki_{v}_aarch64.dmg"),
         )
         .await
         .expect("mac nightly check");
@@ -6453,7 +6557,7 @@ mod tests {
                 sha: "",
             },
             Some("windows-portable"),
-            &|v| format!("Genshin-portable-x64-{v}.zip"),
+            &|v| format!("Kiseki-portable-x64-{v}.zip"),
             true,
         )
         .await
@@ -6476,7 +6580,7 @@ mod tests {
                 sha: "1234567",
             },
             Some("windows-portable"),
-            &|v| format!("Genshin-portable-x64-{v}.zip"),
+            &|v| format!("Kiseki-portable-x64-{v}.zip"),
         )
         .await
         .expect("nightly 404 must not error");
@@ -6522,7 +6626,7 @@ mod tests {
                 sha: "",
             },
             Some("windows-portable"),
-            &|v| format!("Genshin-portable-x64-{v}.zip"),
+            &|v| format!("Kiseki-portable-x64-{v}.zip"),
             true,
         )
         .await
@@ -7002,6 +7106,13 @@ mod tests {
             "for wanted in \"Kiseki.app\" \"$TARGET_NAME\" \"Genshin.app\""
         ));
         assert!(!script.contains("for candidate in \"$MOUNT\"/*.app"));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_silent_install_args_include_relaunch_flag() {
+        let args = super::windows_silent_install_args();
+        assert_eq!(args, vec![String::from("/S"), String::from("/R")]);
     }
 
     #[tokio::test]

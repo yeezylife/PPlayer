@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # build-linux-binary.sh
-# Build the etlp binary for Linux (musl static).
+# Build the Kiseki CLI binary (kiseki) for Linux (musl static).
 #
 # Usage: bash scripts/build-linux-binary.sh [--arch amd64|arm64|all] [--dry-run] [--help]
 
@@ -15,7 +15,7 @@ ARCH="native"
 
 show_help() {
     cat <<'EOF'
-build-linux-binary.sh — Build etlp binary for Linux (musl static)
+build-linux-binary.sh — Build Kiseki CLI binary (kiseki) for Linux (musl static)
 
 USAGE
     bash scripts/build-linux-binary.sh [OPTIONS]
@@ -29,7 +29,7 @@ REQUIREMENTS
     Ubuntu/Debian: sudo apt-get install musl-tools
 
 OUTPUT
-    dist/binaries/etlp-linux-{amd64,arm64}.tar.gz
+    dist/binaries/kiseki-linux-{amd64,arm64}.tar.gz
 EOF
 }
 
@@ -57,8 +57,8 @@ _ensure_musl_tools() {
 _build_one() {
     local arch="$1" target asset
     case "${arch}" in
-        amd64) target="x86_64-unknown-linux-musl";  asset="etlp-linux-amd64.tar.gz" ;;
-        arm64) target="aarch64-unknown-linux-musl";  asset="etlp-linux-arm64.tar.gz" ;;
+        amd64) target="x86_64-unknown-linux-musl";  asset="kiseki-linux-amd64.tar.gz" ;;
+        arm64) target="aarch64-unknown-linux-musl";  asset="kiseki-linux-arm64.tar.gz" ;;
         *)     _log_err "unknown arch: ${arch}"; exit 1 ;;
     esac
     add_rust_target "${target}"

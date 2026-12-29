@@ -184,7 +184,7 @@ impl LogHandle {
     pub fn set_level(&self, level: &str) {
         let filter = build_level_filter(level);
         if let Err(e) = self.handle.reload(filter) {
-            eprintln!("[etlp] set_level({level:?}) failed: {e}");
+            eprintln!("[kiseki] set_level({level:?}) failed: {e}");
         }
     }
 

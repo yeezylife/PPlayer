@@ -6,10 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Genshin-powered media-player bridge for Emby – CLI binary"
+description = "Kiseki — Emby/Jellyfin/Plex local player bridge (CLI binary)"
 
 [[bin]]
-name = "etlp"
+name = "kiseki"
 path = "src/main.rs"
 
 [dependencies]

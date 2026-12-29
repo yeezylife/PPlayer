@@ -22,7 +22,9 @@ use crate::state::SharedState;
 pub const ROUTE_HEALTH: &str = "/";
 pub const ROUTE_FAVICON: &str = "/favicon.ico";
 
-/// Primary entry point (short alias, same logic as `ROUTE_EMBY`).
+/// Primary entry point (Kiseki route, same handler as `ROUTE_ETLP` and `ROUTE_EMBY`).
+pub const ROUTE_KISEKI: &str = "/kiseki";
+/// Legacy alias kept for backward compatibility with older userscripts.
 pub const ROUTE_ETLP: &str = "/etlp";
 pub const ROUTE_EMBY: &str = "/embyToLocalPlayer";
 pub const ROUTE_PLEX: &str = "/plexToLocalPlayer";
@@ -52,7 +54,9 @@ pub fn build_router(state: SharedState) -> Router {
         .route(ROUTE_HEALTH, get(health))
         .route(ROUTE_FAVICON, get(health))
         // Primary ToLocalPlayer endpoints.
-        // /etlp is a short alias for /embyToLocalPlayer — identical handler.
+        // /kiseki, /etlp, and /embyToLocalPlayer share the exact same handler
+        // so clients and userscripts can upgrade independently without breaking.
+        .route(ROUTE_KISEKI, post(emby_to_local_player))
         .route(ROUTE_ETLP, post(emby_to_local_player))
         .route(ROUTE_EMBY, post(emby_to_local_player))
         .route(ROUTE_PLEX, post(plex_to_local_player))

@@ -24,5 +24,5 @@ jobs:
       - uses: actions/upload-artifact@v6
         with:
           name: binary-linux-amd64
-          path: dist/binaries/etlp-linux-amd64.tar.gz
+          path: dist/binaries/kiseki-linux-amd64.tar.gz
           retention-days: 7

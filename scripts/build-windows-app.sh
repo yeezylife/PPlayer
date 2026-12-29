@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # build-windows-app.sh
-# Build the etlp-gui Tauri v2 app for Windows (x86_64 MSVC, NSIS installer).
+# Build the Kiseki Tauri v2 app (etlp-gui) for Windows (x86_64 MSVC, NSIS installer).
 #
 # Run in Git Bash on Windows. Requires MSVC build tools and Node.js.
 # Usage: bash scripts/build-windows-app.sh [--arch amd64] [--dry-run] [--help]
@@ -17,7 +17,7 @@ ARCH="amd64"
 
 show_help() {
     cat <<'EOF'
-build-windows-app.sh — Build etlp-gui Tauri app for Windows (NSIS installer)
+build-windows-app.sh — Build Kiseki Tauri app (etlp-gui) for Windows (NSIS installer)
 
 USAGE
     bash scripts/build-windows-app.sh [OPTIONS]

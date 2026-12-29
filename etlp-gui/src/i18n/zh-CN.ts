@@ -1,6 +1,6 @@
 export const zhCN = {
     // App
-    app_name: "原神",
+    app_name: "Kiseki",
 
     // Nav
     nav_overview: "概览",

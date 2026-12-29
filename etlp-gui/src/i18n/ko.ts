@@ -24,7 +24,7 @@ export const ko: typeof zhCN = {
     sys_sync_notify_all: "모든 결과",
 
     // App
-    app_name: "원신",
+    app_name: "Kiseki",
 
     // Nav
     nav_overview: "개요",

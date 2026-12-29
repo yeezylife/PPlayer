@@ -4,7 +4,7 @@ export const en: typeof zhCN = {
     ...zhCN,
 
     // App
-    app_name: "Genshin",
+    app_name: "Kiseki",
 
     // Nav
     nav_overview: "Overview",

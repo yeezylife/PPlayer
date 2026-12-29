@@ -1,10 +1,10 @@
-//! Standard platform directories for etlp files.
+//! Standard platform directories for Kiseki files.
 //!
-//! | Platform | Config               | Data                    |
-//! |----------|----------------------|-------------------------|
-//! | Linux    | `$XDG_CONFIG_HOME/etlp` (→ `~/.config/etlp`) | `$XDG_DATA_HOME/etlp` (→ `~/.local/share/etlp`) |
-//! | macOS    | `~/.config/etlp`     | `~/.local/share/etlp`   |
-//! | Windows  | `%APPDATA%\etlp`     | `%LOCALAPPDATA%\etlp`   |
+//! | Platform | Config                 | Data                      |
+//! |----------|------------------------|---------------------------|
+//! | Linux    | `$XDG_CONFIG_HOME/kiseki` (→ `~/.config/kiseki`) | `$XDG_DATA_HOME/kiseki` (→ `~/.local/share/kiseki`) |
+//! | macOS    | `~/.config/kiseki`     | `~/.local/share/kiseki`   |
+//! | Windows  | `%APPDATA%\kiseki`     | `%LOCALAPPDATA%\kiseki`   |
 //! | Windows Portable | `<exe_dir>\config` | `<exe_dir>\data` |
 //!
 //! macOS deliberately uses XDG-style paths instead of `~/Library/Application Support`
@@ -19,7 +19,9 @@ use std::path::PathBuf;
 #[cfg(target_os = "windows")]
 use std::sync::OnceLock;
 
-const APP_NAME: &str = "etlp";
+const APP_NAME: &str = "kiseki";
+const LEGACY_APP_NAME: &str = "etlp";
+const MIGRATED_FROM_ETLP_MARKER: &str = ".migrated_from_etlp";
 
 /// Environment variable that distinguishes the packaged GUI app from the CLI
 /// binary. Set to `"app"` by the Tauri entry point before any threads spawn;
@@ -119,7 +121,7 @@ fn portable_root() -> Option<PathBuf> {
 /// to Windows Portable mode. The probe file is removed immediately on success.
 #[cfg(target_os = "windows")]
 fn is_dir_writable(dir: &std::path::Path) -> bool {
-    let probe = dir.join(".etlp_write_probe");
+    let probe = dir.join(".kiseki_write_probe");
     match std::fs::File::create(&probe) {
         Ok(_) => {
             let _ = std::fs::remove_file(&probe);
@@ -180,7 +182,7 @@ pub fn config_dir() -> Option<PathBuf> {
 }
 
 /// Data directory: the root for all runtime files. Sub-directories organise the
-/// content: `log/` (etlp.log, mpv.log), `cache/` (per-feature caches such as
+/// content: `log/` (kiseki.log, mpv.log), `cache/` (per-feature caches such as
 /// `cache/bangumi/`), `backup/` (config backup archives), plus credential files
 /// (`device_id`, `trakt_token.json`) kept at the root.
 ///
@@ -209,7 +211,7 @@ pub fn portable_update_dir() -> Option<PathBuf> {
     None
 }
 
-/// `log/` sub-directory under `base` — holds `etlp.log` and `mpv.log`.
+/// `log/` sub-directory under `base` — holds `kiseki.log` and `mpv.log`.
 #[must_use]
 pub fn log_dir_in(base: &std::path::Path) -> PathBuf {
     base.join("log")
@@ -257,6 +259,120 @@ pub fn backup_dir() -> Option<PathBuf> {
 pub fn ensure_dir(dir: &std::path::Path) -> std::io::Result<&std::path::Path> {
     std::fs::create_dir_all(dir)?;
     Ok(dir)
+}
+
+/// Losslessly migrate legacy non-portable `etlp` config and data directories
+/// into the new `kiseki` directories on first startup.
+///
+/// Must be called before any directory creation, config load, or log file open.
+/// No-op in Windows Portable mode (portable installations keep `<exe_dir>\config`
+/// and `<exe_dir>\data` in place).
+///
+/// Idempotent and non-destructive:
+/// - Guarded by a `.migrated_from_etlp` marker file inside each target dir
+///   (steady-state cost is a single `stat()`).
+/// - Works even when the target `kiseki` directory already exists (e.g. created
+///   by an installer hook or an interrupted launch).
+/// - Never overwrites files that already exist in the `kiseki` directory.
+/// - Never deletes the legacy `etlp` directory so rollback remains safe.
+pub fn migrate_legacy_etlp_dirs() {
+    if is_portable() {
+        return;
+    }
+    if let Some(cfg_base) = base_config() {
+        migrate_legacy_dir_pair(
+            &cfg_base.join(LEGACY_APP_NAME),
+            &cfg_base.join(APP_NAME),
+        );
+    }
+    if let Some(data_base) = base_data() {
+        migrate_legacy_dir_pair(
+            &data_base.join(LEGACY_APP_NAME),
+            &data_base.join(APP_NAME),
+        );
+    }
+}
+
+fn migrate_legacy_dir_pair(
+    old_dir: &std::path::Path,
+    new_dir: &std::path::Path,
+) {
+    if old_dir == new_dir {
+        return;
+    }
+    let marker = new_dir.join(MIGRATED_FROM_ETLP_MARKER);
+    if marker.exists() || !old_dir.is_dir() {
+        return;
+    }
+    if let Err(e) = std::fs::create_dir_all(new_dir) {
+        eprintln!(
+            "[kiseki] legacy migration create dir failed: path={} error={e}",
+            new_dir.display()
+        );
+        return;
+    }
+    let all_ok = copy_missing_tree(old_dir, new_dir);
+    if all_ok && let Err(e) = std::fs::write(&marker, b"1") {
+        eprintln!(
+            "[kiseki] legacy migration marker write failed: path={} error={e}",
+            marker.display()
+        );
+    }
+}
+
+/// Recursively copy regular files and directories from `src` to `dst` without
+/// overwriting any existing entries in `dst` or following symlinks.
+/// Returns `true` when every entry was copied (or already existed) cleanly.
+fn copy_missing_tree(src: &std::path::Path, dst: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(src) else {
+        return false;
+    };
+    let mut all_ok = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            all_ok = false;
+            continue;
+        };
+        let name = entry.file_name();
+        if name == MIGRATED_FROM_ETLP_MARKER {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            all_ok = false;
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        if ft.is_dir() {
+            if let Err(e) = std::fs::create_dir_all(&to) {
+                eprintln!(
+                    "[kiseki] legacy migration mkdir failed: path={} error={e}",
+                    to.display()
+                );
+                all_ok = false;
+                continue;
+            }
+            if !copy_missing_tree(&from, &to) {
+                all_ok = false;
+            }
+        } else if ft.is_file() {
+            if to.exists() {
+                continue;
+            }
+            if let Err(e) = std::fs::copy(&from, &to) {
+                eprintln!(
+                    "[kiseki] legacy migration copy failed: from={} to={} error={e}",
+                    from.display(),
+                    to.display()
+                );
+                all_ok = false;
+            }
+        }
+    }
+    all_ok
 }
 
 /// Move legacy flat-layout runtime files into the new sub-directory layout.
@@ -355,5 +471,115 @@ mod tests {
         assert_eq!(content, b"new", "existing new-location file preserved");
         // The legacy file is left untouched when the target already exists.
         assert!(base.join("etlp.log").is_file());
+    }
+
+    #[test]
+    fn migrate_legacy_dir_pair_copies_even_when_empty_new_dir_exists() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let old_dir = root.path().join("etlp");
+        let new_dir = root.path().join("kiseki");
+
+        // Pre-create an empty target directory (e.g. created by an installer hook).
+        std::fs::create_dir_all(&new_dir).expect("mkdir new");
+        std::fs::create_dir_all(old_dir.join("cache").join("bangumi"))
+            .expect("mkdir cache");
+        std::fs::create_dir_all(old_dir.join("backup")).expect("mkdir backup");
+        std::fs::write(old_dir.join("config.toml"), b"player = \"mpv\"\n")
+            .expect("write config");
+        std::fs::write(old_dir.join("trakt_token.json"), b"{\"a\":1}")
+            .expect("write trakt");
+        std::fs::write(old_dir.join("device_id"), b"dev-123")
+            .expect("write device_id");
+        std::fs::write(old_dir.join("active_sessions.json"), b"{}")
+            .expect("write sessions");
+        std::fs::write(
+            old_dir
+                .join("cache")
+                .join("bangumi")
+                .join("bangumi_subjects.json"),
+            b"{\"1\":{}}",
+        )
+        .expect("write bgm cache");
+        std::fs::write(
+            old_dir.join("backup").join("etlp-backup-2026.zip"),
+            b"zip",
+        )
+        .expect("write backup");
+
+        migrate_legacy_dir_pair(&old_dir, &new_dir);
+
+        assert_eq!(
+            std::fs::read(new_dir.join("config.toml")).expect("read config"),
+            b"player = \"mpv\"\n"
+        );
+        assert_eq!(
+            std::fs::read(new_dir.join("trakt_token.json"))
+                .expect("read trakt"),
+            b"{\"a\":1}"
+        );
+        assert_eq!(
+            std::fs::read(new_dir.join("device_id")).expect("read device_id"),
+            b"dev-123"
+        );
+        assert!(new_dir.join("active_sessions.json").is_file());
+        assert!(
+            new_dir
+                .join("cache")
+                .join("bangumi")
+                .join("bangumi_subjects.json")
+                .is_file()
+        );
+        assert!(
+            new_dir
+                .join("backup")
+                .join("etlp-backup-2026.zip")
+                .is_file()
+        );
+        assert!(new_dir.join(MIGRATED_FROM_ETLP_MARKER).is_file());
+        // Legacy directory is preserved untouched as rollback safety net.
+        assert!(old_dir.join("config.toml").is_file());
+    }
+
+    #[test]
+    fn migrate_legacy_dir_pair_preserves_existing_and_skips_after_marker() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let old_dir = root.path().join("etlp");
+        let new_dir = root.path().join("kiseki");
+        std::fs::create_dir_all(&old_dir).expect("mkdir old");
+        std::fs::create_dir_all(&new_dir).expect("mkdir new");
+
+        std::fs::write(old_dir.join("config.toml"), b"old").expect("write old");
+        std::fs::write(old_dir.join("device_id"), b"legacy-id")
+            .expect("write id");
+        std::fs::write(new_dir.join("config.toml"), b"new").expect("write new");
+
+        migrate_legacy_dir_pair(&old_dir, &new_dir);
+
+        // Pre-existing file in target is never overwritten; missing file is filled in.
+        assert_eq!(
+            std::fs::read(new_dir.join("config.toml")).expect("read config"),
+            b"new"
+        );
+        assert_eq!(
+            std::fs::read(new_dir.join("device_id")).expect("read id"),
+            b"legacy-id"
+        );
+        assert!(new_dir.join(MIGRATED_FROM_ETLP_MARKER).is_file());
+
+        // Subsequent runs are skipped once the marker exists.
+        std::fs::write(old_dir.join("later.txt"), b"ignored")
+            .expect("write later");
+        migrate_legacy_dir_pair(&old_dir, &new_dir);
+        assert!(!new_dir.join("later.txt").exists());
+    }
+
+    #[test]
+    fn migrate_legacy_dir_pair_skips_when_old_dir_missing() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let old_dir = root.path().join("etlp");
+        let new_dir = root.path().join("kiseki");
+
+        migrate_legacy_dir_pair(&old_dir, &new_dir);
+        assert!(!new_dir.exists());
     }
 }

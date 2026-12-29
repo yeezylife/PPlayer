@@ -18,7 +18,7 @@ const CONFIG_ENTRY: &str = "config.toml";
 /// One backup archive surfaced to the frontend.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct BackupEntry {
-    /// Archive file name, e.g. `2026-06-20_15-30-45.zip`.
+    /// Archive file name, e.g. `kiseki-backup-2026-06-20_15-30-45.zip`.
     pub name: String,
     /// Absolute path to the archive.
     pub path: String,
@@ -162,11 +162,11 @@ pub fn create_backup() -> Result<BackupEntry, String> {
     let dir = backup_dir()?;
     let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
     // Disambiguate sub-second repeats so two quick backups never collide.
-    let mut name = format!("{stamp}.zip");
+    let mut name = format!("kiseki-backup-{stamp}.zip");
     let mut n = 1;
     while dir.join(&name).exists() {
         n += 1;
-        name = format!("{stamp}_{n}.zip");
+        name = format!("kiseki-backup-{stamp}_{n}.zip");
     }
     let path = dir.join(&name);
 
@@ -209,7 +209,7 @@ fn write_zip_with_elevation(path: &Path, content: &str) -> Result<(), String> {
         Ok(()) => Ok(()),
         Err(e) if e.contains("permission denied") => {
             let tmp = std::env::temp_dir().join(format!(
-                "etlp-backup-{}-{}.zip",
+                "kiseki-backup-{}-{}.zip",
                 std::process::id(),
                 chrono::Local::now().timestamp_millis()
             ));
@@ -263,7 +263,7 @@ pub fn restore_backup(path: &str) -> Result<(), String> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             let tmp = std::env::temp_dir().join(format!(
-                "etlp-restore-config-{}.toml",
+                "kiseki-restore-config-{}.toml",
                 std::process::id()
             ));
             etlp_config::write_config_str(&tmp, body)
@@ -385,5 +385,40 @@ mod tests {
                 .expect_err("invalid backup must be rejected");
             assert!(err.contains("not restored"), "unexpected error: {err}");
         }
+    }
+
+    #[test]
+    fn list_and_read_support_legacy_etlp_and_kiseki_backup_prefixes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let legacy = dir.path().join("etlp-backup-2026-01-01_12-00-00.zip");
+        let current = dir.path().join("kiseki-backup-2026-06-20_15-30-45.zip");
+        let legacy_body = "[emby]\nplayer = \"vlc\"\n";
+        let current_body = "[emby]\nplayer = \"mpv\"\n";
+        write_zip(&legacy, legacy_body).expect("write legacy");
+        write_zip(&current, current_body).expect("write current");
+
+        assert_eq!(read_zip(&legacy).expect("read legacy"), legacy_body);
+        assert_eq!(read_zip(&current).expect("read current"), current_body);
+
+        // Both archives share the `.zip` filter used by list_backups/prune.
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .flatten()
+            .filter(|e| {
+                e.path()
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|x| x.eq_ignore_ascii_case("zip"))
+            })
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "etlp-backup-2026-01-01_12-00-00.zip".to_owned(),
+                "kiseki-backup-2026-06-20_15-30-45.zip".to_owned(),
+            ]
+        );
     }
 }

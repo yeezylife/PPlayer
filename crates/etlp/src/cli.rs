@@ -1,10 +1,10 @@
-//! CLI argument parsing for the `etlp` binary.
+//! CLI argument parsing for the `kiseki` binary.
 
 use clap::{Parser, Subcommand};
 
-/// embyToLocalPlayer rewritten in Rust.
+/// Kiseki — Emby/Jellyfin/Plex local player bridge.
 #[derive(Debug, Parser)]
-#[command(name = "etlp", version, about)]
+#[command(name = "kiseki", version, about)]
 pub struct Cli {
     /// Path to the configuration directory (overrides XDG / platform default).
     #[arg(long, short = 'C', value_name = "DIR")]

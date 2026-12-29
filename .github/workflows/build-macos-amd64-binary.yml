@@ -24,5 +24,5 @@ jobs:
       - uses: actions/upload-artifact@v6
         with:
           name: binary-macos-amd64
-          path: dist/binaries/etlp-macos-amd64.tar.gz
+          path: dist/binaries/kiseki-macos-amd64.tar.gz
           retention-days: 7

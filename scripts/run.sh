@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# run.sh — Run the etlp binary in the foreground, as a background daemon,
-#          or install/remove the OS autostart entry.
+# run.sh — Run the Kiseki CLI binary (kiseki) in the foreground, as a background
+#          daemon, or install/remove the OS autostart entry.
 #
 # Usage:
 #   bash scripts/run.sh [--daemon] [--install-autostart] [--remove-autostart]
@@ -42,11 +42,16 @@ DRY_RUN=false
 BINARY=""
 DATA_DIR=""
 
-ETLP_BINARY_CANDIDATES=(
+# Residual (accepted): legacy etlp install/build paths beyond the
+# candidates below are not probed; set BINARY manually for those.
+KISEKI_BINARY_CANDIDATES=(
+    "${REPO_ROOT}/target/release/kiseki"
+    "${REPO_ROOT}/target/x86_64-unknown-linux-gnu/release/kiseki"
+    "${REPO_ROOT}/target/aarch64-apple-darwin/release/kiseki"
+    "${REPO_ROOT}/target/x86_64-apple-darwin/release/kiseki"
+    "/usr/local/bin/kiseki"
+    "/opt/homebrew/bin/kiseki"
     "${REPO_ROOT}/target/release/etlp"
-    "${REPO_ROOT}/target/x86_64-unknown-linux-gnu/release/etlp"
-    "${REPO_ROOT}/target/aarch64-apple-darwin/release/etlp"
-    "${REPO_ROOT}/target/x86_64-apple-darwin/release/etlp"
     "/usr/local/bin/etlp"
     "/opt/homebrew/bin/etlp"
 )
@@ -67,10 +72,10 @@ _find_binary() {
         _log_err "specified binary not found or not executable: ${BINARY}"
         return 1
     fi
-    for candidate in "${ETLP_BINARY_CANDIDATES[@]}"; do
+    for candidate in "${KISEKI_BINARY_CANDIDATES[@]}"; do
         if [[ -x "${candidate}" ]]; then printf "%s" "${candidate}"; return 0; fi
     done
-    _log_err "etlp binary not found; build it first with scripts/build-macos-binary.sh"
+    _log_err "kiseki binary not found; build it first with scripts/build-macos-binary.sh or scripts/build-linux-binary.sh"
     return 1
 }
 
@@ -85,27 +90,39 @@ _run() {
 # ── macOS LaunchAgent ─────────────────────────────────────────────────────────
 
 _macos_plist_path() {
+    printf "%s/Library/LaunchAgents/com.pilipili.kiseki.plist" "${HOME}"
+}
+
+_macos_legacy_plist_path() {
     printf "%s/Library/LaunchAgents/com.pilipili.etlp.plist" "${HOME}"
 }
 
 _macos_install_autostart() {
     local binary="$1"
-    local plist
+    local plist legacy_plist
     plist="$(_macos_plist_path)"
+    legacy_plist="$(_macos_legacy_plist_path)"
+
+    # Clean up any legacy etlp LaunchAgent to prevent duplicate startup.
+    if [[ -f "${legacy_plist}" ]]; then
+        _log "Removing" "legacy LaunchAgent ${legacy_plist}"
+        _run launchctl unload "${legacy_plist}" 2>/dev/null || true
+        _run rm -f "${legacy_plist}"
+    fi
 
     _log "Installing" "LaunchAgent → ${plist}"
     local data_dir_arg=""
     [[ -n "${DATA_DIR}" ]] && data_dir_arg="<string>--data-dir</string><string>${DATA_DIR}</string>"
 
     if ! "${DRY_RUN}"; then
-        mkdir -p "$(dirname "${plist}")"
+        mkdir -p "$(dirname "${plist}")" "${HOME}/.local/share/kiseki"
         cat > "${plist}" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
     "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>Label</key>              <string>com.pilipili.etlp</string>
+    <key>Label</key>              <string>com.pilipili.kiseki</string>
     <key>ProgramArguments</key>
     <array>
         <string>${binary}</string>
@@ -113,39 +130,73 @@ _macos_install_autostart() {
     </array>
     <key>RunAtLoad</key>          <true/>
     <key>KeepAlive</key>          <true/>
-    <key>StandardOutPath</key>    <string>${HOME}/.local/share/etlp/stdout.log</string>
-    <key>StandardErrorPath</key>  <string>${HOME}/.local/share/etlp/stderr.log</string>
+    <key>StandardOutPath</key>    <string>${HOME}/.local/share/kiseki/stdout.log</string>
+    <key>StandardErrorPath</key>  <string>${HOME}/.local/share/kiseki/stderr.log</string>
 </dict>
 </plist>
 PLIST
     fi
 
     _run launchctl load "${plist}"
-    _log "Done" "etlp will start automatically at login (launchctl)"
+    _log "Done" "Kiseki will start automatically at login (launchctl)"
 }
 
 _macos_remove_autostart() {
-    local plist
+    local plist legacy_plist removed=false
     plist="$(_macos_plist_path)"
-    if [[ ! -f "${plist}" ]]; then
+    legacy_plist="$(_macos_legacy_plist_path)"
+
+    if [[ -f "${plist}" ]]; then
+        _log "Removing" "LaunchAgent ${plist}"
+        _run launchctl unload "${plist}" 2>/dev/null || true
+        _run rm -f "${plist}"
+        removed=true
+    fi
+    if [[ -f "${legacy_plist}" ]]; then
+        _log "Removing" "legacy LaunchAgent ${legacy_plist}"
+        _run launchctl unload "${legacy_plist}" 2>/dev/null || true
+        _run rm -f "${legacy_plist}"
+        removed=true
+    fi
+    if ! "${removed}"; then
         _log_skip "LaunchAgent not installed (${plist} not found)"; return
     fi
-    _log "Removing" "LaunchAgent ${plist}"
-    _run launchctl unload "${plist}" 2>/dev/null || true
-    _run rm -f "${plist}"
     _log "Done" "autostart removed"
 }
 
 # ── Linux systemd user service ────────────────────────────────────────────────
 
 _linux_service_path() {
+    printf "%s/.config/systemd/user/kiseki.service" "${HOME}"
+}
+
+_linux_legacy_service_path() {
     printf "%s/.config/systemd/user/etlp.service" "${HOME}"
+}
+
+# One-time migration: disable and remove the legacy etlp unit so the old
+# and new services never run side by side. Idempotent — a no-op once the
+# legacy unit file is gone. Returns 0 if a legacy unit was removed.
+_linux_remove_legacy_service() {
+    local legacy_svc
+    legacy_svc="$(_linux_legacy_service_path)"
+    if [[ ! -e "${legacy_svc}" && ! -L "${legacy_svc}" ]]; then
+        return 1
+    fi
+    _log "Removing" "legacy systemd user service ${legacy_svc}"
+    _run systemctl --user disable --now etlp 2>/dev/null || true
+    _run rm -f "${legacy_svc}"
+    return 0
 }
 
 _linux_install_autostart() {
     local binary="$1"
     local svc
     svc="$(_linux_service_path)"
+
+    # Migrate away from the legacy etlp unit before enabling kiseki, so
+    # both never run at once.
+    _linux_remove_legacy_service || true
 
     _log "Installing" "systemd user service → ${svc}"
     local exec_start="${binary}"
@@ -155,7 +206,7 @@ _linux_install_autostart() {
         mkdir -p "$(dirname "${svc}")"
         cat > "${svc}" <<UNIT
 [Unit]
-Description=etlp — emby to local player relay
+Description=Kiseki — Emby/Jellyfin/Plex local player bridge
 After=network.target
 
 [Service]
@@ -170,19 +221,25 @@ UNIT
     fi
 
     _run systemctl --user daemon-reload
-    _run systemctl --user enable --now etlp
-    _log "Done" "etlp systemd user service enabled and started"
+    _run systemctl --user enable --now kiseki
+    _log "Done" "Kiseki systemd user service enabled and started"
 }
 
 _linux_remove_autostart() {
-    local svc
+    local svc removed=false
     svc="$(_linux_service_path)"
-    if [[ ! -f "${svc}" ]]; then
+    if [[ -e "${svc}" || -L "${svc}" ]]; then
+        _log "Removing" "systemd user service ${svc}"
+        _run systemctl --user disable --now kiseki 2>/dev/null || true
+        _run rm -f "${svc}"
+        removed=true
+    fi
+    if _linux_remove_legacy_service; then
+        removed=true
+    fi
+    if ! "${removed}"; then
         _log_skip "systemd service not installed (${svc} not found)"; return
     fi
-    _log "Removing" "systemd user service"
-    _run systemctl --user disable --now etlp 2>/dev/null || true
-    _run rm -f "${svc}"
     _run systemctl --user daemon-reload
     _log "Done" "autostart removed"
 }
@@ -191,17 +248,17 @@ _linux_remove_autostart() {
 
 show_help() {
     cat <<'EOF'
-run.sh — Run the etlp binary or manage OS autostart
+run.sh — Run the Kiseki CLI binary (kiseki) or manage OS autostart
 
 USAGE
     bash scripts/run.sh [OPTIONS]
 
 OPTIONS
-    --daemon              Run etlp in the background (nohup)
+    --daemon              Run Kiseki in the background (nohup)
     --install-autostart   Install OS-level autostart (LaunchAgent / systemd)
     --remove-autostart    Remove OS-level autostart
-    --binary PATH         Path to the etlp binary (auto-detected if absent)
-    --data-dir DIR        Override data directory passed to etlp
+    --binary PATH         Path to the Kiseki CLI binary (kiseki, auto-detected if absent)
+    --data-dir DIR        Override data directory passed to Kiseki
     --dry-run             Print actions without executing
     --help, -h            Show this help
 
@@ -273,11 +330,11 @@ main() {
     [[ -n "${DATA_DIR}" ]] && args+=("--data-dir" "${DATA_DIR}")
 
     if "${DAEMON}"; then
-        local log_dir="${DATA_DIR:-${HOME}/.local/share/etlp}"
+        local log_dir="${DATA_DIR:-${HOME}/.local/share/kiseki}"
         mkdir -p "${log_dir}"
         local log_out="${log_dir}/stdout.log"
         local log_err="${log_dir}/stderr.log"
-        _log "Starting" "etlp as daemon (log → ${log_out})"
+        _log "Starting" "Kiseki as daemon (log → ${log_out})"
         _run nohup "${binary}" "${args[@]}" > "${log_out}" 2> "${log_err}" &
         _log "Running" "PID $!"
     else

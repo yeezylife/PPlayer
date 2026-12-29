@@ -25,7 +25,7 @@ jobs:
             arch: arm64
             script: "bash scripts/build-macos-app.sh --arch arm64"
             asset_glob: "etlp-gui/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg"
-            nightly_name: "Genshin_nightly_aarch64.dmg"
+            nightly_name: "Kiseki_nightly_aarch64.dmg"
           - os: macos-latest
             target: x86_64-apple-darwin
             target_name: macos-amd64
@@ -33,7 +33,7 @@ jobs:
             arch: amd64
             script: "bash scripts/build-macos-app.sh --arch amd64"
             asset_glob: "etlp-gui/src-tauri/target/x86_64-apple-darwin/release/bundle/dmg/*.dmg"
-            nightly_name: "Genshin_nightly_x64.dmg"
+            nightly_name: "Kiseki_nightly_x64.dmg"
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             target_name: linux-amd64
@@ -41,7 +41,7 @@ jobs:
             arch: amd64
             script: "bash scripts/build-linux-app.sh --arch amd64"
             asset_glob: "etlp-gui/src-tauri/target/x86_64-unknown-linux-gnu/release/bundle/appimage/*.AppImage"
-            nightly_name: "Genshin_nightly_amd64.AppImage"
+            nightly_name: "Kiseki_nightly_amd64.AppImage"
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             target_name: windows-amd64
@@ -49,15 +49,15 @@ jobs:
             arch: amd64
             script: "bash scripts/build-windows-app.sh --arch amd64"
             asset_glob: "etlp-gui/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe"
-            nightly_name: "Genshin_nightly_x64-setup.exe"
+            nightly_name: "Kiseki_nightly_x64-setup.exe"
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             target_name: windows-portable
             platform: windows
             arch: amd64
             script: "bash scripts/build-windows-portable.sh"
-            asset_glob: "dist/Genshin-portable-x64-*.zip"
-            nightly_name: "Genshin-portable-x64-nightly.zip"
+            asset_glob: "dist/Kiseki-portable-x64-*.zip"
+            nightly_name: "Kiseki-portable-x64-nightly.zip"
 
     steps:
       - uses: actions/checkout@v5
@@ -154,8 +154,8 @@ jobs:
           cd artifacts
           find . -maxdepth 1 -type f \( -name "*.dmg" -o -name "*.AppImage" \
                          -o -name "*.exe" -o -name "*.zip" \) \
-            -exec sha512sum {} + > ../etlp-nightly.sha512sum
-          cat ../etlp-nightly.sha512sum
+            -exec sha512sum {} + > ../kiseki-nightly.sha512sum
+          cat ../kiseki-nightly.sha512sum
 
       - name: Update nightly tag
         run: |
@@ -198,6 +198,6 @@ jobs:
           prerelease: true
           allowUpdates: true
           replacesArtifacts: true
-          artifacts: "artifacts/*,etlp-nightly.sha512sum"
+          artifacts: "artifacts/*,kiseki-nightly.sha512sum"
           bodyFile: release_body.md
           token: ${{ secrets.GITHUB_TOKEN }}

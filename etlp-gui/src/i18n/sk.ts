@@ -24,7 +24,7 @@ export const sk: typeof zhCN = {
     sys_sync_notify_all: "Všetky výsledky",
 
     // App
-    app_name: "Genshin",
+    app_name: "Kiseki",
 
     // Nav
     nav_overview: "Prehľad",

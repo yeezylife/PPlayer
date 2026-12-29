@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
 # build-app.sh
-# Shared functions for etlp-gui (Tauri v2) app build scripts.
+# Shared functions for the Kiseki GUI app build scripts (etlp-gui, Tauri v2).
 #
 # Source this file; do not execute it directly.
 # shellcheck disable=SC2034

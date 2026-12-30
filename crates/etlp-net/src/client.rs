@@ -318,13 +318,19 @@ fn custom_proxy(
 /// `UA_DOWNLOAD` user agent. No total request timeout is set so large transfers
 /// are not cut off. When `proxy_enabled` is `false` the client connects
 /// directly regardless of the configured proxy URLs.
+///
+/// Gzip is disabled here (unlike the API clients): media/updater
+/// transfers rely on `Content-Length` and Range semantics, which a
+/// compressing reverse proxy would break, and the payloads are
+/// already compressed.
 pub fn build_media_download_client(
     proxy_http: Option<String>,
     proxy_https: Option<String>,
     proxy_enabled: bool,
     cert_verify: bool,
 ) -> Result<Client> {
-    let mut builder = Client::builder().user_agent(crate::UA_DOWNLOAD);
+    let mut builder =
+        Client::builder().user_agent(crate::UA_DOWNLOAD).no_gzip();
     if !cert_verify {
         builder = builder.danger_accept_invalid_certs(true);
     }
@@ -789,6 +795,69 @@ mod tests {
                 a: 7,
                 name: "x".to_owned()
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn api_client_sends_gzip_and_decodes_gzip_response() {
+        // Like Tsukimi: the workspace reqwest `gzip` feature makes
+        // every API request carry `Accept-Encoding: gzip` and
+        // transparently decompresses the response.
+        let server = MockServer::start().await;
+        // gzip of `{"a": 7, "name": "x"}`.
+        let gzipped: &[u8] = &[
+            31, 139, 8, 0, 0, 0, 0, 0, 2, 3, 171, 86, 74, 84, 178, 82, 48, 215,
+            81, 80, 202, 75, 204, 77, 5, 50, 149, 42, 148, 106, 1, 94, 177, 52,
+            4, 21, 0, 0, 0,
+        ];
+        Mock::given(method("GET"))
+            .and(path("/item"))
+            .and(wiremock::matchers::header("accept-encoding", "gzip"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-encoding", "gzip")
+                    .insert_header("content-type", "application/json")
+                    .set_body_raw(gzipped.to_vec(), "application/json"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = HttpClient::new().expect("client");
+        let url = format!("{}/item", server.uri());
+        let got: Payload = client.get_json(&url, &[]).await.expect("get_json");
+        assert_eq!(
+            got,
+            Payload {
+                a: 7,
+                name: "x".to_owned()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn media_download_client_sends_no_accept_encoding() {
+        // Downloads/updater rely on Content-Length/Range; gzip stays
+        // off there even though the feature is enabled workspace-wide.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/file"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"ok"))
+            .mount(&server)
+            .await;
+
+        let client = build_media_download_client(None, None, false, true)
+            .expect("client");
+        let url = format!("{}/file", server.uri());
+        let resp = client.get(&url).send().await.expect("send");
+        assert!(resp.status().is_success());
+
+        let requests = server.received_requests().await.expect("requests");
+        assert_eq!(requests.len(), 1);
+        let request = requests.first().expect("exactly one request");
+        assert!(
+            !request.headers.contains_key("accept-encoding"),
+            "download client must not advertise gzip: {:?}",
+            request.headers
         );
     }
 

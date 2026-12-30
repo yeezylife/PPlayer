@@ -45,7 +45,10 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 ttf-parser = "0.25"
 regex = "1"
 sha2 = "0.10"
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+# gzip declared explicitly (not just via etlp-net feature unification)
+# so a dependency reshuffle cannot silently drop it; the updater
+# client itself opts out via `no_gzip()` (see etlp-net).
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "gzip"] }
 window-vibrancy = "0.6"
 sys-locale = "0.3"
 zip = { version = "8", default-features = false, features = ["deflate"] }

@@ -89,6 +89,7 @@ jobs:
         run: ${{ matrix.script }}
         env:
           TAURI_SIGNING_PRIVATE_KEY: ""
+          KISEKI_TRAKT_CLIENT_ID: ${{ secrets.KISEKI_TRAKT_CLIENT_ID }}
 
       # 30-day retention for per-platform artifacts (PR / branch builds)
 

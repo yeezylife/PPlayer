@@ -96,6 +96,7 @@
 ./kiseki bgm-mark-played --subject-id <id> --ep <ep>     # 手动标记 Bangumi 指定剧集已看
 ```
 
+- ⚠️ 不要通过反向代理/隧道（nginx、Cloudflare Tunnel、frp、`ssh -L`/`-R`）暴露本地端口：转发进来的客户端都来自 loopback，会被无条件信任，`dev.http_server_token` 对 loopback 对端根本不校验。CLI `--host` 的非 loopback 监听是明文 HTTP + token 鉴权，仅限可信局域网/VPN，切勿直接暴露到公网。详见 [PRIVACY.md](PRIVACY.md#network-exposure)。
 - 配置与数据目录：macOS / Linux 为 `~/.config/kiseki` 与 `~/.local/share/kiseki`，Windows 为 `%APPDATA%\kiseki` 与 `%LOCALAPPDATA%\kiseki`（便携版位于程序同级的 `config/` 与 `data/`）；日志位于 `<data-dir>/log/kiseki.log`。
 - 源码构建：根目录 `cargo build --release` 构建 CLI（需 Rust `1.89+`）；桌面端在 `etlp-gui/` 目录下构建（需 Node.js 与 Tauri v2 环境）。
 

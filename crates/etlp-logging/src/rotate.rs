@@ -12,6 +12,12 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Backoff window after a failed rotation so persistent errors (e.g. a locked
+/// file on Windows or a directory blocking `.1`) do not turn every log line
+/// into a flush/drop/rename/open/stat storm.
+const ROTATE_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 
 /// Default per-file size budget, in mebibytes (50 MiB).
 pub const DEFAULT_MAX_SIZE_MB: u64 = 50;
@@ -75,6 +81,8 @@ pub(crate) struct RotatingFile {
     /// Bytes written to the active file so far (drives the rotation decision).
     written: u64,
     rotation: LogRotation,
+    /// Earliest time to retry rotation after a failed attempt.
+    retry_after: Option<Instant>,
 }
 
 impl RotatingFile {
@@ -96,12 +104,14 @@ impl RotatingFile {
             file: Some(file),
             written,
             rotation,
+            retry_after: None,
         })
     }
 
     /// Replace the rotation policy at runtime (e.g. when the GUI changes it).
     pub(crate) fn set_rotation(&mut self, rotation: LogRotation) {
         self.rotation = rotation;
+        self.retry_after = None;
     }
 
     /// Append `buf`, rotating first when the active file is already at budget.
@@ -110,7 +120,13 @@ impl RotatingFile {
     /// of the budget; an empty active file is never rotated, guaranteeing
     /// forward progress even if a single line exceeds the budget.
     pub(crate) fn write(&mut self, buf: &[u8]) -> io::Result<()> {
-        if self.written >= self.rotation.max_size_bytes && self.written > 0 {
+        let backoff_active = self
+            .retry_after
+            .is_some_and(|deadline| Instant::now() < deadline);
+        if !backoff_active
+            && self.written >= self.rotation.max_size_bytes
+            && self.written > 0
+        {
             self.rotate()?;
         }
         if let Some(file) = self.file.as_mut() {
@@ -124,8 +140,9 @@ impl RotatingFile {
     /// Shift the existing files up and start a fresh active file.
     ///
     /// The live handle is dropped before any rename so Windows (which forbids
-    /// renaming an open file) is satisfied. The oldest file is overwritten by
-    /// the rename chain; the active file is reopened truncated afterwards.
+    /// renaming an open file) is satisfied. Rotation is best-effort: if any
+    /// rename in the chain fails, the base file is reopened in append mode and
+    /// left intact so no log data is lost.
     fn rotate(&mut self) -> io::Result<()> {
         if let Some(file) = self.file.as_mut() {
             file.flush()?;
@@ -133,18 +150,29 @@ impl RotatingFile {
         // Drop the handle so the base file can be renamed on every platform.
         self.file = None;
 
-        // Walk from the oldest slot down: …→.6, .5→.6, …, base→.1.
-        for i in (1..self.rotation.max_files).rev() {
-            let src = rotated_path(&self.path, i - 1);
-            let dst = rotated_path(&self.path, i);
-            if src.exists() {
-                // rename overwrites dst, discarding the oldest file.
-                let _ = std::fs::rename(&src, &dst);
+        let base_exists = self.path.exists();
+        if base_exists && self.rotation.max_files > 1 {
+            // Walk from the oldest slot down: …→.6, .5→.6, …,.1→.2.
+            for i in (2..self.rotation.max_files).rev() {
+                let src = rotated_path(&self.path, i - 1);
+                let dst = rotated_path(&self.path, i);
+                if src.exists() && std::fs::rename(&src, &dst).is_err() {
+                    // Abort rotation rather than risk overwriting the next
+                    // slot; keep appending to the existing active file.
+                    return self.reopen_append();
+                }
+            }
+
+            // Base → .1. If this fails (e.g. the file is locked on Windows),
+            // then reopen base for append and do not truncate it.
+            let dst = rotated_path(&self.path, 1);
+            if std::fs::rename(&self.path, &dst).is_err() {
+                return self.reopen_append();
             }
         }
 
-        // With max_files == 1 the loop above is empty and the base file was not
-        // renamed; truncating it here keeps exactly one (active) file.
+        // The base file was moved aside (or max_files == 1, which keeps only
+        // the active file): create a fresh active file.
         match OpenOptions::new()
             .create(true)
             .write(true)
@@ -154,14 +182,35 @@ impl RotatingFile {
             Ok(file) => {
                 self.file = Some(file);
                 self.written = 0;
+                self.retry_after = None;
             }
             Err(e) => {
                 // Leave the handle as None; writes are dropped until the next
-                // successful open. Surface the error to the caller's logger.
+                // successful open. Arm backoff here too so a failed fresh open
+                // cannot trigger an open/rotate retry on every log line.
+                self.retry_after = Some(Instant::now() + ROTATE_RETRY_BACKOFF);
                 return Err(e);
             }
         }
         Ok(())
+    }
+
+    /// Reopen the existing active file in append mode after a failed rotation.
+    fn reopen_append(&mut self) -> io::Result<()> {
+        self.retry_after = Some(Instant::now() + ROTATE_RETRY_BACKOFF);
+        match OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            Ok(file) => {
+                self.written =
+                    file.metadata().map(|m| m.len()).unwrap_or(self.written);
+                self.file = Some(file);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Empty the active file and delete every rotated file, for a clean slate.
@@ -171,11 +220,21 @@ impl RotatingFile {
     pub(crate) fn clear(&mut self) -> io::Result<()> {
         if let Some(file) = self.file.as_mut() {
             file.flush()?;
-            file.set_len(0)?;
-            use std::io::{Seek, SeekFrom};
-            file.seek(SeekFrom::Start(0))?;
         }
+        // Open the replacement truncate(true) handle before replacing
+        // `self.file` so a failed open keeps the previous handle usable
+        // instead of silently dropping all subsequent log writes. On Windows,
+        // a handle opened with append(true) only carries FILE_APPEND_DATA, so
+        // reopening with write(true).truncate(true) avoids ERROR_ACCESS_DENIED
+        // from set_len(0).
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.path)?;
+        self.file = Some(file);
         self.written = 0;
+        self.retry_after = None;
         for i in 1..self.rotation.max_files {
             let path = rotated_path(&self.path, i);
             if path.exists() {
@@ -269,6 +328,64 @@ mod tests {
         assert!(rotated_path(&path, 1).exists(), ".1 present");
         assert!(rotated_path(&path, 2).exists(), ".2 present");
         assert!(!rotated_path(&path, 3).exists(), ".3 must be discarded");
+    }
+
+    #[test]
+    fn failed_base_rename_keeps_appending_without_truncation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("etlp.log");
+        let rotation = LogRotation {
+            max_size_bytes: 4,
+            max_files: 2,
+        };
+        let mut rf = RotatingFile::open(&path, rotation).expect("open");
+        rf.write(b"first\n").expect("write first");
+
+        // Block base -> .1 by making .1 a directory (rename fails on both
+        // Unix and Windows).
+        let blocker = rotated_path(&path, 1);
+        std::fs::create_dir(&blocker).expect("create blocking dir");
+
+        // Exceeds the budget, so rotation is attempted; it must fall back to
+        // appending to the current log instead of truncating it, and arm the
+        // retry backoff so subsequent writes stay on the append path.
+        rf.write(b"second\n").expect("write after failed rotate");
+        rf.write(b"third\n").expect("write during backoff");
+
+        let body = std::fs::read_to_string(&path).expect("read active log");
+        assert_eq!(body, "first\nsecond\nthird\n");
+        assert!(blocker.is_dir(), ".1 placeholder must remain untouched");
+        assert!(
+            rf.retry_after.is_some(),
+            "failed rotation should arm retry backoff"
+        );
+        std::fs::remove_dir(&blocker).expect("remove blocking dir");
+        rf.clear().expect("clear resets backoff");
+        assert!(rf.retry_after.is_none());
+    }
+
+    #[test]
+    fn fresh_open_failure_arms_retry_backoff() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("etlp.log");
+        // Make the active path unwritable as a file: opening it for truncation
+        // must fail and still arm the rotation backoff.
+        std::fs::create_dir(&path).expect("create dir at log path");
+        let mut rf = RotatingFile {
+            path: path.clone(),
+            file: None,
+            written: 64,
+            rotation: LogRotation {
+                max_size_bytes: 4,
+                max_files: 1,
+            },
+            retry_after: None,
+        };
+        assert!(rf.rotate().is_err());
+        assert!(
+            rf.retry_after.is_some(),
+            "failed fresh open must arm retry backoff"
+        );
     }
 
     #[test]

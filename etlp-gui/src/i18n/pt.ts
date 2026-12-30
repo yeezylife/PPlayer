@@ -4,6 +4,7 @@ export const pt: typeof zhCN = {
     ...zhCN,
     ov_recent_sync: "Sincronização recente",
     ov_recent_sync_clear: "Limpar",
+    ov_recent_sync_clear_failed: "Failed to clear recent sync history",
     ov_recent_sync_empty: "Nenhuma atividade de sincronização recente",
     ov_recent_sync_completed: "Sincronização concluída",
     ov_recent_sync_backfill: "Preenchimento de histórico",
@@ -15,6 +16,7 @@ export const pt: typeof zhCN = {
     ov_recent_sync_open_link_tip: "Abrir link",
     ov_recent_sync_multi_bgm: "{count} itens do Bangumi",
     ov_recent_sync_movie: "Filme",
+    ov_recent_sync_backfill_eps: "Preenchido {range}",
     ov_recent_sync_plus_eps: "+{count} ep.",
     sys_notifications: "Notificações",
     sys_sync_notify_mode: "Notificações de resultado de sincronização",
@@ -26,22 +28,6 @@ export const pt: typeof zhCN = {
 
     // App
     app_name: "Kiseki",
-
-    // Nav
-    nav_overview: "Visão geral",
-    nav_player: "Reprodutor",
-    nav_version_prefer: "Versão",
-    nav_network: "Rede",
-    nav_config: "Configuração",
-    nav_system: "Sistema",
-    nav_logs: "Registos",
-    nav_sec_play: "Reprodução",
-    nav_sec_settings: "Definições",
-    nav_sec_sync: "Sincronização",
-    nav_bangumi: "Bangumi",
-    nav_trakt: "Trakt",
-    nav_sec_debug: "Depuração",
-    nav_download: "Downloads",
 
     // Common
     add: "Adicionar",
@@ -102,6 +88,21 @@ export const pt: typeof zhCN = {
     pl_path_error: "Caminho não encontrado — verifique a entrada",
     pl_progress_support:
         "Relatório de progresso: mpv / IINA são totalmente suportados — atualizações em direto durante a reprodução, posição de retoma reescrita ao sair, marcação como visto, sincronização com Trakt / Bangumi e rastreio por episódio. Outros reprodutores apenas escrevem a posição final e sincronizam ao sair, sem relatório em direto durante a reprodução; o VLC reproduz toda a temporada de seguida, MPC e dandanplay são de episódio único, e a releitura de posição do PotPlayer é só para Windows",
+    pl_playback: "Reprodução e marcação",
+    pl_completion_percent: "Limiar de conclusão (%)",
+    pl_completion_percent_desc:
+        "Marcar como visto e sincronizar com Bangumi / Trakt quando o progresso atingir ou exceder esta percentagem; abaixo disso, a posição é guardada para retomar (predefinição 90%, intervalo 1–100).",
+    pl_completion_percent_invalid: "O limiar de conclusão deve estar entre 1 e 100",
+    pl_resume_rewind_sec: "Recuo ao retomar (s)",
+    pl_resume_rewind_sec_desc:
+        "Segundos recuados ao guardar uma posição de retoma incompleta; 0 guarda a posição exata de paragem (predefinição 2, intervalo 0–60).",
+    pl_resume_rewind_sec_invalid: "O recuo ao retomar deve estar entre 0 e 60 segundos",
+    pl_chapters_priority: "Injeção de capítulos na nuvem (mpv)",
+    pl_chapters_priority_desc:
+        "Controla como os marcadores de abertura, créditos e capítulos do Emby/Jellyfin são injetados no mpv: manter os capítulos incorporados e injetar apenas se não existirem (predefinição), substituir sempre pelos capítulos na nuvem ou desativar.",
+    pl_chapters_priority_fallback: "Incorporados primeiro (alternativa)",
+    pl_chapters_priority_override: "Nuvem primeiro (substituir)",
+    pl_chapters_priority_off: "Desativado",
 
     // Version prefer
     page_vp: "Preferência de versão",
@@ -125,9 +126,6 @@ export const pt: typeof zhCN = {
     vp_max_eps: "Máx. de episódios por sessão",
     vp_max_eps_desc:
         "Os episódios são truncados ao atingir este limite; 0 ou vazio significa ilimitado (recomendado: 10–100)",
-    vp_last_ep: "Desativar no último episódio",
-    vp_last_ep_desc:
-        "Ligado: ao reproduzir o último episódio da temporada, não cria lista de reprodução e abre apenas esse episódio (nada o segue); Desligado: cria sempre a lista de reprodução (episódio atual + posteriores)",
     vp_filter: "Impressão digital de versão",
     vp_filter_desc:
         "Extrai características de versão do caminho do ficheiro em reprodução como «impressão digital». Apenas os episódios cujos caminhos correspondam exatamente ao mesmo conjunto de características são adicionados à lista de reprodução, fixando toda a temporada à mesma versão. Exemplo: se o regex corresponde a «TeamX» e «1080p» no ficheiro atual, apenas os episódios que contêm ambas as palavras são incluídos (vazio = desativado)",
@@ -227,32 +225,18 @@ export const pt: typeof zhCN = {
     sys_trakt: "Scrobbling do Trakt.tv",
     sys_trakt_sync_note:
         "Quando a reprodução termina, a sua visualização é sincronizada automaticamente com o Trakt: atingir cerca de 80 % ou mais marca o episódio como visto, abaixo disso permanece sem marca; outros episódios da mesma temporada que já concluiu no seu servidor multimédia também são marcados, sem duplicar os já existentes. Abaixo de 80 %, a sua posição é memorizada para retomar mais tarde, e o episódio seguinte aparece em «Continuar a ver»; rever o mesmo episódio regista-o novamente — se é permitido um curto intervalo é controlado pelo interruptor «permitir duplicados» abaixo.",
-    sys_trakt_dashboard: "Abrir o painel do Trakt",
     sys_trakt_enabled: "Ativar sincronização do Trakt",
     sys_trakt_enabled_desc:
         "Quando desligado, nenhum dado de visualização é sincronizado com o Trakt",
-    sys_trakt_setup_title: "Configuração",
-    sys_trakt_setup_step1:
-        "1. Insira um Client ID do Trakt (deixe Client Secret vazio para novas aplicações PKCE; preencha ambos para aplicações antigas ou credenciais públicas compatíveis), ou crie uma aplicação no Trakt: ",
-    sys_trakt_setup_link: "trakt.tv/oauth/applications",
-    sys_trakt_setup_step2:
-        '2. Ao criar a sua aplicação, defina "Redirect uri" com o endereço abaixo (obrigatório para autenticação PKCE sem segredo; dispensável ao usar Client Secret com código de dispositivo):',
-    sys_trakt_setup_step3:
-        '3. Após preencher os campos abaixo, clique em "Atualizar autorização" no canto superior direito e aprove na página aberta.',
-    sys_trakt_setup_copy: "Copiar",
-    sys_trakt_setup_copied: "URI de redirecionamento copiado",
     sys_trakt_setup_copy_failed: "Falha ao copiar — selecione e copie manualmente",
     sys_trakt_id: "Client ID",
     sys_trakt_id_desc:
-        "Obtido após criar uma aplicação no trakt.tv — deixe vazio para desativar",
-    sys_trakt_id_placeholder: "Deixe vazio para desativar o Trakt",
+        "Opcional: deixe vazio para usar o login integrado do Kiseki; preencha apenas se usar a sua própria app Trakt",
+    sys_trakt_id_placeholder: "Opcional: Client ID da sua própria app Trakt",
     sys_trakt_secret: "Client Secret",
     sys_trakt_secret_desc:
-        "Opcional: deixe vazio para novas aplicações PKCE; preencha para usar a autenticação antiga por código de dispositivo",
-    sys_trakt_secret_placeholder: "Opcional (vazio para apps PKCE)",
-    sys_trakt_user: "Nome de utilizador",
-    sys_trakt_user_desc: "O seu nome de utilizador do Trakt (não a alcunha apresentada)",
-    sys_trakt_user_placeholder: "ex. your_trakt_user",
+        "Opcional: apenas para a sua própria app Trakt confidencial; deixe vazio para o login por código de dispositivo sem chave",
+    sys_trakt_secret_placeholder: "Opcional: Client Secret da sua própria app",
     sys_trakt_host: "Ativar anfitrião",
     sys_trakt_host_desc:
         'Palavras-chave de anfitrião separadas por vírgulas, vazio para desativar；ex. emby.local, 192.168.1；insira "." para ativar todos',
@@ -263,6 +247,8 @@ export const pt: typeof zhCN = {
     sys_trakt_dup_throttle: "Limitação de marcação duplicada (segundos)",
     sys_trakt_dup_throttle_desc:
         "Eficaz quando «Permitir marcação duplicada» está desativado: o mesmo item terminado novamente dentro destes segundos é registado apenas uma vez. Mínimo 120 s",
+    sys_trakt_dup_throttle_invalid:
+        "A limitação deve estar entre 0 e 2 592 000 segundos (30 dias); corrigida automaticamente",
     sys_bangumi: "Rastreio do Bangumi.tv",
     sys_bangumi_sync_note:
         "Quando a reprodução termina, a sua visualização é sincronizada automaticamente com o Bangumi: atingir ≥ 80 % marca o episódio atual como visto, abaixo disso permanece sem marca; outros episódios da mesma temporada já concluídos no servidor multimédia também são adicionados, sem duplicar os existentes. Se não houver nada a marcar (< 80 % e sem histórico), a obra é definida como «a ver» apenas se a duração de reprodução efetiva for ≥ 20 segundos, caso contrário é ignorada para evitar adições acidentais.",
@@ -319,6 +305,11 @@ export const pt: typeof zhCN = {
     bgm_history_follow_media_server: "Histórico segue o servidor de mídia",
     bgm_history_follow_media_server_desc:
         "Quando uma temporada do servidor de mídia corresponde a várias coleções do Bangumi, também são preenchidas as coleções anteriores que o servidor marca como reproduzidas. Quando desativado, apenas a coleção do episódio em exibição é preenchida.",
+    bgm_date_preference: "Data de estreia para correspondência de episódios",
+    bgm_date_preference_desc:
+        "Fonte da data de estreia usada para corresponder episódios com precisão quando as temporadas do servidor multimédia diferem das coleções Bangumi (arcos divididos, filmes ou séries longas contínuas). O TMDB corrige números de episódio errados causados por metadados locais.",
+    bgm_date_preference_emby: "Servidor multimédia (predefinição)",
+    bgm_date_preference_tmdb: "TMDB",
     bgm_mark_watching: "Marcar como a ver",
     bgm_mark_watching_desc:
         "Ativado: uma visualização parcial marca a obra como a ver. Desativado: o estado só é atualizado após a conclusão de um episódio.",
@@ -372,6 +363,29 @@ export const pt: typeof zhCN = {
     cfg_restore_confirm_title: "Restaurar configuração",
     cfg_restore_confirm_message:
         "Substituir a configuração atual pela cópia «{name}»? Isto não pode ser anulado.",
+    cfg_restore_progress_title: "A restaurar a configuração",
+    cfg_restore_progress_message:
+        "A configuração está a ser escrita e aplicada ao serviço local. Mantenha a aplicação aberta até terminar.",
+    cfg_restore_progress_label: "A aplicar a configuração {progress}%",
+    cfg_restore_progress_waiting: "A concluir a aplicação da configuração…",
+    cfg_restore_failed_title: "Falha ao restaurar",
+    cfg_restore_error_ack: "OK",
+    cfg_restore_error_read:
+        "Não foi possível ler o ficheiro de cópia de segurança. Verifique se ainda existe e está acessível.",
+    cfg_restore_error_zip:
+        "Não foi possível analisar o ficheiro de cópia de segurança. Escolha um zip de cópia de configuração válido.",
+    cfg_restore_error_missing_config:
+        "Falta o conteúdo de configuração na cópia. Escolha o ficheiro de cópia correto.",
+    cfg_restore_error_invalid_config:
+        "O formato da configuração na cópia é inválido. A sua configuração atual não foi substituída.",
+    cfg_restore_error_write:
+        "Não foi possível escrever a configuração. Verifique o espaço em disco e as permissões e tente novamente.",
+    cfg_restore_error_apply:
+        "A configuração foi escrita, mas não pôde ser aplicada ao serviço local. Reinicie a aplicação e verifique a configuração.",
+    cfg_restore_error_internal:
+        "A tarefa de restauro parou inesperadamente. Reinicie a aplicação e tente novamente.",
+    cfg_restore_error_generic:
+        "Não foi possível restaurar a configuração. Tente novamente mais tarde.",
     cfg_import_confirm_title: "Importar e restaurar configuração",
     cfg_import_confirm_message:
         "Importar esta cópia e substituir a configuração atual? Isto não pode ser anulado.",
@@ -388,6 +402,11 @@ export const pt: typeof zhCN = {
     cfg_update_auto: "Procurar atualizações automaticamente",
     cfg_update_auto_desc:
         "Procurar novas versões no GitHub ao arrancar e mostrar uma dica na visão geral",
+    cfg_update_channel: "Canal de atualização",
+    cfg_update_channel_desc:
+        "Stable segue as versões upstream; Nightly segue as compilações de desenvolvimento, continuando a assinalar versões estáveis upstream mais recentes",
+    cfg_update_channel_stable: "Stable",
+    cfg_update_channel_nightly: "Nightly",
     cfg_update_check: "Procurar agora",
     cfg_update_check_desc: "Procurar agora no GitHub uma versão mais recente",
     cfg_update_checking: "A procurar…",
@@ -412,17 +431,15 @@ export const pt: typeof zhCN = {
         "Falha na verificação de integridade do pacote (SHA-256 incompatível). Instalação cancelada; tente novamente.",
     ov_update_extracting: "Extraindo atualização…",
     ov_update_installing: "Instalando a nova versão…",
+    ov_update_completed: "Atualizado para {version}",
+    ov_update_in_progress: "Atualização já em curso",
     sys_privacy: "Privacidade",
     sys_no_progress: "Desativar relatório de progresso",
     sys_no_progress_desc:
         "Não comunicar o progresso de reprodução ao servidor Emby/Jellyfin",
-    sys_accent: "Cor de destaque",
-    sys_accent_desc:
-        "Cor de realce da interface — afeta botões, estados ativos e emblemas",
-    sys_accent_auto: "Seguir tema",
     sys_brand_logo: "Mostrar área da marca",
     sys_brand_logo_desc:
-        "Oculta o logótipo e o nome acima dos separadores; o menu sobe automaticamente",
+        "Oculta o nome da marca ao lado do ícone Kiseki na barra superior; o ícone continua a ser o botão do serviço local",
     sys_brand_name: "Nome da marca",
     sys_brand_name_desc:
         "Deixe vazio para usar automaticamente o nome localizado integrado",
@@ -437,16 +454,11 @@ export const pt: typeof zhCN = {
         "A resolução da imagem é demasiado baixa ({size}); é necessário pelo menos 512x512",
     sys_app_icon_invalid: "Escolha uma imagem PNG válida",
     sys_ui_style: "Estilo visual",
-    sys_ui_style_desc: "Escolha entre as paletas escuras planas integradas",
+    sys_ui_style_desc:
+        "Estilo da marca Kiseki (as 12 paletas antigas continuam disponíveis)",
     sys_ui_style_classic: "Obsidian",
     sys_ui_style_charcoal: "Charcoal",
     sys_ui_style_slate: "Slate",
-    sys_accent_nav: "Cor de destaque na barra lateral",
-    sys_accent_nav_desc:
-        "Destaca o item ativo da barra lateral com a cor de destaque em vez de fundo neutro",
-    sys_material_opacity: "Intensidade do material",
-    sys_material_opacity_desc:
-        "0% mistura-se com a base da janela; 100% mostra o material de painel mais sólido",
     sys_live_backdrop: "Desfoque do fundo em tempo real",
     sys_live_backdrop_desc:
         "Desativado usa material estático para manter o deslocamento estável; ativado desfoca realmente o conteúdo atrás da janela e exige mais desempenho",
@@ -472,6 +484,9 @@ export const pt: typeof zhCN = {
     logs_clear: "Limpar",
     logs_clear_confirm: "Confirmar?",
     logs_clearing: "A limpar…",
+    logs_clear_failed: "Falha ao limpar o registo",
+    logs_clear_failed_detail:
+        "Falha ao limpar o registo: {kind}, etapa: {stage}, caminho: {path}",
     logs_bottom: "↓ Fundo",
     logs_empty: "À espera da saída do registo…",
     logs_no_mpv:
@@ -518,6 +533,8 @@ export const pt: typeof zhCN = {
     sys_bangumi_dup_throttle: "Tempo de limitação de marcações duplicadas (segundos)",
     sys_bangumi_dup_throttle_desc:
         "Ativo quando Permitir marcações duplicadas está desativado: o mesmo item é registrado no máximo uma vez neste número de segundos; mínimo 120 segundos",
+    sys_bangumi_dup_throttle_invalid:
+        "A limitação deve estar entre 0 e 2 592 000 segundos (30 dias); corrigida automaticamente",
 
     // TMDB
     sys_tmdb: "Integração TMDB",
@@ -526,4 +543,111 @@ export const pt: typeof zhCN = {
         "Chave API do TMDB para buscar metadados ausentes do servidor de mídia durante a sincronização.",
     sys_tmdb_api_link: "Criar uma chave API",
     sys_tmdb_key_placeholder: "",
+
+    // ── Brand refresh (v7) — English fallback ────────────────────────────────
+    nav_top_overview: "Trail",
+    nav_top_play: "Play",
+    nav_top_sync: "Sync",
+    nav_top_logs: "Logs",
+    nav_top_prefs: "Prefs",
+    sub_player: "Player",
+    sub_version_prefer: "Version & Subtitles",
+    sub_bangumi: "Bangumi",
+    sub_trakt: "Trakt",
+    sub_logs_app: "Kiseki Log",
+    sub_logs_mpv: "mpv Log",
+    sub_prefs_system: "System & Appearance",
+    sub_prefs_network: "Network & Paths",
+    sub_prefs_config: "Config File",
+    topbar_brand_running_tip: "Click to stop the local service ({addr} · up {uptime})",
+    topbar_brand_stopped_tip: "Click to start the local service",
+    sys_ui_style_kiseki: "Kiseki (default)",
+    sys_nav_style: "Topbar Navigation Style",
+    sys_nav_style_desc: "Soft capsule or borderless subtle glow",
+    sys_nav_style_boxed: "Soft capsule",
+    sys_nav_style_flat: "Borderless",
+    sys_bg_atmos: "Background Atmosphere",
+    sys_bg_atmos_desc: "Clean / faint corner haze / blurred top mist",
+    sys_bg_atmos_none: "Clean (default)",
+    sys_bg_atmos_corners: "Faint corner haze",
+    sys_bg_atmos_mist: "Blurred top mist",
+    sys_motion_level: "Motion",
+    sys_motion_level_desc:
+        "Controls the logo orbit and view transitions; always follows the system reduced-motion setting",
+    sys_motion_level_flow10: "Standard (slow ambient orbit)",
+    sys_motion_level_instant: "Only on start / stop",
+    sys_motion_level_static: "Reduced (static)",
+    sys_topbar_status: "Show port and uptime in the topbar",
+    sys_topbar_status_desc:
+        "Shows the local address and uptime next to the Kiseki icon; when off they stay in the hover tooltip",
+    net_proxy_section: "Proxy",
+    net_download_section: "Download & Preload",
+    ov_day_today: "Today",
+    ov_day_yesterday: "Yesterday",
+    ov_recent_sync_partial: "Partial sync",
+    ov_target_unmatched: "Unmatched · bind mapping",
+    ov_target_search: "Search",
+    ov_target_backfill_items: "+{count} backfilled",
+    ov_diag_copy: "Copy diagnostic",
+    ov_diag_copy_tip: "Copy a sanitized diagnostic snapshot for bug reports",
+    ov_diag_copied: "Diagnostic copied",
+    ov_diag_copy_failed: "Failed to copy diagnostic",
+    ov_empty_stopped_title: "Local service stopped",
+    ov_empty_stopped_sub:
+        "Click the Kiseki icon in the top-left corner to start the local service again.",
+    ov_empty_waiting_title: "Waiting for your trail",
+    ov_empty_waiting_sub:
+        "Start playing on Emby or Jellyfin in your browser and sync records will quietly gather here.",
+    ov_empty_ready_title: "Local bridge ready",
+    ov_empty_ready_sub:
+        "No sync service is enabled, so Kiseki simply hands browser playback to your local player.",
+    ov_empty_ready_cta: "Enable Bangumi / Trakt sync →",
+    logs_diag_copy: "Copy recent failure diagnostic",
+    logs_diag_copy_tip:
+        "Copy the sanitized Markdown snapshot of the latest Bangumi failure",
+    logs_diag_copied: "Diagnostic copied",
+    logs_diag_none: "No recent failure diagnostic to copy",
+    test_connection: "Test connection",
+    sys_trakt_connection: "Trakt Connection",
+    sys_trakt_connection_desc:
+        "Sign in with the built-in Kiseki app in one click — no keys required",
+    sys_trakt_credentials: "Trakt Credentials",
+    sys_trakt_custom_client_desc: "Currently using the app you registered on Trakt",
+    trakt_login: "Sign in to Trakt",
+    trakt_login_waiting: "Waiting for browser confirmation…",
+    trakt_login_cancel: "Cancel",
+    trakt_login_code_hint: "If the code is not filled in: {code} (click to copy)",
+    trakt_login_opened: "Activation page opened in your browser — please confirm",
+    trakt_login_failed: "Trakt sign-in failed",
+    trakt_code_copied: "Code copied",
+    trakt_connected: "Connected",
+    trakt_connected_user: "Connected · @{username}",
+    trakt_reauth: "Sign in again",
+    trakt_switch_builtin: "Switch to built-in Kiseki login",
+    trakt_switched_builtin: "Switched to the built-in Kiseki login",
+    trakt_custom_client_tag: "Custom Client ID",
+    trakt_advanced_title: "Advanced: use a custom Trakt API app",
+    trakt_advanced_desc:
+        "Only needed if you want to use an app you registered on trakt.tv",
+    trakt_invalid_client:
+        "This Client ID is no longer valid — switch to the built-in Kiseki login in one click.",
+    trakt_invalid_client_custom:
+        "This Client ID is no longer valid — check the Client ID and Client Secret of your own Trakt app under Advanced.",
+    trakt_no_client:
+        "This build ships without a Trakt Client ID; enter your own app Client ID here.",
+    trakt_attribution: "Kiseki uses Trakt but is not endorsed or certified by Trakt.",
+    trakt_status_expired: "The code expired, please sign in again",
+    trakt_status_denied: "Authorization was denied in the browser",
+    trakt_status_error: "Something went wrong during authorization",
+
+    // Settings polish
+    field_reveal: "Show / hide",
+    tag_expand_more: "+{count} ▾",
+    tag_collapse: "Collapse ▴",
+    bgm_test_short: "Test",
+    bgm_group_sync: "Matching & Sync",
+    bgm_group_mapping: "Custom Subject Mapping",
+    bgm_group_advanced: "Advanced",
+    trakt_not_connected_title: "Trakt account not connected",
+    trakt_not_connected_desc: "Sign in to sync your viewing history automatically",
 };

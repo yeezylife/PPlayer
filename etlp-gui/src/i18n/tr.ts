@@ -4,6 +4,7 @@ export const tr: typeof zhCN = {
     ...zhCN,
     ov_recent_sync: "Son Eşitleme",
     ov_recent_sync_clear: "Temizle",
+    ov_recent_sync_clear_failed: "Failed to clear recent sync history",
     ov_recent_sync_empty: "Son eşitleme etkinliği yok",
     ov_recent_sync_completed: "İzleme eşitlemesi",
     ov_recent_sync_backfill: "Geçmiş tamamlama",
@@ -14,6 +15,7 @@ export const tr: typeof zhCN = {
     ov_recent_sync_open_link_tip: "Bağlantıyı aç",
     ov_recent_sync_multi_bgm: "{count} Bangumi kaydı",
     ov_recent_sync_movie: "Film",
+    ov_recent_sync_backfill_eps: "Tamamlanan {range}",
     ov_recent_sync_plus_eps: "+{count} böl.",
     sys_notifications: "Bildirimler",
     sys_sync_notify_mode: "Eşitleme Sonucu Bildirimleri",
@@ -25,22 +27,6 @@ export const tr: typeof zhCN = {
 
     // App
     app_name: "Kiseki",
-
-    // Nav
-    nav_overview: "Genel Bakış",
-    nav_player: "Oynatıcı",
-    nav_version_prefer: "Sürüm",
-    nav_network: "Ağ",
-    nav_config: "Yapılandırma",
-    nav_system: "Sistem",
-    nav_logs: "Günlükler",
-    nav_sec_play: "Oynatma",
-    nav_sec_settings: "Ayarlar",
-    nav_sec_sync: "Senkronizasyon",
-    nav_bangumi: "Bangumi",
-    nav_trakt: "Trakt",
-    nav_sec_debug: "Hata Ayıklama",
-    nav_download: "İndirmeler",
 
     // Common
     add: "Ekle",
@@ -102,6 +88,21 @@ export const tr: typeof zhCN = {
     pl_path_error: "Yol bulunamadı — girişi kontrol edin",
     pl_progress_support:
         "İlerleme raporlaması: mpv / IINA tam desteklenir — oynatma sırasında gerçek zamanlı güncellemeler, çıkışta devam pozisyonu kaydı, izlendi olarak işaretleme, Trakt / Bangumi ile senkronizasyon ve bölüm bazında takip. Diğer oynatıcılar yalnızca son pozisyonu kaydeder ve çıkışta senkronize eder, gerçek zamanlı raporlama yoktur; VLC tüm sezonu arka arkaya oynatır, MPC ve dandanplay tek bölüm içindir, PotPlayer'da pozisyon okuma yalnızca Windows'ta çalışır",
+    pl_playback: "Oynatma ve İşaretleme",
+    pl_completion_percent: "Tamamlama Eşiği (%)",
+    pl_completion_percent_desc:
+        "İzleme ilerlemesi bu yüzdeye ulaştığında veya aştığında izlendi olarak işaretle ve Bangumi / Trakt ile eşitle; altındaysa konum devam etmek için kaydedilir (varsayılan %90, aralık 1–100).",
+    pl_completion_percent_invalid: "Tamamlama eşiği 1 ile 100 arasında olmalıdır",
+    pl_resume_rewind_sec: "Devamda Geri Sarma (sn)",
+    pl_resume_rewind_sec_desc:
+        "Tamamlanmamış devam konumu kaydedilirken geri alınacak saniye; 0 tam durdurma konumunu kaydeder (varsayılan 2, aralık 0–60).",
+    pl_resume_rewind_sec_invalid: "Devamda geri sarma 0 ile 60 saniye arasında olmalıdır",
+    pl_chapters_priority: "Bulut Bölümü Ekleme (mpv)",
+    pl_chapters_priority_desc:
+        "Emby/Jellyfin giriş, jenerik ve bölüm işaretlerinin mpv'ye nasıl ekleneceğini denetler: gömülü bölümleri koruyup yalnızca yoksa ekleme (varsayılan), her zaman bulut bölümleriyle üzerine yazma veya devre dışı bırakma.",
+    pl_chapters_priority_fallback: "Önce Gömülü (Yedek)",
+    pl_chapters_priority_override: "Önce Bulut (Üzerine Yaz)",
+    pl_chapters_priority_off: "Kapalı",
 
     // Version prefer
     page_vp: "Sürüm Tercihi",
@@ -123,9 +124,6 @@ export const tr: typeof zhCN = {
     vp_max_eps: "Oturum Başına Maks. Bölüm",
     vp_max_eps_desc:
         "Bu sınıra ulaşıldığında bölümler kesilir; 0 veya boş sınırsız anlamına gelir (önerilen: 10–100)",
-    vp_last_ep: "Son Bölümde Durdur",
-    vp_last_ep_desc:
-        "Açık: sezonun son bölümü oynatılırken liste oluşturulmaz ve yalnızca bu bölüm açılır (sonrası yok); Kapalı: liste her zaman oluşturulur (mevcut + sonraki bölümler)",
     vp_filter: "Sürüm Parmak İzi",
     vp_filter_desc:
         "Geçerli oynatma dosyasının yolundan sürüm özelliklerini «parmak izi» olarak çıkarır. Yalnızca tam olarak aynı özellik kümesiyle eşleşen bölümler oynatma listesine eklenir, böylece tüm sezon aynı sürüme kilitlenir. Örnek: regex mevcut dosyada «TeamX» ve «1080p» ile eşleşirse, yalnızca her iki kelimeyi de içeren bölümler dahil edilir (boş bırakın = devre dışı)",
@@ -222,31 +220,17 @@ export const tr: typeof zhCN = {
     sys_trakt: "Trakt.tv Scrobbling",
     sys_trakt_sync_note:
         "Oynatma tamamlandığında izlemeniz otomatik olarak Trakt ile senkronize edilir: yaklaşık %80 veya daha fazlasına ulaşmak bölümü izlendi olarak işaretler, daha azı işaretlenmemiş kalır; medya sunucusunda tamamladığınız aynı sezonun diğer bölümleri de işaretlenir, mevcut olanlar çoğaltılmaz. %80'in altında pozisyonunuz daha sonra devam etmek için kaydedilir ve sonraki bölüm 'İzlemeye Devam Et'te görünür; aynı bölümü tekrar oynatmak yeniden kaydeder — kısa aralığa izin verilip verilmediğini aşağıdaki 'kopyalara izin ver' anahtarı kontrol eder.",
-    sys_trakt_dashboard: "Trakt Panosunu Aç",
     sys_trakt_enabled: "Trakt eşitlemesini etkinleştir",
     sys_trakt_enabled_desc: "Kapalıyken izleme verileri Trakt ile eşitlenmez",
-    sys_trakt_setup_title: "Kurulum",
-    sys_trakt_setup_step1:
-        "1. Bir Trakt Client ID girin (yeni PKCE uygulamaları için Client Secret alanını boş bırakın; eski uygulamalar veya uyumlu herkese açık bilgiler için her ikisini de girin) ya da Trakt üzerinde uygulama oluşturun: ",
-    sys_trakt_setup_link: "trakt.tv/oauth/applications",
-    sys_trakt_setup_step2:
-        '2. Uygulamanızı oluştururken "Redirect uri" alanına aşağıdaki adresi girin (gizli anahtarsız PKCE yetkilendirmesi için gereklidir; Client Secret ile cihaz kodu yetkilendirmesinde eşleşmesi gerekmez):',
-    sys_trakt_setup_step3:
-        '3. Aşağıdaki alanları doldurduktan sonra sağ üstteki "Yetkilendirmeyi Yenile" düğmesine tıklayıp açılan sayfada onaylayın.',
-    sys_trakt_setup_copy: "Kopyala",
-    sys_trakt_setup_copied: "Yönlendirme URI'si kopyalandı",
     sys_trakt_setup_copy_failed: "Kopyalanamadı — seçip manuel olarak kopyalayın",
     sys_trakt_id: "Client ID",
     sys_trakt_id_desc:
-        "trakt.tv'de uygulama oluştururken alınır — devre dışı bırakmak için boş bırakın",
-    sys_trakt_id_placeholder: "Trakt'ı devre dışı bırakmak için boş bırakın",
+        "İsteğe bağlı: boş bırakırsanız Kiseki yerleşik girişi kullanılır; yalnızca kendi Trakt uygulamanızı kullanıyorsanız doldurun",
+    sys_trakt_id_placeholder: "İsteğe bağlı: kendi Trakt uygulamanızın Client ID'si",
     sys_trakt_secret: "Client Secret",
     sys_trakt_secret_desc:
-        "İsteğe bağlı: yeni PKCE uygulamaları için boş bırakın; eski cihaz kodu yetkilendirmesi için doldurun",
-    sys_trakt_secret_placeholder: "İsteğe bağlı (PKCE uygulamaları için boş bırakın)",
-    sys_trakt_user: "Kullanıcı Adı",
-    sys_trakt_user_desc: "Trakt kullanıcı adınız (görünen takma ad değil)",
-    sys_trakt_user_placeholder: "örn. your_trakt_user",
+        "İsteğe bağlı: yalnızca kendi gizli (confidential) Trakt uygulamanız için; boş bırakırsanız anahtarsız cihaz kodu girişi kullanılır",
+    sys_trakt_secret_placeholder: "İsteğe bağlı: kendi uygulamanızın Client Secret'ı",
     sys_trakt_host: "Ana Bilgisayarı Etkinleştir",
     sys_trakt_host_desc:
         'Virgülle ayrılmış host anahtar kelimeleri, devre dışı için boş bırakın；örn. emby.local, 192.168.1；tüm hostlar için "." girin',
@@ -257,6 +241,8 @@ export const tr: typeof zhCN = {
     sys_trakt_dup_throttle: "Yeniden İşaretleme Kısıtlaması (saniye)",
     sys_trakt_dup_throttle_desc:
         "'Yeniden İşaretlemeye İzin Ver' devre dışıyken etkin: aynı öğe bu kadar saniye içinde tekrar tamamlandığında yalnızca bir kez işaretlenir. Minimum 120 s",
+    sys_trakt_dup_throttle_invalid:
+        "Sınırlama 0 ile 2.592.000 saniye (30 gün) arasında olmalıdır; otomatik düzeltildi",
     sys_bangumi: "Bangumi.tv Takibi",
     sys_bangumi_sync_note:
         "Oynatma tamamlandığında izlemeniz otomatik olarak Bangumi ile senkronize edilir: ≥ %80'e ulaşmak mevcut bölümü izlendi olarak işaretler, daha azı işaretlenmemiş kalır; medya sunucusunda tamamladığınız aynı sezonun diğer bölümleri de eklenir, mevcut olanlar çoğaltılmaz. İşaretlenecek bir şey yoksa (< %80 ve geçmiş yoksa), eserin durumu yalnızca gerçek oynatma süresi ≥ 20 saniyeyse 'izliyorum' olarak ayarlanır, aksi takdirde yanlışlıkla eklemeyi önlemek için atlanır.",
@@ -312,6 +298,11 @@ export const tr: typeof zhCN = {
     bgm_history_follow_media_server: "Geçmiş Medya Sunucusunu İzler",
     bgm_history_follow_media_server_desc:
         "Bir medya sunucusu sezonu birden çok Bangumi koleksiyonuna karşılık geldiğinde, sunucunun oynatıldı olarak işaretlediği önceki koleksiyonlar da tamamlanır. Kapalıyken yalnızca izlediğiniz bölümün koleksiyonu tamamlanır.",
+    bgm_date_preference: "Bölüm Eşleştirme Yayın Tarihi",
+    bgm_date_preference_desc:
+        "Medya sunucusu sezonları Bangumi koleksiyonlarından farklı olduğunda (ör. bölünmüş arklar, filmler veya uzun kesintisiz diziler) bölümleri doğru eşleştirmek için kullanılan yayın tarihi kaynağı. TMDB seçimi, yerel meta veri hatalarından kaynaklanan yanlış bölüm numaralarını düzeltir.",
+    bgm_date_preference_emby: "Medya Sunucusu (Varsayılan)",
+    bgm_date_preference_tmdb: "TMDB",
     bgm_mark_watching: "İzleniyor Olarak İşaretle",
     bgm_mark_watching_desc:
         "Açık: kısmen izlenen bir bölüm eseri izleniyor olarak işaretler. Kapalı: durum yalnızca bir bölüm tamamlandığında güncellenir.",
@@ -363,6 +354,29 @@ export const tr: typeof zhCN = {
     cfg_restore_confirm_title: "Yapılandırmayı Geri Yükle",
     cfg_restore_confirm_message:
         "Mevcut yapılandırmanın üzerine '{name}' yedeğini yazmak istiyor musunuz? Bu işlem geri alınamaz.",
+    cfg_restore_progress_title: "Yapılandırma geri yükleniyor",
+    cfg_restore_progress_message:
+        "Yapılandırma yazılıyor ve yerel hizmete uygulanıyor. Bu bitene kadar uygulamayı açık bırakın.",
+    cfg_restore_progress_label: "Yapılandırma uygulanıyor %{progress}",
+    cfg_restore_progress_waiting: "Yapılandırma uygulaması tamamlanıyor…",
+    cfg_restore_failed_title: "Geri yükleme başarısız",
+    cfg_restore_error_ack: "Tamam",
+    cfg_restore_error_read:
+        "Yedek dosyası okunamadı. Hâlâ var olduğunu ve erişilebilir olduğunu kontrol edin.",
+    cfg_restore_error_zip:
+        "Yedek dosyası ayrıştırılamadı. Geçerli bir yapılandırma yedeği zip'i seçin.",
+    cfg_restore_error_missing_config:
+        "Yedekte yapılandırma içeriği eksik. Doğru yedek dosyasını seçin.",
+    cfg_restore_error_invalid_config:
+        "Yedekteki yapılandırma biçimi geçersiz. Geçerli yapılandırmanızın üzerine yazılmadı.",
+    cfg_restore_error_write:
+        "Yapılandırma yazılamadı. Disk alanını ve dosya izinlerini kontrol edip yeniden deneyin.",
+    cfg_restore_error_apply:
+        "Yapılandırma yazıldı ancak yerel hizmete uygulanamadı. Uygulamayı yeniden başlatıp yapılandırmayı kontrol edin.",
+    cfg_restore_error_internal:
+        "Geri yükleme görevi beklenmedik şekilde durdu. Uygulamayı yeniden başlatıp yeniden deneyin.",
+    cfg_restore_error_generic:
+        "Yapılandırma geri yüklenemedi. Daha sonra yeniden deneyin.",
     cfg_import_confirm_title: "Yapılandırmayı İçe Aktar ve Geri Yükle",
     cfg_import_confirm_message:
         "Bu yedeği içe aktarıp mevcut yapılandırmanın üzerine yazmak istiyor musunuz? Bu işlem geri alınamaz.",
@@ -379,6 +393,11 @@ export const tr: typeof zhCN = {
     cfg_update_auto: "Güncellemeleri Otomatik Kontrol Et",
     cfg_update_auto_desc:
         "Başlatmada GitHub'da yeni sürümleri kontrol et ve genel bakışta bir istem göster",
+    cfg_update_channel: "Güncelleme kanalı",
+    cfg_update_channel_desc:
+        "Stable upstream sürümlerini izler; Nightly geliştirme derlemelerini izlerken daha yeni upstream kararlı sürümleri de gösterir",
+    cfg_update_channel_stable: "Stable",
+    cfg_update_channel_nightly: "Nightly",
     cfg_update_check: "Şimdi Kontrol Et",
     cfg_update_check_desc: "GitHub'da daha yeni bir sürümü hemen kontrol et",
     cfg_update_checking: "Kontrol ediliyor…",
@@ -403,16 +422,14 @@ export const tr: typeof zhCN = {
         "Güncelleme paketi bütünlük doğrulaması başarısız (SHA-256 uyuşmuyor). Kurulum iptal edildi; lütfen tekrar deneyin.",
     ov_update_extracting: "Güncelleme çıkarılıyor…",
     ov_update_installing: "Yeni sürüm yükleniyor…",
+    ov_update_completed: "{version} sürümüne güncellendi",
+    ov_update_in_progress: "Güncelleme zaten devam ediyor",
     sys_privacy: "Gizlilik",
     sys_no_progress: "İlerleme Raporlamayı Devre Dışı Bırak",
     sys_no_progress_desc: "Oynatma ilerlemesini Emby/Jellyfin sunucusuna bildirme",
-    sys_accent: "Vurgu Rengi",
-    sys_accent_desc:
-        "Arayüz vurgu rengi — düğmeleri, etkin durumları ve simgeleri etkiler",
-    sys_accent_auto: "Temayı takip et",
     sys_brand_logo: "Marka alanını göster",
     sys_brand_logo_desc:
-        "Sekmelerin üstündeki marka logosunu ve adını gizler; menü otomatik olarak yukarı çıkar",
+        "Üst çubuktaki Kiseki simgesinin yanındaki marka adı metnini gizler; simgenin kendisi yerel hizmet düğmesi olarak kalır",
     sys_brand_name: "Marka Adı",
     sys_brand_name_desc:
         "Yerleşik yerelleştirilmiş marka adını otomatik kullanmak için boş bırakın",
@@ -427,16 +444,10 @@ export const tr: typeof zhCN = {
         "Görsel çözünürlüğü çok düşük ({size}); en az 512x512 gerekiyor",
     sys_app_icon_invalid: "Geçerli bir PNG görseli seçin",
     sys_ui_style: "Görsel Stil",
-    sys_ui_style_desc: "Yerleşik düz koyu renk paletlerinden seçin",
+    sys_ui_style_desc: "Kiseki marka stili (12 eski palet kullanılmaya devam eder)",
     sys_ui_style_classic: "Obsidian",
     sys_ui_style_charcoal: "Charcoal",
     sys_ui_style_slate: "Slate",
-    sys_accent_nav: "Kenar Çubuğunda Vurgu Rengi",
-    sys_accent_nav_desc:
-        "Etkin kenar çubuğu öğesini nötr arka plan yerine vurgu rengiyle öne çıkarır",
-    sys_material_opacity: "Malzeme Yoğunluğu",
-    sys_material_opacity_desc:
-        "0% pencere tabanına karışır; 100% en dolu panel malzemesini gösterir",
     sys_live_backdrop: "Canlı Arka Plan Bulanıklığı",
     sys_live_backdrop_desc:
         "Kapalıyken kaydırmayı kararlı tutmak için statik malzeme kullanılır; açıkken pencerenin arkasındaki içerik gerçekten bulanıklaştırılır ve daha yüksek performans gerekir",
@@ -461,6 +472,8 @@ export const tr: typeof zhCN = {
     logs_clear: "Temizle",
     logs_clear_confirm: "Emin misiniz?",
     logs_clearing: "Temizleniyor…",
+    logs_clear_failed: "Günlük temizlenemedi",
+    logs_clear_failed_detail: "Günlük temizlenemedi: {kind}, aşama: {stage}, yol: {path}",
     logs_bottom: "↓ Alta Git",
     logs_empty: "Günlük çıktısı bekleniyor…",
     logs_no_mpv: "mpv günlüğü bulunamadı — yüklemek için 'mpv Günlüğü Seç'e tıklayın",
@@ -506,6 +519,8 @@ export const tr: typeof zhCN = {
     sys_bangumi_dup_throttle: "Tekrar işaretleme kısıtlama süresi (saniye)",
     sys_bangumi_dup_throttle_desc:
         "Tekrar işaretlemeye izin ver kapalıyken etkin: aynı öğe bu saniye sayısı içinde en fazla bir kez kaydedilir; en az 120 saniye",
+    sys_bangumi_dup_throttle_invalid:
+        "Sınırlama 0 ile 2.592.000 saniye (30 gün) arasında olmalıdır; otomatik düzeltildi",
 
     // TMDB
     sys_tmdb: "TMDB Entegrasyonu",
@@ -514,4 +529,111 @@ export const tr: typeof zhCN = {
         "Senkronizasyon sırasında medya sunucusunda eksik olan meta verileri almak için kullanılan TMDB API Anahtarı.",
     sys_tmdb_api_link: "API anahtarı oluştur",
     sys_tmdb_key_placeholder: "",
+
+    // ── Brand refresh (v7) — English fallback ────────────────────────────────
+    nav_top_overview: "Trail",
+    nav_top_play: "Play",
+    nav_top_sync: "Sync",
+    nav_top_logs: "Logs",
+    nav_top_prefs: "Prefs",
+    sub_player: "Player",
+    sub_version_prefer: "Version & Subtitles",
+    sub_bangumi: "Bangumi",
+    sub_trakt: "Trakt",
+    sub_logs_app: "Kiseki Log",
+    sub_logs_mpv: "mpv Log",
+    sub_prefs_system: "System & Appearance",
+    sub_prefs_network: "Network & Paths",
+    sub_prefs_config: "Config File",
+    topbar_brand_running_tip: "Click to stop the local service ({addr} · up {uptime})",
+    topbar_brand_stopped_tip: "Click to start the local service",
+    sys_ui_style_kiseki: "Kiseki (default)",
+    sys_nav_style: "Topbar Navigation Style",
+    sys_nav_style_desc: "Soft capsule or borderless subtle glow",
+    sys_nav_style_boxed: "Soft capsule",
+    sys_nav_style_flat: "Borderless",
+    sys_bg_atmos: "Background Atmosphere",
+    sys_bg_atmos_desc: "Clean / faint corner haze / blurred top mist",
+    sys_bg_atmos_none: "Clean (default)",
+    sys_bg_atmos_corners: "Faint corner haze",
+    sys_bg_atmos_mist: "Blurred top mist",
+    sys_motion_level: "Motion",
+    sys_motion_level_desc:
+        "Controls the logo orbit and view transitions; always follows the system reduced-motion setting",
+    sys_motion_level_flow10: "Standard (slow ambient orbit)",
+    sys_motion_level_instant: "Only on start / stop",
+    sys_motion_level_static: "Reduced (static)",
+    sys_topbar_status: "Show port and uptime in the topbar",
+    sys_topbar_status_desc:
+        "Shows the local address and uptime next to the Kiseki icon; when off they stay in the hover tooltip",
+    net_proxy_section: "Proxy",
+    net_download_section: "Download & Preload",
+    ov_day_today: "Today",
+    ov_day_yesterday: "Yesterday",
+    ov_recent_sync_partial: "Partial sync",
+    ov_target_unmatched: "Unmatched · bind mapping",
+    ov_target_search: "Search",
+    ov_target_backfill_items: "+{count} backfilled",
+    ov_diag_copy: "Copy diagnostic",
+    ov_diag_copy_tip: "Copy a sanitized diagnostic snapshot for bug reports",
+    ov_diag_copied: "Diagnostic copied",
+    ov_diag_copy_failed: "Failed to copy diagnostic",
+    ov_empty_stopped_title: "Local service stopped",
+    ov_empty_stopped_sub:
+        "Click the Kiseki icon in the top-left corner to start the local service again.",
+    ov_empty_waiting_title: "Waiting for your trail",
+    ov_empty_waiting_sub:
+        "Start playing on Emby or Jellyfin in your browser and sync records will quietly gather here.",
+    ov_empty_ready_title: "Local bridge ready",
+    ov_empty_ready_sub:
+        "No sync service is enabled, so Kiseki simply hands browser playback to your local player.",
+    ov_empty_ready_cta: "Enable Bangumi / Trakt sync →",
+    logs_diag_copy: "Copy recent failure diagnostic",
+    logs_diag_copy_tip:
+        "Copy the sanitized Markdown snapshot of the latest Bangumi failure",
+    logs_diag_copied: "Diagnostic copied",
+    logs_diag_none: "No recent failure diagnostic to copy",
+    test_connection: "Test connection",
+    sys_trakt_connection: "Trakt Connection",
+    sys_trakt_connection_desc:
+        "Sign in with the built-in Kiseki app in one click — no keys required",
+    sys_trakt_credentials: "Trakt Credentials",
+    sys_trakt_custom_client_desc: "Currently using the app you registered on Trakt",
+    trakt_login: "Sign in to Trakt",
+    trakt_login_waiting: "Waiting for browser confirmation…",
+    trakt_login_cancel: "Cancel",
+    trakt_login_code_hint: "If the code is not filled in: {code} (click to copy)",
+    trakt_login_opened: "Activation page opened in your browser — please confirm",
+    trakt_login_failed: "Trakt sign-in failed",
+    trakt_code_copied: "Code copied",
+    trakt_connected: "Connected",
+    trakt_connected_user: "Connected · @{username}",
+    trakt_reauth: "Sign in again",
+    trakt_switch_builtin: "Switch to built-in Kiseki login",
+    trakt_switched_builtin: "Switched to the built-in Kiseki login",
+    trakt_custom_client_tag: "Custom Client ID",
+    trakt_advanced_title: "Advanced: use a custom Trakt API app",
+    trakt_advanced_desc:
+        "Only needed if you want to use an app you registered on trakt.tv",
+    trakt_invalid_client:
+        "This Client ID is no longer valid — switch to the built-in Kiseki login in one click.",
+    trakt_invalid_client_custom:
+        "This Client ID is no longer valid — check the Client ID and Client Secret of your own Trakt app under Advanced.",
+    trakt_no_client:
+        "This build ships without a Trakt Client ID; enter your own app Client ID here.",
+    trakt_attribution: "Kiseki uses Trakt but is not endorsed or certified by Trakt.",
+    trakt_status_expired: "The code expired, please sign in again",
+    trakt_status_denied: "Authorization was denied in the browser",
+    trakt_status_error: "Something went wrong during authorization",
+
+    // Settings polish
+    field_reveal: "Show / hide",
+    tag_expand_more: "+{count} ▾",
+    tag_collapse: "Collapse ▴",
+    bgm_test_short: "Test",
+    bgm_group_sync: "Matching & Sync",
+    bgm_group_mapping: "Custom Subject Mapping",
+    bgm_group_advanced: "Advanced",
+    trakt_not_connected_title: "Trakt account not connected",
+    trakt_not_connected_desc: "Sign in to sync your viewing history automatically",
 };

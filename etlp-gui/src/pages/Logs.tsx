@@ -40,7 +40,7 @@ interface LogClearFailure {
         path?: string;
     };
 }
-type LogSource = "app" | "mpv";
+export type LogSource = "app" | "mpv";
 
 // localStorage key holding the last user-picked mpv log path, so a manual
 // choice is remembered and preferred over the config default on next launch.
@@ -131,18 +131,43 @@ const LogLineView = memo(function LogLineView({ raw }: { raw: string }) {
     );
 });
 
+function CopyGlyph() {
+    return (
+        <svg
+            className="ico"
+            viewBox="0 0 16 16"
+            width="12"
+            height="12"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+            focusable="false"
+        >
+            <rect x="5.5" y="5.5" width="8" height="8" rx="1.4" />
+            <path d="M10.5 5.5V3.8A1.3 1.3 0 0 0 9.2 2.5H3.8A1.3 1.3 0 0 0 2.5 3.8v5.4a1.3 1.3 0 0 0 1.3 1.3h1.7" />
+        </svg>
+    );
+}
+
 export default function Logs({
     active,
+    source = "app",
+    onSourceChange,
     addToast,
 }: {
     active: boolean;
+    /** Active log source, driven by the persistent page sub-nav. */
+    source?: LogSource;
+    onSourceChange?: (source: LogSource) => void;
     addToast: (message: string, error?: boolean) => void;
 }) {
     const t = useI18n();
     const [lines, setLines] = useState<string[]>([]);
     const [autoScroll, setAutoScroll] = useState(true);
     const [filter, setFilter] = useState("");
-    const [source, setSource] = useState<LogSource>("app");
     // Display-only anonymous mode; persisted so it survives a tab switch.
     const [anon, setAnon] = useState(() => localStorage.getItem("logs_anon") === "1");
     const [paths, setPaths] = useState<LogPaths | null>(null);
@@ -150,6 +175,7 @@ export default function Logs({
     const [hasOlder, setHasOlder] = useState(false);
     const [clearing, setClearing] = useState(false);
     const [confirmClear, setConfirmClear] = useState(false);
+    const [copyingDiag, setCopyingDiag] = useState(false);
     // A user-picked mpv log file; falls back to the config-derived default.
     // Restored from localStorage so a manual pick survives a restart and keeps
     // priority over the default until the user resets it.
@@ -438,10 +464,6 @@ export default function Logs({
         };
     }, []);
 
-    const handleSourceSwitch = (s: LogSource) => {
-        if (s !== source) setSource(s);
-    };
-
     const handleOpenLogFolder = async () => {
         try {
             await invoke("open_log_folder");
@@ -460,7 +482,7 @@ export default function Logs({
             // Remember the pick so it is preferred over the default next launch.
             localStorage.setItem(MPV_CUSTOM_KEY, selected);
             setMpvCustomPath(selected);
-            setSource("mpv");
+            onSourceChange?.("mpv");
             setLines([]);
             posRef.current = 0;
             oldestRef.current = 0;
@@ -475,7 +497,7 @@ export default function Logs({
     const handleResetMpvLog = () => {
         localStorage.removeItem(MPV_CUSTOM_KEY);
         setMpvCustomPath(null);
-        setSource("mpv");
+        onSourceChange?.("mpv");
         setLines([]);
         posRef.current = 0;
         oldestRef.current = 0;
@@ -483,134 +505,157 @@ export default function Logs({
         setHasOlder(false);
     };
 
+    // Fallback diagnostic entry: copies the most recent Bangumi failure
+    // diagnostic as sanitized Markdown.
+    const handleCopyRecentDiagnostic = useCallback(async () => {
+        if (copyingDiag) return;
+        setCopyingDiag(true);
+        try {
+            const md = await invoke<string>("build_sync_diagnostic_markdown", {
+                recordId: null,
+            });
+            if (!md || !md.trim()) {
+                addToast(t("logs_diag_none"), true);
+                return;
+            }
+            await navigator.clipboard.writeText(md);
+            addToast(t("logs_diag_copied"));
+        } catch (e) {
+            // Distinguish "backend has no diagnostic record" from a clipboard
+            // (or IPC) failure so a denied clipboard is never misreported as
+            // "nothing to copy".
+            const msg = String(e);
+            addToast(
+                msg.includes("no_diagnostic_record")
+                    ? t("logs_diag_none")
+                    : t("ov_diag_copy_failed"),
+                true,
+            );
+        } finally {
+            setCopyingDiag(false);
+        }
+    }, [addToast, copyingDiag, t]);
+
     // mpv view is usable when a default log exists or the user picked a file.
     const hasMpv = Boolean(effectiveMpvPath);
 
     return (
-        <>
-            <div className="page-title">{t("page_logs")}</div>
-            <div className="log-container">
-                <div className="log-toolbar">
-                    <div className="log-toolbar-leading">
-                        <div className="log-source-tabs">
-                            <button
-                                className={`log-source-tab${source === "app" ? " active" : ""}`}
-                                onClick={() => handleSourceSwitch("app")}
-                            >
-                                {t("logs_app")}
-                            </button>
-                            <button
-                                className={`log-source-tab${source === "mpv" ? " active" : ""}`}
-                                onClick={() => handleSourceSwitch("mpv")}
-                                title={t("logs_mpv")}
-                            >
-                                {t("logs_mpv")}
-                            </button>
-                        </div>
-                        {lines.length > 0 && (
-                            <span className="log-line-count">
-                                {lines.length} {t("logs_lines")}
-                            </span>
-                        )}
-                    </div>
-
-                    <div className="log-toolbar-actions">
-                        {source === "mpv" && mpvCustomPath && (
-                            <button
-                                className="btn log-toolbar-btn"
-                                onClick={handleResetMpvLog}
-                                title={t("logs_reset_mpv_title")}
-                            >
-                                {t("logs_reset_mpv")}
-                            </button>
-                        )}
-                        {source === "mpv" && (
-                            <button
-                                className="btn log-toolbar-btn"
-                                onClick={() => void handlePickMpvLog()}
-                                title={effectiveMpvPath ?? undefined}
-                            >
-                                {t("logs_pick_mpv")}
-                            </button>
-                        )}
-                        <button
-                            className="btn log-toolbar-btn"
-                            onClick={() => void handleOpenLogFolder()}
-                        >
-                            {t("logs_open_folder")}
-                        </button>
-                        <input
-                            className="input log-filter-input"
-                            placeholder={t("logs_filter")}
-                            value={filter}
-                            onChange={(e) => setFilter(e.target.value)}
-                        />
-                        <button
-                            className={`btn log-toolbar-btn${anon ? " btn-primary" : ""}`}
-                            title={t("logs_anon_title")}
-                            onClick={() => {
-                                const next = !anon;
-                                setAnon(next);
-                                localStorage.setItem("logs_anon", next ? "1" : "0");
-                            }}
-                        >
-                            {t("logs_anon")}
-                        </button>
-                        <button
-                            className={`btn log-toolbar-btn log-clear-btn${confirmClear ? " btn-danger" : ""}`}
-                            onClick={handleClearClick}
-                            onBlur={() => {
-                                if (confirmClear) resetConfirmClear();
-                            }}
-                            disabled={clearing}
-                        >
-                            {clearing
-                                ? t("logs_clearing")
-                                : confirmClear
-                                  ? t("logs_clear_confirm")
-                                  : t("logs_clear")}
-                        </button>
-                    </div>
-                </div>
-
-                <div className="log-body-wrap">
-                    <div className="log-body" ref={bodyRef} onScroll={handleScroll}>
-                        {displayed.length === 0 ? (
-                            <span className="log-empty">
-                                {source === "mpv" && !hasMpv
-                                    ? t("logs_no_mpv")
-                                    : t("logs_empty")}
-                            </span>
-                        ) : (
-                            <>
-                                {(loadingOlder || hasOlder) && (
-                                    <div className="log-older-hint">
-                                        {loadingOlder
-                                            ? t("logs_loading_older")
-                                            : t("logs_scroll_older")}
-                                    </div>
-                                )}
-                                {displayed.map((line, i) => (
-                                    <LogLineView key={i} raw={line} />
-                                ))}
-                            </>
-                        )}
-                    </div>
-                    {!autoScroll && (
-                        <button
-                            className="btn btn-primary log-toolbar-btn log-bottom-fab"
-                            onClick={() => {
-                                if (bodyRef.current)
-                                    bodyRef.current.scrollTop =
-                                        bodyRef.current.scrollHeight;
-                                setAutoScroll(true);
-                            }}
-                        >
-                            {t("logs_bottom")}
-                        </button>
+        <div className="log-container view-enter">
+            <div className="log-toolbar">
+                <div className="log-toolbar-leading">
+                    {lines.length > 0 && (
+                        <span className="log-line-count">
+                            {lines.length} {t("logs_lines")}
+                        </span>
                     )}
                 </div>
+
+                <div className="log-toolbar-actions">
+                    {source === "mpv" && mpvCustomPath && (
+                        <button
+                            className="btn log-toolbar-btn"
+                            onClick={handleResetMpvLog}
+                            title={t("logs_reset_mpv_title")}
+                        >
+                            {t("logs_reset_mpv")}
+                        </button>
+                    )}
+                    {source === "mpv" && (
+                        <button
+                            className="btn log-toolbar-btn"
+                            onClick={() => void handlePickMpvLog()}
+                            title={effectiveMpvPath ?? undefined}
+                        >
+                            {t("logs_pick_mpv")}
+                        </button>
+                    )}
+                    <button
+                        className="btn log-toolbar-btn"
+                        onClick={() => void handleOpenLogFolder()}
+                    >
+                        {t("logs_open_folder")}
+                    </button>
+                    <button
+                        className="btn log-toolbar-btn btn-with-icon"
+                        title={t("logs_diag_copy_tip")}
+                        disabled={copyingDiag}
+                        onClick={() => void handleCopyRecentDiagnostic()}
+                    >
+                        <CopyGlyph />
+                        <span>{t("logs_diag_copy")}</span>
+                    </button>
+                    <input
+                        className="input log-filter-input"
+                        placeholder={t("logs_filter")}
+                        value={filter}
+                        onChange={(e) => setFilter(e.target.value)}
+                    />
+                    <button
+                        className={`btn log-toolbar-btn${anon ? " btn-ink" : ""}`}
+                        title={t("logs_anon_title")}
+                        onClick={() => {
+                            const next = !anon;
+                            setAnon(next);
+                            localStorage.setItem("logs_anon", next ? "1" : "0");
+                        }}
+                    >
+                        {t("logs_anon")}
+                    </button>
+                    <button
+                        className={`btn log-toolbar-btn log-clear-btn${
+                            confirmClear ? " btn-danger" : ""
+                        }`}
+                        onClick={handleClearClick}
+                        onBlur={() => {
+                            if (confirmClear) resetConfirmClear();
+                        }}
+                        disabled={clearing}
+                    >
+                        {clearing
+                            ? t("logs_clearing")
+                            : confirmClear
+                              ? t("logs_clear_confirm")
+                              : t("logs_clear")}
+                    </button>
+                </div>
             </div>
-        </>
+
+            <div className="log-body-wrap">
+                <div className="log-body" ref={bodyRef} onScroll={handleScroll}>
+                    {displayed.length === 0 ? (
+                        <span className="log-empty">
+                            {source === "mpv" && !hasMpv
+                                ? t("logs_no_mpv")
+                                : t("logs_empty")}
+                        </span>
+                    ) : (
+                        <>
+                            {(loadingOlder || hasOlder) && (
+                                <div className="log-older-hint">
+                                    {loadingOlder
+                                        ? t("logs_loading_older")
+                                        : t("logs_scroll_older")}
+                                </div>
+                            )}
+                            {displayed.map((line, i) => (
+                                <LogLineView key={i} raw={line} />
+                            ))}
+                        </>
+                    )}
+                </div>
+                {!autoScroll && (
+                    <button
+                        className="btn btn-ink log-toolbar-btn log-bottom-fab"
+                        onClick={() => {
+                            if (bodyRef.current)
+                                bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
+                            setAutoScroll(true);
+                        }}
+                    >
+                        {t("logs_bottom")}
+                    </button>
+                )}
+            </div>
+        </div>
     );
 }

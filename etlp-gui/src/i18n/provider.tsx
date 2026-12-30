@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo, type ReactNode } from "react";
 import type { LangMode } from "../App";
-import { I18nContext, makeT, loadMessages, type Messages } from ".";
+import { resolveLocale } from "../display";
+import { I18nContext, LocaleContext, makeT, loadMessages, type Messages } from ".";
 import { zhCN } from "./zh-CN";
 
 /** Provides the active locale's translator to the descendant tree. */
@@ -24,5 +25,10 @@ export function I18nProvider({
     }, [lang]);
 
     const t = useMemo(() => makeT(messages), [messages]);
-    return <I18nContext.Provider value={t}>{children}</I18nContext.Provider>;
+    const locale = useMemo(() => resolveLocale(lang), [lang]);
+    return (
+        <I18nContext.Provider value={t}>
+            <LocaleContext.Provider value={locale}>{children}</LocaleContext.Provider>
+        </I18nContext.Provider>
+    );
 }

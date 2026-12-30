@@ -1,22 +1,13 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { useI18n } from "../i18n";
+import { useI18n, useLocale } from "../i18n";
+import { localizeSyncReason } from "../syncReason";
 import { useDocumentVisible } from "../hooks/useDocumentVisible";
-import {
-    isOpenableSyncUrl,
-    syncPillAction,
-    syncSubtitleKind,
-    syncSubtitleShowsMultiBgm,
-} from "./overviewSync";
-import type { UpdateInfo, UpdateInstallState, UpdateProgressEvent } from "../App";
-
-interface ServerStatus {
-    running: boolean;
-    port: number;
-    /** Seconds since the service started, or null while stopped. */
-    uptime_secs: number | null;
-}
+import { KisekiStaticLogo } from "../components/KisekiLogo";
+import { formatUptimeShort } from "../uptime";
+import { isOpenableSyncUrl, syncSubtitleKind } from "./overviewSync";
+import type { ServerStatus } from "../App";
 
 type SyncPlatform = "bangumi" | "trakt";
 
@@ -75,6 +66,8 @@ interface SyncRecord {
     backfill_count: number;
     is_movie: boolean;
     results: SyncPlatformResult[];
+    /** Presence marks a Bangumi failure/partial/unmatched record. */
+    bangumi_diagnostic?: unknown | null;
 }
 
 interface SyncConfigFlags {
@@ -83,22 +76,42 @@ interface SyncConfigFlags {
     bangumi_access_token: string;
     trakt_enabled: boolean;
     trakt_enable_host: string;
-    trakt_client_id: string;
+    player: string;
+    /**
+     * Whether a Trakt token is already stored, reported by `get_config`.
+     * Read from config instead of `get_trakt_account_status` so the Overview
+     * never performs a network call (or consumes a single-use refresh token)
+     * just to decide which empty state to show; that command is local-only
+     * unless an explicit Settings action asks it to refresh.
+     */
+    trakt_token_present?: boolean;
 }
 
-function formatSyncTime(ts: number): string {
+const BGM_SEARCH_PREFIX = "https://bgm.tv/subject_search/";
+
+// Local deviation from upstream: the backend caps the JSONL sync
+// history list at the 20 most recent records (SYNC_HISTORY_MAX);
+// there is no pagination / load-more.
+
+const pad2 = (n: number) => String(n).padStart(2, "0");
+
+function formatClock(ts: number): string {
     if (!ts) return "";
     const d = new Date(ts);
-    const pad = (n: number) => String(n).padStart(2, "0");
-    const time = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-    // Local deviation from upstream: prefix MM-DD for non-today records so
-    // entries spanning multiple days stay distinguishable.
-    const now = new Date();
-    const sameDay =
-        d.getFullYear() === now.getFullYear() &&
-        d.getMonth() === now.getMonth() &&
-        d.getDate() === now.getDate();
-    return sameDay ? time : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${time}`;
+    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+}
+
+function dayKey(ts: number): string {
+    const d = new Date(ts);
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
+function isSameDay(a: Date, b: Date): boolean {
+    return (
+        a.getFullYear() === b.getFullYear() &&
+        a.getMonth() === b.getMonth() &&
+        a.getDate() === b.getDate()
+    );
 }
 
 function platformLabel(p: SyncPlatform): string {
@@ -109,12 +122,26 @@ function displayEpisodeToken(token: string, t: ReturnType<typeof useI18n>): stri
     return token === "电影" ? t("ov_recent_sync_movie") : token;
 }
 
-const BGM_SEARCH_PREFIX = "https://bgm.tv/subject_search/";
-
-function formatSyncPillTooltip(url: string): string {
-    if (!url.startsWith(BGM_SEARCH_PREFIX)) {
-        return url;
+/// Resolve the v2 episode range (`E1–6`) shown on a record's backfill chip
+/// from the per-platform outcomes. Prefer the outcome whose backfill count
+/// matches the record-level total (BGM/Trakt may backfill different amounts).
+function recordBackfillRange(rec: SyncRecord): string | null {
+    if (rec.backfill_count <= 0) return null;
+    let fallback: string | null = null;
+    for (const r of rec.results) {
+        const o = r.outcome;
+        if (o.kind !== "succeeded" && o.kind !== "partial") continue;
+        const summary = o.backfill_summary?.trim();
+        if (!summary) continue;
+        const range = summary.replace(/E(\d+)\s*[–-]\s*E?(\d+)/g, "E$1–$2");
+        if (o.backfill_count === rec.backfill_count) return range;
+        if (fallback === null) fallback = range;
     }
+    return fallback;
+}
+
+function decodeSearchUrl(url: string): string {
+    if (!url.startsWith(BGM_SEARCH_PREFIX)) return url;
     try {
         const parsed = new URL(url);
         return `${parsed.origin}${decodeURIComponent(parsed.pathname)}${parsed.search}${parsed.hash}`;
@@ -123,139 +150,226 @@ function formatSyncPillTooltip(url: string): string {
     }
 }
 
-/** Whole-number percent for a progress frame, or null when indeterminate. */
-function progressPercent(p: UpdateProgressEvent | null): number | null {
-    if (!p || p.total <= 0) return null;
-    return Math.min(100, Math.round((p.received / p.total) * 100));
+/** Vector external-link arrow (zero emoji in UI chrome). */
+function ExtArrow() {
+    return (
+        <svg
+            className="ico ext-arrow"
+            viewBox="0 0 16 16"
+            aria-hidden="true"
+            focusable="false"
+        >
+            <path d="M5.5 3.5h7v7" />
+            <path d="M12.5 3.5 4 12" />
+        </svg>
+    );
 }
 
-function formatAvailableBanner(t: ReturnType<typeof useI18n>, version: string): string {
-    const raw = t("ov_update_available", { version });
-    return version.startsWith("nightly") ? raw.replace(`v${version}`, version) : raw;
+function SearchGlyph() {
+    return (
+        <svg className="ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+            <circle cx="7" cy="7" r="4.4" />
+            <path d="m10.4 10.4 3 3" />
+        </svg>
+    );
+}
+
+function CopyGlyph() {
+    return (
+        <svg className="ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+            <rect x="5.5" y="5.5" width="8" height="8" rx="1.4" />
+            <path d="M10.5 5.5V3.8A1.3 1.3 0 0 0 9.2 2.5H3.8A1.3 1.3 0 0 0 2.5 3.8v5.4a1.3 1.3 0 0 0 1.3 1.3h1.7" />
+        </svg>
+    );
+}
+
+function ChevronGlyph() {
+    return (
+        <svg className="ico" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+            <path d="M4 6l4 4 4-4" />
+        </svg>
+    );
 }
 
 interface Props {
     addToast: (msg: string, err?: boolean) => void;
-    /** Pending update info from the app-level check, or null when none. */
-    update: UpdateInfo | null;
-    onDismissUpdate: () => void;
-    updateInstall: UpdateInstallState;
+    status: ServerStatus;
     onOpenBangumiMapping: (prefill?: string) => void;
+    onOpenSync: () => void;
 }
 
-// Re-anchor the local uptime clock to the backend only when it drifts beyond
-// this, so the per-second ticker stays smooth between 5s status polls while
-// still self-correcting against wall-clock changes or a service restart.
-const UPTIME_RESYNC_MS = 2000;
+/**
+ * Calm service metadata line for the running empty states
+ * (`127.0.0.1:{port} · 运行中 · {player} · {uptime}`).
+ *
+ * Keeps its own 1-second ticker so Overview itself never re-renders every
+ * second; the ticker only exists while this empty state is on screen.
+ */
+function ServiceMetaLine({
+    port,
+    uptimeSecs,
+    player,
+    visible,
+}: {
+    port: number;
+    uptimeSecs: number | null;
+    player: string;
+    visible: boolean;
+}) {
+    const t = useI18n();
+    const [uptime, setUptime] = useState(uptimeSecs ?? 0);
+
+    useEffect(() => {
+        if (uptimeSecs == null) {
+            const reset = setTimeout(() => setUptime(0), 0);
+            return () => clearTimeout(reset);
+        }
+        const anchoredAt = Date.now();
+        const sync = setTimeout(() => setUptime(uptimeSecs), 0);
+        if (!visible) return () => clearTimeout(sync);
+        const iv = setInterval(() => {
+            setUptime(uptimeSecs + Math.floor((Date.now() - anchoredAt) / 1000));
+        }, 1000);
+        return () => {
+            clearTimeout(sync);
+            clearInterval(iv);
+        };
+    }, [uptimeSecs, visible]);
+
+    return (
+        <div className="empty-meta">
+            {`127.0.0.1:${port} · ${t("ov_running")} · ${player}`}
+            {uptimeSecs != null ? ` · ${formatUptimeShort(uptime)}` : ""}
+        </div>
+    );
+}
+
+/** Cheap identity signature so unchanged poll results keep the same state. */
+function syncsSignature(list: SyncRecord[]): string {
+    return list
+        .map(
+            (rec) =>
+                `${rec.id}:${rec.timestamp_ms}:${rec.results.length}:${
+                    rec.bangumi_diagnostic != null ? 1 : 0
+                }`,
+        )
+        .join("|");
+}
 
 export default function Overview({
     addToast,
-    update,
-    onDismissUpdate,
-    updateInstall,
+    status,
     onOpenBangumiMapping,
+    onOpenSync,
 }: Props) {
     const t = useI18n();
+    const locale = useLocale();
     const documentVisible = useDocumentVisible();
-    const [status, setStatus] = useState<ServerStatus>({
-        running: false,
-        port: 58000,
-        uptime_secs: null,
-    });
-    const [busy, setBusy] = useState(false);
-    // Local anchor for the per-second display, derived from the backend's
-    // authoritative uptime. Never persisted: the in-process service dies with
-    // the app, so a fresh launch must start from the real (possibly zero)
-    // uptime, not a stale client timestamp.
-    const [startTime, setStartTime] = useState<Date | null>(null);
-    const [elapsed, setElapsed] = useState("");
     const [recentSyncs, setRecentSyncs] = useState<SyncRecord[]>([]);
-    const [syncEnabled, setSyncEnabled] = useState(false);
+    const [flags, setFlags] = useState<{
+        syncConfigured: boolean;
+        player: string;
+    }>({
+        syncConfigured: false,
+        player: "mpv",
+    });
+    // False until the first config + recent-sync fetch has settled, so the
+    // empty state never flashes "本地桥接已就绪" before the data arrives.
+    const [initialLoaded, setInitialLoaded] = useState(false);
+    const [expanded, setExpanded] = useState<Record<number, boolean>>({});
+    const [copyingId, setCopyingId] = useState<number | null>(null);
     const syncsEpochRef = useRef(0);
+    const syncsSigRef = useRef("");
+    const lastConfigErrorRef = useRef<string | null>(null);
 
-    const { downloading, progress, error: downloadErr, startInstall } = updateInstall;
-
-    const doInstallUpdate = useCallback(async () => {
-        if (!update || downloading) return;
-        await startInstall(update.latest, update.channel ?? null);
-    }, [update, downloading, startInstall]);
-
-    // Anchor `startTime` to `now - uptime`, keeping the existing anchor when it
-    // is already within tolerance so the local ticker does not jump each poll.
-    const syncUptime = useCallback((s: ServerStatus) => {
-        if (s.running && s.uptime_secs != null) {
-            const anchor = Date.now() - s.uptime_secs * 1000;
-            setStartTime((prev) =>
-                prev && Math.abs(prev.getTime() - anchor) < UPTIME_RESYNC_MS
-                    ? prev
-                    : new Date(anchor),
-            );
-        } else {
-            setStartTime(null);
-        }
-    }, []);
-
-    // Local deviation from upstream: `*_enabled` defaults to true, so gating
-    // on it alone shows an empty card to users who never configured sync.
-    // Require a configured + enabled platform instead (the card also shows
-    // whenever records exist; see render below). The DTO reports
-    // enable_host verbatim (local deviation): empty means unconfigured,
-    // only a real "." is the all-servers wildcard.
-    const refreshSyncEnabled = useCallback(async () => {
+    const refreshConfig = useCallback(async () => {
         try {
             const cfg = await invoke<SyncConfigFlags>("get_config");
-            const bangumiConfigured =
-                cfg.bangumi_enabled &&
-                cfg.bangumi_enable_host.trim() !== "" &&
-                cfg.bangumi_access_token.trim() !== "";
-            const traktConfigured =
-                cfg.trakt_enabled &&
-                cfg.trakt_enable_host.trim() !== "" &&
-                cfg.trakt_client_id.trim() !== "";
-            setSyncEnabled(bangumiConfigured || traktConfigured);
+            lastConfigErrorRef.current = null;
+            // Local deviation from upstream: the DTO reports enable_host
+            // verbatim, so an empty host means Bangumi sync is unconfigured
+            // (only a real "." is the all-servers wildcard) even when a
+            // token is present.
+            const bangumiReady =
+                Boolean(cfg.bangumi_enabled) &&
+                Boolean(cfg.bangumi_enable_host?.trim()) &&
+                Boolean(cfg.bangumi_access_token?.trim());
+            const traktReady =
+                Boolean(cfg.trakt_enabled) &&
+                Boolean(cfg.trakt_token_present) &&
+                Boolean(cfg.trakt_enable_host?.trim());
+            const next = {
+                syncConfigured: bangumiReady || traktReady,
+                player: cfg.player || "mpv",
+            };
+            setFlags((prev) =>
+                prev.syncConfigured === next.syncConfigured && prev.player === next.player
+                    ? prev
+                    : next,
+            );
+        } catch (e) {
+            const msg = String(e);
+            if (lastConfigErrorRef.current !== msg) {
+                lastConfigErrorRef.current = msg;
+                addToast(msg, true);
+            }
+        }
+    }, [addToast]);
+
+    const refreshSyncs = useCallback(async () => {
+        const epoch = syncsEpochRef.current;
+        try {
+            const records = await invoke<SyncRecord[]>("get_recent_syncs");
+            if (epoch !== syncsEpochRef.current) return;
+            // 5s polling returns the same list most of the time; skip the
+            // state update entirely so `dayGroups` is not recomputed.
+            const sig = syncsSignature(records);
+            if (sig === syncsSigRef.current) return;
+            syncsSigRef.current = sig;
+            setRecentSyncs(records);
         } catch {
             /* ignore */
         }
     }, []);
 
-    // Local deviation from upstream: fetch status and syncs independently so
-    // one failing invoke does not freeze the other display.
-    const refreshStatus = useCallback(async () => {
-        try {
-            const s = await invoke<ServerStatus>("get_server_status");
-            setStatus(s);
-            syncUptime(s);
-        } catch {
-            /* ignore */
-        }
-        const epoch = syncsEpochRef.current;
-        try {
-            const syncs = await invoke<SyncRecord[]>("get_recent_syncs");
-            if (epoch === syncsEpochRef.current) {
-                setRecentSyncs(syncs);
-            }
-        } catch {
-            /* ignore */
-        }
-    }, [syncUptime]);
+    useEffect(() => {
+        if (!documentVisible) return;
+        // Defer the initial fetch past the synchronous effect body.
+        const init = setTimeout(() => {
+            void Promise.all([refreshConfig(), refreshSyncs()]).finally(() =>
+                setInitialLoaded(true),
+            );
+        }, 0);
+        // Local deviation from upstream: also refresh the sync-configured
+        // flags on the same 5s poll (one extra local get_config invoke, no
+        // server request) so toggling sync config updates the empty state
+        // without waiting for a remount or visibility change.
+        const iv = setInterval(() => {
+            void refreshSyncs();
+            void refreshConfig();
+        }, 5000);
+        return () => {
+            clearTimeout(init);
+            clearInterval(iv);
+        };
+    }, [documentVisible, refreshConfig, refreshSyncs]);
 
     const handleClearSyncs = useCallback(async () => {
         syncsEpochRef.current += 1;
         try {
             await invoke("clear_recent_syncs");
             syncsEpochRef.current += 1;
+            syncsSigRef.current = "";
             setRecentSyncs([]);
         } catch (e) {
-            // Local deviation from upstream: surface clear failures via toast
-            // instead of silently keeping the list.
-            addToast(String(e), true);
+            addToast(`${t("ov_recent_sync_clear_failed")}: ${String(e)}`, true);
         }
-    }, [addToast]);
+    }, [addToast, t]);
 
     // Local deviation from upstream: only open https:// sync URLs (see
     // isOpenableSyncUrl); refuse anything else instead of handing it to
     // the OS opener.
-    const handleOpenSyncUrl = useCallback(
+    const handleOpenUrl = useCallback(
         async (url: string) => {
             if (!isOpenableSyncUrl(url)) {
                 addToast(t("toast_open_failed"), true);
@@ -270,654 +384,482 @@ export default function Overview({
         [addToast, t],
     );
 
-    useEffect(() => {
-        if (!documentVisible) return;
-        // Defer the initial fetch past the synchronous effect body.
-        const init = setTimeout(() => {
-            void refreshSyncEnabled();
-            void refreshStatus();
-        }, 0);
-        // Local deviation from upstream: also refresh syncEnabled on the
-        // same 5s poll (one extra local get_config invoke, no server
-        // request) so toggling sync config shows/hides the card without
-        // waiting for a remount or visibility change.
-        const iv = setInterval(() => {
-            void refreshStatus();
-            void refreshSyncEnabled();
-        }, 5000);
-        return () => {
-            clearTimeout(init);
-            clearInterval(iv);
-        };
-    }, [refreshStatus, refreshSyncEnabled, documentVisible]);
-
-    useEffect(() => {
-        if (!startTime) {
-            const clear = setTimeout(() => setElapsed(""), 0);
-            return () => clearTimeout(clear);
-        }
-        if (!documentVisible) return;
-        const updateElapsed = () => {
-            const secs = Math.max(
-                0,
-                Math.floor((Date.now() - startTime.getTime()) / 1000),
-            );
-            const h = Math.floor(secs / 3600);
-            const m = Math.floor((secs % 3600) / 60);
-            const s = secs % 60;
-            setElapsed(h > 0 ? `${h}h ${m}m ${s}s` : m > 0 ? `${m}m ${s}s` : `${s}s`);
-        };
-        const init = setTimeout(updateElapsed, 0);
-        const iv = setInterval(updateElapsed, 1000);
-        return () => {
-            clearTimeout(init);
-            clearInterval(iv);
-        };
-    }, [startTime, documentVisible]);
-
-    // Show a localized failure label plus the raw backend detail (kept for
-    // diagnosis), e.g. "Failed to start service: bind ...".
-    const failToast = useCallback(
-        (key: Parameters<typeof t>[0], e: unknown) =>
-            addToast(`${t(key)}: ${String(e)}`, true),
-        [addToast, t],
+    const handleCopyDiagnostic = useCallback(
+        async (recordId: number) => {
+            if (copyingId !== null) return;
+            setCopyingId(recordId);
+            try {
+                const md = await invoke<string>("build_sync_diagnostic_markdown", {
+                    recordId,
+                });
+                await navigator.clipboard.writeText(md);
+                addToast(t("ov_diag_copied"));
+            } catch {
+                addToast(t("ov_diag_copy_failed"), true);
+            } finally {
+                setCopyingId(null);
+            }
+        },
+        [addToast, copyingId, t],
     );
 
-    const handleStart = useCallback(async () => {
-        setBusy(true);
-        try {
-            const port = await invoke<number>("start_server");
-            setStatus({ running: true, port, uptime_secs: 0 });
-            setStartTime(new Date());
-            addToast(t("toast_started", { port }));
-        } catch (e) {
-            failToast("toast_start_failed", e);
-        } finally {
-            setBusy(false);
-        }
-    }, [addToast, t, failToast]);
+    const syncEnabled = flags.syncConfigured;
 
-    const handleStop = useCallback(async () => {
-        setBusy(true);
-        try {
-            await invoke("stop_server");
-            setStatus((s) => ({ ...s, running: false, uptime_secs: null }));
-            setStartTime(null);
-            addToast(t("toast_stopped"));
-        } catch (e) {
-            failToast("toast_stop_failed", e);
-        } finally {
-            setBusy(false);
+    // Group visible records by calendar day, preserving newest-first order.
+    const dayGroups = useMemo(() => {
+        const today = new Date();
+        const yesterday = new Date(
+            today.getFullYear(),
+            today.getMonth(),
+            today.getDate() - 1,
+        );
+        const groups: { key: string; label: string; records: SyncRecord[] }[] = [];
+        for (const rec of recentSyncs) {
+            const key = dayKey(rec.timestamp_ms);
+            const when = new Date(rec.timestamp_ms);
+            let last = groups[groups.length - 1];
+            if (!last || last.key !== key) {
+                const label = isSameDay(when, today)
+                    ? t("ov_day_today")
+                    : isSameDay(when, yesterday)
+                      ? t("ov_day_yesterday")
+                      : `${when.getFullYear()}-${pad2(when.getMonth() + 1)}-${pad2(when.getDate())}`;
+                last = { key, label, records: [] };
+                groups.push(last);
+            }
+            last.records.push(rec);
         }
-    }, [addToast, t, failToast]);
+        return groups;
+    }, [recentSyncs, t]);
+
+    // ── Quiet branded empty state (three contexts) ───────────────────────────
+    if (recentSyncs.length === 0) {
+        // Hold a neutral, text-free shell until the first config + syncs fetch
+        // has settled: otherwise the very first paint flashes the "bridge
+        // ready" copy before the real sync flags are known.
+        if (!initialLoaded) {
+            return <div className="empty-state" aria-hidden="true" />;
+        }
+        const title = !status.running
+            ? t("ov_empty_stopped_title")
+            : syncEnabled
+              ? t("ov_empty_waiting_title")
+              : t("ov_empty_ready_title");
+        const sub = !status.running
+            ? t("ov_empty_stopped_sub")
+            : syncEnabled
+              ? t("ov_empty_waiting_sub")
+              : t("ov_empty_ready_sub");
+        return (
+            <div className="empty-state view-enter">
+                <KisekiStaticLogo size={48} className="empty-logo" />
+                <div className="empty-title">{title}</div>
+                <div className="empty-sub">{sub}</div>
+                {status.running && (
+                    <>
+                        <ServiceMetaLine
+                            port={status.port}
+                            uptimeSecs={status.uptime_secs}
+                            player={flags.player}
+                            visible={documentVisible}
+                        />
+                        {!syncEnabled && (
+                            <button
+                                type="button"
+                                className="btn-text"
+                                onClick={onOpenSync}
+                            >
+                                {t("ov_empty_ready_cta")}
+                            </button>
+                        )}
+                    </>
+                )}
+            </div>
+        );
+    }
 
     return (
-        <>
-            <div className="page-title">{t("page_overview")}</div>
-
-            {downloading ? (
-                <div className="update-banner update-banner-progress">
-                    <span className="update-banner-dot" />
-                    <div className="update-progress-body">
-                        <span className="update-progress-label">
-                            {(() => {
-                                const phase = progress?.phase ?? "download";
-                                const pct = progressPercent(progress);
-                                const label =
-                                    phase === "install"
-                                        ? t("ov_update_installing")
-                                        : phase === "extract"
-                                          ? t("ov_update_extracting")
-                                          : t("ov_update_downloading");
-                                return pct !== null && phase !== "install"
-                                    ? `${label} ${pct}%`
-                                    : label;
-                            })()}
-                        </span>
-                        <div
-                            className={`update-progress-track${
-                                progressPercent(progress) === null ? " indeterminate" : ""
-                            }`}
-                        >
-                            <div
-                                className="update-progress-fill"
-                                style={
-                                    progressPercent(progress) !== null
-                                        ? {
-                                              width: `${progressPercent(progress)}%`,
-                                          }
-                                        : undefined
-                                }
-                            />
-                        </div>
-                    </div>
-                </div>
-            ) : update ? (
-                <div className="update-banner">
-                    <span className="update-banner-dot" />
-                    <span className="update-banner-text">
-                        {downloadErr
-                            ? `${t("ov_update_failed")}: ${downloadErr}`
-                            : formatAvailableBanner(t, update.latest)}
-                    </span>
-                    <button
-                        className="update-banner-btn"
-                        onClick={() => void doInstallUpdate()}
-                    >
-                        {t("ov_update_action")}
-                    </button>
-                    <button
-                        className="update-banner-close"
-                        title={t("ov_update_dismiss")}
-                        onClick={onDismissUpdate}
-                    >
-                        ✕
-                    </button>
-                </div>
-            ) : null}
-
-            {/* Hero card */}
-            <div className="overview-hero">
-                <div className="overview-hero-header">
-                    <div>
-                        <div className="overview-hero-title">{t("ov_service")}</div>
-                        <div style={{ marginTop: 8 }}>
-                            <span
-                                className={`status-badge ${status.running ? "running" : "stopped"}`}
-                            >
-                                <span className="status-dot" />
-                                {status.running ? t("ov_running") : t("ov_stopped")}
-                            </span>
-                        </div>
-                    </div>
-                    <div className="overview-actions">
-                        {!status.running ? (
+        <div className="view-enter">
+            {dayGroups.map((group, groupIdx) => (
+                <div className="day-block" key={group.key}>
+                    <div className="day-head">
+                        <span className="day-tag">{group.label}</span>
+                        {groupIdx === 0 && (
                             <button
-                                className="btn btn-primary"
-                                onClick={handleStart}
-                                disabled={busy}
+                                type="button"
+                                className="btn-text dim"
+                                onClick={() => void handleClearSyncs()}
                             >
-                                {t("ov_start")}
-                            </button>
-                        ) : (
-                            <button
-                                className="btn btn-danger"
-                                onClick={handleStop}
-                                disabled={busy}
-                            >
-                                {t("ov_stop")}
+                                {t("ov_recent_sync_clear")}
                             </button>
                         )}
                     </div>
-                </div>
 
-                <div className="overview-meta">
-                    <div className="meta-item">
-                        <div className="meta-label">{t("ov_port")}</div>
-                        <div className="meta-value">{status.port}</div>
-                        <div className="meta-sub">{t("ov_port_desc")}</div>
-                    </div>
-                    <div className="meta-item">
-                        <div className="meta-label">{t("ov_uptime")}</div>
-                        <div className="meta-value">{elapsed || "—"}</div>
-                        <div className="meta-sub">{t("ov_uptime_desc")}</div>
-                    </div>
-                    <div className="meta-item">
-                        <div className="meta-label">{t("ov_address")}</div>
-                        <div className="meta-value">127.0.0.1</div>
-                        <div className="meta-sub">{t("ov_address_desc")}</div>
-                    </div>
-                </div>
-            </div>
+                    {group.records.map((rec) => {
+                        const actionable = rec.results.filter(
+                            (r) => r.outcome.kind !== "no_op",
+                        );
+                        const subtitleKind = syncSubtitleKind(rec);
+                        const nodeClass =
+                            subtitleKind === "failed"
+                                ? "err"
+                                : subtitleKind === "already"
+                                  ? "muted"
+                                  : "";
 
-            {/* Recent syncs: shown when a sync platform is configured, or
-                while records exist (e.g. after disabling sync). Local
-                deviation from upstream's enabled-only gate. */}
-            {(syncEnabled || recentSyncs.length > 0) && (
-                <div className="overview-hero">
-                    <div className="overview-hero-header recent-sync-header">
-                        <div className="recent-sync-header-left">
-                            <div className="overview-hero-title">
-                                {t("ov_recent_sync")}
-                            </div>
-                        </div>
-                        {recentSyncs.length > 0 && (
-                            <div className="recent-sync-header-right">
-                                <button
-                                    className="recent-sync-clear"
-                                    onClick={() => void handleClearSyncs()}
-                                >
-                                    {t("ov_recent_sync_clear")}
-                                </button>
-                            </div>
-                        )}
-                    </div>
+                        const baseTitle = rec.series_title?.trim() || rec.title;
+                        const watchedToken = rec.is_movie
+                            ? t("ov_recent_sync_movie")
+                            : displayEpisodeToken(rec.watched_summary?.trim() || "", t);
+                        const epChip = rec.is_movie
+                            ? watchedToken
+                            : rec.season_label && watchedToken
+                              ? `${rec.season_label} ${watchedToken}`
+                              : rec.season_label || watchedToken;
+                        const backfillRange = recordBackfillRange(rec);
 
-                    {recentSyncs.length === 0 ? (
-                        <div className="recent-sync-empty">
-                            {t("ov_recent_sync_empty")}
-                        </div>
-                    ) : (
-                        <div className="recent-sync-list">
-                            {recentSyncs.map((rec) => {
-                                const actionable = rec.results.filter(
-                                    (r) => r.outcome.kind !== "no_op",
-                                );
-                                const subtitleKind = syncSubtitleKind(rec);
-                                const dotClass =
-                                    subtitleKind === "failed"
-                                        ? "is-fail"
-                                        : subtitleKind === "already"
-                                          ? "is-muted"
-                                          : "is-ok";
-                                const baseTitle = rec.series_title?.trim() || rec.title;
-                                const watchedToken = displayEpisodeToken(
-                                    rec.watched_summary?.trim() || "",
-                                    t,
-                                );
-                                const watchedBadge = rec.is_movie
-                                    ? watchedToken || t("ov_recent_sync_movie")
-                                    : rec.season_label && watchedToken
-                                      ? `${rec.season_label} ${watchedToken}`
-                                      : rec.season_label || watchedToken;
+                        // Multiple Bangumi subjects: the first stays inline, the
+                        // rest collapse into the backfill drawer.
+                        const bgmActionable = actionable.filter(
+                            (r) => r.platform === "bangumi",
+                        );
+                        const extraBgm =
+                            bgmActionable.length > 1 ? bgmActionable.slice(1) : [];
+                        const inline = actionable.filter(
+                            (r) => !(r.platform === "bangumi" && extraBgm.includes(r)),
+                        );
 
-                                const bgmCount = actionable.filter(
-                                    (r) => r.platform === "bangumi",
-                                ).length;
+                        const diagEligible = rec.bangumi_diagnostic != null;
+                        const expandedNow = expanded[rec.id] === true;
 
-                                const subParts: string[] = [];
-                                const timeStr = formatSyncTime(rec.timestamp_ms);
-                                if (timeStr) subParts.push(timeStr);
-                                subParts.push(
-                                    t(
-                                        subtitleKind === "failed"
-                                            ? "ov_recent_sync_failed"
-                                            : subtitleKind === "already"
-                                              ? "ov_recent_sync_already"
-                                              : subtitleKind === "backfill"
-                                                ? "ov_recent_sync_backfill"
-                                                : "ov_recent_sync_completed",
-                                    ),
-                                );
-                                if (syncSubtitleShowsMultiBgm(subtitleKind, bgmCount)) {
-                                    subParts.push(
-                                        t("ov_recent_sync_multi_bgm", {
-                                            count: String(bgmCount),
-                                        }),
-                                    );
-                                }
+                        return (
+                            <div className="tl-row hover-host" key={rec.id} tabIndex={0}>
+                                <div className="tl-time">
+                                    {formatClock(rec.timestamp_ms)}
+                                </div>
+                                <div className="tl-axis">
+                                    <span className={`t-node ${nodeClass}`} />
+                                </div>
+                                <div className="tl-main">
+                                    <div className="tl-top">
+                                        <div className="tl-title-wrap">
+                                            <span className="tl-title">{baseTitle}</span>
+                                            {epChip && (
+                                                <span className="ep-chip">{epChip}</span>
+                                            )}
+                                            {rec.backfill_count > 0 && (
+                                                <span className="ep-chip dim">
+                                                    {t("ov_recent_sync_backfill_eps", {
+                                                        range:
+                                                            backfillRange ??
+                                                            t("ov_recent_sync_plus_eps", {
+                                                                count: String(
+                                                                    rec.backfill_count,
+                                                                ),
+                                                            }).replace(/^\+\s*/, ""),
+                                                    })}
+                                                </span>
+                                            )}
+                                        </div>
+                                        {diagEligible && (
+                                            <button
+                                                type="button"
+                                                className="btn-text hover-diag"
+                                                title={t("ov_diag_copy_tip")}
+                                                onClick={() =>
+                                                    void handleCopyDiagnostic(rec.id)
+                                                }
+                                            >
+                                                <CopyGlyph />
+                                                {t("ov_diag_copy")}
+                                            </button>
+                                        )}
+                                    </div>
 
-                                return (
-                                    <div key={rec.id} className="recent-sync-row">
-                                        <div className="recent-sync-left">
-                                            <span
-                                                className={`recent-sync-dot ${dotClass}`}
-                                            />
-                                            <div className="recent-sync-main">
-                                                <div className="recent-sync-title-row">
-                                                    <span className="recent-sync-title">
-                                                        {baseTitle}
-                                                    </span>
-                                                    {watchedBadge && (
-                                                        <span className="recent-sync-ep-badge">
-                                                            {watchedBadge}
-                                                        </span>
-                                                    )}
-                                                    {rec.backfill_count > 0 && (
-                                                        <span className="recent-sync-bf-badge">
-                                                            {t(
-                                                                "ov_recent_sync_plus_eps",
-                                                                {
-                                                                    count: String(
-                                                                        rec.backfill_count,
-                                                                    ),
-                                                                },
-                                                            )}
-                                                        </span>
-                                                    )}
-                                                </div>
-                                                <div className="recent-sync-sub">
-                                                    {subParts.join(" · ")}
-                                                </div>
-                                                <div className="recent-sync-details">
-                                                    {actionable.map((r, idx) => {
-                                                        const pLabel = platformLabel(
-                                                            r.platform,
-                                                        );
-                                                        // Local deviation from
-                                                        // upstream: a Trakt movie
-                                                        // has no distinct target
-                                                        // title (Bangumi shows
-                                                        // its subject title), so
-                                                        // label it with the same
-                                                        // movie token as the
-                                                        // title badge instead of
-                                                        // repeating baseTitle.
-                                                        const targetName =
-                                                            r.platform === "bangumi"
-                                                                ? r.outcome.kind !==
-                                                                  "no_op"
-                                                                    ? r.outcome
-                                                                          .target_title
-                                                                    : ""
-                                                                : rec.is_movie
-                                                                  ? t(
-                                                                        "ov_recent_sync_movie",
+                                    <div className="tl-targets">
+                                        {inline.map((r, idx) => {
+                                            const pLabel = platformLabel(r.platform);
+                                            const key = `${rec.id}-t-${r.platform}-${idx}`;
+                                            const o = r.outcome;
+                                            if (o.kind === "no_op") return null;
+
+                                            if (o.kind === "failed") {
+                                                const canJump = Boolean(o.open_mapping);
+                                                const localizedReason =
+                                                    localizeSyncReason(o.reason, locale);
+                                                const detail = o.open_mapping
+                                                    ? localizedReason
+                                                          .replace(
+                                                              /（可加\s*ID\s*映射）|\(ID mapping available\)/g,
+                                                              "",
+                                                          )
+                                                          .trim() || localizedReason
+                                                    : localizedReason;
+                                                return (
+                                                    <span
+                                                        key={key}
+                                                        style={{
+                                                            display: "inline-flex",
+                                                            gap: 14,
+                                                            alignItems: "center",
+                                                        }}
+                                                    >
+                                                        {canJump ? (
+                                                            <button
+                                                                type="button"
+                                                                className="target-link err"
+                                                                title={t(
+                                                                    "ov_recent_sync_open_mapping_tip",
+                                                                )}
+                                                                aria-label={`${pLabel} · ${t("ov_target_unmatched")} — ${t("ov_recent_sync_open_mapping_tip")}`}
+                                                                onClick={() =>
+                                                                    onOpenBangumiMapping(
+                                                                        o.mapping_hint ??
+                                                                            undefined,
                                                                     )
-                                                                  : rec.season_label ||
-                                                                    baseTitle;
-
-                                                        if (r.outcome.kind === "failed") {
-                                                            const detailReason = r.outcome
-                                                                .open_mapping
-                                                                ? r.outcome.reason
-                                                                      .replace(
-                                                                          /（可加\s*ID\s*映射）/g,
-                                                                          "",
-                                                                      )
-                                                                      .trim() ||
-                                                                  r.outcome.reason
-                                                                : r.outcome.reason;
-                                                            return (
-                                                                <div
-                                                                    key={`${rec.id}-d-${r.platform}-${idx}`}
-                                                                    className="recent-sync-detail-line"
-                                                                >
-                                                                    {pLabel} ✗{" "}
-                                                                    {detailReason}
-                                                                </div>
-                                                            );
-                                                        }
-                                                        if (
-                                                            r.outcome.kind ===
-                                                            "already_watched"
-                                                        ) {
-                                                            const cur = rec.is_movie
-                                                                ? ""
-                                                                : displayEpisodeToken(
-                                                                      r.outcome
-                                                                          .current_summary ||
-                                                                          r.outcome
-                                                                              .episodes_summary,
-                                                                      t,
-                                                                  );
-                                                            return (
-                                                                <div
-                                                                    key={`${rec.id}-d-${r.platform}-${idx}`}
-                                                                    className="recent-sync-detail-line"
-                                                                >
-                                                                    {pLabel} ✓{" "}
-                                                                    {rec.is_movie ? (
-                                                                        <span className="recent-sync-cur">
-                                                                            {targetName}
-                                                                        </span>
-                                                                    ) : (
-                                                                        targetName
+                                                                }
+                                                            >
+                                                                <span className="plat">
+                                                                    {pLabel}
+                                                                </span>
+                                                                {t("ov_target_unmatched")}
+                                                            </button>
+                                                        ) : (
+                                                            <span className="target-link err">
+                                                                <span className="plat">
+                                                                    {pLabel}
+                                                                </span>
+                                                                {detail}
+                                                            </span>
+                                                        )}
+                                                        {o.search_url &&
+                                                            isOpenableSyncUrl(
+                                                                o.search_url,
+                                                            ) && (
+                                                                <button
+                                                                    type="button"
+                                                                    className="target-link link-hit"
+                                                                    title={decodeSearchUrl(
+                                                                        o.search_url,
                                                                     )}
-                                                                    {cur && (
-                                                                        <>
-                                                                            {" "}
-                                                                            <span className="recent-sync-cur">
-                                                                                {cur}
-                                                                            </span>
-                                                                        </>
+                                                                    aria-label={t(
+                                                                        "ov_recent_sync_search_bangumi",
+                                                                        {
+                                                                            target:
+                                                                                o.target_title ||
+                                                                                baseTitle,
+                                                                        },
                                                                     )}
-                                                                    {" · "}
+                                                                    onClick={() =>
+                                                                        void handleOpenUrl(
+                                                                            o.search_url as string,
+                                                                        )
+                                                                    }
+                                                                >
+                                                                    <SearchGlyph />
                                                                     {t(
-                                                                        "ov_recent_sync_already",
+                                                                        "ov_target_search",
                                                                     )}
-                                                                </div>
-                                                            );
+                                                                </button>
+                                                            )}
+                                                    </span>
+                                                );
+                                            }
+
+                                            // Local deviation from upstream: a
+                                            // Trakt movie has no distinct
+                                            // target title (Bangumi shows its
+                                            // subject title), so label it
+                                            // with the movie token instead of
+                                            // repeating baseTitle.
+                                            const targetName =
+                                                r.platform === "bangumi"
+                                                    ? o.target_title
+                                                    : rec.is_movie
+                                                      ? t("ov_recent_sync_movie")
+                                                      : rec.season_label || baseTitle;
+                                            const note =
+                                                o.kind === "already_watched"
+                                                    ? t("ov_recent_sync_already")
+                                                    : o.kind === "partial"
+                                                      ? `${t("ov_recent_sync_partial")} · ${localizeSyncReason(o.reason, locale)}`
+                                                      : displayEpisodeToken(
+                                                            o.current_summary?.trim() ||
+                                                                "",
+                                                            t,
+                                                        );
+
+                                            if (o.url && isOpenableSyncUrl(o.url)) {
+                                                const tip =
+                                                    r.platform === "bangumi" ||
+                                                    !o.url.startsWith(BGM_SEARCH_PREFIX)
+                                                        ? o.url
+                                                        : decodeSearchUrl(o.url);
+                                                return (
+                                                    <button
+                                                        key={key}
+                                                        type="button"
+                                                        className={`target-link link-hit${
+                                                            o.kind === "already_watched"
+                                                                ? " muted"
+                                                                : ""
+                                                        }`}
+                                                        title={tip}
+                                                        aria-label={`${pLabel} · ${targetName} — ${t("ov_recent_sync_open_link_tip")}`}
+                                                        onClick={() =>
+                                                            void handleOpenUrl(
+                                                                o.url as string,
+                                                            )
                                                         }
-                                                        if (
-                                                            r.outcome.kind ===
-                                                                "succeeded" ||
-                                                            r.outcome.kind === "partial"
-                                                        ) {
-                                                            const mark =
-                                                                r.outcome.kind ===
-                                                                "partial"
-                                                                    ? "⚠"
-                                                                    : "✓";
-                                                            const cur = rec.is_movie
-                                                                ? ""
-                                                                : displayEpisodeToken(
-                                                                      r.outcome
-                                                                          .current_summary,
-                                                                      t,
-                                                                  );
-                                                            const bf = rec.is_movie
-                                                                ? ""
-                                                                : r.outcome
-                                                                      .backfill_summary;
-                                                            const fallback =
-                                                                !rec.is_movie &&
-                                                                !cur &&
-                                                                !bf
-                                                                    ? displayEpisodeToken(
-                                                                          r.outcome
-                                                                              .episodes_summary,
-                                                                          t,
-                                                                      )
-                                                                    : "";
+                                                    >
+                                                        <span className="plat">
+                                                            {pLabel}
+                                                        </span>
+                                                        {targetName}
+                                                        {note && (
+                                                            <span className="note">
+                                                                · {note}
+                                                            </span>
+                                                        )}
+                                                        <ExtArrow />
+                                                    </button>
+                                                );
+                                            }
+
+                                            return (
+                                                <span
+                                                    key={key}
+                                                    className={`target-link${
+                                                        o.kind === "already_watched"
+                                                            ? " muted"
+                                                            : ""
+                                                    }`}
+                                                >
+                                                    <span className="plat">{pLabel}</span>
+                                                    {targetName}
+                                                    {note && (
+                                                        <span className="note">
+                                                            · {note}
+                                                        </span>
+                                                    )}
+                                                </span>
+                                            );
+                                        })}
+
+                                        {extraBgm.length > 0 && (
+                                            <button
+                                                type="button"
+                                                className={`bf-toggle${
+                                                    expandedNow ? " open" : ""
+                                                }`}
+                                                onClick={() =>
+                                                    setExpanded((prev) => ({
+                                                        ...prev,
+                                                        [rec.id]: !prev[rec.id],
+                                                    }))
+                                                }
+                                            >
+                                                {t("ov_target_backfill_items", {
+                                                    count: String(extraBgm.length),
+                                                })}
+                                                <ChevronGlyph />
+                                            </button>
+                                        )}
+                                    </div>
+
+                                    {extraBgm.length > 0 && (
+                                        <div
+                                            className={`bf-collapse${
+                                                expandedNow ? " open" : ""
+                                            }`}
+                                        >
+                                            <div className="bf-collapse-inner">
+                                                <div className="bf-drawer">
+                                                    {extraBgm.map((r, idx) => {
+                                                        const o = r.outcome;
+                                                        if (o.kind === "no_op")
+                                                            return null;
+                                                        if (o.kind === "failed") {
                                                             return (
-                                                                <div
-                                                                    key={`${rec.id}-d-${r.platform}-${idx}`}
-                                                                    className="recent-sync-detail-line"
+                                                                <span
+                                                                    key={`${rec.id}-bf-${idx}`}
+                                                                    className="bf-subrow"
                                                                 >
-                                                                    {pLabel} {mark}{" "}
-                                                                    {rec.is_movie ? (
-                                                                        <span className="recent-sync-cur">
-                                                                            {targetName}
+                                                                    <span className="bf-subrow-name">
+                                                                        {o.target_title}
+                                                                    </span>
+                                                                    <span className="bf-subrow-tail">
+                                                                        <span className="bf-subrow-eps">
+                                                                            {localizeSyncReason(
+                                                                                o.reason,
+                                                                                locale,
+                                                                            )}
                                                                         </span>
-                                                                    ) : (
-                                                                        targetName
-                                                                    )}
-                                                                    {(cur ||
-                                                                        fallback) && (
-                                                                        <>
-                                                                            {" "}
-                                                                            <span className="recent-sync-cur">
-                                                                                {cur ||
-                                                                                    fallback}
-                                                                            </span>
-                                                                        </>
-                                                                    )}
-                                                                    {bf && (
-                                                                        <>
-                                                                            {" "}
-                                                                            <span className="recent-sync-bf">
-                                                                                +{bf}
-                                                                            </span>
-                                                                        </>
-                                                                    )}
-                                                                    {r.outcome.kind ===
-                                                                        "partial" &&
-                                                                        ` · ${r.outcome.reason}`}
-                                                                </div>
+                                                                    </span>
+                                                                </span>
                                                             );
                                                         }
-                                                        return null;
+                                                        const eps =
+                                                            o.kind === "already_watched"
+                                                                ? o.episodes_summary
+                                                                : o.backfill_summary
+                                                                  ? `+${o.backfill_summary}`
+                                                                  : o.episodes_summary;
+                                                        const url = o.url;
+                                                        const content = (
+                                                            <>
+                                                                <span className="bf-subrow-name">
+                                                                    {o.target_title}
+                                                                </span>
+                                                                <span className="bf-subrow-tail">
+                                                                    {eps && (
+                                                                        <span className="bf-subrow-eps">
+                                                                            {eps}
+                                                                        </span>
+                                                                    )}
+                                                                    {url && <ExtArrow />}
+                                                                </span>
+                                                            </>
+                                                        );
+                                                        if (
+                                                            !url ||
+                                                            !isOpenableSyncUrl(url)
+                                                        ) {
+                                                            return (
+                                                                <span
+                                                                    key={`${rec.id}-bf-${idx}`}
+                                                                    className="bf-subrow"
+                                                                >
+                                                                    {content}
+                                                                </span>
+                                                            );
+                                                        }
+                                                        return (
+                                                            <button
+                                                                key={`${rec.id}-bf-${idx}`}
+                                                                type="button"
+                                                                className="bf-subrow link-hit"
+                                                                title={url}
+                                                                onClick={() =>
+                                                                    void handleOpenUrl(
+                                                                        url,
+                                                                    )
+                                                                }
+                                                            >
+                                                                {content}
+                                                            </button>
+                                                        );
                                                     })}
                                                 </div>
                                             </div>
                                         </div>
-
-                                        <div className="recent-sync-badges">
-                                            {actionable.map((r, idx) => {
-                                                if (r.outcome.kind === "no_op") {
-                                                    return null;
-                                                }
-                                                const pLabel = platformLabel(r.platform);
-                                                const isOk =
-                                                    r.outcome.kind === "succeeded";
-                                                const isAlready =
-                                                    r.outcome.kind === "already_watched";
-                                                const isPartial =
-                                                    r.outcome.kind === "partial";
-                                                const cls = isOk
-                                                    ? "recent-sync-pill is-ok"
-                                                    : isAlready
-                                                      ? "recent-sync-pill is-already"
-                                                      : isPartial
-                                                        ? "recent-sync-pill is-partial"
-                                                        : "recent-sync-pill is-fail";
-                                                const pillTarget =
-                                                    r.platform === "bangumi"
-                                                        ? r.outcome.target_title ||
-                                                          baseTitle
-                                                        : baseTitle;
-                                                const pillText = isAlready
-                                                    ? `${pLabel} · ${pillTarget} · ${t("ov_recent_sync_already")}`
-                                                    : `${pLabel} · ${pillTarget}`;
-                                                const action = syncPillAction(
-                                                    r.platform,
-                                                    r.outcome,
-                                                );
-                                                // Local deviation from
-                                                // upstream: distinct
-                                                // accessible names per pill
-                                                // action, instead of every
-                                                // button reading as the
-                                                // pill text (indistinguishable
-                                                // from a static pill). The
-                                                // link pill names opening
-                                                // the link, the split main
-                                                // half / mapping-only pill
-                                                // the mapping jump, and the
-                                                // search half the Bangumi
-                                                // search.
-                                                const mappingLabel = `${pillText} — ${t("ov_recent_sync_open_mapping_tip")}`;
-                                                const linkLabel = `${pillText} — ${t("ov_recent_sync_open_link_tip")}`;
-
-                                                const inner = (
-                                                    <span className="recent-sync-pill-text">
-                                                        {pillText}
-                                                    </span>
-                                                );
-
-                                                if (action.kind === "link") {
-                                                    return (
-                                                        <button
-                                                            key={`${rec.id}-p-${r.platform}-${idx}`}
-                                                            type="button"
-                                                            className={`${cls} is-link`}
-                                                            title={formatSyncPillTooltip(
-                                                                action.url,
-                                                            )}
-                                                            aria-label={linkLabel}
-                                                            onClick={() =>
-                                                                void handleOpenSyncUrl(
-                                                                    action.url,
-                                                                )
-                                                            }
-                                                        >
-                                                            {inner}
-                                                        </button>
-                                                    );
-                                                }
-                                                if (action.kind === "split") {
-                                                    return (
-                                                        <span
-                                                            key={`${rec.id}-p-${r.platform}-${idx}`}
-                                                            className={`${cls} recent-sync-pill-split`}
-                                                        >
-                                                            <button
-                                                                type="button"
-                                                                className="recent-sync-pill-half recent-sync-pill-half-main"
-                                                                title={t(
-                                                                    "ov_recent_sync_open_mapping_tip",
-                                                                )}
-                                                                aria-label={mappingLabel}
-                                                                onClick={() =>
-                                                                    onOpenBangumiMapping(
-                                                                        action.mappingHint,
-                                                                    )
-                                                                }
-                                                            >
-                                                                {inner}
-                                                            </button>
-                                                            <span
-                                                                className="recent-sync-pill-divider"
-                                                                aria-hidden="true"
-                                                            />
-                                                            <button
-                                                                type="button"
-                                                                className="recent-sync-pill-half recent-sync-pill-half-search"
-                                                                title={formatSyncPillTooltip(
-                                                                    action.searchUrl,
-                                                                )}
-                                                                aria-label={t(
-                                                                    "ov_recent_sync_search_bangumi",
-                                                                    {
-                                                                        target: pillTarget,
-                                                                    },
-                                                                )}
-                                                                onClick={() =>
-                                                                    void handleOpenSyncUrl(
-                                                                        action.searchUrl,
-                                                                    )
-                                                                }
-                                                            >
-                                                                <svg
-                                                                    viewBox="0 0 16 16"
-                                                                    width="12"
-                                                                    height="12"
-                                                                    fill="none"
-                                                                    stroke="currentColor"
-                                                                    strokeWidth="1.6"
-                                                                    strokeLinecap="round"
-                                                                    strokeLinejoin="round"
-                                                                    aria-hidden="true"
-                                                                >
-                                                                    <circle
-                                                                        cx="7"
-                                                                        cy="7"
-                                                                        r="4.5"
-                                                                    />
-                                                                    <path d="M10.5 10.5L13.5 13.5" />
-                                                                </svg>
-                                                            </button>
-                                                        </span>
-                                                    );
-                                                }
-                                                if (action.kind === "mapping") {
-                                                    return (
-                                                        <button
-                                                            key={`${rec.id}-p-${r.platform}-${idx}`}
-                                                            type="button"
-                                                            className={`${cls} is-link`}
-                                                            title={t(
-                                                                "ov_recent_sync_open_mapping_tip",
-                                                            )}
-                                                            aria-label={mappingLabel}
-                                                            onClick={() =>
-                                                                onOpenBangumiMapping(
-                                                                    action.mappingHint,
-                                                                )
-                                                            }
-                                                        >
-                                                            {inner}
-                                                        </button>
-                                                    );
-                                                }
-                                                return (
-                                                    <span
-                                                        key={`${rec.id}-p-${r.platform}-${idx}`}
-                                                        className={cls}
-                                                    >
-                                                        {inner}
-                                                    </span>
-                                                );
-                                            })}
-                                        </div>
-                                    </div>
-                                );
-                            })}
-                        </div>
-                    )}
+                                    )}
+                                </div>
+                            </div>
+                        );
+                    })}
                 </div>
-            )}
-        </>
+            ))}
+        </div>
     );
 }

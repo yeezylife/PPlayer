@@ -1,13 +1,30 @@
-import { useState, useEffect, useCallback, useRef, type MouseEvent } from "react";
+import {
+    memo,
+    useState,
+    useEffect,
+    useCallback,
+    useRef,
+    useLayoutEffect,
+    useMemo,
+    type MouseEvent,
+} from "react";
 import { usePlatform } from "./hooks/usePlatform";
+import { useDocumentVisible } from "./hooks/useDocumentVisible";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useI18n } from "./i18n";
+import type { I18nKey } from "./i18n";
 import { I18nProvider } from "./i18n/provider";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import {
+    KisekiDefs,
+    KisekiLiveLogo,
+    KisekiStaticLogo,
+    type LogoAnim,
+} from "./components/KisekiLogo";
 import {
     type DisplaySettings,
     loadDisplay,
@@ -17,17 +34,25 @@ import {
 import Overview from "./pages/Overview";
 import Settings, { type SectionTab } from "./pages/Settings";
 import Logs from "./pages/Logs";
-import {
-    isAutoUpdateCooldownActive,
-    mapUpdateError,
-    runAutoUpdateCheck,
-} from "./updateHelpers";
+import { formatUptimeShort } from "./uptime";
+import { mapUpdateError } from "./updateHelpers";
 
-export type { ThemeMode, LangMode, AccentColor, DisplaySettings } from "./display";
+export type { ThemeMode, LangMode, DisplaySettings } from "./display";
 
 export interface MappingJumpIntent {
     seq: number;
     prefill?: string;
+}
+
+/** Five number-free primary sections of the topbar. */
+export type SectionId = "overview" | "play" | "sync" | "logs" | "prefs";
+
+/** Server status reported by `get_server_status`. */
+export interface ServerStatus {
+    running: boolean;
+    port: number;
+    /** Seconds since the service started, or null while stopped. */
+    uptime_secs: number | null;
 }
 
 let pendingAboutPromise: Promise<boolean> | null = null;
@@ -87,145 +112,18 @@ function takePendingOverview(): Promise<boolean> {
     return pendingOverviewPromise;
 }
 
-// ── Icons (clean line-art, no background box) ──────────────────────────────────
-
-function IconOverview() {
-    return (
-        <svg
-            viewBox="0 0 20 20"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.6"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            width="18"
-            height="18"
-        >
-            <rect x="2.5" y="2.5" width="6" height="6" rx="1.5" />
-            <rect x="11.5" y="2.5" width="6" height="3.5" rx="1.5" />
-            <rect x="11.5" y="9" width="6" height="8.5" rx="1.5" />
-            <rect x="2.5" y="11.5" width="6" height="6" rx="1.5" />
-        </svg>
-    );
-}
-
-function IconPlayer() {
-    return (
-        <svg
-            viewBox="0 0 20 20"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.6"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            width="18"
-            height="18"
-        >
-            <circle cx="10" cy="10" r="7.5" />
-            <polygon points="8.5,7 14,10 8.5,13" fill="currentColor" stroke="none" />
-        </svg>
-    );
-}
-
-function IconVersionPrefer() {
-    return (
-        <svg
-            viewBox="0 0 20 20"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.6"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            width="18"
-            height="18"
-        >
-            <line x1="3" y1="5.5" x2="17" y2="5.5" />
-            <line x1="3" y1="10" x2="17" y2="10" />
-            <line x1="3" y1="14.5" x2="11" y2="14.5" />
-            <polyline points="13,12 16,15 13,18" strokeWidth="1.8" />
-        </svg>
-    );
-}
-
-function IconNetwork() {
-    return (
-        <svg
-            viewBox="0 0 20 20"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.6"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            width="18"
-            height="18"
-        >
-            <circle cx="10" cy="10" r="7.5" />
-            <path d="M2.5 10h15M10 2.5c-2.8 2.2-4.5 4.7-4.5 7.5s1.7 5.3 4.5 7.5M10 2.5c2.8 2.2 4.5 4.7 4.5 7.5s-1.7 5.3-4.5 7.5" />
-        </svg>
-    );
-}
-
-function IconSystem() {
-    // Cog/gear, in the line-art style (currentColor stroke) shared by the other
-    // nav icons.
-    return (
-        <svg
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.8"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            width="18"
-            height="18"
-        >
-            <circle cx="12" cy="12" r="3" />
-            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-        </svg>
-    );
-}
-
-function IconLogs() {
-    return (
-        <svg
-            viewBox="0 0 20 20"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="1.6"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            width="18"
-            height="18"
-        >
-            <rect x="3" y="3" width="14" height="14" rx="2.5" />
-            <line x1="6" y1="7" x2="14" y2="7" />
-            <line x1="6" y1="10.5" x2="14" y2="10.5" />
-            <line x1="6" y1="14" x2="10" y2="14" />
-        </svg>
-    );
-}
-
-function IconConfig() {
-    // Sliders/adjustment glyph (config management icon). Uses `fill="currentColor"`
-    // — like the Bangumi/Trakt brand icons — so it inherits the nav item color
-    // and adapts to theme and active state instead of the source's fixed white.
-    return (
-        <svg viewBox="0 0 1024 1024" fill="currentColor" width="18" height="18">
-            <path d="M114.11 276.65h474.9c13.49 54.81 63.05 95.59 121.96 95.59s108.47-40.78 121.96-95.59h76.86c16.57 0 30-13.43 30-30s-13.43-30-30-30h-76.86c-13.49-54.81-63.05-95.59-121.96-95.59s-108.47 40.78-121.96 95.59h-474.9c-16.57 0-30 13.43-30 30s13.43 30 30 30z m596.85-95.59c36.17 0 65.59 29.42 65.59 65.59s-29.42 65.59-65.59 65.59-65.59-29.42-65.59-65.59 29.42-65.59 65.59-65.59zM114.11 542h97.06c13.49 54.81 63.04 95.59 121.96 95.59S441.6 596.81 455.09 542h454.8c16.57 0 30-13.43 30-30s-13.43-30-30-30h-454.8c-13.49-54.81-63.04-95.59-121.96-95.59S224.66 427.19 211.17 482h-97.06c-16.57 0-30 13.43-30 30s13.43 30 30 30z m219.02-95.59c36.17 0 65.59 29.42 65.59 65.59s-29.42 65.59-65.59 65.59-65.59-29.42-65.59-65.59 29.42-65.59 65.59-65.59z m576.75 300.94H737.33c-13.49-54.81-63.05-95.59-121.96-95.59s-108.47 40.78-121.96 95.59h-379.3c-16.57 0-30 13.43-30 30s13.43 30 30 30h379.31c13.49 54.81 63.04 95.59 121.96 95.59s108.47-40.78 121.96-95.59h172.55c16.57 0 30-13.43 30-30s-13.43-30-30-30z m-294.51 95.59c-36.17 0-65.59-29.42-65.59-65.59s29.42-65.59 65.59-65.59 65.59 29.42 65.59 65.59-29.42 65.59-65.59 65.59z" />
-        </svg>
-    );
-}
+// ── Topbar icons (crisp vectors only, zero emoji) ──────────────────────────────
 
 function IconMinimize() {
     return (
         <svg
-            viewBox="0 0 16 16"
             width="10"
             height="10"
+            viewBox="0 0 10 10"
             aria-hidden="true"
             focusable="false"
         >
-            <path d="M3 8h10" stroke="currentColor" strokeWidth="1.4" />
+            <path d="M1 5h8" stroke="currentColor" strokeWidth="1.1" />
         </svg>
     );
 }
@@ -233,20 +131,20 @@ function IconMinimize() {
 function IconMaximize() {
     return (
         <svg
-            viewBox="0 0 16 16"
             width="10"
             height="10"
+            viewBox="0 0 10 10"
             aria-hidden="true"
             focusable="false"
         >
             <rect
-                x="3.5"
-                y="3.5"
-                width="9"
-                height="9"
+                x="1.5"
+                y="1.5"
+                width="7"
+                height="7"
                 fill="none"
                 stroke="currentColor"
-                strokeWidth="1.2"
+                strokeWidth="1.1"
             />
         </svg>
     );
@@ -255,40 +153,56 @@ function IconMaximize() {
 function IconClose() {
     return (
         <svg
-            viewBox="0 0 16 16"
             width="10"
             height="10"
+            viewBox="0 0 10 10"
             aria-hidden="true"
             focusable="false"
         >
             <path
-                d="M4 4l8 8M12 4l-8 8"
+                d="M1.8 1.8 8.2 8.2M8.2 1.8 1.8 8.2"
                 stroke="currentColor"
-                strokeWidth="1.4"
-                strokeLinecap="round"
+                strokeWidth="1.15"
             />
         </svg>
     );
 }
 
-// Brand glyphs (bgm.tv / Trakt). Rendered in currentColor so they inherit the
-// nav item color exactly like the line-art icons above; the source artwork is
-// monochrome so only the fill needs normalizing.
+function WindowControls() {
+    const win = getCurrentWindow();
+    const runWindowAction =
+        (action: () => Promise<void>) => (event: MouseEvent<HTMLButtonElement>) => {
+            event.stopPropagation();
+            void action();
+        };
 
-function IconBangumi() {
     return (
-        <svg viewBox="0 0 1024 1024" fill="currentColor" width="18" height="18">
-            <path d="M228.115 615.4a12.3 12.3 0 0 0 11.355 7.569 12.471 12.471 0 0 0 4.75-0.965l147.61-61.883a12.3 12.3 0 0 0 0.264-22.557l-147.61-66.235a12.3 12.3 0 1 0-10.067 22.444l121.74 54.634-121.456 50.907a12.3 12.3 0 0 0-6.586 16.085z m170.906 12.565H239.47a12.3 12.3 0 0 0 0 24.602h159.55a12.3 12.3 0 0 0 0-24.602z m0 39.495H239.47a12.3 12.3 0 0 0 0 24.602h159.55a12.3 12.3 0 0 0 0-24.602z m473.92-190.568l-133.283 58.382a12.3 12.3 0 0 0-0.397 22.35l133.302 64.058a12.074 12.074 0 0 0 5.318 1.23 12.3 12.3 0 0 0 5.337-23.39l-109.156-52.42 108.834-47.633a12.3 12.3 0 1 0-9.954-22.577z m4.94 151.073H729.78a12.3 12.3 0 0 0 0 24.602H877.88a12.3 12.3 0 0 0 0-24.602z m0 39.495H729.78a12.3 12.3 0 0 0 0 24.602H877.88a12.3 12.3 0 0 0 0-24.602zM644.866 537.128h-162.92a12.282 12.282 0 0 0-10.71 18.32l81.374 145.13a12.3 12.3 0 0 0 21.46 0l81.375-145.13a12.3 12.3 0 0 0-10.73-18.32z m-81.374 132.3L503.047 561.73h120.889z" />
-            <path d="M891.412 334.96H648.405c-6.813-15.14-19.814-28.386-36.864-38.019L803.092 19.284a12.3 12.3 0 0 0-20.249-13.966L588.566 286.873a147.723 147.723 0 0 0-45.418-7.002 151.508 151.508 0 0 0-31.887 3.369L239.98 4.712a12.3 12.3 0 0 0-17.543 17.164L485.164 291.68c-22.141 9.822-39.116 25.113-47.31 43.242H132.547a91.764 91.764 0 0 0-91.783 91.783v414.442a91.764 91.764 0 0 0 91.783 91.821h268.024l-19.908 46.989c-12.641 29.881 22.615 57.095 48.295 37.3l109.515-84.289h352.938a91.764 91.764 0 0 0 91.783-91.783V426.743a91.764 91.764 0 0 0-91.783-91.783z m34.84 463.816a60.71 60.71 0 0 1-60.71 60.709H585.671l-97.8 73.483-77.004 57.852 24.413-57.852 31.017-73.483H198.082a60.728 60.728 0 0 1-60.803-60.747V440.33a60.728 60.728 0 0 1 60.728-60.728h667.46a60.71 60.71 0 0 1 60.709 60.728z" />
-        </svg>
-    );
-}
-
-function IconTrakt() {
-    return (
-        <svg viewBox="0 0 1024 1024" fill="currentColor" width="18" height="18">
-            <path d="M512 1024C229.76 1024 0 794.24 0 512S229.76 0 512 0s512 229.76 512 512-229.76 512-512 512z m0-972.331C258.133 51.669 51.669 258.133 51.669 512S258.133 972.373 512 972.373 972.373 765.867 972.373 512 765.867 51.669 512 51.669z m-303.36 738.987A409.643 409.643 0 0 0 512 923.477a410.368 410.368 0 0 0 171.819-37.376l-285.739-285.013-189.44 189.568z m609.621-2.859a411.904 411.904 0 0 0 105.984-275.883c0-165.76-97.579-307.84-237.568-373.76l-259.797 259.243 390.997 390.4h0.384z m-421.419-359.637L180.352 643.84l-28.97-29.013 227.712-227.67 265.813-265.6A416.256 416.256 0 0 0 512 99.84C284.288 99.712 99.712 284.288 99.712 512c0 92.672 30.421 178.261 82.731 247.51l215.722-215.68 15.317 14.037 309.12 309.12a141.227 141.227 0 0 0 17.92-11.35L398.08 514.134l-207.104 207.146-28.97-28.97 236.16-236.16 15.317 14.122 360.96 359.979c5.76-4.267 10.88-9.174 16-13.483L400.64 427.819l-3.541 0.64-0.256-0.299z m130.005 43.861l-28.928-28.842 204.288-204.374 28.97 29.398-204.33 204.16v-0.342z m193.792-280.661l-235.52 235.52-29.013-28.97 235.562-235.52 28.97 29.184v-0.214z" />
-        </svg>
+        <div className="right-area" data-tauri-drag-region aria-label="Window controls">
+            <button
+                type="button"
+                className="win-btn"
+                aria-label="Minimize"
+                onClick={runWindowAction(() => win.minimize())}
+            >
+                <IconMinimize />
+            </button>
+            <button
+                type="button"
+                className="win-btn"
+                aria-label="Maximize or restore"
+                onClick={runWindowAction(() => win.toggleMaximize())}
+            >
+                <IconMaximize />
+            </button>
+            <button
+                type="button"
+                className="win-btn close"
+                aria-label="Close"
+                onClick={runWindowAction(() => win.close())}
+            >
+                <IconClose />
+            </button>
+        </div>
     );
 }
 
@@ -313,7 +227,8 @@ function AboutCard({
     onClose,
 }: {
     brandName: string;
-    iconUrl: string;
+    /** Only rendered when the user explicitly picked a custom app icon. */
+    iconUrl: string | null;
     onClose: () => void;
 }) {
     const t = useI18n();
@@ -338,23 +253,23 @@ function AboutCard({
     };
 
     return (
-        <div
-            className="modal-card"
-            onClick={(e) => e.stopPropagation()}
-            style={{ position: "relative" }}
-        >
-            <button className="modal-close" onClick={onClose}>
-                ✕
+        <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <button className="modal-close" onClick={onClose} aria-label="Close">
+                <IconClose />
             </button>
 
-            <img
-                className="about-icon"
-                src={iconUrl}
-                alt="Kiseki icon"
-                onError={(e) => {
-                    (e.target as HTMLImageElement).style.display = "none";
-                }}
-            />
+            {iconUrl ? (
+                <img
+                    className="about-icon"
+                    src={iconUrl}
+                    alt=""
+                    onError={(e) => {
+                        (e.target as HTMLImageElement).style.display = "none";
+                    }}
+                />
+            ) : (
+                <KisekiStaticLogo size={64} className="about-icon" />
+            )}
 
             <div className="about-name">{brandName}</div>
             <div className="about-version">
@@ -369,7 +284,7 @@ function AboutCard({
                         void openLink("https://github.com/PiliPili-Squad/Kiseki")
                     }
                 >
-                    <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
+                    <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor">
                         <path d="M12 2C6.477 2 2 6.477 2 12c0 4.418 2.865 8.166 6.839 9.489.5.092.682-.217.682-.482 0-.237-.009-.868-.013-1.703-2.782.604-3.369-1.342-3.369-1.342-.454-1.155-1.11-1.463-1.11-1.463-.908-.62.069-.608.069-.608 1.003.07 1.531 1.03 1.531 1.03.892 1.529 2.341 1.087 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12c0-5.523-4.477-10-10-10z" />
                     </svg>
                 </button>
@@ -380,12 +295,11 @@ function AboutCard({
                         void openLink("https://greasyfork.org/scripts/613472-kiseki")
                     }
                 >
-                    {/* Tampermonkey userscript icon */}
                     <svg
                         xmlns="http://www.w3.org/2000/svg"
                         viewBox="0 0 24 24"
-                        width="22"
-                        height="22"
+                        width="20"
+                        height="20"
                         fill="currentColor"
                     >
                         <path d="M5.955.002C3-.071.275 2.386.043 5.335c-.069 3.32-.011 6.646-.03 9.969c.06 1.87-.276 3.873.715 5.573c1.083 2.076 3.456 3.288 5.77 3.105c4.003-.011 8.008.022 12.011-.017c2.953-.156 5.478-2.815 5.482-5.772c-.007-4.235.023-8.473-.015-12.708C23.82 2.533 21.16.007 18.205.003c-4.083-.005-8.167 0-12.25-.002zm.447 12.683c2.333-.046 4.506 1.805 4.83 4.116c.412 2.287-1.056 4.716-3.274 5.411c-2.187.783-4.825-.268-5.874-2.341c-1.137-2.039-.52-4.827 1.37-6.197a4.9 4.9 0 0 1 2.948-.99zm11.245 0c2.333-.046 4.505 1.805 4.829 4.116c.413 2.287-1.056 4.716-3.273 5.411c-2.188.783-4.825-.268-5.875-2.341c-1.136-2.039-.52-4.827 1.37-6.197a4.9 4.9 0 0 1 2.949-.99z" />
@@ -407,7 +321,7 @@ function AboutCard({
                     </a>
                     &nbsp;{t("about_thanks_desc")}
                 </div>
-                <div style={{ marginTop: 8, fontSize: 11 }}>
+                <div style={{ marginTop: 8 }}>
                     © 2024–2026 PiliPili-Squad &amp; PiliPili Team · GPL-3.0 ·{" "}
                     <a
                         href="#"
@@ -430,7 +344,7 @@ function AboutModal({
     onClose,
 }: {
     brandName: string;
-    iconUrl: string;
+    iconUrl: string | null;
     onClose: () => void;
 }) {
     return (
@@ -440,45 +354,119 @@ function AboutModal({
     );
 }
 
-// ── AppInner (consumes i18n context) ────────────────────────────────────────────
+// ── Navigation model ────────────────────────────────────────────────────────────
 
-type TabId =
-    | "overview"
-    | "player"
-    | "version-prefer"
-    | "network"
-    | "download"
-    | "config"
-    | "system"
-    | "bangumi"
-    | "trakt"
-    | "logs";
+const VALID_SECTIONS: SectionId[] = ["overview", "play", "sync", "logs", "prefs"];
 
-const LAST_TAB_KEY = "etlp-last-tab";
+interface SubTabDef {
+    id: string;
+    labelKey: I18nKey;
+}
 
-/** All tabs that render <Settings>. Adding a new settings route only requires
- *  updating this set — the JSX below resolves automatically. */
-const SETTINGS_TABS = new Set<TabId>([
-    "player",
-    "version-prefer",
-    "network",
-    "config",
-    "system",
-    "bangumi",
-    "trakt",
-]);
+/** Secondary tabs per primary section. The container stays mounted so the
+ *  underline indicator glides bidirectionally instead of resetting to 0. */
+const SUB_TABS: Record<Exclude<SectionId, "overview">, SubTabDef[]> = {
+    play: [
+        { id: "player", labelKey: "sub_player" },
+        { id: "version-prefer", labelKey: "sub_version_prefer" },
+    ],
+    sync: [
+        { id: "bangumi", labelKey: "sub_bangumi" },
+        { id: "trakt", labelKey: "sub_trakt" },
+    ],
+    logs: [
+        { id: "app", labelKey: "sub_logs_app" },
+        { id: "mpv", labelKey: "sub_logs_mpv" },
+    ],
+    prefs: [
+        { id: "system", labelKey: "sub_prefs_system" },
+        { id: "network", labelKey: "sub_prefs_network" },
+        { id: "config", labelKey: "sub_prefs_config" },
+    ],
+};
 
-const VALID_TABS: TabId[] = [
-    "overview",
-    "player",
-    "version-prefer",
-    "network",
-    "config",
-    "system",
-    "bangumi",
-    "trakt",
-    "logs",
+const TOP_TABS: { id: SectionId; labelKey: I18nKey }[] = [
+    { id: "overview", labelKey: "nav_top_overview" },
+    { id: "play", labelKey: "nav_top_play" },
+    { id: "sync", labelKey: "nav_top_sync" },
+    { id: "logs", labelKey: "nav_top_logs" },
+    { id: "prefs", labelKey: "nav_top_prefs" },
 ];
+
+const DEFAULTS_SUB: Record<string, string> = {
+    play: "player",
+    sync: "bangumi",
+    logs: "app",
+    prefs: "system",
+};
+
+const NAV_STATE_KEY = "etlp-nav-state";
+const LEGACY_LAST_TAB_KEY = "etlp-last-tab";
+
+/** Map a legacy leaf tab id onto the new section + sub-tab pair. */
+function migrateLegacyTab(tab: string): { section: SectionId; sub?: string } {
+    switch (tab) {
+        case "player":
+            return { section: "play", sub: "player" };
+        case "version-prefer":
+            return { section: "play", sub: "version-prefer" };
+        case "bangumi":
+            return { section: "sync", sub: "bangumi" };
+        case "trakt":
+            return { section: "sync", sub: "trakt" };
+        case "logs":
+            return { section: "logs", sub: "app" };
+        case "system":
+            return { section: "prefs", sub: "system" };
+        case "network":
+            return { section: "prefs", sub: "network" };
+        case "download":
+            return { section: "prefs", sub: "network" };
+        case "config":
+            return { section: "prefs", sub: "config" };
+        default:
+            return { section: "overview" };
+    }
+}
+
+function loadNavState(): { section: SectionId; subs: Record<string, string> } {
+    const fallback = { section: "overview" as SectionId, subs: { ...DEFAULTS_SUB } };
+    try {
+        const raw = localStorage.getItem(NAV_STATE_KEY);
+        if (raw) {
+            const parsed = JSON.parse(raw) as {
+                section?: string;
+                subs?: Record<string, string>;
+            };
+            const section = VALID_SECTIONS.includes(parsed.section as SectionId)
+                ? (parsed.section as SectionId)
+                : "overview";
+            const subs = { ...DEFAULTS_SUB };
+            for (const key of Object.keys(DEFAULTS_SUB)) {
+                const candidate = parsed.subs?.[key];
+                const tabs = SUB_TABS[key as keyof typeof SUB_TABS];
+                if (candidate && tabs.some((tab) => tab.id === candidate)) {
+                    subs[key] = candidate;
+                }
+            }
+            return { section, subs };
+        }
+        const legacy = localStorage.getItem(LEGACY_LAST_TAB_KEY);
+        if (legacy) {
+            const mapped = migrateLegacyTab(legacy);
+            const subs = { ...DEFAULTS_SUB };
+            if (mapped.sub && mapped.section !== "overview") {
+                subs[mapped.section] = mapped.sub;
+            }
+            return { section: mapped.section, subs };
+        }
+    } catch {
+        /* ignore corrupted storage */
+    }
+    return fallback;
+}
+
+// ── Update types ────────────────────────────────────────────────────────────────
 
 export interface UpdateInfo {
     current: string;
@@ -506,10 +494,6 @@ export interface UpdateInstallState {
     startInstall: (version: string, channel?: string | null) => Promise<void>;
 }
 
-interface ShellConfig {
-    check_update: boolean;
-}
-
 interface CustomIconInfo {
     data_url: string;
 }
@@ -517,72 +501,11 @@ interface CustomIconInfo {
 // Stores the version the user dismissed so the banner stays hidden until a
 // newer release appears.
 const UPDATE_DISMISS_KEY = "etlp-update-dismissed";
-const AUTO_UPDATE_CHECK_DELAY_MS = 120_000;
-const DEFAULT_APP_ICON = "/app-icon.png";
 
-function BrandBlock({ brandName, iconUrl }: { brandName: string; iconUrl: string }) {
-    return (
-        <div className="brand-block" data-tauri-drag-region>
-            <img className="brand-logo" src={iconUrl} alt="" />
-            <span className="brand-name">{brandName}</span>
-        </div>
-    );
-}
-
-function WindowControls() {
-    const win = getCurrentWindow();
-    const runWindowAction =
-        (action: () => Promise<void>) => (event: MouseEvent<HTMLButtonElement>) => {
-            event.stopPropagation();
-            void action();
-        };
-
-    return (
-        <div
-            className="window-controls"
-            aria-label="Window controls"
-            onDoubleClick={(event) => event.stopPropagation()}
-        >
-            <button
-                type="button"
-                className="window-control"
-                aria-label="Minimize"
-                onClick={runWindowAction(() => win.minimize())}
-            >
-                <IconMinimize />
-            </button>
-            <button
-                type="button"
-                className="window-control"
-                aria-label="Maximize or restore"
-                onClick={runWindowAction(() => win.toggleMaximize())}
-            >
-                <IconMaximize />
-            </button>
-            <button
-                type="button"
-                className="window-control window-control-close"
-                aria-label="Close"
-                onClick={runWindowAction(() => win.close())}
-            >
-                <IconClose />
-            </button>
-        </div>
-    );
-}
-
-function WindowsDragShell() {
-    const win = getCurrentWindow();
-
-    return (
-        <div
-            className="windows-drag-shell"
-            data-tauri-drag-region
-            onDoubleClick={() => void win.toggleMaximize()}
-        >
-            <WindowControls />
-        </div>
-    );
+/** Whole-number percent for a progress frame, or null when indeterminate. */
+function progressPercent(p: UpdateProgressEvent | null): number | null {
+    if (!p || p.total <= 0) return null;
+    return Math.min(100, Math.round((p.received / p.total) * 100));
 }
 
 // Whether dotted-numeric version `a` is strictly newer than `b`. Mirrors the
@@ -605,12 +528,66 @@ function isVersionNewer(a: string, b: string): boolean {
     return false;
 }
 
-// Module-level guard so the automatic update check fires at most once per app
-// process, regardless of how many times AppInner mounts. An empty-deps effect
-// already runs once per mount, but StrictMode's double-invoke in dev and any
-// future remount (error-boundary recovery, a parent `key` change) would each
-// re-trigger a network call; this flag makes "once" hold across all of them.
-let autoUpdateChecked = false;
+/**
+ * Optional topbar service readout (`127.0.0.1:{port} · {uptime}`).
+ *
+ * Owns its own 1-second ticker so the per-second update re-renders this leaf
+ * only — never `AppInner` or the always-mounted `<Logs>` buffer. The ticker
+ * runs only while the service is running and the readout is actually visible
+ * (window shown + `showTopbarStatus` enabled); otherwise it stays idle and
+ * falls back to the authoritative value from the 5s status poll.
+ */
+const TopbarStatus = memo(function TopbarStatus({
+    running,
+    port,
+    uptimeSecs,
+    visible,
+}: {
+    running: boolean;
+    port: number;
+    /** Authoritative seconds-since-start from the backend, or null when stopped. */
+    uptimeSecs: number | null;
+    /** Whether the readout can be seen at all (window shown + pref enabled). */
+    visible: boolean;
+}) {
+    const t = useI18n();
+    const [uptime, setUptime] = useState(uptimeSecs ?? 0);
+
+    useEffect(() => {
+        if (!running || uptimeSecs == null) {
+            const reset = setTimeout(() => setUptime(0), 0);
+            return () => clearTimeout(reset);
+        }
+        // Anchor to the backend value and re-anchor on every poll refresh so
+        // wall-clock drift cannot accumulate.
+        const anchoredAt = Date.now();
+        const sync = setTimeout(() => setUptime(uptimeSecs), 0);
+        if (!visible) return () => clearTimeout(sync);
+        const iv = setInterval(() => {
+            setUptime(uptimeSecs + Math.floor((Date.now() - anchoredAt) / 1000));
+        }, 1000);
+        return () => {
+            clearTimeout(sync);
+            clearInterval(iv);
+        };
+    }, [running, uptimeSecs, visible]);
+
+    const addr = `127.0.0.1:${port}`;
+    return (
+        <div className="left-svc">
+            <span className={`svc-dot${running ? "" : " off"}`} />
+            <span>
+                {running
+                    ? `${addr} · ${formatUptimeShort(uptime)}`
+                    : `${addr} · ${t("ov_stopped")}`}
+            </span>
+        </div>
+    );
+});
+
+// Cache the initial startup-update query across StrictMode's double-mount so a
+// WebView remount does not repeat the IPC round-trip.
+let startupUpdatePromise: Promise<UpdateInfo | null> | null = null;
 let postUpdateNotified = false;
 const LAST_RUN_VERSION_KEY = "etlp_last_run_version";
 
@@ -622,10 +599,10 @@ interface AppInnerProps {
 function AppInner({ display, onDisplayChange }: AppInnerProps) {
     const t = useI18n();
     const platform = usePlatform();
-    const [tab, setTab] = useState<TabId>(() => {
-        const saved = localStorage.getItem(LAST_TAB_KEY) as TabId | null;
-        return saved && VALID_TABS.includes(saved) ? saved : "overview";
-    });
+    const documentVisible = useDocumentVisible();
+    const initialNav = useMemo(() => loadNavState(), []);
+    const [section, setSection] = useState<SectionId>(initialNav.section);
+    const [subs, setSubs] = useState<Record<string, string>>(initialNav.subs);
     const [toasts, setToasts] = useState<Toast[]>([]);
     const [showAbout, setShowAbout] = useState(false);
     const [mappingJump, setMappingJump] = useState<MappingJumpIntent | null>(null);
@@ -642,7 +619,19 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     const [customIconUrl, setCustomIconUrl] = useState<string | null>(null);
     const toastIdRef = useRef(0);
     const brandName = display.customBrandName.trim() || t("app_name");
-    const appIconUrl = customIconUrl ?? DEFAULT_APP_ICON;
+    const appIconUrl = customIconUrl ?? null;
+
+    // ── Local service status (drives the brand button + topbar readout) ───────
+    const [status, setStatus] = useState<ServerStatus>({
+        running: false,
+        port: 58000,
+        uptime_secs: null,
+    });
+    const [serverBusy, setServerBusy] = useState(false);
+    const statusLoadedRef = useRef(false);
+    const prevRunningRef = useRef<boolean | null>(null);
+    const [logoAnim, setLogoAnim] = useState<LogoAnim>("none");
+    const [logoAnimKey, setLogoAnimKey] = useState(0);
 
     const addToast = useCallback((message: string, error = false) => {
         const id = ++toastIdRef.current;
@@ -650,48 +639,136 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
         setTimeout(() => setToasts((prev) => prev.filter((tst) => tst.id !== id)), 3000);
     }, []);
 
-    // Auto update check: runs once per app launch (independent of the active
-    // tab), gated by the user's `check_update` setting (default off). It is
-    // intentionally delayed so launch-at-login proxy clients can finish their
-    // own startup before we hit GitHub. A version the user dismissed stays
-    // hidden until a newer one appears. The module-level `autoUpdateChecked`
-    // guard ensures the network call happens at most once even if this
-    // component mounts more than once.
-    useEffect(() => {
-        if (autoUpdateChecked || isAutoUpdateCooldownActive()) return;
-        let cancelled = false;
-        const run = async () => {
-            // Claim the once-guard only when the check actually starts, so a
-            // mount whose timeout is cancelled (StrictMode's first pass) does
-            // not consume the single allowed run.
-            if (autoUpdateChecked || isAutoUpdateCooldownActive()) return;
-            autoUpdateChecked = true;
-            try {
-                // runAutoUpdateCheck records the cooldown only once a
-                // check is actually attempted (success or failure), so
-                // a config-read failure does not suppress the next
-                // launch's check.
-                const info = await runAutoUpdateCheck({
-                    loadConfig: () => invoke<ShellConfig>("get_config"),
-                    check: () => invoke<UpdateInfo>("check_update"),
-                });
-                if (!info || cancelled || !info.has_update) return;
-                // Re-surface whenever the release is strictly newer than the one
-                // the user last dismissed (semver compare, not exact-string
-                // match — an older or differently formatted dismissed tag must
-                // never hide a genuinely newer release).
-                const dismissed = localStorage.getItem(UPDATE_DISMISS_KEY);
-                if (dismissed && !isVersionNewer(info.latest, dismissed)) return;
-                setUpdate(info);
-            } catch {
-                // Background auto-check fails silently when offline or before
-                // a login-time proxy is ready; manual checks still surface errors.
+    const refreshStatus = useCallback(async () => {
+        try {
+            const s = await invoke<ServerStatus>("get_server_status");
+            if (!statusLoadedRef.current) {
+                prevRunningRef.current = s.running;
+                statusLoadedRef.current = true;
             }
+            // Keep the previous object identity when nothing changed so an
+            // idle service does not trigger a re-render on every poll.
+            setStatus((prev) =>
+                prev.running === s.running &&
+                prev.port === s.port &&
+                prev.uptime_secs === s.uptime_secs
+                    ? prev
+                    : s,
+            );
+        } catch {
+            /* ignore: service status is best-effort */
+        }
+    }, []);
+
+    useEffect(() => {
+        if (!documentVisible) return;
+        const init = setTimeout(() => void refreshStatus(), 0);
+        const iv = setInterval(() => void refreshStatus(), 5000);
+        return () => {
+            clearTimeout(init);
+            clearInterval(iv);
         };
-        const id = setTimeout(run, AUTO_UPDATE_CHECK_DELAY_MS);
+    }, [refreshStatus, documentVisible]);
+
+    // The live per-second uptime lives inside `<TopbarStatus>` (and in the
+    // Overview empty state), so `AppInner` and the kept-mounted `<Logs>` panel
+    // never re-render on a 1s tick. Here we only need a poll-accurate label for
+    // the brand-button hover tooltip.
+    const uptimeLabel = formatUptimeShort(status.uptime_secs ?? 0);
+    const serviceAddr = `127.0.0.1:${status.port}`;
+
+    // Cold-start anti-flash guard: the first backend status load establishes
+    // the baseline (no animation), only a subsequent user-driven change plays
+    // the ignite / offline motion. Rebuilding the WebView from the tray while
+    // the service is already running therefore renders calmly.
+    useEffect(() => {
+        if (!statusLoadedRef.current) return;
+        const prev = prevRunningRef.current;
+        if (prev === null) {
+            prevRunningRef.current = status.running;
+            return;
+        }
+        if (prev === status.running) return;
+        prevRunningRef.current = status.running;
+        setLogoAnim(status.running ? "just-started" : "just-stopped");
+        setLogoAnimKey((k) => k + 1);
+        const ms = status.running ? 1150 : 640;
+        const id = setTimeout(() => setLogoAnim("none"), ms);
+        return () => clearTimeout(id);
+    }, [status.running]);
+
+    const toggleService = useCallback(async () => {
+        if (serverBusy) return;
+        setServerBusy(true);
+        try {
+            if (status.running) {
+                await invoke("stop_server");
+                setStatus((s) => ({ ...s, running: false, uptime_secs: null }));
+                addToast(t("toast_stopped"));
+            } else {
+                const port = await invoke<number>("start_server");
+                setStatus({ running: true, port, uptime_secs: 0 });
+                addToast(t("toast_started", { port }));
+            }
+        } catch (e) {
+            addToast(
+                `${t(status.running ? "toast_stop_failed" : "toast_start_failed")}: ${String(e)}`,
+                true,
+            );
+        } finally {
+            setServerBusy(false);
+        }
+    }, [status.running, serverBusy, addToast, t]);
+
+    // The service status + address stay reachable on hover even when the
+    // optional topbar readout is turned off.
+    const brandTooltip = status.running
+        ? t("topbar_brand_running_tip", { addr: serviceAddr, uptime: uptimeLabel })
+        : `${t("topbar_brand_stopped_tip")} · ${serviceAddr}`;
+
+    // ── Startup update result ──────────────────────────────────────────────────
+    // The scheduled startup check runs in the Rust backend (independent of this
+    // WebView, so silent starts and destroyed windows still check). Read the
+    // stored result on mount and listen for the live `update-available` push
+    // when it completes after the window is already open.
+    useEffect(() => {
+        let cancelled = false;
+        const applyUpdate = (info: UpdateInfo | null | undefined) => {
+            if (cancelled || !info?.has_update) return;
+            // Re-surface whenever the release is strictly newer than the one
+            // the user last dismissed (semver compare, not exact-string match
+            // — an older or differently formatted dismissed tag must never
+            // hide a genuinely newer release).
+            const dismissed = localStorage.getItem(UPDATE_DISMISS_KEY);
+            if (dismissed && !isVersionNewer(info.latest, dismissed)) return;
+            setUpdate(info);
+        };
+        const fetchStored = () => {
+            if (!startupUpdatePromise) {
+                startupUpdatePromise = invoke<UpdateInfo | null>(
+                    "get_startup_update",
+                ).catch(() => null);
+            }
+            startupUpdatePromise.then((info) => {
+                if (!cancelled) applyUpdate(info);
+            });
+        };
+        let unlisten: (() => void) | undefined;
+        // Register the live listener before reading the stored result so a
+        // check completing between the two can never be missed.
+        listen<UpdateInfo>("update-available", (e) => applyUpdate(e.payload))
+            .then((fn) => {
+                if (cancelled) {
+                    fn();
+                    return;
+                }
+                unlisten = fn;
+                fetchStored();
+            })
+            .catch(fetchStored);
         return () => {
             cancelled = true;
-            clearTimeout(id);
+            unlisten?.();
         };
     }, []);
 
@@ -736,13 +813,15 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                 installToastedRef.current = true;
                 addToast(t("ov_update_installing"));
             }
-        }).then((fn) => {
-            if (cancelled) {
-                fn();
-            } else {
-                unlisten = fn;
-            }
-        });
+        })
+            .then((fn) => {
+                if (cancelled) {
+                    fn();
+                } else {
+                    unlisten = fn;
+                }
+            })
+            .catch(() => {});
         return () => {
             cancelled = true;
             unlisten?.();
@@ -881,19 +960,43 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
         };
     }, []);
 
-    const handleTabChange = useCallback((id: TabId) => {
-        setTab(id);
-        localStorage.setItem(LAST_TAB_KEY, id);
-        if (id !== "bangumi") {
-            setMappingJump(null);
+    // ── Navigation handlers ────────────────────────────────────────────────────
+    const activeSub =
+        section === "overview" ? "" : (subs[section] ?? DEFAULTS_SUB[section]);
+
+    useEffect(() => {
+        try {
+            localStorage.setItem(NAV_STATE_KEY, JSON.stringify({ section, subs }));
+            localStorage.removeItem(LEGACY_LAST_TAB_KEY);
+        } catch {
+            /* ignore */
         }
+    }, [section, subs]);
+
+    const handleSectionChange = useCallback((id: SectionId) => {
+        setSection(id);
+        if (id !== "sync") setMappingJump(null);
     }, []);
 
+    const handleSubChange = useCallback(
+        (sub: string) => {
+            if (section === "overview") return;
+            setSubs((prev) => ({ ...prev, [section]: sub }));
+            if (!(section === "sync" && sub === "bangumi")) setMappingJump(null);
+        },
+        [section],
+    );
+
     const handleOpenBangumiMapping = useCallback((prefill?: string) => {
-        setTab("bangumi");
-        localStorage.setItem(LAST_TAB_KEY, "bangumi");
+        setSection("sync");
+        setSubs((prev) => ({ ...prev, sync: "bangumi" }));
         const seq = ++mappingJumpSeqRef.current;
         setMappingJump({ seq, prefill });
+    }, []);
+
+    const handleOpenBangumiSync = useCallback(() => {
+        setSection("sync");
+        setSubs((prev) => ({ ...prev, sync: "bangumi" }));
     }, []);
 
     const handleConsumeMappingJump = useCallback((seq: number) => {
@@ -903,9 +1006,7 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     useEffect(() => {
         let cancelled = false;
         let unlisten: (() => void) | undefined;
-        const goOverview = () => {
-            handleTabChange("overview");
-        };
+        const goOverview = () => handleSectionChange("overview");
 
         // Register the live listener before signaling backend readiness,
         // retrying registration: without a listener the backend must stay
@@ -937,146 +1038,336 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
             cancelled = true;
             unlisten?.();
         };
-    }, [handleTabChange]);
+    }, [handleSectionChange]);
 
-    const isMac = platform === "macos";
+    // ── Sliding indicators ─────────────────────────────────────────────────────
+    const navShellRef = useRef<HTMLElement>(null);
+    const navSliderRef = useRef<HTMLSpanElement>(null);
+    const subTabsRef = useRef<HTMLDivElement>(null);
+    const subSliderRef = useRef<HTMLSpanElement>(null);
+
+    const syncIndicator = useCallback(
+        (container: HTMLElement | null, slider: HTMLSpanElement | null) => {
+            if (!container || !slider) return;
+            const active = container.querySelector<HTMLElement>(".is-active-tab");
+            if (!active) return;
+            const apply = () => {
+                const baseWidth = container.clientWidth;
+                if (!baseWidth || !active.offsetWidth) return;
+                // The indicator spans the whole tab strip and is sized with
+                // scaleX (transform only): no width transition triggers layout
+                // on every animation frame.
+                const scale = active.offsetWidth / baseWidth;
+                slider.style.transform = `translateX(${active.offsetLeft}px) scaleX(${scale})`;
+                if (slider.classList.contains("nav-slider")) {
+                    // `scaleX` compresses horizontal corner radii too; widen
+                    // the local horizontal radius so the rendered pill keeps
+                    // its CSS 5.5px radius instead of turning pointy.
+                    slider.style.borderRadius = `${(5.5 / scale).toFixed(3)}px / 5.5px`;
+                }
+            };
+            if (slider.dataset.ready !== "1") {
+                // First placement must not animate in from x = 0.
+                slider.style.transition = "none";
+                apply();
+                slider.dataset.ready = "1";
+                requestAnimationFrame(() => {
+                    slider.style.transition = "";
+                });
+                return;
+            }
+            apply();
+        },
+        [],
+    );
+
+    const syncNav = useCallback(
+        () => syncIndicator(navShellRef.current, navSliderRef.current),
+        [syncIndicator],
+    );
+    const syncSub = useCallback(
+        () => syncIndicator(subTabsRef.current, subSliderRef.current),
+        [syncIndicator],
+    );
+
+    useLayoutEffect(() => {
+        syncNav();
+    }, [
+        section,
+        display.navStyle,
+        display.uiStyle,
+        display.fontSize,
+        display.lang,
+        syncNav,
+    ]);
+
+    useLayoutEffect(() => {
+        syncSub();
+    }, [section, activeSub, display.uiStyle, display.fontSize, display.lang, syncSub]);
+
+    useEffect(() => {
+        const handler = () => {
+            syncNav();
+            syncSub();
+        };
+        const obs = new ResizeObserver(handler);
+        if (navShellRef.current) obs.observe(navShellRef.current);
+        if (subTabsRef.current) obs.observe(subTabsRef.current);
+        window.addEventListener("resize", handler);
+        return () => {
+            obs.disconnect();
+            window.removeEventListener("resize", handler);
+        };
+    }, [section, syncNav, syncSub]);
+
+    // ── Render ─────────────────────────────────────────────────────────────────
     const isWindows = platform === "windows";
-
-    const NAV_SECTIONS = [
-        {
-            items: [
-                {
-                    id: "overview" as TabId,
-                    icon: <IconOverview />,
-                    label: t("nav_overview"),
-                },
-            ],
-        },
-        {
-            label: t("nav_sec_play"),
-            items: [
-                { id: "player" as TabId, icon: <IconPlayer />, label: t("nav_player") },
-                {
-                    id: "version-prefer" as TabId,
-                    icon: <IconVersionPrefer />,
-                    label: t("nav_version_prefer"),
-                },
-            ],
-        },
-        {
-            label: t("nav_sec_sync"),
-            items: [
-                {
-                    id: "bangumi" as TabId,
-                    icon: <IconBangumi />,
-                    label: t("nav_bangumi"),
-                },
-                { id: "trakt" as TabId, icon: <IconTrakt />, label: t("nav_trakt") },
-            ],
-        },
-        {
-            label: t("nav_sec_debug"),
-            items: [{ id: "logs" as TabId, icon: <IconLogs />, label: t("nav_logs") }],
-        },
-        // Config is intentionally last so the System tab (with destructive
-        // actions like cache clearing) stays at the bottom of the sidebar.
-        {
-            label: t("nav_sec_settings"),
-            items: [
-                {
-                    id: "network" as TabId,
-                    icon: <IconNetwork />,
-                    label: t("nav_network"),
-                },
-                {
-                    id: "config" as TabId,
-                    icon: <IconConfig />,
-                    label: t("nav_config"),
-                },
-                { id: "system" as TabId, icon: <IconSystem />, label: t("nav_system") },
-            ],
-        },
-    ];
 
     const appClass = [
         "app",
         windowFocused ? "window-focused" : "window-blurred",
-        display.showBrandLogo ? "brand-visible" : "brand-hidden",
         "static-material",
     ].join(" ");
 
-    return (
-        <div className={appClass}>
-            {isMac && display.showBrandLogo && (
-                // data-tauri-drag-region activates Tauri's JS drag API
-                // (core:window:allow-start-dragging) on mousedown, bypassing
-                // any NSVisualEffectView hit-test interference with the CSS
-                // -webkit-app-region approach.
-                // macOS keeps native traffic lights and the established
-                // traffic-light-friendly branding row.
-                <div className="titlebar" data-tauri-drag-region>
-                    <BrandBlock brandName={brandName} iconUrl={appIconUrl} />
-                </div>
-            )}
-            {isWindows && <WindowsDragShell />}
+    const sectionSubTabs = section === "overview" ? null : SUB_TABS[section];
+    const settingsLeaf = ((): SectionTab | null => {
+        switch (section) {
+            case "play":
+                return activeSub === "version-prefer" ? "version-prefer" : "player";
+            case "sync":
+                return activeSub === "trakt" ? "trakt" : "bangumi";
+            case "prefs":
+                return activeSub === "network"
+                    ? "network"
+                    : activeSub === "config"
+                      ? "config"
+                      : "system";
+            default:
+                return null;
+        }
+    })();
 
-            <div className="body">
-                <nav className="sidebar" data-tauri-drag-region>
-                    {!isMac && display.showBrandLogo && (
-                        <BrandBlock brandName={brandName} iconUrl={appIconUrl} />
-                    )}
-                    {NAV_SECTIONS.map((section, si) => (
-                        <div key={si}>
-                            {section.label && (
-                                <div className="sidebar-section-label">
-                                    {section.label}
-                                </div>
-                            )}
-                            {section.items.map((item) => (
-                                <div
-                                    key={item.id}
-                                    className={`nav-item${tab === item.id ? " active" : ""}`}
-                                    onClick={() => handleTabChange(item.id)}
-                                >
-                                    <span className="nav-icon">{item.icon}</span>
-                                    {item.label}
-                                </div>
-                            ))}
-                        </div>
+    const bannerText = (() => {
+        if (!update) return "";
+        const version = update.latest;
+        const raw = t("ov_update_available", { version });
+        return version.startsWith("nightly") ? raw.replace(`v${version}`, version) : raw;
+    })();
+
+    const progressLabel = (() => {
+        const phase = updateProgress?.phase ?? "download";
+        const pct = progressPercent(updateProgress);
+        const label =
+            phase === "install"
+                ? t("ov_update_installing")
+                : phase === "extract"
+                  ? t("ov_update_extracting")
+                  : t("ov_update_downloading");
+        return pct !== null && phase !== "install" ? `${label} ${pct}%` : label;
+    })();
+
+    const updateBanner = downloadingUpdate ? (
+        <div className="update-banner update-banner-progress">
+            <span className="update-banner-dot" />
+            <div className="update-progress-body">
+                <span className="update-progress-label">{progressLabel}</span>
+                <div
+                    className={`update-progress-track${
+                        progressPercent(updateProgress) === null ? " indeterminate" : ""
+                    }`}
+                >
+                    <div
+                        className="update-progress-fill"
+                        style={
+                            progressPercent(updateProgress) !== null
+                                ? { width: `${progressPercent(updateProgress)}%` }
+                                : undefined
+                        }
+                    />
+                </div>
+            </div>
+        </div>
+    ) : update ? (
+        <div className="update-banner">
+            <span className="update-banner-dot" />
+            <span className="update-banner-text">
+                {updateInstallErr
+                    ? `${t("ov_update_failed")}: ${updateInstallErr}`
+                    : bannerText}
+            </span>
+            <button
+                className="update-banner-btn"
+                onClick={() =>
+                    void updateInstall.startInstall(update.latest, update.channel ?? null)
+                }
+            >
+                {t("ov_update_action")}
+            </button>
+            <button
+                className="update-banner-close"
+                title={t("ov_update_dismiss")}
+                onClick={dismissUpdate}
+            >
+                <IconClose />
+            </button>
+        </div>
+    ) : null;
+
+    return (
+        <div className={appClass} data-hidden={!documentVisible}>
+            <KisekiDefs />
+
+            <div className="atmos" aria-hidden="true">
+                <div className="mist-top" />
+            </div>
+
+            <header
+                className="topbar"
+                data-tauri-drag-region
+                onMouseDown={(event) => {
+                    // Explicit Tauri v2 drag start on primary single-click over
+                    // any non-interactive topbar chrome (e.g. empty brand/right
+                    // space or readout text) without blocking double-click
+                    // maximize or interactive controls.
+                    if (event.button !== 0 || event.detail > 1) return;
+                    const target = event.target as HTMLElement | null;
+                    if (target?.closest("button, a, input, select, nav")) {
+                        return;
+                    }
+                    void getCurrentWindow().startDragging();
+                }}
+                onDoubleClick={(event) => {
+                    if (!isWindows) return;
+                    // Only empty chrome should maximize: a double-click that
+                    // lands on a control (nav tab, brand toggle, input…) must
+                    // not also toggle the window.
+                    const target = event.target as HTMLElement | null;
+                    if (target?.closest("button, a, input, select, nav")) {
+                        return;
+                    }
+                    void getCurrentWindow().toggleMaximize();
+                }}
+            >
+                <div className="brand-area" data-tauri-drag-region>
+                    <button
+                        type="button"
+                        className="brand-btn"
+                        onClick={() => void toggleService()}
+                        title={brandTooltip}
+                        aria-label={brandTooltip}
+                    >
+                        <KisekiLiveLogo
+                            running={status.running}
+                            anim={logoAnim}
+                            animKey={logoAnimKey}
+                        />
+                        {display.showBrandLogo && (
+                            <span className="brand-name">{brandName}</span>
+                        )}
+                    </button>
+
+                    <TopbarStatus
+                        running={status.running}
+                        port={status.port}
+                        uptimeSecs={status.uptime_secs}
+                        visible={documentVisible && Boolean(display.showTopbarStatus)}
+                    />
+                </div>
+
+                <nav className="nav-shell" ref={navShellRef} aria-label="Primary">
+                    <span className="nav-slider" ref={navSliderRef} />
+                    {TOP_TABS.map((tab) => (
+                        <button
+                            key={tab.id}
+                            type="button"
+                            className={`nav-tab${section === tab.id ? " is-active-tab active" : ""}`}
+                            onClick={() => handleSectionChange(tab.id)}
+                        >
+                            {t(tab.labelKey)}
+                        </button>
                     ))}
                 </nav>
 
-                <main className="content">
-                    {tab === "overview" && (
+                {isWindows && <WindowControls />}
+                {!isWindows && (
+                    <div
+                        className="right-area"
+                        data-tauri-drag-region
+                        aria-hidden="true"
+                    />
+                )}
+            </header>
+
+            <main className="viewport">
+                <div className="canvas">
+                    {updateBanner}
+
+                    {section === "overview" && (
                         <Overview
                             addToast={addToast}
-                            update={update}
-                            onDismissUpdate={dismissUpdate}
-                            updateInstall={updateInstall}
+                            status={status}
                             onOpenBangumiMapping={handleOpenBangumiMapping}
+                            onOpenSync={handleOpenBangumiSync}
                         />
                     )}
-                    {SETTINGS_TABS.has(tab) && (
-                        <Settings
-                            section={tab as SectionTab}
-                            addToast={addToast}
-                            display={display}
-                            onDisplayChange={onDisplayChange}
-                            customIconUrl={customIconUrl}
-                            onCustomIconChange={setCustomIconUrl}
-                            onAbout={() => setShowAbout(true)}
-                            updateInstall={updateInstall}
-                            pendingMappingJump={mappingJump}
-                            onConsumeMappingJump={handleConsumeMappingJump}
-                        />
+
+                    {sectionSubTabs && (
+                        <>
+                            <div className="subnav-bar" key={section}>
+                                <div className="subnav-tabs" ref={subTabsRef}>
+                                    {sectionSubTabs.map((tab) => (
+                                        <button
+                                            key={tab.id}
+                                            type="button"
+                                            className={`subnav-tab${
+                                                activeSub === tab.id
+                                                    ? " is-active-tab active"
+                                                    : ""
+                                            }`}
+                                            onClick={() => handleSubChange(tab.id)}
+                                        >
+                                            {t(tab.labelKey)}
+                                        </button>
+                                    ))}
+                                    <span
+                                        className="subnav-slider"
+                                        ref={subSliderRef}
+                                        aria-hidden="true"
+                                    />
+                                </div>
+                            </div>
+
+                            {settingsLeaf ? (
+                                <Settings
+                                    section={settingsLeaf}
+                                    addToast={addToast}
+                                    display={display}
+                                    onDisplayChange={onDisplayChange}
+                                    customIconUrl={customIconUrl}
+                                    onCustomIconChange={setCustomIconUrl}
+                                    onAbout={() => setShowAbout(true)}
+                                    updateInstall={updateInstall}
+                                    pendingMappingJump={mappingJump}
+                                    onConsumeMappingJump={handleConsumeMappingJump}
+                                />
+                            ) : null}
+                        </>
                     )}
+
                     {/* Logs stays mounted so its buffer survives tab switches;
                         polling pauses while hidden via the `active` prop. */}
-                    <div style={{ display: tab === "logs" ? "contents" : "none" }}>
-                        <Logs active={tab === "logs"} addToast={addToast} />
+                    <div style={{ display: section === "logs" ? "contents" : "none" }}>
+                        <Logs
+                            active={section === "logs"}
+                            source={subs.logs === "mpv" ? "mpv" : "app"}
+                            onSourceChange={(sub) =>
+                                setSubs((prev) => ({ ...prev, logs: sub }))
+                            }
+                            addToast={addToast}
+                        />
                     </div>
-                </main>
-            </div>
+                </div>
+            </main>
 
             <div className="toast-area">
                 {toasts.map((tst) => (
@@ -1116,6 +1407,24 @@ export default function App() {
         } catch {
             // Standalone browser previews do not provide Tauri's webview API.
         }
+    }, [display]);
+
+    // Follow live OS theme / reduced-motion changes while `system` is selected.
+    useEffect(() => {
+        const queries: MediaQueryList[] = [];
+        try {
+            if (display.theme === "system") {
+                queries.push(window.matchMedia("(prefers-color-scheme: dark)"));
+            }
+            queries.push(window.matchMedia("(prefers-reduced-motion: reduce)"));
+        } catch {
+            return;
+        }
+        const onChange = () => applyDisplay(display);
+        for (const q of queries) q.addEventListener("change", onChange);
+        return () => {
+            for (const q of queries) q.removeEventListener("change", onChange);
+        };
     }, [display]);
 
     const updateDisplay = useCallback((patch: Partial<DisplaySettings>) => {

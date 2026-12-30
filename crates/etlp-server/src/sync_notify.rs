@@ -209,6 +209,15 @@ fn seed_record_id_floor(max_seen: u64) {
     NEXT_RECORD_ID.fetch_max(max_seen.saturating_add(1), Ordering::Relaxed);
 }
 
+/// Advance the record-id counter so it is at least `min_next_id`.
+///
+/// Called after restoring persisted recent-sync records on startup with the
+/// highest restored id plus one, guaranteeing ids minted by
+/// [`next_record_id`] can never collide with a restored record.
+pub fn seed_next_record_id(min_next_id: u64) {
+    let _ = NEXT_RECORD_ID.fetch_max(min_next_id, Ordering::Relaxed);
+}
+
 /// Current wall-clock timestamp in Unix milliseconds.
 #[must_use]
 pub fn now_timestamp_ms() -> u64 {
@@ -366,6 +375,68 @@ pub struct SyncPlatformResult {
     pub outcome: SyncOutcome,
 }
 
+/// Sanitized diagnostic snapshot attached to a failed, partially failed, or
+/// unmatched Bangumi sync record.
+///
+/// Every field is derived from media metadata, `[bangumi]` configuration, and
+/// the classified failure reason. Credentials, tokens, and server hosts/URLs
+/// are never captured here, so a record can be copied into a public issue
+/// without further redaction.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct BangumiSyncDiagnostic {
+    /// Series (or movie) title as reported by the media server.
+    #[serde(default)]
+    pub series_name: String,
+    /// Native/original title when the media server reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_title: Option<String>,
+    /// `"episode"` for TV entries, `"movie"` for movies.
+    #[serde(default)]
+    pub media_type: String,
+    /// Season number for TV entries (absent for movies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season_number: Option<u32>,
+    /// Episode numbers involved in this sync attempt.
+    #[serde(default)]
+    pub episodes: Vec<u32>,
+    /// TMDB id from the media server's provider ids, when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmdb_id: Option<String>,
+    /// Series first-air date reported by the media server (Emby/Jellyfin).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emby_series_premiere: Option<String>,
+    /// Episode (or movie) premiere date reported by the media server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emby_episode_air_date: Option<String>,
+    /// Series first-air date fetched from TMDB, when fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmdb_series_premiere: Option<String>,
+    /// Episode (or movie) air date fetched from TMDB, when fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tmdb_episode_air_date: Option<String>,
+    /// Effective `[bangumi].date_preference` (`"emby"` or `"tmdb"`).
+    #[serde(default)]
+    pub date_preference: String,
+    /// Effective `[bangumi].genres` pattern.
+    #[serde(default)]
+    pub genres: String,
+    /// Effective `[bangumi].title_search_fallback`.
+    #[serde(default)]
+    pub title_search_fallback: bool,
+    /// Effective `[bangumi].history_follow_media_server`.
+    #[serde(default)]
+    pub history_follow_media_server: bool,
+    /// Whether this attempt resolved through a user-pinned `subject_map` entry.
+    #[serde(default)]
+    pub subject_map_hit: bool,
+    /// Classified failure/skip reason shown to the user.
+    #[serde(default)]
+    pub reason: String,
+    /// Unix milliseconds when the diagnostic was captured.
+    #[serde(default)]
+    pub timestamp_ms: u64,
+}
+
 /// One media/season entry shown in the Overview recent-sync list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncRecord {
@@ -383,6 +454,10 @@ pub struct SyncRecord {
     #[serde(default)]
     pub is_movie: bool,
     pub results: Vec<SyncPlatformResult>,
+    /// Sanitized Bangumi diagnostic snapshot. `None` for records that succeeded
+    /// or were already watched, so persisted history carries no extra weight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bangumi_diagnostic: Option<BangumiSyncDiagnostic>,
 }
 
 impl SyncRecord {
@@ -938,6 +1013,59 @@ pub fn classify_media_server_error(err: &etlp_net::NetError) -> &'static str {
             REASON_REQUEST_FAILED
         }
     }
+}
+
+/// English display forms for the stored Chinese reason vocabulary produced by
+/// [`classify_sync_error`], [`classify_media_server_error`], and the
+/// `REASON_*` constants.
+const REASON_TRANSLATIONS: &[(&str, &str)] = &[
+    ("认证已过期", "Authentication expired"),
+    ("请求超时", "Request timed out"),
+    ("网络错误", "Network error"),
+    (
+        "未匹配到条目（可加 ID 映射）",
+        "No matching item (add an ID mapping)",
+    ),
+    ("未匹配到条目", "No matching item"),
+    ("媒体服务器条目不存在", "Media server item not found"),
+    ("服务端错误", "Server error"),
+    ("请求失败", "Request failed"),
+    ("响应解析失败", "Failed to parse response"),
+    ("本地读写失败", "Local read/write failed"),
+    ("未匹配到对应集", "No matching episode"),
+    ("账号已变更，已跳过同步", "Account changed, sync skipped"),
+    ("Bangumi 条目无主线集", "Bangumi entry has no main episodes"),
+];
+
+fn translate_reason_segment(segment: &str) -> Option<&'static str> {
+    let trimmed = segment.trim();
+    REASON_TRANSLATIONS
+        .iter()
+        .find(|(zh, _)| *zh == trimmed)
+        .map(|(_, en)| *en)
+}
+
+/// Render a stored failure/partial reason for display without mutating the
+/// persisted record. Chinese notifications keep the original wording; English
+/// notifications translate the known Chinese reason vocabulary, including
+/// `" / "`-joined multi-reason strings.
+fn display_reason(reason: &str, chinese: bool) -> String {
+    if chinese {
+        return reason.to_owned();
+    }
+    if let Some(en) = translate_reason_segment(reason) {
+        return en.to_owned();
+    }
+    if reason.contains(" / ") {
+        return reason
+            .split(" / ")
+            .map(|part| {
+                translate_reason_segment(part).unwrap_or_else(|| part.trim())
+            })
+            .collect::<Vec<_>>()
+            .join(" / ");
+    }
+    reason.to_owned()
 }
 
 /// Compress positive episode indices into sorted, deduplicated range segments
@@ -1697,7 +1825,7 @@ fn format_bgm_toast_line(
                 }
             }
             text.push_str(" · ");
-            text.push_str(reason);
+            text.push_str(&display_reason(reason, chinese));
             Some(text)
         }
         SyncOutcome::Failed {
@@ -1705,6 +1833,7 @@ fn format_bgm_toast_line(
             reason,
             ..
         } => {
+            let reason = display_reason(reason, chinese);
             let show_target = !single_show
                 || same_show_multi_season
                 || (!target_title.is_empty()
@@ -1841,6 +1970,7 @@ fn format_trakt_toast_line(
             reason,
             ..
         } => {
+            let reason = display_reason(reason, chinese);
             let mut parts = Vec::new();
             let prefix = scope_prefix(target_title);
             if !prefix.is_empty() {
@@ -1871,6 +2001,7 @@ fn format_trakt_toast_line(
             reason,
             ..
         } => {
+            let reason = display_reason(reason, chinese);
             if !single_show && !target_title.is_empty() {
                 Some(format!("Trakt ✗ {target_title} · {reason}"))
             } else if let Some(season) =
@@ -2031,6 +2162,7 @@ mod tests {
             timestamp_ms: 1,
             items: vec![SyncRecord {
                 id: 1,
+                bangumi_diagnostic: None,
                 timestamp_ms: 1,
                 title: "药屋少女的呢喃 S1".to_owned(),
                 series_title: "药屋少女的呢喃".to_owned(),
@@ -2152,6 +2284,7 @@ mod tests {
             timestamp_ms: 1,
             items: vec![SyncRecord {
                 id: 1,
+                bangumi_diagnostic: None,
                 timestamp_ms: 1,
                 title: String::new(),
                 series_title: String::new(),
@@ -2237,6 +2370,7 @@ mod tests {
             timestamp_ms: 1,
             items: vec![SyncRecord {
                 id: 1,
+                bangumi_diagnostic: None,
                 timestamp_ms: 1,
                 title: "铁旅！邂逅铁道少女 S1".to_owned(),
                 series_title: "铁旅！邂逅铁道少女".to_owned(),
@@ -2296,6 +2430,7 @@ mod tests {
             timestamp_ms: 1,
             items: vec![SyncRecord {
                 id: 2,
+                bangumi_diagnostic: None,
                 timestamp_ms: 1,
                 title: "药屋少女的呢喃 S1".to_owned(),
                 series_title: "药屋少女的呢喃".to_owned(),
@@ -2340,6 +2475,7 @@ mod tests {
             timestamp_ms: 1,
             items: vec![SyncRecord {
                 id: 3,
+                bangumi_diagnostic: None,
                 timestamp_ms: 1,
                 title: "疯狂动物城2".to_owned(),
                 series_title: "疯狂动物城2".to_owned(),
@@ -2387,6 +2523,7 @@ mod tests {
             items: vec![
                 SyncRecord {
                     id: 1,
+                    bangumi_diagnostic: None,
                     timestamp_ms: 1,
                     title: "进击的巨人 S1".to_owned(),
                     series_title: "进击的巨人".to_owned(),
@@ -2419,6 +2556,7 @@ mod tests {
                 },
                 SyncRecord {
                     id: 2,
+                    bangumi_diagnostic: None,
                     timestamp_ms: 1,
                     title: "进击的巨人 S2".to_owned(),
                     series_title: "进击的巨人".to_owned(),
@@ -2451,6 +2589,7 @@ mod tests {
                 },
                 SyncRecord {
                     id: 3,
+                    bangumi_diagnostic: None,
                     timestamp_ms: 1,
                     title: "进击的巨人 S3".to_owned(),
                     series_title: "进击的巨人".to_owned(),
@@ -2598,6 +2737,7 @@ mod tests {
             timestamp_ms: 0,
             items: vec![SyncRecord {
                 id: 1,
+                bangumi_diagnostic: None,
                 timestamp_ms: 0,
                 title: "凡人修仙传 S1".to_owned(),
                 series_title: "凡人修仙传".to_owned(),
@@ -2692,6 +2832,7 @@ mod tests {
             timestamp_ms: 0,
             items: vec![SyncRecord {
                 id: 1,
+                bangumi_diagnostic: None,
                 timestamp_ms: 0,
                 title: "剧A".to_owned(),
                 series_title: "剧A".to_owned(),
@@ -2739,6 +2880,7 @@ mod tests {
                 }
                 SyncRecord {
                     id: u64::try_from(i).unwrap_or(0),
+                    bangumi_diagnostic: None,
                     timestamp_ms: 0,
                     title: format!("剧{i} S1"),
                     series_title: format!("剧{i}"),
@@ -2768,6 +2910,7 @@ mod tests {
             items: vec![
                 SyncRecord {
                     id: 1,
+                    bangumi_diagnostic: None,
                     timestamp_ms: 0,
                     title: "旧剧 S1".to_owned(),
                     series_title: "旧剧".to_owned(),
@@ -2790,6 +2933,7 @@ mod tests {
                 },
                 SyncRecord {
                     id: 2,
+                    bangumi_diagnostic: None,
                     timestamp_ms: 0,
                     title: "新剧 S1".to_owned(),
                     series_title: "新剧".to_owned(),
@@ -2821,6 +2965,7 @@ mod tests {
             timestamp_ms: 1,
             items: vec![SyncRecord {
                 id: 1,
+                bangumi_diagnostic: None,
                 timestamp_ms: 1,
                 title: "某电影".to_owned(),
                 series_title: "某电影".to_owned(),
@@ -2853,6 +2998,7 @@ mod tests {
             timestamp_ms: 2,
             items: vec![SyncRecord {
                 id: 2,
+                bangumi_diagnostic: None,
                 timestamp_ms: 2,
                 title: "剧集 S1".to_owned(),
                 series_title: "剧集".to_owned(),
@@ -3010,6 +3156,7 @@ mod tests {
             timestamp_ms: 1,
             items: vec![SyncRecord {
                 id: 1,
+                bangumi_diagnostic: None,
                 timestamp_ms: 1,
                 title: "铁旅！邂逅铁道少女 S1".to_owned(),
                 series_title: "铁旅！邂逅铁道少女".to_owned(),
@@ -3043,6 +3190,7 @@ mod tests {
             items: vec![
                 SyncRecord {
                     id: 1,
+                    bangumi_diagnostic: None,
                     timestamp_ms: 2,
                     title: "ShowA S1".to_owned(),
                     series_title: "ShowA".to_owned(),
@@ -3064,6 +3212,7 @@ mod tests {
                 },
                 SyncRecord {
                     id: 2,
+                    bangumi_diagnostic: None,
                     timestamp_ms: 2,
                     title: "ShowA S2".to_owned(),
                     series_title: "ShowA".to_owned(),
@@ -3085,6 +3234,7 @@ mod tests {
                 },
                 SyncRecord {
                     id: 3,
+                    bangumi_diagnostic: None,
                     timestamp_ms: 2,
                     title: "ShowB S1".to_owned(),
                     series_title: "ShowB".to_owned(),
@@ -3122,6 +3272,7 @@ mod tests {
             items: vec![
                 SyncRecord {
                     id: 1,
+                    bangumi_diagnostic: None,
                     timestamp_ms: 3,
                     title: "ShowA S1".to_owned(),
                     series_title: "ShowA".to_owned(),
@@ -3143,6 +3294,7 @@ mod tests {
                 },
                 SyncRecord {
                     id: 2,
+                    bangumi_diagnostic: None,
                     timestamp_ms: 3,
                     title: "ShowA S2".to_owned(),
                     series_title: "ShowA".to_owned(),
@@ -3219,6 +3371,7 @@ mod tests {
     fn notification_bgm_failed_empty_target_title_has_no_dangling_colon() {
         let mk_rec = |id: u64, title: &str, outcome: SyncOutcome| SyncRecord {
             id,
+            bangumi_diagnostic: None,
             timestamp_ms: 1,
             title: title.to_owned(),
             series_title: title.to_owned(),
@@ -3273,6 +3426,7 @@ mod tests {
                 .iter()
                 .map(|&id| SyncRecord {
                     id,
+                    bangumi_diagnostic: None,
                     timestamp_ms: id,
                     title: format!("Show {id}"),
                     series_title: format!("Show {id}"),
@@ -3450,5 +3604,270 @@ mod tests {
         let mut store = SyncHistoryStore::new(blocker.join("data"));
         assert!(store.append_batch(&history_batch(&[1])).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── seed_next_record_id ──────────────────────────────────────────────────
+
+    #[test]
+    fn seed_next_record_id_only_moves_the_counter_forward() {
+        // Seed far in the future, then confirm the next allocation lands past
+        // it (no collision with restored history ids).
+        super::seed_next_record_id(9_000_000);
+        let first = super::next_record_id();
+        assert!(first >= 9_000_000);
+        let second = super::next_record_id();
+        assert!(second > first);
+
+        // A lower seed must never rewind the counter.
+        let before = super::next_record_id();
+        super::seed_next_record_id(1);
+        let after = super::next_record_id();
+        assert!(after > before);
+    }
+
+    // ── BangumiSyncDiagnostic ────────────────────────────────────────────────
+
+    fn sample_diagnostic() -> super::BangumiSyncDiagnostic {
+        super::BangumiSyncDiagnostic {
+            series_name: "药屋少女的呢喃".to_owned(),
+            original_title: Some("薬屋のひとりごと".to_owned()),
+            media_type: "episode".to_owned(),
+            season_number: Some(1),
+            episodes: vec![5, 6],
+            tmdb_id: Some("211089".to_owned()),
+            emby_series_premiere: Some("2023-10-22".to_owned()),
+            emby_episode_air_date: Some("2023-11-19".to_owned()),
+            tmdb_series_premiere: Some("2023-10-21".to_owned()),
+            tmdb_episode_air_date: Some("2023-11-18".to_owned()),
+            date_preference: "emby".to_owned(),
+            genres: "动画|anime".to_owned(),
+            title_search_fallback: true,
+            history_follow_media_server: false,
+            subject_map_hit: true,
+            reason: "未匹配到条目（可加 ID 映射）".to_owned(),
+            timestamp_ms: 1_700_000_000_000,
+        }
+    }
+
+    fn record_with_diagnostic(
+        diag: Option<super::BangumiSyncDiagnostic>,
+    ) -> super::SyncRecord {
+        super::SyncRecord {
+            id: 7,
+            bangumi_diagnostic: diag,
+            timestamp_ms: 1_700_000_000_000,
+            title: "药屋少女的呢喃 S1".to_owned(),
+            series_title: "药屋少女的呢喃".to_owned(),
+            season_label: Some("S1".to_owned()),
+            watched_summary: String::new(),
+            backfill_count: 0,
+            is_movie: false,
+            results: vec![super::SyncPlatformResult {
+                platform: super::SyncPlatform::Bangumi,
+                outcome: super::SyncOutcome::Failed {
+                    target_title: "药屋少女的呢喃".to_owned(),
+                    reason: "未匹配到条目（可加 ID 映射）".to_owned(),
+                    url: None,
+                    open_mapping: true,
+                    mapping_hint: Some(
+                        "tmdb:211089|type:tv|S1 -> bgm:".to_owned(),
+                    ),
+                    search_url: None,
+                },
+            }],
+        }
+    }
+
+    #[test]
+    fn diagnostic_round_trips_through_json()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let record = record_with_diagnostic(Some(sample_diagnostic()));
+        let json = serde_json::to_string(&record)?;
+        let back: super::SyncRecord = serde_json::from_str(&json)?;
+        assert_eq!(back, record);
+        assert_eq!(back.bangumi_diagnostic, Some(sample_diagnostic()));
+        // Optional fields are omitted from the wire format when absent.
+        let lean = super::BangumiSyncDiagnostic {
+            series_name: "OnlyName".to_owned(),
+            media_type: "movie".to_owned(),
+            timestamp_ms: 1,
+            ..Default::default()
+        };
+        let lean_json = serde_json::to_string(&lean)?;
+        assert!(!lean_json.contains("original_title"));
+        assert!(!lean_json.contains("tmdb_id"));
+        assert!(!lean_json.contains("emby_episode_air_date"));
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostic_is_omitted_when_none()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let record = record_with_diagnostic(None);
+        let json = serde_json::to_string(&record)?;
+        assert!(!json.contains("bangumi_diagnostic"));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_record_json_without_diagnostic_still_deserializes()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        // Exactly what an older build wrote: no `bangumi_diagnostic` key.
+        let legacy = serde_json::json!({
+            "id": 3,
+            "timestamp_ms": 1_700_000_000_000u64,
+            "title": "进击的巨人 S1",
+            "series_title": "进击的巨人",
+            "season_label": "S1",
+            "watched_summary": "E25",
+            "backfill_count": 4,
+            "is_movie": false,
+            "results": [{
+                "platform": "bangumi",
+                "outcome": {
+                    "kind": "succeeded",
+                    "target_title": "进击的巨人",
+                    "episodes_summary": "E25"
+                }
+            }]
+        });
+        let record: super::SyncRecord = serde_json::from_value(legacy)?;
+        assert_eq!(record.id, 3);
+        assert_eq!(record.bangumi_diagnostic, None);
+        assert_eq!(record.results.len(), 1);
+
+        // Unknown future fields are ignored rather than fatal.
+        let with_extra = serde_json::json!({
+            "id": 4,
+            "timestamp_ms": 1,
+            "title": "t",
+            "results": [],
+            "some_future_field": { "nested": true }
+        });
+        let record: super::SyncRecord = serde_json::from_value(with_extra)?;
+        assert_eq!(record.bangumi_diagnostic, None);
+        Ok(())
+    }
+
+    #[test]
+    fn diagnostic_defaults_fill_missing_fields()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        // A partially populated diagnostic (older/newer schema) still parses.
+        let partial = serde_json::json!({
+            "series_name": "Show",
+            "media_type": "episode",
+            "reason": "未匹配到条目（可加 ID 映射）"
+        });
+        let diag: super::BangumiSyncDiagnostic =
+            serde_json::from_value(partial)?;
+        assert_eq!(diag.series_name, "Show");
+        assert_eq!(diag.media_type, "episode");
+        assert!(diag.episodes.is_empty());
+        assert!(!diag.subject_map_hit);
+        assert!(!diag.title_search_fallback);
+        assert_eq!(diag.timestamp_ms, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn known_chinese_reasons_translate_only_when_english_requested() {
+        for (zh, en) in super::REASON_TRANSLATIONS {
+            let english = super::display_reason(zh, false);
+            assert_eq!(english, *en);
+            assert!(!english.contains(*zh));
+            assert_eq!(super::display_reason(zh, true), *zh);
+        }
+        assert_eq!(
+            super::display_reason("请求超时 / 认证已过期", false),
+            "Request timed out / Authentication expired"
+        );
+        assert_eq!(
+            super::display_reason("unknown reason", false),
+            "unknown reason"
+        );
+        assert_eq!(
+            super::display_reason("请求超时 / 认证已过期", true),
+            "请求超时 / 认证已过期"
+        );
+    }
+
+    #[test]
+    fn english_notification_translates_failed_reasons_without_changing_record()
+    {
+        let record = super::SyncRecord {
+            id: 1,
+            bangumi_diagnostic: None,
+            timestamp_ms: 0,
+            title: "Show S1".to_owned(),
+            series_title: "Show".to_owned(),
+            season_label: Some("S1".to_owned()),
+            watched_summary: "E1".to_owned(),
+            backfill_count: 0,
+            is_movie: false,
+            results: vec![
+                super::SyncPlatformResult {
+                    platform: super::SyncPlatform::Bangumi,
+                    outcome: super::SyncOutcome::Failed {
+                        target_title: "Show".to_owned(),
+                        reason: "未匹配到条目（可加 ID 映射）".to_owned(),
+                        url: None,
+                        open_mapping: true,
+                        mapping_hint: None,
+                        search_url: None,
+                    },
+                },
+                super::SyncPlatformResult {
+                    platform: super::SyncPlatform::Trakt,
+                    outcome: super::SyncOutcome::Failed {
+                        target_title: "Show".to_owned(),
+                        reason: "请求超时 / 认证已过期".to_owned(),
+                        url: None,
+                        open_mapping: false,
+                        mapping_hint: None,
+                        search_url: None,
+                    },
+                },
+            ],
+        };
+        let batch = super::SyncBatchSummary {
+            timestamp_ms: 0,
+            items: vec![record],
+        };
+
+        let en =
+            format_notification(&batch, SyncNotifyMode::FailureOnly, false)
+                .unwrap();
+        assert!(
+            en.body.contains("No matching item (add an ID mapping)"),
+            "body was: {}",
+            en.body
+        );
+        assert!(
+            en.body
+                .contains("Request timed out / Authentication expired"),
+            "body was: {}",
+            en.body
+        );
+        for zh in ["未匹配到条目", "请求超时", "认证已过期"] {
+            assert!(!en.body.contains(zh), "body was: {}", en.body);
+        }
+
+        // The stored record keeps its original Chinese reason, and the Chinese
+        // notification wording is unchanged.
+        let stored_reason = batch
+            .items
+            .first()
+            .and_then(|r| r.results.first())
+            .and_then(|r| match &r.outcome {
+                super::SyncOutcome::Failed { reason, .. } => {
+                    Some(reason.as_str())
+                }
+                _ => None,
+            });
+        assert_eq!(stored_reason, Some("未匹配到条目（可加 ID 映射）"));
+        let zh = format_notification(&batch, SyncNotifyMode::FailureOnly, true)
+            .unwrap();
+        assert!(zh.body.contains("未匹配到条目（可加 ID 映射）"));
+        assert!(zh.body.contains("请求超时 / 认证已过期"));
     }
 }

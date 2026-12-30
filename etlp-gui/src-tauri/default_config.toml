@@ -23,6 +23,9 @@ player_path = ""
 # Mask sensitive tokens (API keys, hostnames) in log output.
 mix_log = true
 
+# Local deviation: keep the pre-Kiseki default ("debug"), not upstream's
+# "info". Matches the built-in struct default and the CLI template, so
+# deleting this line does not silently reduce logging.
 log_level = "debug"
 
 # Rotate the log file once it exceeds this size, in megabytes (20–200).
@@ -47,8 +50,6 @@ completion_percent = 90
 resume_rewind_sec = 2
 redirect_check_host = []
 
-# Disable the playlist when the current episode is the last available one.
-last_ep_disable_playlist = true
 version_prefer = [
   "mawen1250", "LittleBakas!", "ANE", "Fussoir", "Henshin", "ANK-Raws",
   "Beatrice-Raws", "VCB", "ADE", "简繁特效", "Nest", "philosophy-raws",
@@ -73,7 +74,27 @@ subtitle_priority = [
   "喵萌", "桜都", "豌豆", "简繁日", "简日", "双语", "简", "simp",
   "中", "zh-Hans", "chi", "ass", "srt", "sup", "und"
 ]
+# Local deviation: keep the pre-Kiseki default (true), not upstream's
+# false, so self-signed media servers keep working as before. Matches
+# the built-in struct default and the CLI template, so deleting this
+# line does not silently re-enable certificate verification.
 skip_certificate_verify = true
+
+# Extra hostnames accepted by the local HTTP server when bound to loopback
+# (localhost and IP literals are always allowed).
+# allowed_hosts = ["nas.local"]
+
+# Shared token required by GET /send_media_file and, on non-loopback
+# binds (CLI --host), by remote peers for every route except the health
+# probe (Authorization: Bearer or ?token=). Unset/empty rejects those
+# requests; on a non-loopback bind the token must be at least 16
+# characters (use a long random value) or the CLI refuses to start.
+# Loopback peers never need it — so a reverse proxy/tunnel forwarding
+# to the loopback port bypasses it entirely: never expose the port
+# that way unless the proxy authenticates every client itself. A
+# non-loopback bind is plain HTTP (token sent unencrypted): trusted
+# LAN/VPN only, never the open internet.
+# http_server_token = "replace-with-a-long-random-token"
 
 # ── Playlist ────────────────────────────────────────────────────────────────────
 
@@ -127,6 +148,7 @@ DSNP|HiveWeb|B站仮面ライダーX酱|Suzuya-Raws|前伪汉化组|RLWeb|SourGr
 
 [gui]
 speed_limit_mb = 0
+
 
 # Launch hidden to the tray instead of showing the main window (pairs with
 # OS autostart for a quiet login).

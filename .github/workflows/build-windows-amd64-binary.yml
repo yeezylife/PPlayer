@@ -20,6 +20,8 @@ jobs:
       - name: Build binary
         shell: bash
         run: bash scripts/build-windows-binary.sh --arch amd64
+        env:
+          KISEKI_TRAKT_CLIENT_ID: ${{ secrets.KISEKI_TRAKT_CLIENT_ID }}
 
 
       - uses: actions/setup-go@v6

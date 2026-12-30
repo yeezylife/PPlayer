@@ -78,8 +78,6 @@ pub struct EmbyParseConfig {
     pub subtitle_priority: Vec<String>,
     /// `dev.pretty_title` — prepend the Emby title to the file name.
     pub pretty_title: bool,
-    /// `dev.last_ep_disable_playlist` — last episode disables the playlist.
-    pub last_ep_disable_playlist: bool,
     /// `[playlist] version_filter` — regex selecting one version per episode.
     pub version_filter: String,
     /// `dev.version_prefer_for_playlist` — fill remaining episodes by
@@ -118,7 +116,6 @@ impl EmbyParseConfig {
             version_prefer: config.dev.version_prefer.clone(),
             subtitle_priority: config.dev.subtitle_priority.clone(),
             pretty_title: config.dev.pretty_title,
-            last_ep_disable_playlist: config.dev.last_ep_disable_playlist,
             version_filter: config.playlist.version_filter.clone(),
             version_prefer_for_playlist: config.dev.version_prefer_for_playlist,
             sub_extract_priority: config.dev.sub_extract_priority.clone(),
@@ -721,14 +718,7 @@ pub async fn parse_received_data_emby(
         0.0
     };
 
-    let episodes = &received.extra_data.episodes_info;
-    let is_multiple_episodes = !(config.last_ep_disable_playlist
-        && episodes.last().is_some_and(|last| {
-            last.index_number.is_some()
-                && last.index_number == main_ep.index_number
-                && (last.parent_index_number.is_none()
-                    || last.parent_index_number == main_ep.parent_index_number)
-        }));
+    let is_multiple_episodes = true;
 
     let intro = intro_markers(main_ep);
     let chapters = parse_chapters(main_ep);
@@ -876,7 +866,6 @@ mod tests {
         let config = EmbyParseConfig {
             subtitle_priority: vec!["简".to_owned()],
             pretty_title: true,
-            last_ep_disable_playlist: true,
             ..EmbyParseConfig::default()
         };
         let http = HttpClient::new().expect("client");
@@ -1449,13 +1438,13 @@ mod tests {
     }
 
     #[test]
-    fn last_episode_disables_playlist() {
+    fn last_episode_keeps_playlist_enabled() {
         let mut received: ReceivedData =
             serde_json::from_str(SAMPLE).expect("payload");
         // Make the current (main) episode the last in the list.
         received.extra_data.main_ep_info.index_number = Some(2);
         let data = parse_sample(&received);
-        assert!(!data.is_multiple_episodes);
+        assert!(data.is_multiple_episodes);
     }
 
     #[test]

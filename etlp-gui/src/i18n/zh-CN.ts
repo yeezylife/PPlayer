@@ -2,22 +2,6 @@ export const zhCN = {
     // App
     app_name: "Kiseki",
 
-    // Nav
-    nav_overview: "概览",
-    nav_player: "播放器",
-    nav_version_prefer: "版本偏好",
-    nav_network: "网络",
-    nav_config: "配置",
-    nav_system: "系统",
-    nav_logs: "日志",
-    nav_sec_play: "播放",
-    nav_sec_settings: "设置",
-    nav_sec_sync: "同步",
-    nav_bangumi: "Bangumi",
-    nav_trakt: "Trakt",
-    nav_sec_debug: "调试",
-    nav_download: "下载",
-
     // Common
     add: "添加",
     add_placeholder: "输入后按 Enter 添加",
@@ -48,6 +32,7 @@ export const zhCN = {
     ov_stop: "停止",
     ov_recent_sync: "最近同步",
     ov_recent_sync_clear: "清空",
+    ov_recent_sync_clear_failed: "清空最近同步记录失败",
     ov_recent_sync_empty: "暂无同步记录",
     ov_recent_sync_completed: "完播同步",
     ov_recent_sync_backfill: "历史回填",
@@ -58,6 +43,7 @@ export const zhCN = {
     ov_recent_sync_open_link_tip: "打开链接",
     ov_recent_sync_multi_bgm: "命中 {count} 个 Bangumi 条目",
     ov_recent_sync_movie: "电影",
+    ov_recent_sync_backfill_eps: "回补 {range}",
     ov_recent_sync_plus_eps: "+{count} 集",
 
     // Toasts
@@ -125,9 +111,6 @@ export const zhCN = {
     vp_max_eps: "单次最大集数",
     vp_max_eps_desc:
         "单次播放最多加入播放列表的集数，超过此数量时截断；0 或留空表示不限制（推荐 10–100）",
-    vp_last_ep: "最后一集禁用列表",
-    vp_last_ep_desc:
-        "开启：播放本季最后一集时不构建播放列表，只打开当前这一集（后面已无可连播的集数）；关闭：任何集数都构建播放列表（当前集 + 后续集）",
     vp_filter: "版本指纹",
     vp_filter_desc:
         "从当前播放文件的路径中提取版本特征作为「指纹」，播放列表只保留命中完全相同特征集合的后续集，从而让整季自动锁定到同一版本。例：正则包含「TeamX|1080p」，当前文件命中了 TeamX 和 1080p 两个特征，则只有路径同样包含这两个词的集数进入播放列表（留空不限制）",
@@ -226,29 +209,17 @@ export const zhCN = {
     sys_trakt: "Trakt.tv 播放记录同步",
     sys_trakt_sync_note:
         "播放结束后自动同步到 Trakt：进度达到已播放判定阈值（默认 90%）才标记为「已看」，不足则不标记；媒体服务器中此前已看完的本季其他剧集会一并补标，已标记过的不会重复。不足完播阈值时会记住播放位置方便下次接着看，并在「继续观看」里显示同剧下一集；重看同一集是否再次记录由下方的「允许重复标记」开关控制",
-    sys_trakt_dashboard: "打开 Trakt 面板",
     sys_trakt_enabled: "启用 Trakt 同步",
     sys_trakt_enabled_desc: "关闭后不再同步任何观看数据到 Trakt",
-    sys_trakt_setup_title: "配置步骤",
-    sys_trakt_setup_step1:
-        "1. 填入 Trakt 应用 ID（新版 PKCE 应用无需密钥；旧版带密钥应用或公共凭据可同时填入密钥），可在 Trakt 创建应用：",
-    sys_trakt_setup_link: "trakt.tv/oauth/applications",
-    sys_trakt_setup_step2:
-        "2. 在 Trakt 创建应用时，将「Redirect uri」设为下方地址（新版无密钥 PKCE 授权依赖此回调地址；填写密钥走设备码授权时无需匹配）：",
-    sys_trakt_setup_step3:
-        "3. 填完下方配置后，点击右上角「刷新授权」，在弹出的网页中确认即可完成登录",
-    sys_trakt_setup_copy: "复制",
-    sys_trakt_setup_copied: "已复制重定向链接",
     sys_trakt_setup_copy_failed: "复制失败，请手动选择复制",
     sys_trakt_id: "应用 ID",
-    sys_trakt_id_desc: "在 trakt.tv 创建应用后获取；留空禁用",
-    sys_trakt_id_placeholder: "留空禁用 Trakt 集成",
+    sys_trakt_id_desc:
+        "可选：留空默认使用 Kiseki 内置登录；仅在使用自建 Trakt 应用时填写",
+    sys_trakt_id_placeholder: "可选：自建 Trakt 应用的 Client ID",
     sys_trakt_secret: "应用密钥",
-    sys_trakt_secret_desc: "可选：新版 PKCE 应用留空即可；填写后将使用旧版设备码授权",
-    sys_trakt_secret_placeholder: "可选（新版 PKCE 应用留空）",
-    sys_trakt_user: "用户名",
-    sys_trakt_user_desc: "你的 Trakt 用户名（不是显示昵称）",
-    sys_trakt_user_placeholder: "例：your_trakt_user",
+    sys_trakt_secret_desc:
+        "可选：使用自定义 Trakt 机密应用时填写；留空走无密钥设备码登录",
+    sys_trakt_secret_placeholder: "可选：自建应用的 Client Secret",
     sys_trakt_host: "启用域名",
     sys_trakt_host_desc:
         '逗号分隔的域名关键词，留空禁用；如 emby.local, 192.168.1；填 "." 启用全部',
@@ -428,11 +399,9 @@ export const zhCN = {
     sys_privacy: "隐私",
     sys_no_progress: "禁止上报播放进度",
     sys_no_progress_desc: "开启后不向 Emby/Jellyfin 服务器发送播放进度",
-    sys_accent: "主题颜色",
-    sys_accent_desc: "界面强调色，影响按钮、激活态及徽章颜色",
-    sys_accent_auto: "跟随主题",
     sys_brand_logo: "显示品牌区域",
-    sys_brand_logo_desc: "关闭后隐藏 Tab 上方的品牌 Logo 和名称，菜单会自动上移",
+    sys_brand_logo_desc:
+        "关闭后隐藏顶栏 Kiseki 图标旁的品牌名称文字；图标本身仍是本地服务开关",
     sys_brand_name: "品牌名称",
     sys_brand_name_desc: "留空时自动使用内置多语言品牌名",
     sys_app_icon: "自定义图标",
@@ -444,14 +413,10 @@ export const zhCN = {
     sys_app_icon_too_small: "图片分辨率过低（{size}），至少需要 512x512",
     sys_app_icon_invalid: "请选择有效的 PNG 图片",
     sys_ui_style: "视觉风格",
-    sys_ui_style_desc: "选择不同的无框一体暗色配色方案",
+    sys_ui_style_desc: "Kiseki 品牌原生风格（同时保留 12 套老风格兼容）",
     sys_ui_style_classic: "Obsidian",
     sys_ui_style_charcoal: "Charcoal",
     sys_ui_style_slate: "Slate",
-    sys_accent_nav: "侧栏选中强调色",
-    sys_accent_nav_desc: "开启后左侧当前选中项使用强调色高亮；关闭时使用中性浅底高亮",
-    sys_material_opacity: "材质强度",
-    sys_material_opacity_desc: "0% 融入窗口底色，100% 显示最实的面板材质",
     sys_live_backdrop: "实时背景模糊",
     sys_live_backdrop_desc:
         "关闭时使用静态材质以保持滚动稳定；开启后真实模糊窗口下方内容，但需要更高性能",
@@ -531,4 +496,115 @@ export const zhCN = {
     sys_tmdb_key_desc: "TMDB API Key，用于在同步时可以获取媒体服务器缺少的元数据",
     sys_tmdb_api_link: "在此创建 API 密钥",
     sys_tmdb_key_placeholder: "",
+
+    // ── Brand refresh (v7) ────────────────────────────────────────────────────
+    // Topbar navigation
+    nav_top_overview: "轨迹",
+    nav_top_play: "播放",
+    nav_top_sync: "同步",
+    nav_top_logs: "日志",
+    nav_top_prefs: "偏好",
+    sub_player: "播放器",
+    sub_version_prefer: "版本与字幕偏好",
+    sub_bangumi: "Bangumi",
+    sub_trakt: "Trakt",
+    sub_logs_app: "Kiseki 日志",
+    sub_logs_mpv: "mpv 日志",
+    sub_prefs_system: "系统与外观",
+    sub_prefs_network: "网络与路径",
+    sub_prefs_config: "配置文件",
+    topbar_brand_running_tip: "点击停止本地服务（{addr} · 已运行 {uptime}）",
+    topbar_brand_stopped_tip: "点击启动本地服务",
+
+    // Appearance
+    sys_ui_style_kiseki: "Kiseki（默认）",
+    sys_nav_style: "顶栏导航样式",
+    sys_nav_style_desc: "轻框胶囊或无框微亮",
+    sys_nav_style_boxed: "轻框胶囊",
+    sys_nav_style_flat: "无框微亮",
+    sys_bg_atmos: "背景氛围",
+    sys_bg_atmos_desc: "纯净无雾 / 双角极淡雾面 / 顶部模糊微雾",
+    sys_bg_atmos_none: "纯净无雾（默认）",
+    sys_bg_atmos_corners: "双角极淡雾面",
+    sys_bg_atmos_mist: "顶部模糊微雾",
+    sys_motion_level: "动态效果",
+    sys_motion_level_desc: "控制 Logo 柔和轨道与转场动效，自动遵循系统减弱动态设置",
+    sys_motion_level_flow10: "标准（含极慢轨道）",
+    sys_motion_level_instant: "仅启停瞬间",
+    sys_motion_level_static: "减弱动效（静态）",
+    sys_topbar_status: "顶栏显示端口与运行时长",
+    sys_topbar_status_desc:
+        "开启后在 Kiseki 图标旁显示本地地址与运行时长；关闭时仍可在悬停提示中查看",
+
+    // Network & paths
+    net_proxy_section: "代理",
+    net_download_section: "下载与预加载",
+
+    // Overview timeline
+    ov_day_today: "今天",
+    ov_day_yesterday: "昨天",
+    ov_recent_sync_partial: "部分同步",
+    ov_target_unmatched: "未匹配条目 · 绑定映射",
+    ov_target_search: "搜索",
+    ov_target_backfill_items: "+{count} 回补条目",
+    ov_diag_copy: "复制诊断",
+    ov_diag_copy_tip: "复制脱敏诊断信息（便于问题反馈）",
+    ov_diag_copied: "已复制诊断信息",
+    ov_diag_copy_failed: "复制诊断信息失败",
+    ov_empty_stopped_title: "本地服务已停止",
+    ov_empty_stopped_sub: "点按左上角 Kiseki 图标即可随时重新启动本地服务。",
+    ov_empty_waiting_title: "等待观影轨迹",
+    ov_empty_waiting_sub:
+        "在 Emby 或 Jellyfin 网页端开始播放，同步记录会静默汇聚在这里。",
+    ov_empty_ready_title: "本地桥接已就绪",
+    ov_empty_ready_sub:
+        "当前未开启任何同步服务，Kiseki 只安静地把网页播放交给你本机的播放器。",
+    ov_empty_ready_cta: "按需开启 Bangumi / Trakt 同步 →",
+
+    // Logs diagnostics
+    logs_diag_copy: "复制最近异常诊断",
+    logs_diag_copy_tip: "复制最近一次 Bangumi 异常记录的脱敏诊断 Markdown",
+    logs_diag_copied: "已复制诊断信息",
+    logs_diag_none: "暂无近期异常诊断可复制",
+
+    // Trakt one-click device auth
+    test_connection: "测试连接",
+    sys_trakt_connection: "Trakt 账号连接",
+    sys_trakt_connection_desc: "使用 Kiseki 内置应用一键登录，无需填写任何密钥",
+    sys_trakt_credentials: "Trakt 凭据",
+    sys_trakt_custom_client_desc: "正在使用你在 Trakt 自行注册的应用凭据",
+    trakt_login: "登录 Trakt",
+    trakt_login_waiting: "等待浏览器确认…",
+    trakt_login_cancel: "取消",
+    trakt_login_code_hint: "若页面未自动填入代码：{code}（点击复制）",
+    trakt_login_opened: "已在浏览器打开激活页面，请确认授权",
+    trakt_login_failed: "登录 Trakt 失败",
+    trakt_code_copied: "已复制授权码",
+    trakt_connected: "已连接",
+    trakt_connected_user: "已连接 · @{username}",
+    trakt_reauth: "重新登录",
+    trakt_switch_builtin: "改用 Kiseki 内置登录",
+    trakt_switched_builtin: "已改用 Kiseki 内置登录",
+    trakt_custom_client_tag: "自定义 Client ID",
+    trakt_advanced_title: "高级：使用自定义 Trakt API 应用",
+    trakt_advanced_desc: "仅当你想使用自己在 trakt.tv 注册的应用时才需要填写",
+    trakt_invalid_client: "当前 Client ID 无效，可一键改用 Kiseki 内置登录。",
+    trakt_invalid_client_custom:
+        "当前 Client ID 无效，请检查「高级」中填写的自建应用 Client ID 与 Client Secret。",
+    trakt_no_client: "当前构建未内置 Trakt Client ID，请在此填写你自己的应用 Client ID。",
+    trakt_attribution: "Kiseki uses Trakt but is not endorsed or certified by Trakt.",
+    trakt_status_expired: "授权码已过期，请重新登录",
+    trakt_status_denied: "已在浏览器中拒绝授权",
+    trakt_status_error: "授权过程中出现错误",
+
+    // Settings polish
+    field_reveal: "显示 / 隐藏",
+    tag_expand_more: "+{count} ▾",
+    tag_collapse: "收起 ▴",
+    bgm_test_short: "测试",
+    bgm_group_sync: "匹配与同步",
+    bgm_group_mapping: "自定义条目映射",
+    bgm_group_advanced: "高级",
+    trakt_not_connected_title: "尚未连接 Trakt 账号",
+    trakt_not_connected_desc: "登录后将自动同步观看记录",
 };

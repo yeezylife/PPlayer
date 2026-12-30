@@ -97,54 +97,40 @@ resolve_repo() {
     esac
 }
 
-# Section header for a Conventional Commit type; unknown types map to "other".
+# Section header for user-facing Conventional Commit types (plain Markdown,
+# no emoji, matching Kiseki's restrained README & Release Note style).
+# Internal types (chore/ci/test/style/build/docs) are intentionally excluded
+# from the fallback release notes so users only see meaningful changes.
 section_for() {
     case "$1" in
-        feat) printf '✨ Features' ;;
-        fix) printf '🐛 Bug Fixes' ;;
-        perf) printf '⚡ Performance' ;;
-        refactor) printf '♻️ Refactoring' ;;
-        docs) printf '📝 Documentation' ;;
-        test) printf '✅ Tests' ;;
-        build) printf '👷 Build System' ;;
-        ci) printf '👷 CI' ;;
-        chore) printf '🔧 Chores' ;;
-        style) printf '🎨 Styles' ;;
-        revert) printf '⏪ Reverts' ;;
-        *) printf '📦 Other Changes' ;;
+        feat) printf 'Added' ;;
+        fix) printf 'Fixed' ;;
+        perf) printf 'Improved' ;;
+        refactor) printf 'Changed' ;;
+        revert) printf 'Reverted' ;;
+        *) printf '' ;;
     esac
 }
 
-# Display order of sections (keys); "other" is always last.
+# Display order of user-facing sections (keys).
 readonly SECTION_ORDER=(
-    feat fix perf refactor docs test build ci chore style revert other
+    feat fix perf refactor revert
 )
-
-# Known Conventional Commit types, alternated for matching the "other" bucket.
-readonly KNOWN_TYPES_RE='feat|fix|perf|refactor|docs|test|build|ci|chore|style|revert'
 
 # ── Changelog generation ───────────────────────────────────────────────────────
 
-# Print "- message" bullets for one section <type> from the commit subjects on
-# stdin's <commits>. For a known type, lines are matched by their prefix and the
-# prefix is stripped; for "other", lines that match no known type are kept (any
-# stray prefix is stripped). Uses portable grep/sed (no bash 4 features).
+# Print "- message" bullets for one user-facing section <type> from the commit
+# subjects on <commits>, stripping the Conventional Commit prefix. Uses
+# portable grep/sed (no bash 4 features).
 bullets_for() {
     local type="$1" commits="$2"
-    if [ "$type" = "other" ]; then
-        printf '%s\n' "$commits" \
-            | grep -Ev "^(${KNOWN_TYPES_RE})(\([^)]*\))?!?:" \
-            | sed -E 's/^[a-zA-Z]+(\([^)]*\))?!?:[[:space:]]*//' \
-            | sed -E '/^[[:space:]]*$/d; s/^/- /' || true
-    else
-        printf '%s\n' "$commits" \
-            | grep -E "^${type}(\([^)]*\))?!?:" \
-            | sed -E "s/^${type}(\([^)]*\))?!?:[[:space:]]*//" \
-            | sed -E '/^[[:space:]]*$/d; s/^/- /' || true
-    fi
+    printf '%s\n' "$commits" \
+        | grep -E "^${type}(\([^)]*\))?!?:" \
+        | sed -E "s/^${type}(\([^)]*\))?!?:[[:space:]]*//" \
+        | sed -E '/^[[:space:]]*$/d; s/^/- /' || true
 }
 
-# Emit the changelog for <prev>..<tag> to stdout.
+# Emit the fallback changelog for <prev>..<tag> to stdout.
 generate() {
     local prev="$1" tag="$2" repo="$3"
     local server="${GITHUB_SERVER_URL:-https://github.com}"
@@ -152,14 +138,20 @@ generate() {
     local commits
     commits="$(git log --no-merges --pretty=format:%s "${prev}..${tag}")"
 
-    printf "## What's Changed\n\n"
-    local k body
+    local has_sections=0 k body header
+    local sections=""
     for k in "${SECTION_ORDER[@]}"; do
         body="$(bullets_for "$k" "$commits")"
-        if [ -n "$body" ]; then
-            printf '### %s\n%s\n\n' "$(section_for "$k")" "$body"
+        header="$(section_for "$k")"
+        if [ -n "$body" ] && [ -n "$header" ]; then
+            has_sections=1
+            sections="${sections}### ${header}"$'\n'"${body}"$'\n\n'
         fi
     done
+
+    if [ "$has_sections" -eq 1 ]; then
+        printf "## Highlights\n\n%s" "$sections"
+    fi
     if [ -n "$repo" ]; then
         printf '**Full Changelog**: %s/%s/compare/%s...%s\n' \
             "$server" "$repo" "$prev" "$tag"

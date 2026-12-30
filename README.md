@@ -96,6 +96,7 @@ Release builds are currently unsigned:
 ./kiseki bgm-mark-played --subject-id <id> --ep <ep>     # Manually mark a Bangumi episode watched
 ```
 
+- ⚠️ Do not expose the local port through a reverse proxy/tunnel (nginx, Cloudflare Tunnel, frp, `ssh -L`/`-R`): forwarded clients arrive from loopback and are trusted without `dev.http_server_token`, which is never checked for loopback peers. The CLI `--host` non-loopback bind is plain HTTP with token auth for remote peers — trusted LAN/VPN only, never the open internet. See [PRIVACY.md](PRIVACY.md#network-exposure).
 - Config & data: `~/.config/kiseki` & `~/.local/share/kiseki` (macOS/Linux), `%APPDATA%\kiseki` & `%LOCALAPPDATA%\kiseki` (Windows; portable builds use `config/` and `data/` beside the executable). Logs: `<data-dir>/log/kiseki.log`.
 - Build from source: `cargo build --release` builds the CLI (Rust `1.89+`); the desktop GUI builds from `etlp-gui/` (Node.js + Tauri v2).
 

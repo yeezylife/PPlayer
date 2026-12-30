@@ -15,10 +15,11 @@ pub mod state;
 pub mod sync_notify;
 
 pub use error::{Result, ServerError};
-pub use router::build_router;
+pub use router::{build_router, build_router_for_bind};
 pub use state::{AppState, ConfigReloadOutcome, SharedState};
 pub use sync_notify::{
-    FormattedNotification, HostEvent, PlaybackLaunchOutcome, SyncBatchSummary,
-    SyncHistoryStore, SyncNotifySender, SyncOutcome, SyncPlatform,
-    SyncPlatformResult, SyncRecord,
+    BangumiSyncDiagnostic, FormattedNotification, HostEvent,
+    PlaybackLaunchOutcome, SyncBatchSummary, SyncHistoryStore,
+    SyncNotifySender, SyncOutcome, SyncPlatform, SyncPlatformResult,
+    SyncRecord, seed_next_record_id,
 };

@@ -39,15 +39,24 @@ pub async fn send_media_file(
     Query(params): Query<SendMediaQuery>,
     headers: HeaderMap,
 ) -> Response {
-    let server_token = state
-        .config
-        .read()
-        .ok()
-        .and_then(|cfg| cfg.dev.http_server_token.clone())
-        .unwrap_or_default();
+    let server_token = match state.config.read() {
+        Ok(cfg) => cfg.dev.http_server_token.clone().unwrap_or_default(),
+        Err(e) => {
+            warn!("send_media_file: config lock poisoned: {e}");
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    };
 
+    // Fail closed: an unset/blank `dev.http_server_token` must never turn into
+    // an empty-token match that exposes arbitrary local media files.
+    if server_token.trim().is_empty() {
+        warn!(
+            "send_media_file: rejected request because dev.http_server_token is not configured"
+        );
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if params.token != server_token {
-        warn!("send_media_file: token mismatch (got {:?})", params.token);
+        warn!("send_media_file: rejected request with invalid token");
         return StatusCode::FORBIDDEN.into_response();
     }
 
@@ -280,5 +289,61 @@ mod tests {
             .unwrap();
         let res = app.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn send_media_file_unset_token_fails_closed() {
+        use axum::http::{Method, Request};
+        use tower::ServiceExt as _;
+
+        use crate::router::build_router;
+        use crate::state::test_helpers::test_state;
+
+        let (state, _dir) = test_state();
+        let app = build_router(state);
+        for uri in [
+            "/send_media_file?file_path=/tmp/x.mkv",
+            "/send_media_file?token=&file_path=/tmp/x.mkv",
+        ] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "uri={uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn send_media_file_configured_token_required() {
+        use axum::http::{Method, Request};
+        use tower::ServiceExt as _;
+
+        use crate::router::build_router;
+        use crate::state::test_helpers::test_state;
+
+        let (state, _dir) = test_state();
+        if let Ok(mut cfg) = state.config.write() {
+            cfg.dev.http_server_token = Some("secret".into());
+        }
+        let app = build_router(state);
+
+        let unauthorized = Request::builder()
+            .method(Method::GET)
+            .uri("/send_media_file?file_path=/tmp/x.mkv")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(unauthorized).await.unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+        // Matching token passes auth and reaches the file lookup (404 here).
+        let authorized = Request::builder()
+            .method(Method::GET)
+            .uri("/send_media_file?token=secret&file_path=/tmp/x.mkv")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = app.oneshot(authorized).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 }

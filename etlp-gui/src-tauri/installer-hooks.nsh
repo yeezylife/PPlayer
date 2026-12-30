@@ -19,6 +19,7 @@
 ;      not passed (v0.3.1's updater invoked the NSIS setup with `/S` only).
 
 !define MUI_HEADERIMAGE_RIGHT
+!define MUI_HEADERIMAGE_BITMAP_NOSTRETCH
 
 Var KisekiMigratedFromGenshin
 Var KisekiLegacyInstallDir

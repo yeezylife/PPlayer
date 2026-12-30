@@ -4,6 +4,7 @@ export const ja: typeof zhCN = {
     ...zhCN,
     ov_recent_sync: "最近の同期",
     ov_recent_sync_clear: "クリア",
+    ov_recent_sync_clear_failed: "最近の同期履歴を消去できませんでした",
     ov_recent_sync_empty: "最近の同期活動はありません",
     ov_recent_sync_completed: "視聴完了同期",
     ov_recent_sync_backfill: "履歴バックフィル",
@@ -14,6 +15,7 @@ export const ja: typeof zhCN = {
     ov_recent_sync_open_link_tip: "リンクを開く",
     ov_recent_sync_multi_bgm: "{count} 件の Bangumi 項目",
     ov_recent_sync_movie: "映画",
+    ov_recent_sync_backfill_eps: "補完 {range}",
     ov_recent_sync_plus_eps: "+{count} 話",
     sys_notifications: "通知",
     sys_sync_notify_mode: "同期結果の通知",
@@ -25,22 +27,6 @@ export const ja: typeof zhCN = {
 
     // App
     app_name: "Kiseki",
-
-    // Nav
-    nav_overview: "概要",
-    nav_player: "プレーヤー",
-    nav_version_prefer: "バージョン",
-    nav_network: "ネットワーク",
-    nav_config: "設定ファイル",
-    nav_system: "システム",
-    nav_logs: "ログ",
-    nav_sec_play: "再生",
-    nav_sec_settings: "設定",
-    nav_sec_sync: "同期",
-    nav_bangumi: "Bangumi",
-    nav_trakt: "Trakt",
-    nav_sec_debug: "デバッグ",
-    nav_download: "ダウンロード",
 
     // Common
     add: "追加",
@@ -100,6 +86,23 @@ export const ja: typeof zhCN = {
     pl_path_error: "パスが見つかりません。入力を確認してください",
     pl_progress_support:
         "進捗レポート：mpv / IINA は完全対応 — 再生中のライブ更新、終了時の再生位置の書き戻し、視聴済みマーク、Trakt / Bangumi 同期、エピソード単位の追跡に対応します。その他のプレーヤーは終了時に最終位置のみを書き込んで同期し、再生中のライブレポートはありません。VLC はシーズン全体を連続再生し、MPC と dandanplay は単一エピソード、PotPlayer の位置読み戻しは Windows 限定です",
+    pl_playback: "再生とマーク",
+    pl_completion_percent: "視聴完了の判定しきい値 (%)",
+    pl_completion_percent_desc:
+        "再生進捗がこの割合以上になると視聴済みとしてマークし、Bangumi / Trakt に同期します。未満の場合は再開用に再生位置を保存します（既定 90%、範囲 1–100）。",
+    pl_completion_percent_invalid:
+        "視聴完了の判定しきい値は 1 から 100 の間である必要があります",
+    pl_resume_rewind_sec: "再開時の巻き戻し (秒)",
+    pl_resume_rewind_sec_desc:
+        "未完了の再開位置を保存する際に巻き戻す秒数です。0 の場合は停止位置をそのまま保存します（既定 2、範囲 0–60）。",
+    pl_resume_rewind_sec_invalid:
+        "再開時の巻き戻しは 0 から 60 秒の間である必要があります",
+    pl_chapters_priority: "クラウドチャプター注入 (mpv)",
+    pl_chapters_priority_desc:
+        "Emby/Jellyfin のオープニング、エンディング、チャプターマーカーを mpv に注入する方法を制御します。埋め込みチャプターを優先して無い場合のみ注入（既定）、常にクラウドチャプターで上書き、または無効化できます。",
+    pl_chapters_priority_fallback: "埋め込み優先（無い場合のみ注入）",
+    pl_chapters_priority_override: "クラウド優先（上書き）",
+    pl_chapters_priority_off: "無効",
 
     // Version prefer
     page_vp: "バージョン設定",
@@ -121,9 +124,6 @@ export const ja: typeof zhCN = {
     vp_max_eps: "セッションあたりの最大エピソード数",
     vp_max_eps_desc:
         "この上限に達するとエピソードは切り詰められます。0 または空は無制限を意味します（推奨：10〜100）",
-    vp_last_ep: "最終話で無効化",
-    vp_last_ep_desc:
-        "オン：シーズン最終話の再生時はプレイリストを作成せず、その話のみを開きます（後続なし）。オフ：常にプレイリストを作成します（現在の話＋以降の話）",
     vp_filter: "バージョン指紋",
     vp_filter_desc:
         "現在再生中のファイルパスからバージョン特徴を抽出し「指紋」とします。同じ特徴セットに一致するエピソードのみプレイリストに追加され、シーズン全体が同一バージョンに固定されます。例：「TeamX|1080p」が現在のファイルに一致した場合、その両方を含むエピソードのみ対象（空欄で無効化）",
@@ -220,30 +220,17 @@ export const ja: typeof zhCN = {
     sys_trakt: "Trakt.tv スクロブル",
     sys_trakt_sync_note:
         "再生が終わると、視聴状況が自動で Trakt に同期されます。約 80% 以上に達するとエピソードを視聴済みにし、それ未満ならマークしません。同じシーズンの他のエピソードでメディアサーバー上ですでに視聴済みのものもマークされますが、既存のものは重複しません。80% 未満では再生位置が記憶され、後で続きから再生でき、次のエピソードが「視聴中」に表示されます。同じエピソードを見直すと再度記録されます。短い間隔を許可するかは下の「重複を許可」スイッチで制御します。",
-    sys_trakt_dashboard: "Trakt ダッシュボードを開く",
     sys_trakt_enabled: "Trakt同期を有効化",
     sys_trakt_enabled_desc: "オフにすると、視聴データはTraktへ同期されません",
-    sys_trakt_setup_title: "セットアップ",
-    sys_trakt_setup_step1:
-        "1. Trakt Client ID を入力してください（新しい PKCE アプリでは Client Secret は空欄で可。旧アプリや互換公開認証情報では両方入力）。Trakt でアプリを作成：",
-    sys_trakt_setup_link: "trakt.tv/oauth/applications",
-    sys_trakt_setup_step2:
-        "2. アプリ作成時、必須項目「Redirect uri」に下のアドレスを設定してください（シークレット不要の PKCE 認証で必要。Client Secret を使うデバイスコード認証では一致不要）：",
-    sys_trakt_setup_step3:
-        "3. 下の設定を入力後、右上の「認証を更新」をクリックし、開いたページで承認してログインを完了します",
-    sys_trakt_setup_copy: "コピー",
-    sys_trakt_setup_copied: "リダイレクト URI をコピーしました",
     sys_trakt_setup_copy_failed: "コピーに失敗しました。手動で選択してコピーしてください",
     sys_trakt_id: "クライアント ID",
-    sys_trakt_id_desc: "trakt.tv でアプリを作成後に取得します — 空で無効になります",
-    sys_trakt_id_placeholder: "空にすると Trakt を無効にします",
+    sys_trakt_id_desc:
+        "任意：空欄なら Kiseki 内蔵ログインを使用します。自前の Trakt アプリを使う場合のみ入力してください",
+    sys_trakt_id_placeholder: "任意：自前の Trakt アプリの Client ID",
     sys_trakt_secret: "クライアントシークレット",
     sys_trakt_secret_desc:
-        "任意：新しい PKCE アプリでは空欄のままで可。入力すると旧デバイスコード認証を使用します",
-    sys_trakt_secret_placeholder: "任意（PKCE アプリは空欄）",
-    sys_trakt_user: "ユーザー名",
-    sys_trakt_user_desc: "Trakt のユーザー名（表示名ではありません）",
-    sys_trakt_user_placeholder: "例：your_trakt_user",
+        "任意：自前の機密クライアント Trakt アプリを使う場合のみ入力。空欄ならキー不要のデバイスコード認証を使用します",
+    sys_trakt_secret_placeholder: "任意：自前アプリの Client Secret",
     sys_trakt_host: "有効にするホスト",
     sys_trakt_host_desc:
         'カンマ区切りのホストキーワード、空で無効；例 emby.local, 192.168.1；"." のみで全ホスト有効',
@@ -254,6 +241,8 @@ export const ja: typeof zhCN = {
     sys_trakt_dup_throttle: "重複マークのスロットル（秒）",
     sys_trakt_dup_throttle_desc:
         "「重複マークを許可」がオフのとき有効：この秒数以内に同じ項目を再度視聴し終えても 1 回だけ記録します。最小 120 秒",
+    sys_trakt_dup_throttle_invalid:
+        "制限時間は 0 から 2,592,000 秒（30 日）の間である必要があります。自動的に修正しました",
     sys_bangumi: "Bangumi.tv トラッキング",
     sys_bangumi_sync_note:
         "再生が終わると、視聴状況が自動で Bangumi に同期されます。≥ 80% に達すると現在のエピソードを視聴済みにし、それ未満ならマークしません。同じシーズンのメディアサーバー上ですでに視聴済みの他のエピソードも追加されますが、既存のものは重複しません。マークすべきものがない場合（< 80% かつ履歴なし）、実際の視聴時間が ≥ 20 秒のときのみ作品を「観てる」に設定し、それ以外はスキップして誤った追加を防ぎます。",
@@ -307,6 +296,11 @@ export const ja: typeof zhCN = {
     bgm_history_follow_media_server: "履歴をメディアサーバーに合わせる",
     bgm_history_follow_media_server_desc:
         "メディアサーバーの1シーズンが複数のBangumiコレクションに分かれている場合、サーバーが再生済みとする以前のコレクションもまとめて補完します。オフの場合は、視聴中のエピソードが属するコレクションのみを補完します。",
+    bgm_date_preference: "エピソード照合の放送日基準",
+    bgm_date_preference_desc:
+        "メディアサーバーのシーズンと Bangumi のコレクションが異なる場合（分割クール、劇場版、長編連載など）に、放送日を使ってエピソードを正確に対応付けるための基準です。TMDB を選ぶと、ローカルメタデータの誤りによる話数のずれを修正できます。",
+    bgm_date_preference_emby: "メディアサーバー（既定）",
+    bgm_date_preference_tmdb: "TMDB",
     bgm_mark_watching: "視聴中としてマーク",
     bgm_mark_watching_desc:
         "オン：部分的な視聴でも作品を視聴中としてマークします。オフ：エピソードを最後まで視聴した場合のみステータスが更新されます。",
@@ -358,6 +352,29 @@ export const ja: typeof zhCN = {
     cfg_restore_confirm_title: "設定を復元",
     cfg_restore_confirm_message:
         "現在の設定をバックアップ「{name}」で上書きしますか？元に戻せません。",
+    cfg_restore_progress_title: "設定を復元中",
+    cfg_restore_progress_message:
+        "設定を書き込み、ローカルサービスに適用しています。完了するまでアプリを開いたままにしてください。",
+    cfg_restore_progress_label: "設定を適用中 {progress}%",
+    cfg_restore_progress_waiting: "設定の適用を仕上げています…",
+    cfg_restore_failed_title: "復元に失敗しました",
+    cfg_restore_error_ack: "OK",
+    cfg_restore_error_read:
+        "バックアップファイルを読み取れませんでした。ファイルが存在し、アクセスできるか確認してください。",
+    cfg_restore_error_zip:
+        "バックアップファイルを解析できませんでした。有効な設定バックアップ zip を選択してください。",
+    cfg_restore_error_missing_config:
+        "バックアップに設定内容が含まれていません。正しいバックアップファイルを選択してください。",
+    cfg_restore_error_invalid_config:
+        "バックアップ内の設定形式が正しくありません。現在の設定は上書きされていません。",
+    cfg_restore_error_write:
+        "設定を書き込めませんでした。ディスク容量とファイル権限を確認して、もう一度お試しください。",
+    cfg_restore_error_apply:
+        "設定は書き込まれましたが、ローカルサービスに適用できませんでした。アプリを再起動して設定を確認してください。",
+    cfg_restore_error_internal:
+        "復元タスクが予期せず停止しました。アプリを再起動してもう一度お試しください。",
+    cfg_restore_error_generic:
+        "設定を復元できませんでした。しばらくしてからもう一度お試しください。",
     cfg_import_confirm_title: "設定を取り込んで復元",
     cfg_import_confirm_message:
         "このバックアップを取り込んで現在の設定を上書きしますか？元に戻せません。",
@@ -374,6 +391,11 @@ export const ja: typeof zhCN = {
     cfg_update_auto: "更新を自動チェック",
     cfg_update_auto_desc:
         "起動時に GitHub で新しいリリースを確認し、概要にヒントを表示します",
+    cfg_update_channel: "アップデートチャンネル",
+    cfg_update_channel_desc:
+        "Stable は上流のリリースに追随し、Nightly は開発ビルドに追随しながら、より新しい上流の安定版リリースも通知します",
+    cfg_update_channel_stable: "Stable",
+    cfg_update_channel_nightly: "Nightly",
     cfg_update_check: "今すぐ確認",
     cfg_update_check_desc: "今すぐ GitHub で新しいバージョンを確認します",
     cfg_update_checking: "確認中…",
@@ -398,15 +420,14 @@ export const ja: typeof zhCN = {
         "更新パッケージの整合性チェックに失敗しました（SHA-256 不一致）。インストールを中止しました。再試行してください。",
     ov_update_extracting: "アップデートを展開中…",
     ov_update_installing: "新しいバージョンをインストール中…",
+    ov_update_completed: "{version} に更新しました",
+    ov_update_in_progress: "アップデートはすでに進行中です",
     sys_privacy: "プライバシー",
     sys_no_progress: "進捗レポートを無効化",
     sys_no_progress_desc: "Emby/Jellyfin サーバーに再生進捗を報告しません",
-    sys_accent: "アクセントカラー",
-    sys_accent_desc: "UI のハイライト色 — ボタン、アクティブ状態、バッジに影響します",
-    sys_accent_auto: "テーマに合わせる",
     sys_brand_logo: "ブランド領域を表示",
     sys_brand_logo_desc:
-        "オフにするとタブ上部のブランドロゴと名前を隠し、メニューは自動的に上へ移動します",
+        "オフにすると、トップバーの Kiseki アイコン横のブランド名テキストを隠します。アイコン自体はローカルサービスの切り替えボタンのままです",
     sys_brand_name: "ブランド名",
     sys_brand_name_desc: "空のままにすると内蔵の多言語ブランド名を自動的に使用します",
     sys_app_icon: "カスタムアイコン",
@@ -419,16 +440,10 @@ export const ja: typeof zhCN = {
     sys_app_icon_too_small: "画像の解像度が低すぎます（{size}）。512x512 以上が必要です",
     sys_app_icon_invalid: "有効な PNG 画像を選択してください",
     sys_ui_style: "ビジュアルスタイル",
-    sys_ui_style_desc: "内蔵のフラットなダークカラーパレットから選択",
+    sys_ui_style_desc: "Kiseki ブランド標準スタイル（旧 12 テーマも引き続き選択可能）",
     sys_ui_style_classic: "Obsidian",
     sys_ui_style_charcoal: "Charcoal",
     sys_ui_style_slate: "Slate",
-    sys_accent_nav: "サイドバー選択項目にアクセントカラーを使用",
-    sys_accent_nav_desc:
-        "オンにすると選択中のサイドバー項目をアクセントカラーで強調表示します",
-    sys_material_opacity: "マテリアル強度",
-    sys_material_opacity_desc:
-        "0% はウィンドウの基調色になじみ、100% は最も濃いパネル素材を表示します",
     sys_live_backdrop: "リアルタイム背景ぼかし",
     sys_live_backdrop_desc:
         "オフのときは静的なマテリアルでスクロールを安定させます。オンにするとウィンドウ背後の内容を実際にぼかすため、より高い性能が必要です",
@@ -453,6 +468,9 @@ export const ja: typeof zhCN = {
     logs_clear: "クリア",
     logs_clear_confirm: "本当にクリア？",
     logs_clearing: "クリア中…",
+    logs_clear_failed: "ログのクリアに失敗しました",
+    logs_clear_failed_detail:
+        "ログのクリアに失敗しました: {kind}、段階: {stage}、パス: {path}",
     logs_bottom: "↓ 最下部",
     logs_empty: "ログ出力を待機中…",
     logs_no_mpv:
@@ -499,6 +517,8 @@ export const ja: typeof zhCN = {
     sys_bangumi_dup_throttle: "重複マークの節流時間（秒）",
     sys_bangumi_dup_throttle_desc:
         "「重複マークを許可」がオフのときに適用：同じ項目を指定秒数内に複数回見ても一度だけ記録；最小 120 秒",
+    sys_bangumi_dup_throttle_invalid:
+        "制限時間は 0 から 2,592,000 秒（30 日）の間である必要があります。自動的に修正しました",
 
     // TMDB
     sys_tmdb: "TMDB 連携",
@@ -507,4 +527,111 @@ export const ja: typeof zhCN = {
         "同期時にメディアサーバーに不足しているメタデータを取得するための TMDB API キー。",
     sys_tmdb_api_link: "ここで API キーを作成",
     sys_tmdb_key_placeholder: "",
+
+    // ── Brand refresh (v7) ────────────────────────────────────────────────────
+    nav_top_overview: "軌跡",
+    nav_top_play: "再生",
+    nav_top_sync: "同期",
+    nav_top_logs: "ログ",
+    nav_top_prefs: "設定",
+    sub_player: "プレーヤー",
+    sub_version_prefer: "バージョンと字幕",
+    sub_bangumi: "Bangumi",
+    sub_trakt: "Trakt",
+    sub_logs_app: "Kiseki ログ",
+    sub_logs_mpv: "mpv ログ",
+    sub_prefs_system: "システムと外観",
+    sub_prefs_network: "ネットワークとパス",
+    sub_prefs_config: "設定ファイル",
+    topbar_brand_running_tip:
+        "クリックでローカルサービスを停止（{addr} · 稼働 {uptime}）",
+    topbar_brand_stopped_tip: "クリックでローカルサービスを開始",
+    sys_ui_style_kiseki: "Kiseki（標準）",
+    sys_nav_style: "トップバーのナビゲーション",
+    sys_nav_style_desc: "角丸カプセル、または枠なしの控えめなハイライト",
+    sys_nav_style_boxed: "角丸カプセル",
+    sys_nav_style_flat: "枠なし",
+    sys_bg_atmos: "背景の雰囲気",
+    sys_bg_atmos_desc: "すっきり / 四隅のごく淡いかすみ / 上部のぼかしミスト",
+    sys_bg_atmos_none: "すっきり（標準）",
+    sys_bg_atmos_corners: "四隅の淡いかすみ",
+    sys_bg_atmos_mist: "上部のぼかしミスト",
+    sys_motion_level: "モーション",
+    sys_motion_level_desc:
+        "ロゴの軌道と画面切り替えの動きを制御します。OS の「視差効果を減らす」設定に常に従います",
+    sys_motion_level_flow10: "標準（ごくゆっくりした軌道）",
+    sys_motion_level_instant: "起動・停止の瞬間のみ",
+    sys_motion_level_static: "控えめ（静止）",
+    sys_topbar_status: "トップバーにポートと稼働時間を表示",
+    sys_topbar_status_desc:
+        "Kiseki アイコンの横にアドレスと稼働時間を表示します。オフでもマウスを載せれば確認できます",
+    net_proxy_section: "プロキシ",
+    net_download_section: "ダウンロードと先読み",
+    ov_day_today: "今日",
+    ov_day_yesterday: "昨日",
+    ov_recent_sync_partial: "一部同期",
+    ov_target_unmatched: "未一致 · マッピングを紐付け",
+    ov_target_search: "検索",
+    ov_target_backfill_items: "+{count} 件を補完",
+    ov_diag_copy: "診断をコピー",
+    ov_diag_copy_tip: "不具合報告用に匿名化した診断情報をコピー",
+    ov_diag_copied: "診断情報をコピーしました",
+    ov_diag_copy_failed: "診断情報のコピーに失敗しました",
+    ov_empty_stopped_title: "ローカルサービスは停止中です",
+    ov_empty_stopped_sub:
+        "左上の Kiseki アイコンを押せば、いつでもローカルサービスを再起動できます。",
+    ov_empty_waiting_title: "視聴の軌跡を待っています",
+    ov_empty_waiting_sub:
+        "Emby や Jellyfin のブラウザ再生を始めると、同期記録がここに静かに集まります。",
+    ov_empty_ready_title: "ローカルブリッジの準備ができました",
+    ov_empty_ready_sub:
+        "同期サービスは未設定です。Kiseki はブラウザ再生をそのままお使いのプレーヤーへ渡します。",
+    ov_empty_ready_cta: "必要に応じて Bangumi / Trakt 同期を有効にする →",
+    logs_diag_copy: "直近のエラー診断をコピー",
+    logs_diag_copy_tip: "直近の Bangumi エラー記録の匿名化済み Markdown をコピー",
+    logs_diag_copied: "診断情報をコピーしました",
+    logs_diag_none: "コピーできる直近のエラー診断はありません",
+    test_connection: "接続をテスト",
+    sys_trakt_connection: "Trakt 接続",
+    sys_trakt_connection_desc:
+        "Kiseki 内蔵アプリでワンクリックにログイン。キーの入力は不要です",
+    sys_trakt_credentials: "Trakt 認証情報",
+    sys_trakt_custom_client_desc:
+        "Trakt でご自身が登録したアプリの認証情報を使用しています",
+    trakt_login: "Trakt にログイン",
+    trakt_login_waiting: "ブラウザでの確認を待っています…",
+    trakt_login_cancel: "キャンセル",
+    trakt_login_code_hint: "自動入力されない場合のコード：{code}（クリックでコピー）",
+    trakt_login_opened: "ブラウザで認証ページを開きました。確認してください",
+    trakt_login_failed: "Trakt へのログインに失敗しました",
+    trakt_code_copied: "認証コードをコピーしました",
+    trakt_connected: "接続済み",
+    trakt_connected_user: "接続済み · @{username}",
+    trakt_reauth: "再ログイン",
+    trakt_switch_builtin: "Kiseki 内蔵ログインを使う",
+    trakt_switched_builtin: "Kiseki 内蔵ログインに切り替えました",
+    trakt_custom_client_tag: "カスタム Client ID",
+    trakt_advanced_title: "詳細：独自の Trakt API アプリを使う",
+    trakt_advanced_desc: "trakt.tv でご自身が登録したアプリを使う場合のみ入力が必要です",
+    trakt_invalid_client:
+        "この Client ID は無効です。ワンクリックで Kiseki 内蔵ログインに切り替えられます。",
+    trakt_invalid_client_custom:
+        "この Client ID は無効です。「詳細設定」に入力した自前アプリの Client ID と Client Secret を確認してください。",
+    trakt_no_client:
+        "このビルドには Trakt Client ID が組み込まれていません。ご自身の Client ID を入力してください。",
+    trakt_attribution: "Kiseki uses Trakt but is not endorsed or certified by Trakt.",
+    trakt_status_expired: "コードの有効期限が切れました。もう一度ログインしてください",
+    trakt_status_denied: "ブラウザで認可が拒否されました",
+    trakt_status_error: "認可処理でエラーが発生しました",
+
+    // Settings polish
+    field_reveal: "表示 / 非表示",
+    tag_expand_more: "+{count} ▾",
+    tag_collapse: "閉じる ▴",
+    bgm_test_short: "テスト",
+    bgm_group_sync: "マッチングと同期",
+    bgm_group_mapping: "カスタム件名マッピング",
+    bgm_group_advanced: "詳細設定",
+    trakt_not_connected_title: "Trakt アカウント未接続",
+    trakt_not_connected_desc: "ログインすると視聴履歴が自動で同期されます",
 };

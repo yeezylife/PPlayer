@@ -6,22 +6,6 @@ export const en: typeof zhCN = {
     // App
     app_name: "Kiseki",
 
-    // Nav
-    nav_overview: "Overview",
-    nav_player: "Player",
-    nav_version_prefer: "Version",
-    nav_network: "Network",
-    nav_config: "Config",
-    nav_system: "System",
-    nav_logs: "Logs",
-    nav_sec_play: "Playback",
-    nav_sec_settings: "Settings",
-    nav_sec_sync: "Sync",
-    nav_bangumi: "Bangumi",
-    nav_trakt: "Trakt",
-    nav_sec_debug: "Debug",
-    nav_download: "Download",
-
     // Common
     add: "Add",
     add_placeholder: "Type then press Enter to add",
@@ -52,6 +36,7 @@ export const en: typeof zhCN = {
     ov_stop: "Stop",
     ov_recent_sync: "Recent Sync",
     ov_recent_sync_clear: "Clear",
+    ov_recent_sync_clear_failed: "Failed to clear recent sync history",
     ov_recent_sync_empty: "No recent sync activity",
     ov_recent_sync_completed: "Watched sync",
     ov_recent_sync_backfill: "History backfill",
@@ -62,6 +47,7 @@ export const en: typeof zhCN = {
     ov_recent_sync_open_link_tip: "Open link",
     ov_recent_sync_multi_bgm: "{count} Bangumi subjects",
     ov_recent_sync_movie: "Movie",
+    ov_recent_sync_backfill_eps: "Backfilled {range}",
     ov_recent_sync_plus_eps: "+{count} eps",
 
     // Toasts
@@ -131,9 +117,6 @@ export const en: typeof zhCN = {
     vp_max_eps_desc:
         "Episodes are truncated once this limit is reached; 0 or empty means " +
         "unlimited (recommended: 10–100)",
-    vp_last_ep: "Disable at Last Episode",
-    vp_last_ep_desc:
-        "On: when playing the season's last episode, build no playlist and open only that episode (nothing follows it); Off: always build the playlist (current + later episodes)",
     vp_filter: "Version Fingerprint",
     vp_filter_desc:
         'Extracts version tokens from the currently playing file\'s path as a "fingerprint". Only episodes whose paths match the exact same set of tokens are added to the playlist, locking the whole season to the same version. Example: if the regex matches "TeamX" and "1080p" in the current file, only episodes containing both tokens are included (leave empty to disable)',
@@ -237,31 +220,17 @@ export const en: typeof zhCN = {
     sys_trakt: "Trakt.tv Scrobbling",
     sys_trakt_sync_note:
         'When playback ends, your viewing is synced to Trakt automatically: reaching the completion threshold (default 90%) or more marks the episode watched, below that it stays unmarked; other episodes of the same season you already finished in your media server are marked too, without duplicating ones already there. Below the threshold your position is remembered so you can pick up later, and the next episode shows under Continue Watching; whether re-watching the same episode records it again is controlled by the "Allow Duplicate Marking" switch below.',
-    sys_trakt_dashboard: "Open Trakt dashboard",
     sys_trakt_enabled: "Enable Trakt Sync",
     sys_trakt_enabled_desc: "When off, no viewing data is synced to Trakt",
-    sys_trakt_setup_title: "Setup",
-    sys_trakt_setup_step1:
-        "1. Enter a Trakt Client ID (leave Client Secret empty for new PKCE apps; enter both for legacy apps or compatible public credentials), or create an app on Trakt: ",
-    sys_trakt_setup_link: "trakt.tv/oauth/applications",
-    sys_trakt_setup_step2:
-        '2. When creating your app, set "Redirect uri" to the address below (required for secret-less PKCE auth; not required when using a Client Secret with device-code auth):',
-    sys_trakt_setup_step3:
-        '3. After filling in the fields below, click "Refresh authorization" at the top right and approve in the opened page.',
-    sys_trakt_setup_copy: "Copy",
-    sys_trakt_setup_copied: "Redirect URI copied",
     sys_trakt_setup_copy_failed: "Copy failed — please select and copy manually",
     sys_trakt_id: "Client ID",
     sys_trakt_id_desc:
-        "Obtained after creating an app on trakt.tv — leave empty to disable",
-    sys_trakt_id_placeholder: "Leave empty to disable Trakt",
+        "Optional: leave empty to use the built-in Kiseki login; fill in only for your own Trakt API app",
+    sys_trakt_id_placeholder: "Optional: Client ID of your own Trakt app",
     sys_trakt_secret: "Client Secret",
     sys_trakt_secret_desc:
-        "Optional: leave empty for new PKCE apps; fill in to use legacy device-code auth",
-    sys_trakt_secret_placeholder: "Optional (leave empty for PKCE apps)",
-    sys_trakt_user: "Username",
-    sys_trakt_user_desc: "Your Trakt username (not the display nickname)",
-    sys_trakt_user_placeholder: "e.g. your_trakt_user",
+        "Optional: only for your own confidential Trakt app; leave empty for keyless device-code login",
+    sys_trakt_secret_placeholder: "Optional: Client Secret of your own Trakt app",
     sys_trakt_host: "Enable Host",
     sys_trakt_host_desc:
         'Comma-separated host keywords; leave empty to disable. e.g. emby.local, 192.168.1 — enter "." to enable all',
@@ -455,12 +424,9 @@ export const en: typeof zhCN = {
     sys_privacy: "Privacy",
     sys_no_progress: "Disable Progress Reporting",
     sys_no_progress_desc: "Do not report playback progress to the Emby/Jellyfin server",
-    sys_accent: "Accent Color",
-    sys_accent_desc: "UI highlight color — affects buttons, active states, and badges",
-    sys_accent_auto: "Follow Theme",
     sys_brand_logo: "Show Brand Header",
     sys_brand_logo_desc:
-        "Hide the brand logo and name above the tabs; the menu moves up automatically",
+        "Hide the brand name text next to the Kiseki icon in the topbar; the icon itself stays the local-service toggle",
     sys_brand_name: "Brand Name",
     sys_brand_name_desc:
         "Leave empty to use the built-in localized brand name automatically",
@@ -475,16 +441,10 @@ export const en: typeof zhCN = {
         "Image resolution is too low ({size}); at least 512x512 is required",
     sys_app_icon_invalid: "Choose a valid PNG image",
     sys_ui_style: "Visual Style",
-    sys_ui_style_desc: "Choose from built-in flat dark color palettes",
+    sys_ui_style_desc: "Kiseki brand style (all 12 legacy palettes stay available)",
     sys_ui_style_classic: "Obsidian",
     sys_ui_style_charcoal: "Charcoal",
     sys_ui_style_slate: "Slate",
-    sys_accent_nav: "Accent Active Sidebar Item",
-    sys_accent_nav_desc:
-        "Highlight the active sidebar item with the accent color instead of a neutral fill",
-    sys_material_opacity: "Material Strength",
-    sys_material_opacity_desc:
-        "0% blends into the window base; 100% shows the most solid panel material",
     sys_live_backdrop: "Live Background Blur",
     sys_live_backdrop_desc:
         "Off uses static material for stable scrolling; on truly blurs content beneath the window and requires more performance",
@@ -566,4 +526,111 @@ export const en: typeof zhCN = {
         "TMDB API Key used to fetch metadata missing from the media server during sync.",
     sys_tmdb_api_link: "Create an API key",
     sys_tmdb_key_placeholder: "",
+
+    // ── Brand refresh (v7) ────────────────────────────────────────────────────
+    nav_top_overview: "Trail",
+    nav_top_play: "Play",
+    nav_top_sync: "Sync",
+    nav_top_logs: "Logs",
+    nav_top_prefs: "Prefs",
+    sub_player: "Player",
+    sub_version_prefer: "Version & Subtitles",
+    sub_bangumi: "Bangumi",
+    sub_trakt: "Trakt",
+    sub_logs_app: "Kiseki Log",
+    sub_logs_mpv: "mpv Log",
+    sub_prefs_system: "System & Appearance",
+    sub_prefs_network: "Network & Paths",
+    sub_prefs_config: "Config File",
+    topbar_brand_running_tip: "Click to stop the local service ({addr} · up {uptime})",
+    topbar_brand_stopped_tip: "Click to start the local service",
+    sys_ui_style_kiseki: "Kiseki (default)",
+    sys_nav_style: "Topbar Navigation Style",
+    sys_nav_style_desc: "Soft capsule or borderless subtle glow",
+    sys_nav_style_boxed: "Soft capsule",
+    sys_nav_style_flat: "Borderless",
+    sys_bg_atmos: "Background Atmosphere",
+    sys_bg_atmos_desc: "Clean / faint corner haze / blurred top mist",
+    sys_bg_atmos_none: "Clean (default)",
+    sys_bg_atmos_corners: "Faint corner haze",
+    sys_bg_atmos_mist: "Blurred top mist",
+    sys_motion_level: "Motion",
+    sys_motion_level_desc:
+        "Controls the logo orbit and view transitions; always follows the system reduced-motion setting",
+    sys_motion_level_flow10: "Standard (slow ambient orbit)",
+    sys_motion_level_instant: "Only on start / stop",
+    sys_motion_level_static: "Reduced (static)",
+    sys_topbar_status: "Show port and uptime in the topbar",
+    sys_topbar_status_desc:
+        "Shows the local address and uptime next to the Kiseki icon; when off they stay in the hover tooltip",
+    net_proxy_section: "Proxy",
+    net_download_section: "Download & Preload",
+    ov_day_today: "Today",
+    ov_day_yesterday: "Yesterday",
+    ov_recent_sync_partial: "Partial sync",
+    ov_target_unmatched: "Unmatched · bind mapping",
+    ov_target_search: "Search",
+    ov_target_backfill_items: "+{count} backfilled",
+    ov_diag_copy: "Copy diagnostic",
+    ov_diag_copy_tip: "Copy a sanitized diagnostic snapshot for bug reports",
+    ov_diag_copied: "Diagnostic copied",
+    ov_diag_copy_failed: "Failed to copy diagnostic",
+    ov_empty_stopped_title: "Local service stopped",
+    ov_empty_stopped_sub:
+        "Click the Kiseki icon in the top-left corner to start the local service again.",
+    ov_empty_waiting_title: "Waiting for your trail",
+    ov_empty_waiting_sub:
+        "Start playing on Emby or Jellyfin in your browser and sync records will quietly gather here.",
+    ov_empty_ready_title: "Local bridge ready",
+    ov_empty_ready_sub:
+        "No sync service is enabled, so Kiseki simply hands browser playback to your local player.",
+    ov_empty_ready_cta: "Enable Bangumi / Trakt sync →",
+    logs_diag_copy: "Copy recent failure diagnostic",
+    logs_diag_copy_tip:
+        "Copy the sanitized Markdown snapshot of the latest Bangumi failure",
+    logs_diag_copied: "Diagnostic copied",
+    logs_diag_none: "No recent failure diagnostic to copy",
+    test_connection: "Test connection",
+    sys_trakt_connection: "Trakt Connection",
+    sys_trakt_connection_desc:
+        "Sign in with the built-in Kiseki app in one click — no keys required",
+    sys_trakt_credentials: "Trakt Credentials",
+    sys_trakt_custom_client_desc: "Currently using the app you registered on Trakt",
+    trakt_login: "Sign in to Trakt",
+    trakt_login_waiting: "Waiting for browser confirmation…",
+    trakt_login_cancel: "Cancel",
+    trakt_login_code_hint: "If the code is not filled in: {code} (click to copy)",
+    trakt_login_opened: "Activation page opened in your browser — please confirm",
+    trakt_login_failed: "Trakt sign-in failed",
+    trakt_code_copied: "Code copied",
+    trakt_connected: "Connected",
+    trakt_connected_user: "Connected · @{username}",
+    trakt_reauth: "Sign in again",
+    trakt_switch_builtin: "Switch to built-in Kiseki login",
+    trakt_switched_builtin: "Switched to the built-in Kiseki login",
+    trakt_custom_client_tag: "Custom Client ID",
+    trakt_advanced_title: "Advanced: use a custom Trakt API app",
+    trakt_advanced_desc:
+        "Only needed if you want to use an app you registered on trakt.tv",
+    trakt_invalid_client:
+        "This Client ID is no longer valid — switch to the built-in Kiseki login in one click.",
+    trakt_invalid_client_custom:
+        "This Client ID is no longer valid — check the Client ID and Client Secret of your own Trakt app under Advanced.",
+    trakt_no_client:
+        "This build ships without a Trakt Client ID; enter your own app Client ID here.",
+    trakt_attribution: "Kiseki uses Trakt but is not endorsed or certified by Trakt.",
+    trakt_status_expired: "The code expired, please sign in again",
+    trakt_status_denied: "Authorization was denied in the browser",
+    trakt_status_error: "Something went wrong during authorization",
+
+    // Settings polish
+    field_reveal: "Show / hide",
+    tag_expand_more: "+{count} ▾",
+    tag_collapse: "Collapse ▴",
+    bgm_test_short: "Test",
+    bgm_group_sync: "Matching & Sync",
+    bgm_group_mapping: "Custom Subject Mapping",
+    bgm_group_advanced: "Advanced",
+    trakt_not_connected_title: "Trakt account not connected",
+    trakt_not_connected_desc: "Sign in to sync your viewing history automatically",
 };

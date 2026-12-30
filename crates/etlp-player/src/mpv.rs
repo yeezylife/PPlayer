@@ -4,7 +4,7 @@
 //! connection. Typed command methods (`time_pos`, `set_chapter_list`, …)
 //! build on the raw JSON IPC implemented in [`crate::transport`].
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use etlp_core::{IntroMarkers, MediaChapter, Subtitle};
 use serde::{Deserialize, Serialize};
@@ -30,20 +30,45 @@ pub enum PlayerError {
     /// Could not connect to mpv IPC after all retry attempts.
     #[error("failed to connect to mpv IPC after retries")]
     ConnectTimeout,
+    /// The mpv process exited before the IPC handshake completed.
+    #[error("mpv process exited before IPC handshake completed")]
+    ChildExited,
+    /// The connected mpv positively reported a different PID than the
+    /// spawned child. A missing/unreadable `pid` property never produces
+    /// this error (the check fails open instead), so `actual` is always a
+    /// real reported PID.
+    #[error("mpv IPC PID mismatch: expected {expected}, got {actual}")]
+    PidMismatch { expected: u32, actual: u64 },
+    /// The resolved IPC endpoint is already accepting connections, so
+    /// spawning would hijack (or be shadowed by) the mpv that owns it —
+    /// typically a previous player that intentionally survived an etlp
+    /// restart. Deliberately no silent fallback to a generated endpoint:
+    /// that would run a second mpv alongside the still-playing owner,
+    /// break companion scripts pinned to the configured pipe, and desync
+    /// the caller's live-session claim on the static path. The message
+    /// must therefore tell the user exactly how to unblock the launch.
+    #[error(
+        "mpv IPC endpoint {0} is already in use by another mpv instance \
+         (likely a previous player that is still running); close that \
+         mpv, or remove/change dev.mpv_input_ipc_server in config.toml \
+         to use an auto-generated endpoint, then retry"
+    )]
+    IpcEndpointInUse(String),
 }
 
 // ── IPC socket path ───────────────────────────────────────────────────────────
 
-/// Cycling slot counter (0..25, wraps).
-static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
-const SLOT_COUNT: usize = 25;
+/// Process-local monotonic instance counter for globally unique IPC paths.
+static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(0);
 
 /// Platform-specific mpv IPC socket / named-pipe path.
 ///
-/// Unix:    `/tmp/pipe_name<X>.pipe`
-/// Windows: `\\.\pipe\pipe_name<X>`
+/// Unix:    `/tmp/pipe_name_<pid>_<seq>_<nanos>.pipe`
+/// Windows: `\\.\pipe\pipe_name_<pid>_<seq>_<nanos>`
 ///
-/// where `<X>` is a letter A–Y rotated across up to 25 concurrent instances.
+/// The PID, per-process monotonic sequence and timestamp make every generated
+/// path globally unique across restarts and concurrent instances, so a new
+/// mpv can never collide with a socket still owned by an old or recovered one.
 #[derive(Debug, Clone)]
 pub struct IpcPath {
     /// Full path passed to `--input-ipc-server` and to `MpvClient::connect`.
@@ -51,16 +76,19 @@ pub struct IpcPath {
 }
 
 impl IpcPath {
-    /// Generate a new, unused socket path.
+    /// Generate a new, globally unique socket path.
     pub fn generate() -> Self {
-        let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed) % SLOT_COUNT;
-        let suffix = char::from(b'A' + slot as u8);
+        let seq = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
 
         #[cfg(unix)]
         {
             Self {
                 path: std::path::PathBuf::from(format!(
-                    "/tmp/pipe_name{suffix}.pipe"
+                    "/tmp/pipe_name_{pid}_{seq}_{nanos}.pipe"
                 )),
             }
         }
@@ -68,7 +96,7 @@ impl IpcPath {
         {
             Self {
                 path: std::path::PathBuf::from(format!(
-                    r"\\.\pipe\pipe_name{suffix}"
+                    r"\\.\pipe\pipe_name_{pid}_{seq}_{nanos}"
                 )),
             }
         }
@@ -78,6 +106,127 @@ impl IpcPath {
     pub fn from_static(path: impl Into<std::path::PathBuf>) -> Self {
         Self { path: path.into() }
     }
+}
+
+/// Where the resolved IPC endpoint came from — the single source both
+/// spawn-time gates (live-owner pre-check, PID handshake) key off, so
+/// they can never disagree with the endpoint actually handed to mpv.
+///
+/// Previously the endpoint resolved `ipc_path`-first while both gates
+/// keyed off `static_ipc.is_some()`: a static endpoint passed only via
+/// `ipc_path` bypassed both checks (hijacking a surviving mpv), and a
+/// generated `ipc_path` paired with an unrelated `static_ipc` got a PID
+/// check against a wrapper/shim child that could false-kill a healthy
+/// player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IpcEndpointKind {
+    /// Freshly generated inside `spawn`: globally unique by
+    /// construction, so no gate is needed.
+    Generated,
+    /// Supplied via `LaunchArgs::ipc_path` (pre-claimed by the caller)
+    /// without a matching `static_ipc`: the caller asserts it is unique
+    /// to this launch (normally a generated path it claimed first).
+    /// Still live-owner-checked — that check only ever refuses a spawn
+    /// onto an endpoint someone already owns, it never kills — so a
+    /// shared/static path passed this way cannot hijack its owner. No
+    /// PID handshake: this shape is indistinguishable from a claimed
+    /// generated path behind a wrapper/shim whose child PID legitimately
+    /// differs from the endpoint owner's.
+    Preclaimed,
+    /// The configured static endpoint (`static_ipc`, whether claimed
+    /// into `ipc_path` as well or not): shared across launches and
+    /// possibly still owned by a surviving mpv, so it gets both the
+    /// live-owner pre-check and (for non-launcher exes) the PID
+    /// handshake.
+    Static,
+}
+
+/// The endpoint `spawn` will actually use, plus its provenance.
+#[derive(Debug)]
+struct ResolvedIpc {
+    ipc: IpcPath,
+    kind: IpcEndpointKind,
+}
+
+impl ResolvedIpc {
+    /// Refuse to spawn onto an endpoint that already accepts
+    /// connections. Every explicitly supplied endpoint is checked;
+    /// only a path generated inside `spawn` is exempt (unique by
+    /// construction, and checking it could only race its own creation).
+    fn needs_live_owner_check(&self) -> bool {
+        self.kind != IpcEndpointKind::Generated
+    }
+
+    /// Verify the connected endpoint's PID against the spawned child.
+    /// Static endpoints only, and never for launcher exes whose child
+    /// PID cannot be compared with the endpoint owner's.
+    fn needs_pid_check(&self, is_launcher: bool) -> bool {
+        self.kind == IpcEndpointKind::Static && !is_launcher
+    }
+}
+
+/// Resolve the launch endpoint from the two `LaunchArgs` fields.
+///
+/// Blank (`""` / whitespace-only) values count as absent in both
+/// fields: verbatim, `--input-ipc-server=` leaves mpv with no IPC at
+/// all and the launch only fails after the full connect-retry budget
+/// (~31s) with no progress reporting. Config loading already
+/// normalizes a blank `mpv_input_ipc_server` to `None`; normalizing
+/// here too keeps direct `LaunchArgs` callers safe.
+///
+/// Precedence: a non-blank `ipc_path` is the endpoint (the caller
+/// claimed it before spawn, so it must win); it is `Static` only when
+/// it equals the non-blank `static_ipc`. Otherwise a non-blank
+/// `static_ipc` is the endpoint, and with neither a unique path is
+/// generated.
+fn resolve_ipc(
+    ipc_path: Option<&std::path::Path>,
+    static_ipc: Option<&str>,
+) -> ResolvedIpc {
+    let claimed = ipc_path.filter(|p| !is_blank_path(p));
+    let configured = static_ipc
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::Path::new);
+    match (claimed, configured) {
+        (Some(path), Some(static_path)) if path == static_path => ResolvedIpc {
+            ipc: IpcPath::from_static(path.to_path_buf()),
+            kind: IpcEndpointKind::Static,
+        },
+        (Some(path), configured) => {
+            if let Some(static_path) = configured {
+                // The claimed endpoint wins (it is what the caller
+                // reserved), but the configured static endpoint being
+                // silently ignored is exactly the inconsistency that
+                // used to bypass/false-trigger the gates — say so.
+                tracing::warn!(
+                    claimed = %path.display(),
+                    static_ipc = %static_path.display(),
+                    "mpv IPC: pre-claimed endpoint differs from \
+                     configured static endpoint; using the claimed one"
+                );
+            }
+            ResolvedIpc {
+                ipc: IpcPath::from_static(path.to_path_buf()),
+                kind: IpcEndpointKind::Preclaimed,
+            }
+        }
+        (None, Some(static_path)) => ResolvedIpc {
+            ipc: IpcPath::from_static(static_path.to_path_buf()),
+            kind: IpcEndpointKind::Static,
+        },
+        (None, None) => ResolvedIpc {
+            ipc: IpcPath::generate(),
+            kind: IpcEndpointKind::Generated,
+        },
+    }
+}
+
+/// `true` for an empty or whitespace-only path. Non-UTF-8 paths are
+/// never blank (they cannot be all-whitespace in any encoding we
+/// would trim), so they pass through verbatim.
+fn is_blank_path(path: &std::path::Path) -> bool {
+    path.as_os_str().is_empty()
+        || path.to_str().is_some_and(|s| s.trim().is_empty())
 }
 
 // ── Chapter ───────────────────────────────────────────────────────────────────
@@ -291,7 +440,12 @@ pub struct LaunchArgs {
     /// via `--http-proxy`; they are silently skipped here and only take effect
     /// for etlp's own HTTP requests (Emby/Jellyfin API, Trakt, Bangumi).
     pub http_proxy: Option<String>,
-    /// Override IPC socket path (dev config `mpv_input_ipc_server`).
+    /// Configured static IPC socket path (dev config
+    /// `mpv_input_ipc_server`). `None` or blank means an auto-generated
+    /// unique endpoint. When [`Self::ipc_path`] is also set it must
+    /// carry this same path for the endpoint to count as static (see
+    /// `resolve_ipc`); a differing claimed path wins and is treated as
+    /// pre-claimed/unique.
     pub static_ipc: Option<String>,
     /// Event handler forwarded to [`MpvClient`].
     pub event_handler: Option<EventHandler>,
@@ -302,7 +456,10 @@ pub struct LaunchArgs {
     /// Pre-claimed IPC socket path (local deviation P2-4): the
     /// caller generated and claimed this path before spawn so a
     /// live-session collision is detected before a player exists,
-    /// not after. `None` keeps the static/generate behavior.
+    /// not after. `None` (or blank) keeps the static/generate
+    /// behavior. A non-blank value is the endpoint actually used;
+    /// unless it equals [`Self::static_ipc`] the caller asserts it is
+    /// unique to this launch (see `resolve_ipc`).
     pub ipc_path: Option<std::path::PathBuf>,
     /// Write mpv's own log to this file.
     /// stdout/stderr → null handles terminal silence; the log file lets us
@@ -312,13 +469,21 @@ pub struct LaunchArgs {
 
 // ── Command-line builder ──────────────────────────────────────────────────────
 
+/// Lowercased executable file name (parent directories ignored).
+fn exe_file_name_lower(path: &str) -> String {
+    path.rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_lowercase()
+}
+
 /// Build the mpv argument list (without the executable path itself).
 ///
 /// Pure function — easy to unit-test without spawning a process.
 pub fn build_args(args: &LaunchArgs, ipc: &IpcPath) -> Vec<String> {
-    let exe_lower = args.exe.to_lowercase();
-    let is_iina = exe_lower.contains("iina");
-    let is_mpvnet = exe_lower.contains("mpvnet");
+    let exe_name = exe_file_name_lower(&args.exe);
+    let is_iina = exe_name.contains("iina");
+    let is_mpvnet = exe_name.contains("mpvnet");
     let is_darwin = cfg!(target_os = "macos");
 
     // In playlist mode use --playlist=<file> so that --playlist-start=N
@@ -505,6 +670,145 @@ pub async fn connect_with_retry(
 
 // ── MpvHandle ─────────────────────────────────────────────────────────────────
 
+/// Return `true` when `exe_path` is a wrapper/launcher whose spawned child PID
+/// may differ from the process owning mpv's IPC endpoint.
+fn is_launcher_exe(exe_path: &str) -> bool {
+    let exe_name = exe_file_name_lower(exe_path);
+    exe_name.contains("iina")
+        || exe_name.contains("mpvnet")
+        || exe_name == "mpv.com"
+}
+
+/// Kill and reap a spawned child. Only called on a positive identity
+/// mismatch (the endpoint owner reported a different PID, or the child
+/// already exited while the endpoint is live — in which case the kill is
+/// a no-op and this merely reaps). Inconclusive handshakes (slow start,
+/// missing `pid` property, connect timeout) must never kill a player that
+/// would previously have played.
+fn kill_and_reap(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// Attempts for the `pid` handshake before failing open.
+const PID_CHECK_ATTEMPTS: usize = 5;
+/// Per-attempt bound: `MpvClient::command` has no timeout of its own, so a
+/// slow-starting/wedged endpoint that accepts the connection but never
+/// replies must not hang the spawn forever.
+const PID_CHECK_ATTEMPT_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(1);
+/// Delay between `pid` handshake attempts.
+const PID_CHECK_RETRY_DELAY: std::time::Duration =
+    std::time::Duration::from_millis(200);
+
+/// Verify that the connected mpv instance is the process with
+/// `expected_pid`, failing open when identity cannot be established.
+///
+/// Only a positively reported, different PID is an error
+/// ([`PlayerError::PidMismatch`], which the caller treats as grounds to
+/// kill the spawned child). Everything inconclusive — an old mpv without
+/// a `pid` property, the property being unavailable while mpv is still
+/// starting, a non-numeric reply, a query error, or a reply that never
+/// arrives — is retried a bounded number of times and then allowed
+/// through, preserving the pre-handshake behavior where such players
+/// simply played. The static endpoint was already pre-checked for a live
+/// owner before spawning, so failing open only leaves the narrow race
+/// where another process claims the endpoint between that check and our
+/// connect *and* withholds/misreports its PID.
+async fn verify_mpv_pid(
+    client: &MpvClient,
+    expected_pid: u32,
+) -> Result<(), PlayerError> {
+    verify_mpv_pid_with(
+        client,
+        expected_pid,
+        PID_CHECK_ATTEMPTS,
+        PID_CHECK_ATTEMPT_TIMEOUT,
+        PID_CHECK_RETRY_DELAY,
+    )
+    .await
+}
+
+/// [`verify_mpv_pid`] with explicit bounds, so tests need not wait out the
+/// production retry schedule.
+async fn verify_mpv_pid_with(
+    client: &MpvClient,
+    expected_pid: u32,
+    attempts: usize,
+    attempt_timeout: std::time::Duration,
+    retry_delay: std::time::Duration,
+) -> Result<(), PlayerError> {
+    let attempts = attempts.max(1);
+    let mut reason = "pid query not attempted";
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            tokio::time::sleep(retry_delay).await;
+        }
+        // Dropping the command future on timeout leaves its pending entry
+        // in the client until a late reply or disconnect clears it; the
+        // bounded attempt count bounds that residue too.
+        match tokio::time::timeout(
+            attempt_timeout,
+            client.command("get_property", &[json!("pid")]),
+        )
+        .await
+        {
+            Ok(Ok(Some(value))) => match value.as_u64() {
+                Some(actual) if actual == u64::from(expected_pid) => {
+                    return Ok(());
+                }
+                Some(actual) => {
+                    return Err(PlayerError::PidMismatch {
+                        expected: expected_pid,
+                        actual,
+                    });
+                }
+                None => reason = "pid property was not an unsigned integer",
+            },
+            // "property unavailable": mpv may still be starting; retry.
+            Ok(Ok(None)) => reason = "pid property unavailable",
+            // Old mpv without a `pid` property: definitive, retrying
+            // cannot help. Fail open immediately instead of delaying
+            // every launch.
+            Ok(Err(ClientError::Mpv(err))) if err.0 == "property not found" => {
+                tracing::warn!(
+                    expected_pid,
+                    "mpv has no pid property (old version?); \
+                     skipping IPC identity check"
+                );
+                return Ok(());
+            }
+            // A dead connection cannot heal by retrying on the same
+            // client, and it is not evidence the endpoint belongs to
+            // another process. Fail open; the manager's loops observe
+            // the dead IPC from here.
+            Ok(Err(ClientError::Disconnected | ClientError::Io(_))) => {
+                tracing::warn!(
+                    expected_pid,
+                    "mpv IPC disconnected during pid check; \
+                     proceeding without identity verification"
+                );
+                return Ok(());
+            }
+            Ok(Err(ClientError::Mpv(_))) => {
+                reason = "pid query returned an mpv error";
+            }
+            Ok(Err(ClientError::Json(_))) => {
+                reason = "pid query failed to encode";
+            }
+            Err(_elapsed) => reason = "pid query timed out",
+        }
+    }
+    tracing::warn!(
+        expected_pid,
+        attempts,
+        reason,
+        "mpv pid check inconclusive; proceeding without identity \
+         verification (fail-open)"
+    );
+    Ok(())
+}
+
 /// A running mpv instance: spawned OS process + live IPC connection.
 pub struct MpvHandle {
     /// The IPC client — use directly for raw commands not covered by the typed API.
@@ -528,13 +832,35 @@ impl MpvHandle {
     /// `file-loaded` by `PlayerManager`.
     pub async fn spawn(args: LaunchArgs) -> Result<Self, PlayerError> {
         crate::executable::validate_media_path(&args.media_path)?;
-        let ipc = match (&args.ipc_path, &args.static_ipc) {
-            (Some(p), _) => IpcPath::from_static(p.clone()),
-            (None, Some(p)) => IpcPath::from_static(p),
-            (None, None) => IpcPath::generate(),
-        };
-        let cmd_args = build_args(&args, &ipc);
-        let child = std::process::Command::new(&args.exe)
+        // Single source of truth for the endpoint and both gates below:
+        // resolve once (blank = absent, claimed path wins, static only
+        // when the actual endpoint is the configured one), then key
+        // every check off the resolution — never off a raw field that
+        // may not describe the endpoint actually handed to mpv.
+        let resolved =
+            resolve_ipc(args.ipc_path.as_deref(), args.static_ipc.as_deref());
+        let ipc = &resolved.ipc;
+        // An explicitly supplied endpoint may still be owned by an mpv
+        // from a previous Kiseki process (mpv intentionally survives
+        // restarts). Reject an already-live endpoint before spawning so
+        // launcher exes (IINA, mpv.net, mpv.com), whose child PID cannot
+        // be compared with the endpoint owner's PID, do not hijack an
+        // older player. Recorded residual (accepted): the check is a
+        // single connect; a Windows pipe whose instances are all busy
+        // fails it with ERROR_PIPE_BUSY and is let through, so a second
+        // mpv may contend for the same pipe name. Pre-existing static
+        // behaviour; needs real-device pipe semantics before tightening.
+        // No fallback to a generated endpoint: see
+        // `PlayerError::IpcEndpointInUse`.
+        if resolved.needs_live_owner_check()
+            && MpvClient::connect(&ipc.path, None).await.is_ok()
+        {
+            return Err(PlayerError::IpcEndpointInUse(
+                ipc.path.display().to_string(),
+            ));
+        }
+        let cmd_args = build_args(&args, ipc);
+        let mut child = std::process::Command::new(&args.exe)
             .args(&cmd_args)
             // Detach stdin too: an inherited stdin makes iina-cli believe a file
             // is being piped in and open `stdin` instead of our media file.
@@ -543,11 +869,66 @@ impl MpvHandle {
             .stderr(std::process::Stdio::null())
             .spawn()?;
 
-        let is_iina = args.exe.to_lowercase().contains("iina");
-        let is_mpvnet = args.exe.to_lowercase().contains("mpvnet");
+        let exe_name = exe_file_name_lower(&args.exe);
+        let is_iina = exe_name.contains("iina");
+        let is_mpvnet = exe_name.contains("mpvnet");
+        // iina-cli / mpv.net / mpv.com are launchers: they may hand off to
+        // another process (IINA app / mpv.exe) whose PID owns the IPC endpoint
+        // and may exit themselves, so their child PID cannot be compared with
+        // mpv's reported pid. Generated IPC paths are globally unique, so
+        // skipping the PID handshake for these launchers cannot reconnect an
+        // old player.
+        let is_launcher = is_launcher_exe(&args.exe);
 
         let client =
-            connect_with_retry(&ipc.path, args.event_handler.clone()).await?;
+            match connect_with_retry(&ipc.path, args.event_handler.clone())
+                .await
+            {
+                Ok(client) => client,
+                Err(err) => {
+                    // A connect timeout is not an identity mismatch: a
+                    // slow-starting mpv may still come up and play, as it
+                    // did before the handshake existed. Never kill it;
+                    // only reap if it already exited so no zombie is
+                    // left behind.
+                    let _ = child.try_wait();
+                    return Err(err);
+                }
+            };
+
+        // For generated/pre-claimed IPC paths uniqueness already guarantees
+        // we cannot attach to an older player, and wrappers/shims may spawn
+        // the real mpv as a child with a different PID — PID-checking those
+        // shapes would false-kill a healthy player, so only a resolved
+        // static endpoint (actual endpoint == configured one) is checked,
+        // and only for non-launcher processes. Static endpoints were also
+        // pre-checked for an existing owner above. The check fails open on
+        // anything inconclusive (old mpv without `pid`, slow start); the
+        // child is killed only on a positive mismatch.
+        let needs_pid_check = resolved.needs_pid_check(is_launcher);
+        if needs_pid_check {
+            match child.try_wait() {
+                // The endpoint is live but our child is gone, so the
+                // owner positively is not the process we spawned.
+                Ok(Some(_)) => {
+                    kill_and_reap(&mut child);
+                    return Err(PlayerError::ChildExited);
+                }
+                Ok(None) => {}
+                // Inconclusive, not a mismatch: let the pid check decide.
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "could not poll spawned mpv child; \
+                         falling through to pid check"
+                    );
+                }
+            }
+            if let Err(err) = verify_mpv_pid(&client, child.id()).await {
+                kill_and_reap(&mut child);
+                return Err(err);
+            }
+        }
 
         let handle = Self {
             client,
@@ -604,6 +985,17 @@ impl MpvHandle {
     #[must_use]
     pub fn pid(&self) -> Option<u32> {
         self.child.as_ref().map(std::process::Child::id)
+    }
+}
+
+impl Drop for MpvHandle {
+    fn drop(&mut self) {
+        // Reap only an already-exited child. A still-running mpv is left
+        // orphaned on purpose: it must survive etlp restarts so
+        // `recover_active_sessions` can reconnect to it.
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.try_wait();
+        }
     }
 }
 
@@ -929,6 +1321,22 @@ mod tests {
         count: usize,
         handler: impl Fn(Value) -> Value + Send + 'static,
     ) {
+        serve_n_raw(
+            server,
+            count,
+            move |req| json!({"error": "success", "data": handler(req)}),
+        )
+        .await;
+    }
+
+    /// Like [`serve_n`], but `handler` returns the full response object
+    /// (minus `request_id`, which is filled in), so tests can reply with
+    /// mpv error strings.
+    async fn serve_n_raw(
+        server: tokio::io::DuplexStream,
+        count: usize,
+        handler: impl Fn(Value) -> Value + Send + 'static,
+    ) {
         tokio::spawn(async move {
             let (r, mut w) = tokio::io::split(server);
             let mut reader = BufReader::new(r);
@@ -942,14 +1350,30 @@ mod tests {
                         .expect("parse");
                 let id =
                     req.get("request_id").and_then(Value::as_u64).expect("id");
-                let data = handler(req);
-                let resp =
-                    json!({"request_id": id, "error": "success", "data": data});
+                let mut resp = handler(req);
+                resp.as_object_mut()
+                    .expect("response object")
+                    .insert("request_id".into(), json!(id));
                 let mut bytes = serde_json::to_vec(&resp).expect("encode");
                 bytes.push(b'\n');
                 w.write_all(&bytes).await.expect("write");
             }
         });
+    }
+
+    /// Handler replying with `replies` in order, one per request.
+    fn sequence_handler(
+        replies: Vec<Value>,
+    ) -> impl Fn(Value) -> Value + Send + 'static {
+        let replies =
+            Arc::new(Mutex::new(std::collections::VecDeque::from(replies)));
+        move |_| {
+            replies
+                .lock()
+                .expect("lock")
+                .pop_front()
+                .expect("more requests than scripted replies")
+        }
     }
 
     // ── IpcPath ───────────────────────────────────────────────────────────────
@@ -961,13 +1385,404 @@ mod tests {
         assert_ne!(a.path, b.path);
     }
 
+    #[test]
+    fn ipc_path_many_generates_are_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..256 {
+            let path = IpcPath::generate().path;
+            assert!(seen.insert(path.clone()), "duplicate IPC path: {path:?}");
+        }
+    }
+
+    #[test]
+    fn ipc_path_includes_pid() {
+        let p = IpcPath::generate();
+        let s = p.path.to_string_lossy();
+        let pid = std::process::id().to_string();
+        assert!(s.contains(&format!("_{pid}_")), "path {s} lacks pid {pid}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn ipc_path_unix_format() {
         let p = IpcPath::generate();
         let s = p.path.to_string_lossy();
-        assert!(s.starts_with("/tmp/pipe_name"));
+        assert!(s.starts_with("/tmp/pipe_name_"));
         assert!(s.ends_with(".pipe"));
+        // Must fit in sockaddr_un's short path limit with room to spare.
+        assert!(s.len() < 100, "unix IPC path too long: {s}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ipc_path_windows_format() {
+        let p = IpcPath::generate();
+        let s = p.path.to_string_lossy();
+        assert!(s.starts_with(r"\\.\pipe\pipe_name_"));
+        assert!(!s.contains('/'));
+    }
+
+    // ── Endpoint resolution (single source for both spawn gates) ─────────────
+
+    #[test]
+    fn resolve_ipc_blank_static_means_generated() {
+        // `mpv_input_ipc_server = ""` verbatim would be
+        // `--input-ipc-server=`: mpv with no IPC, ~31s of connect
+        // retries, no progress. Blank must mean auto-generated.
+        for blank in ["", "   ", " \t "] {
+            let r = resolve_ipc(None, Some(blank));
+            assert_eq!(r.kind, IpcEndpointKind::Generated, "blank {blank:?}");
+            assert!(!is_blank_path(&r.ipc.path));
+            assert!(!r.needs_live_owner_check());
+            assert!(!r.needs_pid_check(false));
+        }
+        let r = resolve_ipc(None, None);
+        assert_eq!(r.kind, IpcEndpointKind::Generated);
+    }
+
+    #[test]
+    fn resolve_ipc_blank_claimed_falls_through_to_static() {
+        // A blank claimed path must not shadow a real static endpoint
+        // (previously the blank won and mpv got no IPC).
+        for blank in ["", "  "] {
+            let r = resolve_ipc(
+                Some(std::path::Path::new(blank)),
+                Some("/tmp/static.sock"),
+            );
+            assert_eq!(r.kind, IpcEndpointKind::Static);
+            assert_eq!(
+                r.ipc.path,
+                std::path::PathBuf::from("/tmp/static.sock")
+            );
+            assert!(r.needs_live_owner_check());
+            assert!(r.needs_pid_check(false));
+            assert!(!r.needs_pid_check(true), "launchers skip PID check");
+        }
+        // Both blank: generated, never the blank string.
+        let r = resolve_ipc(Some(std::path::Path::new("")), Some(""));
+        assert_eq!(r.kind, IpcEndpointKind::Generated);
+        assert!(!is_blank_path(&r.ipc.path));
+    }
+
+    #[test]
+    fn resolve_ipc_static_only_and_claimed_equal_static() {
+        let r = resolve_ipc(None, Some("/tmp/static.sock"));
+        assert_eq!(r.kind, IpcEndpointKind::Static);
+        assert_eq!(r.ipc.path, std::path::PathBuf::from("/tmp/static.sock"));
+
+        // The normal play-chain shape: static path claimed up front and
+        // passed in both fields.
+        let r = resolve_ipc(
+            Some(std::path::Path::new("/tmp/static.sock")),
+            Some("/tmp/static.sock"),
+        );
+        assert_eq!(r.kind, IpcEndpointKind::Static);
+        assert!(r.needs_live_owner_check());
+        assert!(r.needs_pid_check(false));
+    }
+
+    #[test]
+    fn resolve_ipc_claimed_only_is_preclaimed_but_owner_checked() {
+        // Normal generated-claimed shape — and also the former bypass
+        // shape (a shared/static path passed only via `ipc_path`): the
+        // live-owner check must apply either way so a surviving mpv can
+        // never be hijacked, while the PID check must not (wrapper/shim
+        // child PIDs legitimately differ).
+        let r =
+            resolve_ipc(Some(std::path::Path::new("/tmp/claimed.sock")), None);
+        assert_eq!(r.kind, IpcEndpointKind::Preclaimed);
+        assert_eq!(r.ipc.path, std::path::PathBuf::from("/tmp/claimed.sock"));
+        assert!(r.needs_live_owner_check());
+        assert!(!r.needs_pid_check(false));
+
+        // Blank static does not turn a claimed path static.
+        let r = resolve_ipc(
+            Some(std::path::Path::new("/tmp/claimed.sock")),
+            Some(""),
+        );
+        assert_eq!(r.kind, IpcEndpointKind::Preclaimed);
+        assert!(r.needs_live_owner_check());
+        assert!(!r.needs_pid_check(false));
+    }
+
+    #[test]
+    fn resolve_ipc_claimed_differing_from_static_wins_without_pid_check() {
+        // Former false-kill shape: generated claimed endpoint plus an
+        // unrelated configured static path. The claimed endpoint is the
+        // actual one, so gates follow it — owner-checked, but no PID
+        // check against a possibly-wrapper child.
+        let r = resolve_ipc(
+            Some(std::path::Path::new("/tmp/pipe_name_1_2_3.pipe")),
+            Some("/tmp/static.sock"),
+        );
+        assert_eq!(r.kind, IpcEndpointKind::Preclaimed);
+        assert_eq!(
+            r.ipc.path,
+            std::path::PathBuf::from("/tmp/pipe_name_1_2_3.pipe")
+        );
+        assert!(r.needs_live_owner_check());
+        assert!(!r.needs_pid_check(false));
+    }
+
+    #[test]
+    fn ipc_endpoint_in_use_error_is_actionable() {
+        let msg = PlayerError::IpcEndpointInUse("/tmp/static.sock".into())
+            .to_string();
+        assert!(msg.contains("/tmp/static.sock"), "{msg}");
+        assert!(msg.contains("close that mpv"), "{msg}");
+        assert!(msg.contains("dev.mpv_input_ipc_server"), "{msg}");
+        assert!(msg.contains("auto-generated"), "{msg}");
+        assert!(msg.contains("retry"), "{msg}");
+    }
+
+    /// Bind a real Unix socket so the live-owner gate sees an occupied
+    /// endpoint; returns the listener (keep alive) and its path.
+    #[cfg(unix)]
+    fn occupied_endpoint()
+    -> (std::os::unix::net::UnixListener, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "etlp-occupied-{}-{}.sock",
+            std::process::id(),
+            NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener =
+            std::os::unix::net::UnixListener::bind(&path).expect("bind socket");
+        (listener, path)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_refuses_occupied_static_endpoint_before_spawning() {
+        let (_listener, path) = occupied_endpoint();
+        let mut args = default_launch();
+        // Gate fires before spawn, so the exe is never executed.
+        args.exe = "/nonexistent/mpv".into();
+        args.static_ipc = Some(path.to_string_lossy().into_owned());
+        let err = match MpvHandle::spawn(args).await {
+            Ok(_) => panic!("occupied static endpoint must refuse"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(&err, PlayerError::IpcEndpointInUse(p) if p == &path.display().to_string()),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_refuses_occupied_claimed_endpoint_without_static() {
+        // Former bypass: endpoint supplied only via `ipc_path` skipped
+        // the live-owner gate entirely and would hijack the owner.
+        let (_listener, path) = occupied_endpoint();
+        let mut args = default_launch();
+        args.exe = "/nonexistent/mpv".into();
+        args.ipc_path = Some(path.clone());
+        args.static_ipc = None;
+        let err = match MpvHandle::spawn(args).await {
+            Ok(_) => panic!("occupied claimed endpoint must refuse"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(&err, PlayerError::IpcEndpointInUse(p) if p == &path.display().to_string()),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_gate_checks_actual_claimed_endpoint_not_static_field() {
+        // Claimed (actual) endpoint occupied, configured static field
+        // pointing elsewhere: the gate must check the actual endpoint.
+        let (_listener, path) = occupied_endpoint();
+        let mut args = default_launch();
+        args.exe = "/nonexistent/mpv".into();
+        args.ipc_path = Some(path.clone());
+        args.static_ipc = Some("/tmp/etlp-not-the-actual-endpoint.sock".into());
+        let err = match MpvHandle::spawn(args).await {
+            Ok(_) => panic!("occupied actual endpoint must refuse"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(&err, PlayerError::IpcEndpointInUse(p) if p == &path.display().to_string()),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // ── PID verification ──────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn verify_mpv_pid_accepts_matching_pid() {
+        let (handle, server) = make_handle();
+        serve_n(server, 1, |_| json!(4242)).await;
+        verify_mpv_pid(&handle.client, 4242)
+            .await
+            .expect("matching pid must pass");
+    }
+
+    #[tokio::test]
+    async fn verify_mpv_pid_rejects_mismatched_pid() {
+        let (handle, server) = make_handle();
+        serve_n(server, 1, |_| json!(1111)).await;
+        let err = verify_mpv_pid(&handle.client, 4242)
+            .await
+            .expect_err("mismatched pid must be rejected");
+        assert!(matches!(
+            err,
+            PlayerError::PidMismatch {
+                expected: 4242,
+                actual: 1111
+            }
+        ));
+    }
+
+    /// Fast bounds for the fail-open tests: 3 attempts, 50 ms each.
+    async fn verify_pid_fast(
+        client: &MpvClient,
+        expected_pid: u32,
+    ) -> Result<(), PlayerError> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            verify_mpv_pid_with(
+                client,
+                expected_pid,
+                3,
+                std::time::Duration::from_millis(50),
+                std::time::Duration::from_millis(1),
+            ),
+        )
+        .await
+        .expect("pid check must stay bounded")
+    }
+
+    #[tokio::test]
+    async fn verify_mpv_pid_fails_open_when_pid_unavailable() {
+        // `null` data on every attempt (property never becomes readable):
+        // inconclusive, not a mismatch — the player must not be killed.
+        let (handle, server) = make_handle();
+        serve_n(server, 3, |_| json!(null)).await;
+        verify_pid_fast(&handle.client, 4242)
+            .await
+            .expect("unavailable pid must fail open");
+    }
+
+    #[tokio::test]
+    async fn verify_mpv_pid_fails_open_on_property_unavailable_error() {
+        let (handle, server) = make_handle();
+        serve_n_raw(
+            server,
+            3,
+            |_| json!({"error": "property unavailable", "data": null}),
+        )
+        .await;
+        verify_pid_fast(&handle.client, 4242)
+            .await
+            .expect("property unavailable must fail open");
+    }
+
+    #[tokio::test]
+    async fn verify_mpv_pid_fails_open_immediately_without_pid_property() {
+        // Old mpv: `pid` does not exist. Definitive — exactly one query,
+        // no retry delay on every launch.
+        let (handle, server) = make_handle();
+        let queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&queries);
+        serve_n_raw(server, 3, move |_| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            json!({"error": "property not found", "data": null})
+        })
+        .await;
+        verify_pid_fast(&handle.client, 4242)
+            .await
+            .expect("missing pid property must fail open");
+        assert_eq!(
+            queries.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "property not found must not be retried"
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_mpv_pid_retries_until_slow_start_reports_matching_pid() {
+        let (handle, server) = make_handle();
+        serve_n_raw(
+            server,
+            3,
+            sequence_handler(vec![
+                json!({"error": "property unavailable", "data": null}),
+                json!({"error": "success", "data": null}),
+                json!({"error": "success", "data": 4242}),
+            ]),
+        )
+        .await;
+        verify_pid_fast(&handle.client, 4242)
+            .await
+            .expect("pid appearing after retries must pass");
+    }
+
+    #[tokio::test]
+    async fn verify_mpv_pid_retries_then_rejects_mismatched_pid() {
+        // Retrying an inconclusive reply must not weaken the check: once
+        // a real PID shows up and differs, it is still rejected.
+        let (handle, server) = make_handle();
+        serve_n_raw(
+            server,
+            2,
+            sequence_handler(vec![
+                json!({"error": "property unavailable", "data": null}),
+                json!({"error": "success", "data": 1111}),
+            ]),
+        )
+        .await;
+        let err = verify_pid_fast(&handle.client, 4242)
+            .await
+            .expect_err("mismatched pid after retry must be rejected");
+        assert!(matches!(
+            err,
+            PlayerError::PidMismatch {
+                expected: 4242,
+                actual: 1111
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn verify_mpv_pid_fails_open_on_non_numeric_pid() {
+        let (handle, server) = make_handle();
+        serve_n(server, 3, |_| json!("4242")).await;
+        verify_pid_fast(&handle.client, 4242)
+            .await
+            .expect("non-numeric pid must fail open");
+    }
+
+    #[tokio::test]
+    async fn verify_mpv_pid_fails_open_when_reply_never_arrives() {
+        // Endpoint accepts and reads but never replies (slow start /
+        // wedged): the check must time out bounded, not hang the spawn.
+        let (handle, server) = make_handle();
+        tokio::spawn(async move {
+            let (r, _w) = tokio::io::split(server);
+            let mut reader = BufReader::new(r);
+            let mut line = String::new();
+            while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                line.clear();
+            }
+        });
+        verify_pid_fast(&handle.client, 4242)
+            .await
+            .expect("unanswered pid query must fail open");
+    }
+
+    #[tokio::test]
+    async fn verify_mpv_pid_fails_open_when_ipc_disconnected() {
+        let (handle, server) = make_handle();
+        drop(server);
+        verify_pid_fast(&handle.client, 4242)
+            .await
+            .expect("disconnected IPC must fail open, not kill");
     }
 
     // ── Chapter ───────────────────────────────────────────────────────────────
@@ -1217,6 +2032,15 @@ mod tests {
         let cmd = build_args(&args, &ipc);
         assert!(cmd.iter().any(|s| s == "--no-stdin"));
         assert!(!cmd.join(" ").contains("--mpv-no-stdin"));
+    }
+
+    #[test]
+    fn build_args_iina_lookalike_parent_dir_is_plain_mpv() {
+        let mut args = default_launch();
+        args.exe = r"/home/iina/bin/mpv".into();
+        let out = build_args(&args, &IpcPath::generate());
+        assert!(!out.iter().any(|a| a.starts_with("--mpv-")));
+        assert!(!out.iter().any(|a| a == "--no-stdin"));
     }
 
     #[test]
@@ -1588,5 +2412,18 @@ mod tests {
         assert_eq!(cmd1.first().and_then(Value::as_str), Some("set_property"));
         assert_eq!(cmd1.get(1).and_then(Value::as_str), Some("start"));
         assert_eq!(cmd1.get(2).and_then(Value::as_str), Some("none"));
+    }
+
+    #[test]
+    fn launcher_exe_exempts_wrappers_only() {
+        assert!(is_launcher_exe("iina-cli"));
+        assert!(is_launcher_exe(
+            "/Applications/IINA.app/Contents/MacOS/iina-cli"
+        ));
+        assert!(is_launcher_exe(r"C:\Program Files\mpv.net\mpvnet.exe"));
+        assert!(is_launcher_exe("mpvnet"));
+        assert!(is_launcher_exe(r"D:\mpv\mpv.com"));
+        assert!(!is_launcher_exe(r"D:\mpv\mpv.exe"));
+        assert!(!is_launcher_exe("/usr/bin/mpv"));
     }
 }

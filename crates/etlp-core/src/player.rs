@@ -37,14 +37,20 @@ impl PlayerKind {
         matches!(self, PlayerKind::Mpv | PlayerKind::Iina)
     }
 
-    /// Detect the player from an executable path by substring-matching the
-    /// lowercased path. `ddplay` is treated as an alias for `dandanplay`.
+    /// Detect the player from an executable path by matching only the
+    /// lowercased executable file name (split on `/` and `\`). Parent
+    /// directories are ignored so e.g. `D:\mpv\vlc.exe` resolves to VLC.
+    /// `ddplay` is treated as an alias for `dandanplay`.
     ///
     /// Returns the first match in a fixed priority order so that, e.g.,
-    /// a path containing both is resolved deterministically.
+    /// a file name containing both is resolved deterministically.
     #[must_use]
     pub fn detect_from_path(path: &str) -> Option<PlayerKind> {
-        let lower = path.to_lowercase();
+        let file_name = path
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(path)
+            .to_lowercase();
         // Order matters: longer / more specific aliases first.
         const CANDIDATES: &[(&str, PlayerKind)] = &[
             ("dandanplay", PlayerKind::DandanPlay),
@@ -57,7 +63,7 @@ impl PlayerKind {
         ];
         CANDIDATES
             .iter()
-            .find(|(needle, _)| lower.contains(needle))
+            .find(|(needle, _)| file_name.contains(needle))
             .map(|(_, kind)| *kind)
     }
 }
@@ -80,6 +86,47 @@ mod tests {
         );
         assert_eq!(
             PlayerKind::detect_from_path("/Applications/IINA.app/iina-cli"),
+            Some(PlayerKind::Iina)
+        );
+    }
+
+    #[test]
+    fn detect_ignores_parent_directory_names() {
+        assert_eq!(
+            PlayerKind::detect_from_path(r"D:\mpv\vlc.exe"),
+            Some(PlayerKind::Vlc)
+        );
+        assert_eq!(
+            PlayerKind::detect_from_path(r"C:\Program Files\vlc\mpv.exe"),
+            Some(PlayerKind::Mpv)
+        );
+        assert_eq!(
+            PlayerKind::detect_from_path("/home/mpv/bin/vlc"),
+            Some(PlayerKind::Vlc)
+        );
+        assert_eq!(
+            PlayerKind::detect_from_path("/home/iina/bin/mpv"),
+            Some(PlayerKind::Mpv)
+        );
+        assert_eq!(PlayerKind::detect_from_path("/opt/mpv/bin/ffplay"), None);
+    }
+
+    #[test]
+    fn detect_macos_bundles_and_app_paths() {
+        assert_eq!(
+            PlayerKind::detect_from_path(
+                "/Applications/VLC.app/Contents/MacOS/VLC"
+            ),
+            Some(PlayerKind::Vlc)
+        );
+        assert_eq!(
+            PlayerKind::detect_from_path(
+                "/Applications/IINA.app/Contents/MacOS/iina-cli"
+            ),
+            Some(PlayerKind::Iina)
+        );
+        assert_eq!(
+            PlayerKind::detect_from_path("/Applications/IINA.app"),
             Some(PlayerKind::Iina)
         );
     }

@@ -45,7 +45,12 @@ export function makeT(messages: Messages): T {
 }
 
 export const I18nContext = createContext<T>(makeT(zhCN));
+export const LocaleContext = createContext<string>("zh-CN");
 
 export function useI18n(): T {
     return useContext(I18nContext);
+}
+
+export function useLocale(): string {
+    return useContext(LocaleContext);
 }

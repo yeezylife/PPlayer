@@ -1057,6 +1057,7 @@ version = "0.4.0"
 dependencies = [
  "etlp-core",
  "serde",
+ "tempfile",
  "thiserror 2.0.18",
  "toml 1.1.2+spec-1.1.0",
 ]

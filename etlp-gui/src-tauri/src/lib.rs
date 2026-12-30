@@ -189,6 +189,40 @@ fn build_tray_menu(
         .build()
 }
 
+/// Materialize the embedded Kiseki app icon under a content-hashed filename.
+///
+/// A versioned name is required on Windows: the notification platform caches
+/// the AUMID icon, so overwriting the same `app_icon.png` path left upgrading
+/// users with the old pre-brand light icon in their toasts/notification center.
+/// Changing `IconUri` whenever the embedded bytes change forces a refresh.
+#[cfg(target_os = "windows")]
+fn materialize_portable_notification_icon(
+    dir: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    use sha2::{Digest, Sha256};
+
+    const EMBEDDED_APP_ICON: &[u8] =
+        include_bytes!("../../public/app-icon.png");
+    let digest = Sha256::digest(EMBEDDED_APP_ICON);
+    let mut suffix = String::with_capacity(16);
+    for byte in digest.iter().take(8) {
+        use std::fmt::Write as _;
+        let _ = write!(suffix, "{byte:02x}");
+    }
+    let path = dir.join(format!("app_icon_{suffix}.png"));
+    if !path.exists()
+        && let Err(e) = std::fs::create_dir_all(dir)
+            .and_then(|()| std::fs::write(&path, EMBEDDED_APP_ICON))
+    {
+        tracing::warn!(
+            "failed to materialize portable notification icon at {}: {e}",
+            path.display()
+        );
+        return None;
+    }
+    Some(path)
+}
+
 /// On Windows portable builds, lazily ensure `HKCU\Software\Classes\AppUserModelId\{identifier}`
 /// exists with `DisplayName` and optional `IconUri` once per process before the
 /// first desktop notification is sent. Local deviation from upstream: this
@@ -205,25 +239,12 @@ fn ensure_portable_aumid(app: &tauri::AppHandle) {
         return;
     }
     INIT.call_once(|| {
-        const EMBEDDED_APP_ICON: &[u8] =
-            include_bytes!("../../public/app-icon.png");
         let cfg = app.config();
         let identifier = cfg.identifier.as_str();
         let display_name = cfg.product_name.as_deref().unwrap_or("Kiseki");
-        let icon_uri = etlp_server::platform::data_dir().and_then(|dir| {
-            let path = dir.join("app_icon.png");
-            if !path.exists()
-                && let Err(e) = std::fs::create_dir_all(&dir)
-                    .and_then(|()| std::fs::write(&path, EMBEDDED_APP_ICON))
-            {
-                tracing::warn!(
-                    "failed to materialize portable notification icon at {}: {e}",
-                    path.display()
-                );
-                return None;
-            }
-            Some(path.to_string_lossy().into_owned())
-        });
+        let icon_uri = etlp_server::platform::data_dir()
+            .and_then(|dir| materialize_portable_notification_icon(&dir))
+            .map(|path| path.to_string_lossy().into_owned());
         if let Err(e) =
             register_hkcu_aumid(identifier, display_name, icon_uri.as_deref())
         {
@@ -362,6 +383,14 @@ fn register_hkcu_aumid(
         && read_reg_sz(guard.0, "IconUri").as_deref() != Some(icon)
     {
         write_reg_sz(guard.0, "IconUri", icon)?;
+    }
+    // Match the app icon's dark obsidian backdrop so the Windows settings
+    // entry/tile does not fall back to a white icon background.
+    const ICON_BACKGROUND: &str = "FF141415";
+    if read_reg_sz(guard.0, "IconBackgroundColor").as_deref()
+        != Some(ICON_BACKGROUND)
+    {
+        write_reg_sz(guard.0, "IconBackgroundColor", ICON_BACKGROUND)?;
     }
     Ok(())
 }
@@ -814,18 +843,133 @@ fn notify(app: &tauri::AppHandle, title: &str, body: &str) {
     show_notification(app, title, body, ToastClick::MainWindow, false);
 }
 
+/// Argument passed when the OS launches Kiseki at login.
+#[cfg(target_os = "windows")]
+const AUTOSTART_LAUNCH_ARG: &str = "--autostart";
+
+/// Format the Windows `Run` registry command line for an executable and args.
+///
+/// The executable path is always wrapped in quotes so install locations with
+/// spaces (e.g. `C:\Program Files\Kiseki\Kiseki.exe`) are parsed correctly by
+/// Windows at logon. `auto-launch` 0.5.0 writes the path unquoted.
+#[cfg(any(target_os = "windows", test))]
+fn windows_autostart_command(exe: &std::path::Path, args: &[&str]) -> String {
+    let exe = format!("\"{}\"", exe.display());
+    if args.is_empty() {
+        exe
+    } else {
+        format!("{exe} {}", args.join(" "))
+    }
+}
+
+/// Enable OS autostart. On Windows the plugin's unquoted `Run` value (and its
+/// Task Manager `StartupApproved` bookkeeping) is overwritten with a correctly
+/// quoted command line. Other platforms keep the plugin behaviour.
+#[cfg(target_os = "windows")]
+pub(crate) fn enable_autostart(app: &tauri::AppHandle) -> Result<(), String> {
+    use tauri_plugin_autostart::ManagerExt as _;
+    app.autolaunch()
+        .enable()
+        .map_err(|e| format!("enable autostart: {e}"))?;
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("resolve current exe: {e}"))?;
+    let app_name = app.package_info().name.clone();
+    write_windows_autostart_run_value(&app_name, &exe, &[AUTOSTART_LAUNCH_ARG])
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn enable_autostart(app: &tauri::AppHandle) -> Result<(), String> {
+    use tauri_plugin_autostart::ManagerExt as _;
+    app.autolaunch()
+        .enable()
+        .map_err(|e| format!("enable autostart: {e}"))
+}
+
+/// Disable OS autostart using the same value name the plugin registered.
+pub(crate) fn disable_autostart(app: &tauri::AppHandle) -> Result<(), String> {
+    use tauri_plugin_autostart::ManagerExt as _;
+    app.autolaunch()
+        .disable()
+        .map_err(|e| format!("disable autostart: {e}"))
+}
+
+/// Query the OS autostart registration directly.
+pub(crate) fn is_autostart_enabled(
+    app: &tauri::AppHandle,
+) -> Result<bool, String> {
+    use tauri_plugin_autostart::ManagerExt as _;
+    app.autolaunch()
+        .is_enabled()
+        .map_err(|e| format!("query autostart: {e}"))
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn write_windows_autostart_run_value(
+    app_name: &str,
+    exe: &std::path::Path,
+    args: &[&str],
+) -> Result<(), String> {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey,
+        RegOpenKeyExW, RegSetValueExW,
+    };
+    use windows::core::{PCWSTR, w};
+
+    let name_wide: Vec<u16> =
+        app_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let command = windows_autostart_command(exe, args);
+    let cmd_wide: Vec<u16> =
+        command.encode_utf16().chain(std::iter::once(0)).collect();
+    let cmd_bytes: Vec<u8> =
+        cmd_wide.iter().flat_map(|u| u.to_ne_bytes()).collect();
+
+    let mut hkey = HKEY::default();
+    // SAFETY: opening HKCU Run key for writing a REG_SZ value.
+    let opened = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run"),
+            Some(0),
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
+    if opened.is_err() {
+        return Err(format!("open HKCU Run key: {opened:?}"));
+    }
+    // SAFETY: hkey is valid; the name and UTF-16 command bytes live for the
+    // duration of the call.
+    let status = unsafe {
+        RegSetValueExW(
+            hkey,
+            PCWSTR(name_wide.as_ptr()),
+            Some(0),
+            REG_SZ,
+            Some(&cmd_bytes),
+        )
+    };
+    // SAFETY: closing handle opened above.
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if status.is_ok() {
+        Ok(())
+    } else {
+        Err(format!("set HKCU Run\\{app_name}: {status:?}"))
+    }
+}
+
 /// On Windows, re-register the autostart entry to keep the exe path and
-/// `--autostart` argument up to date in the registry Run key.
+/// `--autostart` argument up to date in the registry Run key (with quotes).
 ///
 /// `tauri-plugin-autostart` stores the exe path and args in the registry when
 /// `enable()` is called. Re-calling `enable()` keeps the stored path and
 /// args in sync with the current build. No-op on non-Windows builds.
 #[cfg(target_os = "windows")]
 fn refresh_portable_autostart(app: &tauri::AppHandle) {
-    use tauri_plugin_autostart::ManagerExt as _;
-    let launcher = app.autolaunch();
-    if let Ok(true) = launcher.is_enabled()
-        && let Err(e) = launcher.enable()
+    if let Ok(true) = is_autostart_enabled(app)
+        && let Err(e) = enable_autostart(app)
     {
         eprintln!("[kiseki] autostart path refresh failed: {e}");
     }
@@ -869,15 +1013,12 @@ fn migrate_autostart(app: &tauri::AppHandle, legacy_pref: bool) -> bool {
     let mut migration_ok = true;
 
     // 1. Carry a saved "on" preference forward to the reliable backend.
-    if legacy_pref_should_enable(legacy_pref, legacy) {
-        use tauri_plugin_autostart::ManagerExt;
-        let launcher = app.autolaunch();
-        if !launcher.is_enabled().unwrap_or(false)
-            && let Err(e) = launcher.enable()
-        {
-            eprintln!("[kiseki] autostart migrate enable failed: {e}");
-            migration_ok = false;
-        }
+    if legacy_pref_should_enable(legacy_pref, legacy)
+        && !is_autostart_enabled(app).unwrap_or(false)
+        && let Err(e) = enable_autostart(app)
+    {
+        eprintln!("[kiseki] autostart migrate enable failed: {e}");
+        migration_ok = false;
     }
 
     // 2. Remove any stale login item the AppleScript backend left behind.
@@ -1059,15 +1200,7 @@ fn migrate_kiseki_autostart(app: &tauri::AppHandle) {
     migrate_kiseki_autostart_in_dir(
         &cfg_dir,
         has_legacy_kiseki_autostart,
-        || {
-            use tauri_plugin_autostart::ManagerExt as _;
-            let launcher = app.autolaunch();
-            if launcher.is_enabled().unwrap_or(false) {
-                Ok(())
-            } else {
-                launcher.enable().map_err(|e| e.to_string())
-            }
-        },
+        || enable_autostart(app),
         remove_legacy_kiseki_autostart,
     );
 }
@@ -2144,6 +2277,7 @@ fn apply_window_material(window: &tauri::WebviewWindow, style: &str) {
     // stays on its opaque compositing fast path; sync the base color to match
     // the active flat theme.
     let color = match style {
+        "kiseki" => tauri::window::Color(16, 16, 15, 255),
         "charcoal" => tauri::window::Color(24, 24, 27, 255),
         "slate" => tauri::window::Color(25, 29, 38, 255),
         "vesper" => tauri::window::Color(16, 16, 16, 255),
@@ -2375,6 +2509,10 @@ pub fn run() {
         if let Ok(mut h) = s.log_handle.lock() {
             *h = log_handle;
         }
+        // Recent-sync history was seeded from the JSONL store in
+        // `GuiState::default`, before the window mounts.
+        let restored = s.sync_history.lock().map(|b| b.len()).unwrap_or(0);
+        eprintln!("[kiseki] restored {restored} recent sync record(s)");
         s
     };
 
@@ -2416,15 +2554,12 @@ pub fn run() {
             let (sync_tx, mut sync_rx) = tokio::sync::mpsc::unbounded_channel::<
                 etlp_server::HostEvent,
             >();
-            let (sync_history, sync_history_store) = {
+            let sync_history_store = {
                 let state = app.state::<GuiState>();
                 if let Ok(mut slot) = state.sync_notify_tx.lock() {
                     *slot = Some(sync_tx);
                 }
-                (
-                    state.sync_history.clone(),
-                    state.sync_history_store.clone(),
-                )
+                state.sync_history_store.clone()
             };
             let notify_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -2507,16 +2642,18 @@ pub fn run() {
                     // section under the store lock; a persist failure
                     // only logs — it must not block history display
                     // or the toast.
+                    let gui_state = notify_app.state::<GuiState>();
                     match commands::append_and_push_recent_syncs(
                         &sync_history_store,
-                        &sync_history,
+                        &gui_state.sync_history,
                         &actionable,
                         epoch,
                     ) {
                         Ok(true) => {}
                         Ok(false) => {
                             tracing::debug!(
-                                "sync history batch dropped: cleared                                  while in flight"
+                                "sync history batch dropped: cleared \
+                                 while in flight"
                             );
                         }
                         Err(e) => {
@@ -2561,6 +2698,14 @@ pub fn run() {
                 show_main_window(app.handle());
             }
 
+            // Background startup update check, independent of WebView lifetime
+            // and silent-start state. Result is stored in GuiState and pushed
+            // to the frontend when a newer release is found.
+            let update_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                commands::run_startup_update_check(update_app).await;
+            });
+
             let server_wanted = read_server_state(app.handle());
             if server_wanted {
                 let app_handle = app.handle().clone();
@@ -2574,19 +2719,17 @@ pub fn run() {
                         }
                         Err(e) => {
                             tracing::error!("service failed to start: {e}");
-                            if silent_start {
-                                let body = if sys_is_chinese() {
-                                    format!("服务启动失败：{e}")
-                                } else {
-                                    format!("Failed to start service: {e}")
-                                };
-                                let notify_handle = app_handle.clone();
-                                drop(tauri::async_runtime::spawn_blocking(
-                                    move || {
-                                        notify(&notify_handle, "Kiseki", &body);
-                                    },
-                                ));
-                            }
+                            let body = if sys_is_chinese() {
+                                format!("服务启动失败：{e}")
+                            } else {
+                                format!("Failed to start service: {e}")
+                            };
+                            let notify_handle = app_handle.clone();
+                            drop(tauri::async_runtime::spawn_blocking(
+                                move || {
+                                    notify(&notify_handle, "Kiseki", &body);
+                                },
+                            ));
                         }
                     }
                 });
@@ -2604,7 +2747,6 @@ pub fn run() {
             commands::reload_config,
             commands::open_config_folder,
             commands::edit_config,
-            commands::refresh_trakt_auth,
             commands::refresh_bangumi_auth,
             commands::test_trakt_auth,
             commands::test_bangumi_auth,
@@ -2629,6 +2771,7 @@ pub fn run() {
             commands::default_download_dir,
             commands::get_app_version,
             commands::check_update,
+            commands::get_startup_update,
             commands::download_and_apply_update,
             commands::check_is_portable,
             commands::list_system_fonts,
@@ -2646,6 +2789,11 @@ pub fn run() {
             commands::take_pending_overview,
             commands::get_recent_syncs,
             commands::clear_recent_syncs,
+            commands::start_trakt_device_auth,
+            commands::cancel_trakt_device_auth,
+            commands::get_trakt_account_status,
+            commands::switch_trakt_to_builtin,
+            commands::build_sync_diagnostic_markdown,
             set_window_visual_style,
         ])
         .on_window_event(|window, event| {
@@ -2681,14 +2829,18 @@ pub fn run() {
                     emit_window_visibility(window.app_handle(), false);
                     set_dock_visible(window.app_handle(), false);
                     schedule_lightweight(window.app_handle());
+                    // Hiding the window must not abort an in-flight Trakt
+                    // device-code login: the background poll continues until
+                    // authorized, expired, or explicitly cancelled.
                     api.prevent_close();
                 }
 
                 WindowEvent::Destroyed => {
-                    window
-                        .app_handle()
-                        .state::<GuiState>()
-                        .mark_main_window_not_ready();
+                    let state = window.app_handle().state::<GuiState>();
+                    state.mark_main_window_not_ready();
+                    // The WebView is gone, but the Trakt device-auth poll (if
+                    // any) intentionally keeps running in the background until
+                    // it completes, expires, or is explicitly cancelled.
                 }
 
                 _ => {}
@@ -3031,6 +3183,22 @@ mod autostart_migration_tests {
     }
 
     #[test]
+    fn windows_autostart_command_quotes_exe_path_with_spaces() {
+        let spaced =
+            std::path::Path::new(r"C:\Program Files\Kiseki\Kiseki.exe");
+        assert_eq!(
+            windows_autostart_command(spaced, &["--autostart"]),
+            r#""C:\Program Files\Kiseki\Kiseki.exe" --autostart"#
+        );
+
+        let plain = std::path::Path::new(r"C:\Kiseki\Kiseki.exe");
+        assert_eq!(
+            windows_autostart_command(plain, &[]),
+            r#""C:\Kiseki\Kiseki.exe""#
+        );
+    }
+
+    #[test]
     fn portable_config_dir_takes_over_legacy_run_key_and_writes_marker() {
         let dir = tempfile::tempdir().expect("tempdir");
         let portable_cfg = dir.path().join("config");
@@ -3283,5 +3451,35 @@ mod autostart_migration_tests {
         assert!(!desktop_autostart_disabled(
             "[Desktop Action x]\nHidden=true\n"
         ));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn portable_notification_icon_uses_content_hash_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = super::materialize_portable_notification_icon(dir.path())
+            .expect("icon should materialize in tempdir");
+        let name = first
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        assert!(
+            name.starts_with("app_icon_") && name.ends_with(".png"),
+            "unexpected icon file name: {name}"
+        );
+        assert_ne!(
+            name, "app_icon.png",
+            "notification icon must use a versioned path so Windows refreshes cached AUMID icons"
+        );
+        let bytes = std::fs::read(&first).expect("read icon");
+        assert_eq!(
+            bytes,
+            include_bytes!("../../public/app-icon.png").as_slice()
+        );
+        assert_eq!(
+            super::materialize_portable_notification_icon(dir.path()),
+            Some(first),
+            "content-hashed path must stay stable across calls"
+        );
     }
 }

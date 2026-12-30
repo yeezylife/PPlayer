@@ -1,11 +1,12 @@
 //! Tauri command handlers exposed to the frontend.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use tauri::State;
 use tower::Layer;
@@ -206,15 +207,28 @@ fn truncate_log_file_with_diagnostics(
 
 // ── Managed state ─────────────────────────────────────────────────────────────
 
-/// Maximum number of recent sync records kept in memory.
+// ── Recent sync history (local scheme) ────────────────────────────────────────
+//
+// Local deviation from upstream: history is backed by the append-only
+// JSONL store (`sync_history.jsonl` + rotated sibling, dual-file 10 MiB
+// cap) in the platform data directory — `<exe_dir>\data` on Windows
+// Portable, `%LOCALAPPDATA%\kiseki` installed — always persisted, with
+// the in-memory / Overview list capped at the newest
+// [`SYNC_HISTORY_MAX`] records. There are no `[gui]` persistence or
+// retention controls and no paged Overview API. The store mutex is the
+// disk lock: appends and clears hold it across the in-memory update
+// (lock order always store → history), so a clear can never be
+// overtaken by an in-flight batch resurrecting records in either place.
+
+/// Maximum number of recent sync records kept in memory and shown on
+/// the Overview (newest first). The JSONL files themselves are bounded
+/// by size rotation, not by this count.
 pub const SYNC_HISTORY_MAX: usize = 20;
 
-/// Append actionable records from `batch` into the bounded front-ordered ring
-/// buffer `history`.
+/// Append actionable records from `batch` into the bounded front-ordered
+/// ring buffer `history`, dropping the oldest beyond [`SYNC_HISTORY_MAX`].
 pub(crate) fn push_recent_syncs(
-    history: &std::sync::Mutex<
-        std::collections::VecDeque<etlp_server::SyncRecord>,
-    >,
+    history: &Mutex<VecDeque<etlp_server::SyncRecord>>,
     batch: &etlp_server::SyncBatchSummary,
 ) {
     if let Ok(mut buf) = history.lock() {
@@ -227,11 +241,80 @@ pub(crate) fn push_recent_syncs(
     }
 }
 
+/// Write `body` to `path` through a sibling `.tmp` file + `sync_all` + rename so
+/// a crash can never leave a half-written file behind.
+///
+/// Recorded accepted residual: when the first rename fails, the retry below
+/// deletes the target before renaming again, so a second failure (or a crash
+/// between delete and rename) loses the old file entirely. The only caller is
+/// the update-check cooldown stamp, where losing the stamp is harmless, so
+/// this is not a general-purpose atomic-write guarantee; do not reuse it for
+/// data whose loss matters without closing that window first.
+fn write_file_atomic(path: &Path, body: &str) -> Result<(), String> {
+    use std::io::Write as _;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
+    }
+
+    let mut tmp_name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+
+    {
+        let mut file = std::fs::File::create(&tmp)
+            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        if let Err(e) = file
+            .write_all(body.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("write {}: {e}", tmp.display()));
+        }
+    }
+
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            // Windows can refuse to replace a file another process (antivirus,
+            // indexer) still holds open; drop the old file and retry once so the
+            // write still lands instead of silently losing the record.
+            if path.exists() {
+                let _ = std::fs::remove_file(path);
+                if std::fs::rename(&tmp, path).is_ok() {
+                    return Ok(());
+                }
+            }
+            let _ = std::fs::remove_file(&tmp);
+            Err(format!("replace {}: {first}", path.display()))
+        }
+    }
+}
+
 /// Overview-navigation handshake state shared between native notification
 /// activation and the main WebView mount lifecycle.
 const OVERVIEW_NAV_NOT_READY: u8 = 0;
 const OVERVIEW_NAV_PENDING: u8 = 1;
 const OVERVIEW_NAV_READY: u8 = 2;
+
+/// The single active Trakt device-auth session (see
+/// [`GuiState::trakt_auth_session`]).
+#[derive(Default)]
+pub struct TraktDeviceAuthSession {
+    /// Cancellation handle for the in-flight poll, installed once
+    /// the device code has been requested.
+    pub cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Effective Client ID the session was started under. Recorded
+    /// when the generation is claimed, before the device-code
+    /// request, so a Client ID change landing during that request
+    /// still cancels the session. `None` when no session is live.
+    pub client_id: Option<String>,
+}
 
 pub struct GuiState {
     pub running: AtomicBool,
@@ -268,14 +351,29 @@ pub struct GuiState {
     /// wipe history. Local deviation: seeded at startup from the persisted
     /// JSONL history in the data directory and appended on each settlement,
     /// so history also survives process restarts.
-    pub sync_history:
-        Arc<Mutex<std::collections::VecDeque<etlp_server::SyncRecord>>>,
+    pub sync_history: Arc<Mutex<VecDeque<etlp_server::SyncRecord>>>,
     /// Append-only JSONL store backing `sync_history` (dual-file rotation,
     /// 10 MiB total cap) in the platform data directory — `<exe_dir>\data`
-    /// on Windows Portable, `%LOCALAPPDATA%\kiseki` installed.
+    /// on Windows Portable, `%LOCALAPPDATA%\kiseki` installed. Its mutex
+    /// is also the disk lock serializing appends and clears.
     pub sync_history_store: Arc<Mutex<etlp_server::SyncHistoryStore>>,
     /// Reusable channel sender attached to each newly created `AppState`.
     pub sync_notify_tx: Mutex<Option<etlp_server::SyncNotifySender>>,
+    /// Generation counter for the single active Trakt device-auth poll.
+    pub trakt_auth_epoch: AtomicU64,
+    /// Active Trakt device-auth session: cancellation handle plus
+    /// the effective Client ID the poll was started under, so a
+    /// Client ID change cancels it even when no token (or only a
+    /// legacy unbound token) is on disk (Trakt P2-7).
+    pub trakt_auth_session: Mutex<TraktDeviceAuthSession>,
+    /// Set once the one-shot startup session recovery has been launched, so
+    /// stop/start and reload cycles never recover/track the same session twice.
+    pub session_recovery_started: AtomicBool,
+    /// Set once the one-shot `dev.kill_process_at_start` cleanup has run.
+    pub kill_player_done: AtomicBool,
+    /// Latest background startup update-check result, readable by the WebView
+    /// whenever it mounts (including after a silent start).
+    pub startup_update: Mutex<Option<UpdateInfo>>,
 }
 
 /// RAII guard that resets [`GuiState::update_in_progress`] when dropped.
@@ -290,10 +388,16 @@ impl Drop for UpdateInProgressGuard<'_> {
 impl Default for GuiState {
     fn default() -> Self {
         let data = platform::data_dir().unwrap_or_else(|| PathBuf::from("."));
-        let initial_port = platform::config_dir()
-            .and_then(|d| etlp_config::Config::load_from_dir(&d).ok())
+        let initial_config = platform::config_dir()
+            .and_then(|d| etlp_config::Config::load_from_dir(&d).ok());
+        let initial_port = initial_config
+            .as_ref()
             .and_then(|c| u16::try_from(c.server.listen_port).ok())
             .unwrap_or(etlp_config::DEFAULT_LISTEN_PORT as u16);
+        // Seed the in-memory history from the persisted JSONL store so
+        // the Overview list is populated on the very first render;
+        // `load_recent` also seeds the record-id counter above every
+        // restored id.
         let mut sync_history_store =
             etlp_server::SyncHistoryStore::new(data.clone());
         let sync_history = sync_history_store.load_recent(SYNC_HISTORY_MAX);
@@ -318,6 +422,11 @@ impl Default for GuiState {
             sync_history: Arc::new(Mutex::new(sync_history)),
             sync_history_store: Arc::new(Mutex::new(sync_history_store)),
             sync_notify_tx: Mutex::new(None),
+            trakt_auth_epoch: AtomicU64::new(0),
+            trakt_auth_session: Mutex::new(TraktDeviceAuthSession::default()),
+            session_recovery_started: AtomicBool::new(false),
+            kill_player_done: AtomicBool::new(false),
+            startup_update: Mutex::new(None),
         }
     }
 }
@@ -326,6 +435,9 @@ impl GuiState {
     /// Return the count of currently active player sessions, or 0 when idle/stopped.
     #[must_use]
     pub fn active_players(&self) -> usize {
+        if !self.running.load(Ordering::Acquire) {
+            return 0;
+        }
         self.app_state
             .lock()
             .ok()
@@ -333,6 +445,18 @@ impl GuiState {
                 g.as_ref().map(|s| s.active_players.load(Ordering::Acquire))
             })
             .unwrap_or(0)
+    }
+
+    /// Claim the one-shot startup session recovery. Returns `true` only for
+    /// the first caller in this process.
+    pub fn claim_session_recovery(&self) -> bool {
+        !self.session_recovery_started.swap(true, Ordering::AcqRel)
+    }
+
+    /// Claim the one-shot `kill_process_at_start` cleanup. Returns `true` only
+    /// for the first caller in this process.
+    pub fn claim_kill_players_once(&self) -> bool {
+        !self.kill_player_done.swap(true, Ordering::AcqRel)
     }
 
     /// Claim the single-flight update lock, returning a guard that releases it
@@ -423,7 +547,8 @@ impl GuiState {
     }
 }
 
-/// Return recent actionable sync records (newest first) from in-memory state.
+/// Return recent actionable sync records (newest first, at most
+/// [`SYNC_HISTORY_MAX`]) from in-memory state.
 #[tauri::command]
 pub fn get_recent_syncs(
     state: State<'_, GuiState>,
@@ -435,18 +560,17 @@ pub fn get_recent_syncs(
         .unwrap_or_default()
 }
 
-/// Append `batch` to the persisted history and the in-memory list as
-/// one critical section (Local deviation): the store lock is held
-/// across both, and the epoch captured at receive time is checked
-/// under it, so a clear landing in between drops the batch from both
-/// file and memory instead of letting it resurrect in either. Lock
-/// order is always store → history. Returns `Ok(false)` when the
-/// batch was dropped as stale; a persist failure is returned but the
-/// in-memory push still happens (history display must not depend on
-/// the file), matching the previous consumer behaviour.
+/// Append `batch` to the persisted JSONL history and the in-memory list
+/// as one critical section (local scheme): the store lock is held
+/// across both, and the epoch captured at receive time is checked under
+/// it, so a clear landing in between drops the batch from both file and
+/// memory instead of letting it resurrect in either. Lock order is
+/// always store → history. Returns `Ok(false)` when the batch was
+/// dropped as stale; a persist failure is returned but the in-memory
+/// push still happens (history display must not depend on the file).
 pub(crate) fn append_and_push_recent_syncs(
     store: &Mutex<etlp_server::SyncHistoryStore>,
-    history: &Mutex<std::collections::VecDeque<etlp_server::SyncRecord>>,
+    history: &Mutex<VecDeque<etlp_server::SyncRecord>>,
     batch: &etlp_server::SyncBatchSummary,
     epoch: u64,
 ) -> Result<bool, String> {
@@ -474,7 +598,7 @@ pub(crate) fn append_and_push_recent_syncs(
 /// error rather than a memory-only clear.
 pub(crate) fn clear_recent_syncs_locked(
     store: &Mutex<etlp_server::SyncHistoryStore>,
-    history: &Mutex<std::collections::VecDeque<etlp_server::SyncRecord>>,
+    history: &Mutex<VecDeque<etlp_server::SyncRecord>>,
 ) -> Result<(), String> {
     let mut store = store
         .lock()
@@ -526,7 +650,6 @@ pub struct ConfigDto {
     // [dev] – behaviour
     pub pretty_title: bool,
     pub kill_process_at_start: bool,
-    pub last_ep_disable_playlist: bool,
     pub version_prefer_for_playlist: bool,
     // [dev] – network
     pub proxy_http: String,
@@ -562,6 +685,10 @@ pub struct ConfigDto {
     pub trakt_enable_host: String,
     pub trakt_allow_duplicate: bool,
     pub trakt_duplicate_throttle_secs: u64,
+    /// Whether a Trakt token usable with the effective `Client ID` is
+    /// cached on disk (binding-aware local probe): lets the UI show
+    /// Trakt readiness without a network refresh.
+    pub trakt_token_present: bool,
     // [bangumi]
     pub bangumi_access_token: String,
     pub bangumi_enabled: bool,
@@ -595,7 +722,6 @@ impl From<&Config> for ConfigDto {
             sub_extract_priority: c.dev.sub_extract_priority.clone(),
             pretty_title: c.dev.pretty_title,
             kill_process_at_start: c.dev.kill_process_at_start,
-            last_ep_disable_playlist: c.dev.last_ep_disable_playlist,
             version_prefer_for_playlist: c.dev.version_prefer_for_playlist,
             proxy_http: c.dev.proxy_http.clone().unwrap_or_default(),
             proxy_https: c.dev.proxy_https.clone().unwrap_or_default(),
@@ -645,6 +771,7 @@ impl From<&Config> for ConfigDto {
             trakt_enable_host: c.trakt.enable_host.clone(),
             trakt_allow_duplicate: c.trakt.allow_duplicate,
             trakt_duplicate_throttle_secs: c.trakt.duplicate_throttle_secs,
+            trakt_token_present: trakt_token_file_present(c),
             bangumi_access_token: c.bangumi.access_token.clone(),
             bangumi_enabled: c.bangumi.enabled,
             // Local deviation: report the stored value verbatim. An
@@ -702,10 +829,7 @@ pub(crate) async fn ensure_server_running(
     let current = |state: &GuiState| {
         state.app_state.lock().ok().and_then(|slot| slot.clone())
     };
-    // Fast path only for a genuinely running service: a
-    // state left behind by a failed start (app_state
-    // written, then a later step errored before `running`
-    // was set) must not be handed out as if serving.
+    // Fast path only for a genuinely running service.
     if state.running.load(Ordering::Acquire)
         && let Some(app_state) = current(state)
     {
@@ -716,71 +840,30 @@ pub(crate) async fn ensure_server_running(
         if let Some(app_state) = current(state) {
             return Ok(app_state);
         }
-        // Running flag set but no state (inconsistent
-        // half-stopped service): reset before starting,
-        // otherwise start_server_locked would no-op and
-        // leave the state missing.
+        // Running flag set but no state (inconsistent half-stopped
+        // service): reset before starting, otherwise
+        // start_server_locked would no-op and leave the state missing.
         stop_server_locked(state).await?;
-    } else if current(state).is_some() {
-        // Orphan state from a failed start: stop_server_locked
-        // no-ops while `running` is false, so clear the
-        // slots manually (signalling any serve task that
-        // did spawn) before starting fresh.
-        if let Ok(mut slot) = state.app_state.lock() {
-            *slot = None;
-        }
-        let tx = state
-            .shutdown_tx
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take());
-        if let Some(tx) = tx {
-            let _ = tx.send(());
-        }
     }
+    // A retained `app_state` while stopped is upstream's deliberate
+    // reuse across stop/start (active player sessions stay tracked by
+    // exactly one state); start_server_locked reuses it. Never clear
+    // it here.
     start_server_locked(state).await?;
     crate::write_server_state(app, true);
     current(state).ok_or_else(|| "service started without state".to_owned())
 }
 
-async fn start_server_locked(state: &GuiState) -> Result<u16, String> {
-    if state.running.load(Ordering::Acquire) {
-        return Ok(state.port.load(Ordering::Acquire));
-    }
+struct ServerClients {
+    http: HttpClient,
+    download: reqwest::Client,
+}
 
-    let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
-    std::fs::create_dir_all(&cfg_dir).map_err(err_create_config_dir)?;
-
-    let data_dir = platform::data_dir().ok_or_else(err_no_data_dir)?;
-    std::fs::create_dir_all(&data_dir).map_err(err_create_data_dir)?;
-    // Relocate any legacy flat-layout files and ensure the log/ dir exists.
-    platform::migrate_layout(&data_dir);
-    std::fs::create_dir_all(platform::log_dir_in(&data_dir)).ok();
-
-    let config = load_or_default_config(&cfg_dir)?;
-
-    // Apply the configured log level now that we have a running config.
-    {
-        let guard = state
-            .log_handle
-            .lock()
-            .map_err(|e| format!("lock log_handle: {e}"))?;
-        if let Some(handle) = guard.as_ref() {
-            handle.set_level(&config.dev.log_level);
-            handle.set_rotation(etlp_logging::LogRotation::from_mb(
-                config.dev.log_max_size_mb,
-                config.dev.log_max_files,
-            ));
-            handle.set_mix_log(config.dev.mix_log);
-            handle.set_mask_users(&[
-                &config.bangumi.username,
-                &config.trakt.user_name,
-            ]);
-        }
-    }
-
+/// Build the upstream HTTP client and media download client from `config`,
+/// honouring the saved proxy settings and certificate-verification flag.
+fn build_server_clients(config: &Config) -> Result<ServerClients, String> {
     let cert_verify = !config.dev.skip_certificate_verify;
-    let http_client = HttpClientBuilder::new()
+    let http = HttpClientBuilder::new()
         .proxy_http(config.dev.proxy_http.clone())
         .proxy_https(config.dev.proxy_https.clone())
         .proxy_enabled(config.dev.proxy_enabled)
@@ -788,42 +871,130 @@ async fn start_server_locked(state: &GuiState) -> Result<u16, String> {
         .user_agent(None)
         .build()
         .map_err(|e| format!("build http client: {e}"))?;
-
-    let speed_limit: u64 = config.gui.speed_limit_mb * 1024 * 1024;
-    let cache_path = config
-        .gui
-        .server_cache_path
-        .clone()
-        .unwrap_or_else(|| data_dir.join("cache"));
-
-    let dl_client = etlp_net::build_media_download_client(
+    let download = etlp_net::build_media_download_client(
         config.dev.proxy_http.clone(),
         config.dev.proxy_https.clone(),
         config.dev.proxy_enabled,
         cert_verify,
     )
     .map_err(|e| format!("build dl client: {e}"))?;
+    Ok(ServerClients { http, download })
+}
+
+/// Push the logging-related fields from `config` to the live log handle.
+fn apply_live_log_settings(
+    state: &GuiState,
+    config: &Config,
+) -> Result<(), String> {
+    let guard = state
+        .log_handle
+        .lock()
+        .map_err(|e| format!("lock log_handle: {e}"))?;
+    if let Some(handle) = guard.as_ref() {
+        handle.set_level(&config.dev.log_level);
+        handle.set_rotation(etlp_logging::LogRotation::from_mb(
+            config.dev.log_max_size_mb,
+            config.dev.log_max_files,
+        ));
+        handle.set_mix_log(config.dev.mix_log);
+        handle.set_mask_users(&[
+            &config.bangumi.username,
+            &config.trakt.user_name,
+        ]);
+    }
+    Ok(())
+}
+
+/// Construct a fresh `AppState` and download manager for the first server
+/// start in this process.
+fn build_new_app_state(
+    config: Config,
+    clients: ServerClients,
+    data_dir: &std::path::Path,
+    state: &GuiState,
+) -> SharedState {
+    let speed_limit: u64 =
+        config.gui.speed_limit_mb.saturating_mul(1024 * 1024);
+    let cache_path = config
+        .gui
+        .server_cache_path
+        .clone()
+        .unwrap_or_else(|| data_dir.join("cache"));
     let dl_manager = DownloadManager::new(
         cache_path,
         speed_limit,
         DEFAULT_MAX_CONCURRENT,
         DEFAULT_MAX_PER_DOMAIN,
-        dl_client,
+        clients.download,
     );
     dl_manager.start_update_db_loop(30);
-
-    let port = u16::try_from(config.server.listen_port)
-        .map_err(|e| format!("invalid listen port: {e}"))?;
-    let app_state =
-        Arc::new(AppState::new(config, dl_manager, http_client, data_dir));
+    let app_state = Arc::new(AppState::new(
+        config,
+        dl_manager,
+        clients.http,
+        data_dir.to_path_buf(),
+    ));
     if let Ok(tx_guard) = state.sync_notify_tx.lock() {
         app_state.set_sync_notify_sender(tx_guard.clone());
     }
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .map_err(|e| format!("bind {addr}: {e}"))?;
+    app_state
+}
 
+/// Apply a reloaded config and freshly built clients to a live `AppState`,
+/// keeping player session tracking and caches intact.
+async fn apply_config_to_app_state(
+    app_state: &SharedState,
+    new_config: Config,
+    clients: ServerClients,
+) -> Result<(), String> {
+    let new_speed_limit =
+        new_config.gui.speed_limit_mb.saturating_mul(1024 * 1024);
+    let (bangumi_or_tmdb_changed, old_bgm_cache) = {
+        let mut cfg = app_state
+            .config
+            .write()
+            .map_err(|e| format!("lock config: {e}"))?;
+        let changed =
+            cfg.bangumi != new_config.bangumi || cfg.tmdb != new_config.tmdb;
+        let auth_changed = cfg.bangumi.username != new_config.bangumi.username
+            || cfg.bangumi.access_token != new_config.bangumi.access_token;
+        *cfg = new_config;
+        let old_cache = if auth_changed {
+            Some(app_state.replace_bgm_read_cache())
+        } else {
+            None
+        };
+        (changed, old_cache)
+    };
+    // Clear cached Bangumi Unmatched entries only when Bangumi/TMDB config
+    // changed so unrelated reloads keep the negative cache intact.
+    if bangumi_or_tmdb_changed {
+        app_state.clear_bangumi_unmatched();
+    }
+    if let Some(old) = old_bgm_cache {
+        old.invalidate_all();
+    }
+    {
+        let mut http = app_state
+            .http_client
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *http = clients.http;
+    }
+    let mut dl_mgr = app_state.dl_manager.lock().await;
+    dl_mgr.set_client(clients.download);
+    dl_mgr.set_speed_limit(new_speed_limit);
+    Ok(())
+}
+
+/// Publish `app_state` as the live server state and serve `router` on the
+/// already-bound `listener`.
+fn install_and_spawn_server(
+    state: &GuiState,
+    app_state: SharedState,
+    port: u16,
+    listener: tokio::net::TcpListener,
+) -> Result<(), String> {
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let router = build_router(Arc::clone(&app_state));
 
@@ -863,6 +1034,82 @@ async fn start_server_locked(state: &GuiState) -> Result<u16, String> {
             warn!("axum server exited: {e}");
         }
     });
+    Ok(())
+}
+
+async fn start_server_locked(state: &GuiState) -> Result<u16, String> {
+    if state.running.load(Ordering::Acquire) {
+        return Ok(state.port.load(Ordering::Acquire));
+    }
+
+    let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
+    std::fs::create_dir_all(&cfg_dir).map_err(err_create_config_dir)?;
+
+    let data_dir = platform::data_dir().ok_or_else(err_no_data_dir)?;
+    std::fs::create_dir_all(&data_dir).map_err(err_create_data_dir)?;
+    // Relocate any legacy flat-layout files and ensure the log/ dir exists.
+    platform::migrate_layout(&data_dir);
+    std::fs::create_dir_all(platform::log_dir_in(&data_dir)).ok();
+
+    let config = load_or_default_config(&cfg_dir)?;
+    // External config edits can change the effective Trakt Client ID while
+    // the app was idle; drop a token minted under a different application.
+    // Cleanup failure is non-fatal so a locked token file cannot block server
+    // startup.
+    if let Err(e) = reconcile_trakt_client_id(state, &config).await {
+        warn!("trakt credential reconciliation failed at startup: {e}");
+    }
+
+    // Apply the configured log level now that we have a running config.
+    apply_live_log_settings(state, &config)?;
+
+    // One-shot desktop equivalent of the CLI's `kill_process_at_start`: run at
+    // most once per app process, never on every server restart/reload.
+    if config.dev.kill_process_at_start && state.claim_kill_players_once() {
+        let _ = tauri::async_runtime::spawn_blocking(
+            etlp_server::platform::kill::kill_player_processes,
+        )
+        .await;
+    }
+
+    let clients = build_server_clients(&config)?;
+    let port = config_listen_port(&config)?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("bind {addr}: {e}"))?;
+
+    let existing_state = state
+        .app_state
+        .lock()
+        .map_err(|e| format!("lock app_state: {e}"))?
+        .clone();
+    let (app_state, is_fresh) = match existing_state {
+        Some(app_state) => {
+            // Reuse the existing AppState across stop/start and reload cycles:
+            // running player sessions stay tracked by exactly one state and no
+            // stale session list is re-loaded from disk.
+            apply_config_to_app_state(&app_state, config, clients).await?;
+            (app_state, false)
+        }
+        None => {
+            let app_state =
+                build_new_app_state(config, clients, &data_dir, state);
+            (app_state, true)
+        }
+    };
+
+    install_and_spawn_server(state, Arc::clone(&app_state), port, listener)?;
+
+    // Reconnect orphaned mpv sessions from a previous process at most once per
+    // app process; this is the GUI's only recovery trigger.
+    if is_fresh && state.claim_session_recovery() {
+        let recovery_state = Arc::clone(&app_state);
+        tauri::async_runtime::spawn(async move {
+            etlp_server::routes::play::recover_active_sessions(recovery_state)
+                .await;
+        });
+    }
 
     Ok(port)
 }
@@ -894,14 +1141,9 @@ async fn stop_server_locked(state: &GuiState) -> Result<(), String> {
         let _ = tx.send(());
     }
 
-    {
-        let mut guard = state
-            .app_state
-            .lock()
-            .map_err(|e| format!("lock app_state: {e}"))?;
-        *guard = None;
-    }
-
+    // Keep `app_state` alive so the next start reuses the same tracking state
+    // (including active player sessions) instead of loading a stale copy from
+    // disk and re-tracking/re-syncing the same sessions.
     state.running.store(false, Ordering::Release);
     if let Ok(mut started) = state.started_at.lock() {
         *started = None;
@@ -1025,6 +1267,189 @@ fn listen_port_changed(previous: u16, next: u16) -> bool {
     previous != next
 }
 
+/// Normalise a `server.listen_port` patch value the same way `Config` loading
+/// does: `Null` removes the key (default port), integers clamp to the valid
+/// range, and any other JSON type or out-of-range integer is rejected.
+fn requested_listen_port(value: &serde_json::Value) -> Result<u16, String> {
+    let raw = match value {
+        serde_json::Value::Null => etlp_config::DEFAULT_LISTEN_PORT,
+        serde_json::Value::Number(n) => {
+            let i = n
+                .as_i64()
+                .ok_or_else(|| format!("invalid listen port: {n}"))?;
+            u32::try_from(i).map_err(|_| format!("invalid listen port: {i}"))?
+        }
+        other => return Err(format!("invalid listen port: {other}")),
+    };
+    let clamped =
+        raw.clamp(etlp_config::LISTEN_PORT_MIN, etlp_config::LISTEN_PORT_MAX);
+    u16::try_from(clamped).map_err(|e| format!("invalid listen port: {e}"))
+}
+
+/// Switch a running server to `next_port`: bind the new port while the old
+/// server is still serving, stop the old server only after the bind succeeds,
+/// swap to the pre-bound listener, and finally persist the config patch. A
+/// failure after the old server stopped restores it on the previous port; on a
+/// persist failure the previous port is restored from the untouched file.
+///
+/// Caller holds both `config_lock` and `lifecycle_lock`.
+async fn apply_running_port_change_locked(
+    state: &GuiState,
+    path: &Path,
+    value: &serde_json::Value,
+    previous_port: u16,
+    next_port: u16,
+) -> Result<(), String> {
+    let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
+    let old_config = load_or_default_config(&cfg_dir)?;
+    let mut new_config = old_config.clone();
+    new_config.server.listen_port = u32::from(next_port);
+
+    let clients = build_server_clients(&new_config)?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], next_port));
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("bind {addr}: {e}"))?;
+
+    let app_state = state
+        .app_state
+        .lock()
+        .map_err(|e| format!("lock app_state: {e}"))?
+        .clone()
+        .ok_or_else(|| "server state unavailable".to_owned())?;
+
+    stop_server_locked(state).await?;
+    if let Err(e) = apply_config_to_app_state(&app_state, new_config, clients).await {
+        return Err(recover_failed_port_switch(
+            state,
+            &app_state,
+            old_config,
+            previous_port,
+            format!("apply config: {e}"),
+        )
+        .await);
+    }
+    if let Err(e) =
+        install_and_spawn_server(state, Arc::clone(&app_state), next_port, listener)
+    {
+        return Err(recover_failed_port_switch(
+            state,
+            &app_state,
+            old_config,
+            previous_port,
+            format!("start server on port {next_port}: {e}"),
+        )
+        .await);
+    }
+
+    if let Err(e) = patch_field(path, "server", "listen_port", value) {
+        error!(
+            path = %path.display(),
+            previous_port,
+            next_port,
+            "listen port persist failed after switch; rolling back: {e}"
+        );
+        if let Err(rb) = rollback_running_port_change(
+            state,
+            &app_state,
+            old_config,
+            previous_port,
+        )
+        .await
+        {
+            warn!(error = %rb, "listen port rollback failed");
+            return Err(format!(
+                "{e}; restore previous server on port {previous_port} failed: {rb}"
+            ));
+        }
+        return Err(e);
+    }
+
+    Ok(())
+}
+
+/// Restore the previous server after a port swap failed once the old listener
+/// had already been stopped, returning a single error message that also
+/// reports whether the recovery itself succeeded.
+async fn recover_failed_port_switch(
+    state: &GuiState,
+    app_state: &SharedState,
+    old_config: Config,
+    previous_port: u16,
+    failure: String,
+) -> String {
+    error!(
+        previous_port,
+        error = %failure,
+        "port switch failed after stopping the old server; restoring previous server"
+    );
+    match rollback_running_port_change(state, app_state, old_config, previous_port)
+        .await
+    {
+        Ok(()) => format!(
+            "{failure}; previous server restored on port {previous_port}"
+        ),
+        Err(rb) => {
+            warn!(
+                previous_port,
+                error = %rb,
+                "port switch recovery failed"
+            );
+            format!(
+                "{failure}; restore previous server on port {previous_port} failed: {rb}"
+            )
+        }
+    }
+}
+
+/// Best-effort restore of the previous server/port after a failed swap or a
+/// post-switch persist error.
+async fn rollback_running_port_change(
+    state: &GuiState,
+    app_state: &SharedState,
+    old_config: Config,
+    previous_port: u16,
+) -> Result<(), String> {
+    let clients = build_server_clients(&old_config)?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], previous_port));
+    // The previous axum task may still be releasing its listener right after
+    // shutdown, so retry briefly before giving up on the recovery bind.
+    let mut listener = None;
+    let mut last_err = None;
+    for attempt in 0..10 {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(bound) => {
+                listener = Some(bound);
+                break;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt + 1 < 10 {
+                    tokio::time::sleep(tokio::time::Duration::from_millis(20))
+                        .await;
+                }
+            }
+        }
+    }
+    let listener = match listener {
+        Some(bound) => bound,
+        None => {
+            let reason = last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown error".to_owned());
+            return Err(format!("bind {addr}: {reason}"));
+        }
+    };
+    stop_server_locked(state).await?;
+    apply_config_to_app_state(app_state, old_config, clients).await?;
+    install_and_spawn_server(
+        state,
+        Arc::clone(app_state),
+        previous_port,
+        listener,
+    )
+}
+
 /// Patch exactly one field in the config file without rewriting the rest.
 ///
 /// `section` is the TOML table name (e.g. `"emby"`, `"dev"`, `"playlist"`).
@@ -1050,8 +1475,46 @@ pub async fn update_config_field(
     // is patched, not clobbered.
     seed_default_config(&path)?;
 
+    // Refuse to patch a config file that cannot be parsed: a typo elsewhere in
+    // the file must be reported to the user rather than silently rewritten.
+    load_or_default_config(&cfg_dir)?;
+
+    let next_listen_port = if is_listen_port_field(&section, &key) {
+        Some(requested_listen_port(&value)?)
+    } else {
+        None
+    };
+
     let previous_listen_port = if is_listen_port_field(&section, &key) {
         Some(configured_listen_port(&cfg_dir)?)
+    } else {
+        None
+    };
+
+    // A live port change is applied atomically: bind the new port first, only
+    // then stop the old server, swap to the pre-bound listener, and persist the
+    // config only after the new server is serving. A failed bind leaves the old
+    // server running; a failure after the old listener stopped restores the
+    // previous server, and the old port stays on disk.
+    if let (Some(previous), Some(next)) =
+        (previous_listen_port, next_listen_port)
+        && listen_port_changed(previous, next)
+    {
+        let _lifecycle_guard = state.lifecycle_lock.lock().await;
+        if state.running.load(Ordering::Acquire)
+            && state.port.load(Ordering::Acquire) == previous
+        {
+            return apply_running_port_change_locked(
+                &state, &path, &value, previous, next,
+            )
+            .await;
+        }
+    }
+
+    // Capture the outgoing Trakt Client ID before patching so a change can
+    // invalidate the token that was minted under it.
+    let previous_trakt_client_id = if section == "trakt" && key == "client_id" {
+        Some(configured_trakt_client_id(&cfg_dir))
     } else {
         None
     };
@@ -1098,6 +1561,39 @@ pub async fn update_config_field(
                     enabled = new_config.dev.mix_log,
                     "log masking rules applied live"
                 );
+            }
+            // cannot loop forever. A token cleanup failure is logged but never
+            // turned into a failed config save, because the new config is
+            // already persisted and applied.
+            if previous_trakt_client_id.is_some()
+                && configured_trakt_client_id(&cfg_dir).is_empty()
+                && etlp_config::TraktSection::has_builtin_client_id()
+            {
+                // Clearing a personal Client ID while this build ships the
+                // built-in public one makes any leftover `client_secret`
+                // meaningless (and unsafe to send alongside it): drop it from
+                // disk so the config stays clean.
+                let empty = serde_json::Value::String(String::new());
+                if let Err(e) =
+                    patch_field(&path, "trakt", "client_secret", &empty)
+                {
+                    warn!("clear trakt.client_secret failed: {e}");
+                }
+            }
+            // Re-read the persisted config on every successful patch so an
+            // external hand edit (e.g. changing `trakt.client_id`) followed by
+            // saving any unrelated UI field still reconciles the cached token.
+            match load_or_default_config(&cfg_dir) {
+                Ok(new_config) => {
+                    if let Err(e) =
+                        reconcile_trakt_client_id(&state, &new_config).await
+                    {
+                        warn!("trakt credential reconciliation failed: {e}");
+                    }
+                }
+                Err(e) => {
+                    warn!("load config after patch failed: {e}");
+                }
             }
             let should_reload = if let Some(previous) = previous_listen_port {
                 let next = configured_listen_port(&cfg_dir)?;
@@ -1225,12 +1721,14 @@ fn merge_bangumi_maps(
     use etlp_sync::{SubjectMapping, parse_mapping, strip_group_prefix};
 
     // Build a mutable working list.  Each slot stores the raw stored string
-    // (with optional group prefix) and its parsed key for comparison.
-    let mut slots: Vec<(String, SubjectMapping)> = existing
+    // (with optional group prefix) and its parsed key for comparison. Existing
+    // lines that fail to parse are preserved verbatim (key `None`) so an
+    // import can never silently drop hand-edited or legacy entries.
+    let mut slots: Vec<(String, Option<SubjectMapping>)> = existing
         .iter()
-        .filter_map(|raw| {
+        .map(|raw| {
             let stripped = strip_group_prefix(raw);
-            parse_mapping(stripped).ok().map(|m| (raw.clone(), m))
+            (raw.clone(), parse_mapping(stripped).ok())
         })
         .collect();
 
@@ -1243,22 +1741,24 @@ fn merge_bangumi_maps(
             continue; // drop invalid
         };
         let pos = slots.iter().position(|(_, m)| {
-            m.provider == imp.provider
-                && m.provider_id == imp.provider_id
-                && m.is_movie == imp.is_movie
-                && m.season == imp.season
-                && m.ep_range == imp.ep_range
+            m.as_ref().is_some_and(|m| {
+                m.provider == imp.provider
+                    && m.provider_id == imp.provider_id
+                    && m.is_movie == imp.is_movie
+                    && m.season == imp.season
+                    && m.ep_range == imp.ep_range
+            })
         });
         match pos {
             Some(idx) => {
                 if prefer_imported {
-                    slots[idx] = (raw_import.clone(), imp);
+                    slots[idx] = (raw_import.clone(), Some(imp));
                     replaced += 1;
                 }
                 // else: local wins; do nothing
             }
             None => {
-                slots.push((raw_import.clone(), imp));
+                slots.push((raw_import.clone(), Some(imp)));
                 added += 1;
             }
         }
@@ -1482,29 +1982,18 @@ async fn reload_config_locked(state: &GuiState) -> Result<(), String> {
             return Err(format!("reload config {}: {e}", path.display()));
         }
     };
-    let new_port = u16::try_from(new_config.server.listen_port)
-        .map_err(|e| format!("invalid listen port: {e}"))?;
+    let new_port = config_listen_port(&new_config)?;
+
+    // External config edits can change the effective Trakt Client ID; a token
+    // minted under the old application must not be reused for the new one.
+    // Cleanup failure is logged without blocking the reload itself.
+    if let Err(e) = reconcile_trakt_client_id(state, &new_config).await {
+        warn!("trakt credential reconciliation failed during reload: {e}");
+    }
 
     // Apply log level before writing the new config so the level change is
     // visible in the logs that follow.
-    {
-        let guard = state
-            .log_handle
-            .lock()
-            .map_err(|e| format!("lock log_handle: {e}"))?;
-        if let Some(handle) = guard.as_ref() {
-            handle.set_level(&new_config.dev.log_level);
-            handle.set_rotation(etlp_logging::LogRotation::from_mb(
-                new_config.dev.log_max_size_mb,
-                new_config.dev.log_max_files,
-            ));
-            handle.set_mix_log(new_config.dev.mix_log);
-            handle.set_mask_users(&[
-                &new_config.bangumi.username,
-                &new_config.trakt.user_name,
-            ]);
-        }
-    }
+    apply_live_log_settings(state, &new_config)?;
 
     if state.running.load(Ordering::Acquire)
         && state.port.load(Ordering::Acquire) != new_port
@@ -1513,9 +2002,12 @@ async fn reload_config_locked(state: &GuiState) -> Result<(), String> {
         if state.running.load(Ordering::Acquire)
             && state.port.load(Ordering::Acquire) != new_port
         {
-            stop_server_locked(state).await?;
-            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-            start_server_locked(state).await?;
+            // Bind the new port before stopping the old server; a bind failure
+            // leaves the running server untouched on its previous port.
+            return switch_running_server_port_locked(
+                state, new_config, new_port,
+            )
+            .await;
         }
         return Ok(());
     }
@@ -1523,74 +2015,71 @@ async fn reload_config_locked(state: &GuiState) -> Result<(), String> {
 
     // Rebuild the upstream and download clients from the new proxy/cert config
     // so toggling the proxy switch applies without restarting the server.
-    let cert_verify = !new_config.dev.skip_certificate_verify;
-    let new_http_client = HttpClientBuilder::new()
-        .proxy_http(new_config.dev.proxy_http.clone())
-        .proxy_https(new_config.dev.proxy_https.clone())
-        .proxy_enabled(new_config.dev.proxy_enabled)
-        .cert_verify(cert_verify)
-        .user_agent(None)
-        .build()
-        .map_err(|e| format!("rebuild http client: {e}"))?;
-    let new_dl_client = etlp_net::build_media_download_client(
-        new_config.dev.proxy_http.clone(),
-        new_config.dev.proxy_https.clone(),
-        new_config.dev.proxy_enabled,
-        cert_verify,
-    )
-    .map_err(|e| format!("rebuild download client: {e}"))?;
-
-    // Clone the Arc out and drop the std guard before any await below.
-    let app_state = {
-        let guard = state
-            .app_state
-            .lock()
-            .map_err(|e| format!("lock app_state: {e}"))?;
-        guard.as_ref().cloned()
-    };
-
+    let app_state = state
+        .app_state
+        .lock()
+        .map_err(|e| format!("lock app_state: {e}"))?
+        .clone();
     if let Some(app_state) = app_state {
-        let new_speed_limit =
-            new_config.gui.speed_limit_mb.saturating_mul(1024 * 1024);
-        let (bangumi_or_tmdb_changed, old_bgm_cache) = {
-            let mut cfg = app_state
-                .config
-                .write()
-                .map_err(|e| format!("lock config: {e}"))?;
-            let changed = cfg.bangumi != new_config.bangumi
-                || cfg.tmdb != new_config.tmdb;
-            let auth_changed = cfg.bangumi.username
-                != new_config.bangumi.username
-                || cfg.bangumi.access_token != new_config.bangumi.access_token;
-            *cfg = new_config;
-            let old_cache = if auth_changed {
-                Some(app_state.replace_bgm_read_cache())
-            } else {
-                None
-            };
-            (changed, old_cache)
-        };
-        // Clear cached Bangumi Unmatched entries only when Bangumi/TMDB config
-        // changed so unrelated reloads (e.g. proxy or speed limit) keep the
-        // 30-minute negative cache intact.
-        if bangumi_or_tmdb_changed {
-            app_state.clear_bangumi_unmatched();
-        }
-        if let Some(old) = old_bgm_cache {
-            old.invalidate_all();
-        }
-        {
-            let mut http = app_state
-                .http_client
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *http = new_http_client;
-        }
-        let mut dl_mgr = app_state.dl_manager.lock().await;
-        dl_mgr.set_client(new_dl_client);
-        dl_mgr.set_speed_limit(new_speed_limit);
+        let clients = build_server_clients(&new_config)?;
+        apply_config_to_app_state(&app_state, new_config, clients).await?;
     }
 
+    Ok(())
+}
+
+/// Move a running server to `new_port` while keeping its existing `AppState`
+/// (and therefore its active player sessions) intact.
+///
+/// Caller holds `lifecycle_lock`. The new listener is bound before the old
+/// server is stopped, so a failed bind leaves the old server running; a
+/// failure after the swap begins restores the previous server and port.
+async fn switch_running_server_port_locked(
+    state: &GuiState,
+    new_config: Config,
+    new_port: u16,
+) -> Result<(), String> {
+    let clients = build_server_clients(&new_config)?;
+    let addr = SocketAddr::from(([127, 0, 0, 1], new_port));
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("bind {addr}: {e}"))?;
+    let app_state = state
+        .app_state
+        .lock()
+        .map_err(|e| format!("lock app_state: {e}"))?
+        .clone()
+        .ok_or_else(|| "server state unavailable".to_owned())?;
+    let previous_port = state.port.load(Ordering::Acquire);
+    let old_config = app_state
+        .config
+        .read()
+        .map_err(|e| format!("lock config: {e}"))?
+        .clone();
+
+    stop_server_locked(state).await?;
+    if let Err(e) = apply_config_to_app_state(&app_state, new_config, clients).await {
+        return Err(recover_failed_port_switch(
+            state,
+            &app_state,
+            old_config,
+            previous_port,
+            format!("apply config: {e}"),
+        )
+        .await);
+    }
+    if let Err(e) =
+        install_and_spawn_server(state, Arc::clone(&app_state), new_port, listener)
+    {
+        return Err(recover_failed_port_switch(
+            state,
+            &app_state,
+            old_config,
+            previous_port,
+            format!("start server on port {new_port}: {e}"),
+        )
+        .await);
+    }
     Ok(())
 }
 
@@ -1701,10 +2190,6 @@ pub async fn edit_config(
 /// frontend maps it to a localized "not configured" message.
 pub const ERR_NOT_CONFIGURED: &str = "NOT_CONFIGURED";
 
-/// Sentinel returned when an action requires the embedded HTTP server to be
-/// running (e.g. Trakt PKCE `/trakt_auth` callback).
-pub const ERR_SERVICE_NOT_RUNNING: &str = "SERVICE_NOT_RUNNING";
-
 /// Refresh-result sentinel: existing credentials are already valid.
 pub const AUTH_VALID: &str = "AUTH_VALID";
 
@@ -1714,20 +2199,20 @@ pub const AUTH_OPENED: &str = "AUTH_OPENED";
 
 /// Build a [`TraktApi`] from the saved config, pointing at the data-dir token.
 ///
-/// Returns `Ok(None)` when Trakt is not configured (empty `client_id`).
+/// Returns `Ok(None)` when no effective `Client ID` is available (neither a
+/// user-configured one nor the compile-time built-in one).
 fn build_trakt_api() -> Result<Option<etlp_sync::TraktApi>, String> {
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
     let config = load_or_default_config(&cfg_dir)?;
-    let client_id = config.trakt.client_id.trim();
-    if client_id.is_empty() {
+    let Some(client_id) = config.trakt.effective_client_id() else {
         return Ok(None);
-    }
+    };
     let token_dir = platform::data_dir().ok_or_else(err_no_data_dir)?;
     let _ = std::fs::create_dir_all(&token_dir);
     let token_path = token_dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
     let api = etlp_sync::TraktApi::new(
         client_id,
-        config.trakt.client_secret.trim(),
+        config.trakt.effective_client_secret(),
         &config.trakt.user_name,
         &token_path,
         etlp_sync::TraktApi::DEFAULT_BASE_URL,
@@ -1738,6 +2223,10 @@ fn build_trakt_api() -> Result<Option<etlp_sync::TraktApi>, String> {
         ),
     )
     .map_err(|e| format!("init trakt client: {e}"))?
+    // Provenance decides legacy-token usability: an unbound
+    // pre-binding token works only under the user's custom app,
+    // never the built-in ID.
+    .with_custom_client_id(config.trakt.using_custom_client_id())
     .with_redirect_uri(config.trakt.redirect_uri.clone());
     Ok(Some(api))
 }
@@ -1779,150 +2268,330 @@ fn trakt_device_activation_url(
     }
 }
 
-/// Prepare a single-use Trakt PKCE (`S256`) session on the running embedded
-/// HTTP server and build the browser authorization URL.
-fn prepare_trakt_pkce_auth(
-    state: &GuiState,
-    client_id: &str,
-    fallback_port: u32,
-) -> Result<(SharedState, String, String, String), String> {
-    if !state.running.load(Ordering::Acquire) {
-        return Err(format!(
-            "{ERR_SERVICE_NOT_RUNNING}: start the local service before authorizing Trakt"
-        ));
-    }
-    let app_state = {
-        let guard = state
-            .app_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.clone()
-    }
-    .ok_or_else(|| {
-        format!(
-            "{ERR_SERVICE_NOT_RUNNING}: start the local service before authorizing Trakt"
-        )
-    })?;
+// ── Trakt device-code authorization (GUI) ─────────────────────────────────────
 
-    let running_port = u32::from(state.port.load(Ordering::Acquire));
-    let effective_port = if running_port > 0 {
-        running_port
-    } else {
-        fallback_port
-    };
-    let redirect_uri = etlp_config::trakt_redirect_uri(effective_port);
-    let pkce = etlp_sync::generate_pkce_pair()
-        .map_err(|e| format!("generate trakt PKCE pair: {e}"))?;
-    app_state.register_trakt_pkce(
-        &pkce.state,
-        &pkce.code_verifier,
-        &redirect_uri,
-    );
-    let auth_url = etlp_sync::trakt_pkce_authorize_url(
-        client_id,
-        &redirect_uri,
-        &pkce.state,
-        &pkce.code_challenge,
-    );
-    Ok((app_state, pkce.state, redirect_uri, auth_url))
+/// Tauri event carrying the outcome of the background device-code poll.
+pub const TRAKT_DEVICE_AUTH_STATUS_EVENT: &str = "trakt-device-auth-status";
+
+/// Descriptor returned by [`start_trakt_device_auth`].
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TraktDeviceAuthStart {
+    pub user_code: String,
+    pub verification_url: String,
+    pub activation_url: String,
+    pub expires_in: u64,
+    pub interval: u64,
 }
 
-/// Start the Trakt OAuth Authorization Code + PKCE (`S256`) flow via the
-/// running local `/trakt_auth` callback.
-fn begin_trakt_pkce_flow(
-    app: &tauri::AppHandle,
-    state: &GuiState,
-    client_id: &str,
-    fallback_port: u32,
-) -> Result<String, String> {
-    use tauri_plugin_opener::OpenerExt as _;
-
-    let (app_state, pkce_state, redirect_uri, auth_url) =
-        prepare_trakt_pkce_auth(state, client_id, fallback_port)?;
-    info!(
-        redirect_uri = %redirect_uri,
-        "refresh_trakt_auth: opening PKCE authorize page"
-    );
-    if let Err(e) = app.opener().open_url(&auth_url, None::<&str>) {
-        let _ = app_state.take_trakt_pkce(&pkce_state);
-        return Err(format!("open trakt authorize page: {e}"));
-    }
-    Ok(AUTH_OPENED.to_owned())
+/// Payload emitted on [`TRAKT_DEVICE_AUTH_STATUS_EVENT`].
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TraktDeviceAuthStatusEvent {
+    pub status: String,
+    pub username: Option<String>,
+    pub error: Option<String>,
+    pub invalid_client: bool,
 }
 
-/// Start the Trakt OAuth Device Code flow: request a code, open the activation
-/// page, and poll in the background until authorized.
-async fn begin_trakt_device_flow(
-    app: &tauri::AppHandle,
-    mut api: etlp_sync::TraktApi,
-) -> Result<String, String> {
-    use tauri_plugin_opener::OpenerExt as _;
+/// Aggregate Trakt connection state rendered by Settings.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TraktAccountStatus {
+    pub has_builtin_client_id: bool,
+    pub using_custom_client_id: bool,
+    pub has_effective_client_id: bool,
+    pub authorized: bool,
+    pub username: Option<String>,
+}
 
-    let code_resp = api
-        .request_device_code()
-        .await
-        .map_err(|e| format!("request trakt device code: {e}"))?;
-    let url = trakt_device_activation_url(
-        &code_resp.verification_url,
-        &code_resp.user_code,
-    );
-    info!(
-        user_code = %code_resp.user_code,
-        verification_url = %url,
-        "refresh_trakt_auth: opening device activation page"
-    );
-    app.opener()
-        .open_url(&url, None::<&str>)
-        .map_err(|e| format!("open trakt authorize page: {e}"))?;
+/// Whether `message` reports a Trakt `invalid_client` rejection (custom
+/// `Client ID` no longer accepted).
+fn trakt_error_is_invalid_client(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("invalid_client")
+}
 
-    tauri::async_runtime::spawn(async move {
-        match api
-            .poll_device_token(
-                &code_resp.device_code,
-                code_resp.interval,
-                code_resp.expires_in,
-            )
-            .await
-        {
-            Ok(_token) => {
-                info!("refresh_trakt_auth: trakt token acquired");
-            }
-            Err(e) => {
-                warn!("refresh_trakt_auth: device flow failed: {e}");
+/// Terminal-status string for a failed device-code poll.
+fn trakt_device_failure_status(error: &etlp_sync::SyncError) -> &'static str {
+    match error {
+        etlp_sync::SyncError::DeviceFlowTimeout => "expired",
+        etlp_sync::SyncError::Api { body, .. } => {
+            let lower = body.to_ascii_lowercase();
+            if lower.contains("access_denied") || lower.contains("denied") {
+                "denied"
+            } else if lower.contains("expired") {
+                "expired"
+            } else {
+                "error"
             }
         }
-    });
-    Ok(AUTH_OPENED.to_owned())
+        _ => "error",
+    }
 }
 
-/// Refresh the Trakt authorization.
+/// Bump the device-auth generation and signal any in-flight poll to abort.
 ///
-/// Loads the saved token and tries to refresh it; when interactive
-/// authorization is required:
-/// - Empty `client_secret`: opens the RFC 7636 PKCE (`S256`) authorization
-///   page on `https://auth.trakt.tv` and completes token exchange via the
-///   running local `/trakt_auth` callback.
-/// - Non-empty `client_secret`: initiates the Device Code flow on
-///   `https://auth.trakt.tv` and polls in the background until authorized.
-/// Returns [`AUTH_VALID`] or [`AUTH_OPENED`].
+/// Returns the new generation so the caller's poll can tell whether it was
+/// superseded before emitting its result.
+pub(crate) fn cancel_trakt_device_auth_task(state: &GuiState) -> u64 {
+    let mut session = state
+        .trakt_auth_session
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cancel_trakt_device_auth_locked(state, &mut session)
+}
+
+/// Cancel the session in `session` (generation bump + poll signal +
+/// forget its Client ID); the caller holds the session lock.
+fn cancel_trakt_device_auth_locked(
+    state: &GuiState,
+    session: &mut TraktDeviceAuthSession,
+) -> u64 {
+    let epoch = state
+        .trakt_auth_epoch
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    session.client_id = None;
+    if let Some(tx) = session.cancel.take() {
+        let _ = tx.send(());
+    }
+    epoch
+}
+
+/// Cancel the active generation only when it is still `epoch`.
+///
+/// A failed device-code request has no poll to abort, but it must not leave
+/// its `client_id` behind; checking the generation first also avoids
+/// cancelling a newer session started concurrently while the request was in
+/// flight.
+fn cancel_trakt_device_auth_generation(state: &GuiState, epoch: u64) -> bool {
+    let mut session = state
+        .trakt_auth_session
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state.trakt_auth_epoch.load(Ordering::Acquire) != epoch {
+        return false;
+    }
+    let _ = cancel_trakt_device_auth_locked(state, &mut session);
+    true
+}
+
+/// Claim a new device-auth generation under `client_id`, aborting any
+/// previous session (Trakt P2-7).
+///
+/// The Client ID is recorded atomically with the generation claim,
+/// before the device-code request: a Client ID change reconciled at
+/// any later point — during the code request, while polling, or
+/// while saving — cancels this generation instead of letting a
+/// token minted under the old ID land. Returns the new generation.
+pub(crate) fn begin_trakt_device_auth_task(
+    state: &GuiState,
+    client_id: &str,
+) -> u64 {
+    let mut session = state
+        .trakt_auth_session
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let epoch = cancel_trakt_device_auth_locked(state, &mut session);
+    session.client_id = Some(client_id.trim().to_owned());
+    epoch
+}
+
+/// Cancel the in-flight device-auth session when it was started
+/// under a Client ID different from `next` (Trakt P2-7).
+///
+/// This is independent of the token file: with no token, or only a
+/// legacy unbound token, token reconciliation alone sees nothing to
+/// invalidate, yet the old poll would still complete and save a
+/// token minted under the previous Client ID. Returns whether a
+/// session was cancelled.
+pub(crate) fn cancel_trakt_device_auth_if_client_id_changed(
+    state: &GuiState,
+    next: &str,
+) -> bool {
+    let mut session = state
+        .trakt_auth_session
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let changed = session
+        .client_id
+        .as_deref()
+        .is_some_and(|started| trakt_client_id_changed(started, next));
+    if changed {
+        debug!(
+            "trakt device auth started under a different client_id;              cancelling it"
+        );
+        let _ = cancel_trakt_device_auth_locked(state, &mut session);
+    }
+    changed
+}
+
+/// Effective trimmed Trakt `Client ID` for the current config (`""` when
+/// neither a custom nor a compile-time built-in ID is available).
+fn effective_trakt_client_id(config: &Config) -> String {
+    config
+        .trakt
+        .effective_client_id()
+        .unwrap_or("")
+        .trim()
+        .to_owned()
+}
+
+/// Check the persisted token's recorded `Client ID` against the currently
+/// effective one and drop mismatched credentials.
+///
+/// Binding is stored inside the token file by `TraktApi::save_token`, so this
+/// works after offline config edits and restarts without trusting a mutable
+/// in-memory baseline. An in-flight device-auth poll started under a
+/// different Client ID is cancelled first, token file or not.
+/// Legacy tokens without a binding are left on disk:
+/// `TraktApi` treats them as not authorized under the built-in `Client ID`
+/// (no network with the wrong ID, re-auth required) while keeping them
+/// usable if the custom ID is restored, so deleting them here would only
+/// destroy a still-valid credential. Cleanup failure is returned so callers
+/// can log it without blocking config application or server startup.
+async fn reconcile_trakt_client_id(
+    state: &GuiState,
+    config: &Config,
+) -> Result<(), String> {
+    let next = effective_trakt_client_id(config);
+    // A device-auth poll started under a different Client ID is
+    // cancelled even when the token file gives reconciliation
+    // nothing to invalidate (no token, or a legacy unbound one):
+    // otherwise the old poll completes and its token lands under
+    // the new configuration (Trakt P2-7).
+    let _ = cancel_trakt_device_auth_if_client_id_changed(state, &next);
+    let data_dir = platform::data_dir().ok_or_else(err_no_data_dir)?;
+    let token_path = data_dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+    let bound = etlp_sync::trakt::token_client_id_at(&token_path);
+    match bound {
+        Some(bound) if !trakt_client_id_changed(&bound, &next) => Ok(()),
+        Some(bound) => {
+            debug!(
+                bound = %bound,
+                next = %next,
+                "trakt token bound to different client_id; invalidating credentials"
+            );
+            invalidate_trakt_credentials(state).await
+        }
+        None => Ok(()),
+    }
+}
+
+/// Whether the effective Trakt `Client ID` changed between two values.
+fn trakt_client_id_changed(previous: &str, next: &str) -> bool {
+    previous.trim() != next.trim()
+}
+
+/// Read `[trakt].client_id` (trimmed) from the config on disk; an unreadable
+/// config yields an empty string.
+fn configured_trakt_client_id(cfg_dir: &Path) -> String {
+    load_or_default_config(cfg_dir)
+        .map(|config| config.trakt.client_id.trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// Delete a token file, treating an absent file as success (test helper).
+#[cfg(test)]
+fn delete_token_file_at(path: &Path) -> Result<bool, String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("remove {}: {e}", path.display())),
+    }
+}
+
+/// Whether a cached Trakt token usable with the config's effective
+/// `Client ID` exists on disk.
+///
+/// Local file probe only: no network round-trip, so the UI can render
+/// Trakt readiness from `get_config` without triggering a token
+/// refresh. Binding-aware: a token bound to a different `Client ID`,
+/// or a legacy unbound token while the built-in ID is in use, counts
+/// as not authorized (needs re-auth), matching `TraktApi::load_token`.
+fn trakt_token_file_present(config: &Config) -> bool {
+    platform::data_dir()
+        .map(|dir| {
+            trakt_token_usable_at(
+                &dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME),
+                config,
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// [`trakt_token_file_present`] against an explicit token path.
+fn trakt_token_usable_at(path: &Path, config: &Config) -> bool {
+    let Some(client_id) = config.trakt.effective_client_id() else {
+        return false;
+    };
+    etlp_sync::trakt::token_file_usable_with(
+        path,
+        client_id,
+        config.trakt.using_custom_client_id(),
+    )
+}
+
+/// Delete the cached Trakt token bound to the previous `Client ID`.
+///
+/// Uses the sync crate's token lock so an in-flight refresh/authorization
+/// cannot rewrite a stale token after invalidation.
+async fn delete_trakt_token_file() -> Result<bool, String> {
+    let data_dir = platform::data_dir().ok_or_else(err_no_data_dir)?;
+    let path = data_dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+    etlp_sync::trakt::remove_token_file(&path)
+        .await
+        .map_err(|e| format!("remove {}: {e}", path.display()))
+}
+
+/// Abort any in-flight device-auth poll and drop the cached token so it can
+/// never be refreshed against a different `Client ID`.
+async fn invalidate_trakt_credentials(state: &GuiState) -> Result<(), String> {
+    let _ = cancel_trakt_device_auth_task(state);
+    match delete_trakt_token_file().await {
+        Ok(true) => {
+            info!("trakt token file removed after client_id change");
+            Ok(())
+        }
+        Ok(false) => Ok(()),
+        Err(e) => {
+            warn!("cannot remove trakt token file: {e}");
+            Err(format!("remove cached trakt token: {e}"))
+        }
+    }
+}
+
+/// Start the Trakt Device Code flow: request a code, open the pre-filled
+/// activation page, and poll in the background until authorized, cancelled or
+/// expired.
+///
+/// Progress is reported on [`TRAKT_DEVICE_AUTH_STATUS_EVENT`] so the UI can
+/// react without polling the command again.
 #[tauri::command]
-pub async fn refresh_trakt_auth(
+pub async fn start_trakt_device_auth(
     app: tauri::AppHandle,
     state: State<'_, GuiState>,
-) -> Result<String, String> {
+) -> Result<TraktDeviceAuthStart, String> {
+    use tauri::Emitter as _;
+    use tauri_plugin_opener::OpenerExt as _;
+
+    // Hold config_lock across reading the config and claiming
+    // the device-auth generation: a Client ID change (which
+    // reconciles under the same lock) then either lands before
+    // the read — and this session starts under the new ID — or
+    // after the claim, where reconcile cancels this generation.
+    // Without it, a change reconciled between read and claim
+    // would be missed and the old-ID poll could save its token.
+    let cfg_guard = state.config_lock.lock().await;
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
     let config = load_or_default_config(&cfg_dir)?;
-    let client_id = config.trakt.client_id.trim().to_owned();
-    if client_id.is_empty() {
-        return Err(ERR_NOT_CONFIGURED.to_owned());
-    }
-    let client_secret = config.trakt.client_secret.trim().to_owned();
+    let Some(client_id) = config.trakt.effective_client_id() else {
+        return Err("trakt_not_configured".to_owned());
+    };
+    let client_id = client_id.to_owned();
     let token_dir = platform::data_dir().ok_or_else(err_no_data_dir)?;
     let _ = std::fs::create_dir_all(&token_dir);
     let token_path = token_dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
     let mut api = etlp_sync::TraktApi::new(
         &client_id,
-        &client_secret,
+        config.trakt.effective_client_secret(),
         &config.trakt.user_name,
         &token_path,
         etlp_sync::TraktApi::DEFAULT_BASE_URL,
@@ -1933,41 +2602,342 @@ pub async fn refresh_trakt_auth(
         ),
     )
     .map_err(|e| format!("init trakt client: {e}"))?
+    .with_custom_client_id(config.trakt.using_custom_client_id())
     .with_redirect_uri(config.trakt.redirect_uri.clone());
 
-    let has_token = match api.load_token() {
-        Ok(has_token) => has_token,
-        Err(e) => return Err(format!("trakt auth failed: {e}")),
+    // Only one poll may be live at a time: abort any previous session
+    // first, and record the Client ID this generation runs under so a
+    // later Client ID change cancels it (Trakt P2-7). Still under
+    // config_lock (see above); released before the network request.
+    let epoch = begin_trakt_device_auth_task(&state, &client_id);
+    drop(cfg_guard);
+
+    let code_resp = match api.request_device_code().await {
+        Ok(resp) => resp,
+        Err(e) => {
+            let _ = cancel_trakt_device_auth_generation(&state, epoch);
+            // The Trakt response body rides along in the message, so an
+            // `invalid_client` rejection stays detectable by the UI.
+            let message = format!("request trakt device code: {e}");
+            warn!(%message, "start_trakt_device_auth failed");
+            return Err(message);
+        }
     };
-    if has_token {
-        match api.ensure_auth().await {
-            Ok(true) => {
-                info!("refresh_trakt_auth: authorization valid");
-                return Ok(AUTH_VALID.to_owned());
+
+    let activation_url = trakt_device_activation_url(
+        &code_resp.verification_url,
+        &code_resp.user_code,
+    );
+
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    {
+        let mut session = state
+            .trakt_auth_session
+            .lock()
+            .map_err(|e| format!("lock trakt_auth_session: {e}"))?;
+        if state.trakt_auth_epoch.load(Ordering::Acquire) != epoch {
+            info!(
+                "start_trakt_device_auth: superseded or cancelled while requesting device code"
+            );
+            return Err("trakt_auth_cancelled".to_owned());
+        }
+        session.cancel = Some(cancel_tx);
+    }
+
+    info!(
+        user_code = %code_resp.user_code,
+        activation_url = %activation_url,
+        "start_trakt_device_auth: opening activation page"
+    );
+    if let Err(e) = app.opener().open_url(&activation_url, None::<&str>) {
+        // A missing browser must not kill the flow: the user code is still
+        // returned so the UI can offer it as a copyable fallback.
+        warn!("start_trakt_device_auth: cannot open browser: {e}");
+    }
+
+    let device_code = code_resp.device_code.clone();
+    let interval = code_resp.interval;
+    let expires_in = code_resp.expires_in;
+    let app_handle = app.clone();
+    let token_path_for_task = token_path.clone();
+    tauri::async_runtime::spawn(async move {
+        use tauri::Manager as _;
+
+        let epoch_now = |app: &tauri::AppHandle| {
+            app.state::<GuiState>()
+                .trakt_auth_epoch
+                .load(Ordering::Acquire)
+        };
+
+        let poll = tokio::select! {
+            biased;
+            _ = cancel_rx => None,
+            outcome = api.poll_device_token(
+                &device_code,
+                interval,
+                expires_in,
+            ) => Some(outcome),
+        };
+        // A newer session (or an explicit cancel) bumped the epoch: stay quiet.
+        if epoch_now(&app_handle) != epoch {
+            info!("start_trakt_device_auth: poll cancelled");
+            return;
+        }
+        let payload = match poll {
+            None => return,
+            Some(Ok(token)) => {
+                // Fetch the display profile before persisting: a cancel or a
+                // newer login during this round-trip must not leave a token
+                // from the abandoned session on disk.
+                let username =
+                    api.get_user_settings().await.ok().map(|p| p.username);
+                if epoch_now(&app_handle) != epoch {
+                    info!(
+                        "start_trakt_device_auth: poll superseded before save"
+                    );
+                    return;
+                }
+                match api.save_token(&token).await {
+                    Ok(()) => {
+                        // Cancellation can land between the epoch check and
+                        // the write; remove only the token this session wrote
+                        // so a newer session's token is never clobbered.
+                        if epoch_now(&app_handle) != epoch {
+                            match etlp_sync::trakt::remove_token_if_matches(
+                                &token_path_for_task,
+                                &token.access_token,
+                            )
+                            .await
+                            {
+                                Ok(true) => info!(
+                                    "start_trakt_device_auth: removed token written by cancelled session"
+                                ),
+                                Ok(false) => {}
+                                // `remove_token_if_matches` already
+                                // retried once. If cleanup still fails,
+                                // surface it: emit `cancelled` with an
+                                // error so the frontend toasts and
+                                // re-reads the account status from disk
+                                // instead of showing a clean cancel.
+                                // There is no reconciliation fallback
+                                // when the Client ID is unchanged (a
+                                // manual cancel): reconcile only deletes
+                                // a token whose binding mismatches the
+                                // current ID, so this residual token
+                                // stays and the refreshed UI truthfully
+                                // shows authorized until the user
+                                // disconnects or re-authenticates. Known
+                                // tiny-window residual (cancel landing
+                                // inside the save, then removal failing
+                                // twice); a Client ID change / switch to
+                                // built-in does get reconciled away.
+                                Err(e) => {
+                                    let message = format!(
+                                        "remove cancelled trakt token: {e}"
+                                    );
+                                    warn!(
+                                        %message,
+                                        "start_trakt_device_auth: cannot remove cancelled token"
+                                    );
+                                    let payload =
+                                        TraktDeviceAuthStatusEvent {
+                                            status: "cancelled".to_owned(),
+                                            username: None,
+                                            error: Some(message),
+                                            invalid_client: false,
+                                        };
+                                    // Recorded residual: if this emit
+                                    // itself fails, only the log remains;
+                                    // accepted because the next visit to
+                                    // the settings page re-reads the
+                                    // on-disk state via
+                                    // get_trakt_account_status.
+                                    if let Err(e) = app_handle.emit(
+                                        TRAKT_DEVICE_AUTH_STATUS_EVENT,
+                                        payload,
+                                    ) {
+                                        warn!(
+                                            "cannot emit trakt device auth status: {e}"
+                                        );
+                                    }
+                                }
+                            }
+                            info!(
+                                "start_trakt_device_auth: cancelled during token save"
+                            );
+                            return;
+                        }
+                        info!(
+                            connected = username.is_some(),
+                            "trakt device authorization completed"
+                        );
+                        TraktDeviceAuthStatusEvent {
+                            status: "authorized".to_owned(),
+                            username,
+                            error: None,
+                            invalid_client: false,
+                        }
+                    }
+                    Err(e) => {
+                        let message = format!("save trakt token: {e}");
+                        warn!(%message, "trakt device authorization failed");
+                        TraktDeviceAuthStatusEvent {
+                            status: "error".to_owned(),
+                            username: None,
+                            error: Some(message),
+                            invalid_client: false,
+                        }
+                    }
+                }
             }
-            Ok(false) => {}
-            Err(etlp_sync::SyncError::InvalidRefreshToken) => {
+            Some(Err(e)) => {
+                let message = e.to_string();
+                let invalid_client = trakt_error_is_invalid_client(&message);
+                let status = trakt_device_failure_status(&e);
                 warn!(
-                    "refresh_trakt_auth: refresh token rejected, starting interactive auth"
+                    %status,
+                    %message,
+                    invalid_client,
+                    "trakt device authorization failed"
                 );
+                TraktDeviceAuthStatusEvent {
+                    status: status.to_owned(),
+                    username: None,
+                    error: Some(message),
+                    invalid_client,
+                }
             }
-            Err(e) => {
-                warn!("refresh_trakt_auth: token refresh failed: {e}");
-                return Err(format!("trakt auth failed: {e}"));
+        };
+        if let Err(e) = app_handle.emit(TRAKT_DEVICE_AUTH_STATUS_EVENT, payload)
+        {
+            warn!("cannot emit trakt device auth status: {e}");
+        }
+    });
+
+    Ok(TraktDeviceAuthStart {
+        user_code: code_resp.user_code,
+        verification_url: code_resp.verification_url,
+        activation_url,
+        expires_in: code_resp.expires_in,
+        interval: code_resp.interval,
+    })
+}
+
+/// Abort an in-flight Trakt device-code poll immediately.
+#[tauri::command]
+pub fn cancel_trakt_device_auth(
+    state: State<'_, GuiState>,
+) -> Result<(), String> {
+    let _ = cancel_trakt_device_auth_task(&state);
+    Ok(())
+}
+
+/// Whether a stored Trakt token still counts as connected after an explicit
+/// network refresh (`ensure_auth`) produced `outcome`.
+///
+/// Only a definitive rejection disconnects: no token (`Ok(false)`) or a
+/// rejected refresh grant (`InvalidRefreshToken`). A transient failure —
+/// offline, timeout, 5xx — keeps the stored connection, so opening Settings
+/// or testing while offline never misjudges the account as disconnected.
+fn trakt_connected_after_refresh(
+    stored: bool,
+    outcome: &Result<bool, etlp_sync::SyncError>,
+) -> bool {
+    match outcome {
+        Ok(usable) => *usable,
+        Err(etlp_sync::SyncError::InvalidRefreshToken) => false,
+        Err(_) => stored,
+    }
+}
+
+/// Report the Trakt connection state: built-in vs. custom `Client ID` and
+/// whether a token for the effective `Client ID` is stored.
+///
+/// Local deviation: with `refresh = false` (the Settings-page mount path)
+/// this is local-only — config plus the stored-token file, no network — so
+/// merely opening the Trakt tab issues no Trakt requests (and cannot consume
+/// a single-use refresh token or flip to "disconnected" while offline);
+/// `username` is then `None` and the UI shows its cached name. Only an
+/// explicit user action passes `refresh = true`, which additionally
+/// validates/refreshes the token and fetches the account name; a transient
+/// failure there still reports the stored connection (see
+/// [`trakt_connected_after_refresh`]).
+#[tauri::command]
+pub async fn get_trakt_account_status(
+    refresh: bool,
+) -> Result<TraktAccountStatus, String> {
+    let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
+    let config = load_or_default_config(&cfg_dir)?;
+    let has_builtin_client_id =
+        etlp_config::TraktSection::has_builtin_client_id();
+    let using_custom_client_id = config.trakt.using_custom_client_id();
+    let has_effective_client_id = config.trakt.effective_client_id().is_some();
+
+    let mut authorized = false;
+    let mut username = None;
+    if has_effective_client_id && let Some(mut api) = build_trakt_api()? {
+        // `load_token` is a local parse + Client-ID binding check; an
+        // expired access token still counts as connected here because its
+        // refresh token is only exercised on explicit refresh / sync.
+        authorized = api.load_token().unwrap_or(false);
+        if authorized && refresh {
+            let outcome = api.ensure_auth().await;
+            authorized = trakt_connected_after_refresh(authorized, &outcome);
+            if matches!(outcome, Ok(true)) {
+                username =
+                    api.get_user_settings().await.ok().map(|p| p.username);
             }
         }
     }
 
-    if client_secret.is_empty() {
-        begin_trakt_pkce_flow(
-            &app,
-            &state,
-            &client_id,
-            config.server.listen_port,
-        )
-    } else {
-        begin_trakt_device_flow(&app, api).await
+    Ok(TraktAccountStatus {
+        has_builtin_client_id,
+        using_custom_client_id,
+        has_effective_client_id,
+        authorized,
+        username,
+    })
+}
+
+/// Switch Trakt to the built-in Kiseki `Client ID`: cancel any active device
+/// auth, clear the custom credentials, drop the token bound to the old
+/// `Client ID` (a legacy unbound token is kept on disk but reads as not
+/// authorized under the built-in ID until re-auth), and reload the running
+/// server config.
+#[tauri::command]
+pub async fn switch_trakt_to_builtin(
+    state: State<'_, GuiState>,
+) -> Result<(), String> {
+    if !etlp_config::TraktSection::has_builtin_client_id() {
+        return Err("trakt_no_builtin_client_id".to_owned());
     }
+    let _cfg_guard = state.config_lock.lock().await;
+    let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
+    let path = etlp_config::existing_config_path(&cfg_dir)
+        .unwrap_or_else(|| cfg_dir.join("config.toml"));
+    if !path.exists() {
+        write_default_config(&path)?;
+    }
+
+    let _ = cancel_trakt_device_auth_task(&state);
+    let empty = serde_json::Value::String(String::new());
+    let mut errors: Vec<String> = Vec::new();
+    if let Err(e) = patch_field(&path, "trakt", "client_id", &empty) {
+        errors.push(format!("clear trakt.client_id: {e}"));
+    }
+    if let Err(e) = patch_field(&path, "trakt", "client_secret", &empty) {
+        errors.push(format!("clear trakt.client_secret: {e}"));
+    }
+    // Even if one field patch failed, reload the persisted config so the
+    // running server, disk config, and cached token stay consistent. The
+    // reload path reconciles a token bound to the previous Client ID.
+    if let Err(e) = reload_config_locked(&state).await {
+        errors.push(format!("reload config: {e}"));
+    }
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    Ok(())
 }
 
 /// Refresh the Bangumi authorization.
@@ -2051,6 +3021,775 @@ pub async fn test_bangumi_auth() -> Result<bool, String> {
         }
         Err(e) => Err(format!("bangumi auth check failed: {e}")),
     }
+}
+
+// ── Sync diagnostics ──────────────────────────────────────────────────────────
+
+/// Maximum number of `bangumi:` log lines embedded in a diagnostic report.
+const DIAGNOSTIC_LOG_MAX_LINES: usize = 40;
+
+/// Fallback number of `bangumi:` lines used when the log carries no parseable
+/// timestamps at all (so no time window can be applied).
+const DIAGNOSTIC_LOG_FALLBACK_LINES: usize = 20;
+
+/// Tail of the app log scanned when assembling a diagnostic report.
+const DIAGNOSTIC_LOG_TAIL_LINES: usize = 2_000;
+
+/// Milliseconds before the diagnostic timestamp kept in the log excerpt.
+const DIAGNOSTIC_LOG_WINDOW_BEFORE_MS: i64 = 30_000;
+
+/// Milliseconds after the diagnostic timestamp kept in the log excerpt.
+const DIAGNOSTIC_LOG_WINDOW_AFTER_MS: i64 = 15_000;
+
+/// Placeholder rendered when the media server reported no TMDB id.
+const DIAGNOSTIC_MISSING_TMDB_ID: &str = "缺失";
+
+/// Extract the Unix-millisecond timestamp from the leading timestamp of a
+/// `kiseki.log` line, or `None` when the line has no parseable timestamp.
+fn parse_log_timestamp_ms(line: &str) -> Option<i64> {
+    const FORMATS: &[&str] = &[
+        "%Y-%m-%d %H:%M:%S%.f%:z",
+        "%Y-%m-%d %H:%M:%S%:z",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+    ];
+    let trimmed = line.trim_start();
+    // A timestamp spans at most the first two whitespace-delimited tokens
+    // (date + time); probe every prefix boundary, longest first.
+    let mut boundaries: Vec<usize> = trimmed
+        .char_indices()
+        .filter(|(_, ch)| ch.is_whitespace())
+        .map(|(idx, _)| idx)
+        .take(3)
+        .collect();
+    boundaries.push(trimmed.len());
+    for end in boundaries.into_iter().rev() {
+        let Some(prefix) = trimmed.get(..end) else {
+            continue;
+        };
+        for format in FORMATS {
+            if let Ok(parsed) = chrono::DateTime::parse_from_str(prefix, format)
+            {
+                return Some(parsed.timestamp_millis());
+            }
+        }
+    }
+    None
+}
+
+/// Extract `host[:port]` from the configured proxy URLs so the masker can
+/// redact it wherever it appears.
+fn proxy_netloc(config: &Config) -> String {
+    for candidate in [
+        config.dev.proxy_http.as_deref(),
+        config.dev.proxy_https.as_deref(),
+    ] {
+        let Some(raw) = candidate else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let without_scheme = trimmed
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(trimmed);
+        let authority = without_scheme
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or(without_scheme);
+        let host_port = authority
+            .rsplit_once('@')
+            .map(|(_, host)| host)
+            .unwrap_or(authority);
+        if !host_port.is_empty() {
+            return host_port.to_owned();
+        }
+    }
+    String::new()
+}
+
+/// Extract a complete host literal from an `enable_host` keyword (stripping a
+/// numeric port or IPv6 brackets). Partial keywords (`emby`, `192.168.1`) and
+/// arbitrary single labels return `None` so they are applied only after the
+/// structured host/IP rules.
+fn complete_host_keyword(token: &str) -> Option<&str> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return None;
+        }
+        return host.parse::<std::net::Ipv6Addr>().ok().map(|_| host);
+    }
+    let host = if trimmed.matches(':').count() == 1 {
+        if let Some((h, p)) = trimmed.split_once(':')
+            && !h.is_empty()
+            && !p.is_empty()
+            && p.chars().all(|c| c.is_ascii_digit())
+        {
+            h
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    if host.parse::<std::net::Ipv4Addr>().is_ok()
+        || host.parse::<std::net::Ipv6Addr>().is_ok()
+    {
+        return Some(host);
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    let hostname_like = labels.len() >= 2
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+        && labels
+            .iter()
+            .any(|label| label.chars().any(|c| !c.is_ascii_digit()));
+    if hostname_like { Some(host) } else { None }
+}
+
+/// Build the masking pipeline applied to every diagnostic excerpt.
+///
+/// Masking is **forced on**: the report is meant to be pasted into a public
+/// issue, so `dev.mix_log = false` must never weaken the redaction.
+fn diagnostic_masker(config: &Config) -> etlp_logging::Masker {
+    let tmdb_key = config.tmdb.api_key.as_deref().unwrap_or("").trim();
+    let masker = etlp_logging::Masker::new(true);
+    masker.set_request(tmdb_key, &proxy_netloc(config));
+    masker.set_users(&[
+        config.bangumi.username.trim(),
+        config.trakt.user_name.trim(),
+    ]);
+    for secret in [
+        config.bangumi.access_token.trim(),
+        config.trakt.client_id.trim(),
+        config.trakt.client_secret.trim(),
+        config.trakt.effective_client_id().unwrap_or("").trim(),
+        tmdb_key,
+        config.dev.proxy_http.as_deref().unwrap_or("").trim(),
+        config.dev.proxy_https.as_deref().unwrap_or("").trim(),
+    ] {
+        masker.add_user(secret);
+    }
+    // `enable_host` keywords name the user's private media-server hosts. `.`
+    // is the "every host" wildcard and must stay readable, and 1-2 character
+    // fragments would redact harmless text, so only real host tokens register.
+    for raw in [
+        config.bangumi.enable_host.as_str(),
+        config.trakt.enable_host.as_str(),
+    ] {
+        for token in raw.split([',', ' ', '\t', '\n', '\r']) {
+            let token = token.trim();
+            if token.is_empty() || token == "." {
+                continue;
+            }
+            if token.len() < 3 && !token.contains('.') && !token.contains(':') {
+                continue;
+            }
+            // Loopback keywords identify no private host and stay readable.
+            let lowered = token.to_ascii_lowercase();
+            if matches!(
+                lowered.as_str(),
+                "localhost" | "127.0.0.1" | "::1" | "[::1]"
+            ) {
+                continue;
+            }
+            if let Some(host) = complete_host_keyword(token) {
+                // Full hosts are replaced before structured rules so the host
+                // is hidden entirely (no half-masked prefix left behind).
+                masker.add_host(host);
+            } else {
+                // Partial keywords and single labels run after structured
+                // rules so they cannot mask a prefix of a longer host/IP.
+                masker.add_user(token);
+            }
+        }
+    }
+    masker
+}
+
+/// Select the `bangumi:` log lines around `diag.timestamp_ms`.
+///
+/// Returns `(lines, used_fallback)`. When the record has a timestamp and the
+/// available logs carry parseable timestamps but none fall inside the record's
+/// time window, the excerpt stays empty instead of pasting the newest
+/// `bangumi:` lines — those would describe an unrelated anime and mislead the
+/// bug report. A missing record timestamp (`timestamp_ms == 0`) or logs with
+/// no parseable timestamps at all falls back to the most recent `bangumi:`
+/// lines, and the caller labels that case explicitly.
+#[cfg(test)]
+fn select_diagnostic_log_lines(
+    diag: &etlp_server::BangumiSyncDiagnostic,
+    lines: &[String],
+) -> (Vec<String>, bool) {
+    let bangumi_lines: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.to_ascii_lowercase().contains("bangumi:"))
+        .collect();
+    if bangumi_lines.is_empty() {
+        return (Vec::new(), false);
+    }
+
+    let windowed: Vec<&String> = if diag.timestamp_ms == 0 {
+        Vec::new()
+    } else {
+        let anchor = i64::try_from(diag.timestamp_ms).unwrap_or(i64::MAX);
+        let low = anchor.saturating_sub(DIAGNOSTIC_LOG_WINDOW_BEFORE_MS);
+        let high = anchor.saturating_add(DIAGNOSTIC_LOG_WINDOW_AFTER_MS);
+        bangumi_lines
+            .iter()
+            .copied()
+            .filter(|line| {
+                parse_log_timestamp_ms(line)
+                    .is_some_and(|ts| ts >= low && ts <= high)
+            })
+            .collect()
+    };
+
+    if !windowed.is_empty() {
+        let start = windowed.len().saturating_sub(DIAGNOSTIC_LOG_MAX_LINES);
+        let selected = windowed.get(start..).unwrap_or(&[]);
+        return (selected.iter().map(|line| (*line).clone()).collect(), false);
+    }
+
+    // No line matched the window. With a real record timestamp and timestamped
+    // logs the record simply has no matching excerpt, so return nothing.
+    let has_timestamps = bangumi_lines
+        .iter()
+        .any(|line| parse_log_timestamp_ms(line).is_some());
+    if diag.timestamp_ms != 0 && has_timestamps {
+        return (Vec::new(), false);
+    }
+
+    let start = bangumi_lines
+        .len()
+        .saturating_sub(DIAGNOSTIC_LOG_FALLBACK_LINES);
+    let selected = bangumi_lines.get(start..).unwrap_or(&[]);
+    (selected.iter().map(|line| (*line).clone()).collect(), true)
+}
+
+/// Path of the `index`-th rotated log file (same naming scheme as
+/// `etlp_logging`'s rotating writer: `.1`, `.2`, …; index 0 is the base file).
+fn rotated_log_path(base: &Path, index: usize) -> PathBuf {
+    if index == 0 {
+        return base.to_path_buf();
+    }
+    let mut name = base.as_os_str().to_owned();
+    name.push(format!(".{index}"));
+    PathBuf::from(name)
+}
+
+/// Existing log files newest-first (`kiseki.log`, `kiseki.log.1`, …), capped
+/// by the configured rotation count.
+fn diagnostic_log_files(base: &Path, max_files: usize) -> Vec<PathBuf> {
+    let max_files = etlp_logging::LogRotation::from_mb(
+        etlp_logging::DEFAULT_MAX_SIZE_MB,
+        max_files,
+    )
+    .max_files;
+    (0..max_files)
+        .map(|index| rotated_log_path(base, index))
+        .filter(|path| path.is_file())
+        .collect()
+}
+
+/// Best-effort first/last timestamp of a log file for skipping files whose
+/// entire range lies outside the diagnostic window.
+fn log_file_timestamp_bounds(path: &Path) -> (Option<i64>, Option<i64>) {
+    let Ok(file) = std::fs::File::open(path) else {
+        return (None, None);
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut first_line = String::new();
+    let first =
+        if std::io::BufRead::read_line(&mut reader, &mut first_line).is_ok() {
+            parse_log_timestamp_ms(first_line.trim_end())
+        } else {
+            None
+        };
+    let last = std::fs::metadata(path)
+        .ok()
+        .and_then(|m| read_lines_before(path, m.len(), 1).ok())
+        .and_then(|(_, lines)| lines.last().cloned())
+        .and_then(|line| parse_log_timestamp_ms(&line));
+    (first, last)
+}
+
+/// Collect the newest `max_lines` `bangumi:` lines across rotated files
+/// (newest-first input), returned in chronological order.
+fn collect_recent_bangumi_lines(
+    files_newest_first: &[PathBuf],
+    max_lines: usize,
+) -> Vec<String> {
+    let mut picked_newest_first: Vec<String> = Vec::new();
+    for path in files_newest_first {
+        let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else {
+            continue;
+        };
+        let Ok((_, lines)) =
+            read_lines_before(path, len, DIAGNOSTIC_LOG_TAIL_LINES)
+        else {
+            continue;
+        };
+        for line in lines.iter().rev() {
+            if line.to_ascii_lowercase().contains("bangumi:") {
+                picked_newest_first.push(line.clone());
+                if picked_newest_first.len() >= max_lines {
+                    break;
+                }
+            }
+        }
+        if picked_newest_first.len() >= max_lines {
+            break;
+        }
+    }
+    picked_newest_first.reverse();
+    picked_newest_first
+}
+
+/// Streaming twin of [`select_diagnostic_log_lines`] over the active log plus
+/// its rotated siblings. Files are scanned oldest→newest so the time window
+/// can span a rotation boundary; timestamp-less logs fall back to the newest
+/// `bangumi:` lines with the fallback flag set.
+fn select_diagnostic_log_files(
+    diag: &etlp_server::BangumiSyncDiagnostic,
+    files_newest_first: &[PathBuf],
+) -> (Vec<String>, bool) {
+    if files_newest_first.is_empty() {
+        return (Vec::new(), false);
+    }
+    if diag.timestamp_ms == 0 {
+        let picked = collect_recent_bangumi_lines(
+            files_newest_first,
+            DIAGNOSTIC_LOG_FALLBACK_LINES,
+        );
+        let used_fallback = !picked.is_empty();
+        return (picked, used_fallback);
+    }
+
+    let anchor = i64::try_from(diag.timestamp_ms).unwrap_or(i64::MAX);
+    let low = anchor.saturating_sub(DIAGNOSTIC_LOG_WINDOW_BEFORE_MS);
+    let high = anchor.saturating_add(DIAGNOSTIC_LOG_WINDOW_AFTER_MS);
+    let mut windowed: VecDeque<String> = VecDeque::new();
+    let mut has_timestamped_log = false;
+
+    // Scan newest→oldest from each file's tail so a recent record only touches
+    // the last few chunks instead of linear-scanning a 50–200 MB active log.
+    for path in files_newest_first {
+        let (first_ts, last_ts) = log_file_timestamp_bounds(path);
+        if first_ts.is_some() || last_ts.is_some() {
+            has_timestamped_log = true;
+        }
+        if first_ts.is_some_and(|ts| ts > high) {
+            continue;
+        }
+        if last_ts.is_some_and(|ts| ts < low) {
+            break;
+        }
+        if scan_log_file_window_backwards(
+            path,
+            low,
+            high,
+            &mut windowed,
+            &mut has_timestamped_log,
+        ) {
+            break;
+        }
+    }
+
+    if !windowed.is_empty() {
+        return (windowed.into_iter().collect(), false);
+    }
+    if has_timestamped_log {
+        return (Vec::new(), false);
+    }
+    let picked = collect_recent_bangumi_lines(
+        files_newest_first,
+        DIAGNOSTIC_LOG_FALLBACK_LINES,
+    );
+    let used_fallback = !picked.is_empty();
+    (picked, used_fallback)
+}
+
+/// Scan one log file backwards in `read_lines_before` chunks, pushing matched
+/// `bangumi:` lines in the window to the front of `windowed` (chronological
+/// order, capped to the newest `DIAGNOSTIC_LOG_MAX_LINES`). Returns `true`
+/// once a timestamp older than `low` is observed so callers can stop scanning
+/// even older files.
+fn scan_log_file_window_backwards(
+    path: &Path,
+    low: i64,
+    high: i64,
+    windowed: &mut VecDeque<String>,
+    has_timestamped_log: &mut bool,
+) -> bool {
+    let Ok(mut end) = std::fs::metadata(path).map(|m| m.len()) else {
+        return false;
+    };
+    let mut reached_before_window = false;
+    while end > 0 {
+        let Ok((start, lines)) =
+            read_lines_before(path, end, DIAGNOSTIC_LOG_TAIL_LINES)
+        else {
+            break;
+        };
+        if lines.is_empty() {
+            break;
+        }
+        for line in lines.iter().rev() {
+            let Some(ts) = parse_log_timestamp_ms(line) else {
+                continue;
+            };
+            *has_timestamped_log = true;
+            if ts > high {
+                continue;
+            }
+            if ts < low {
+                reached_before_window = true;
+                break;
+            }
+            if line.to_ascii_lowercase().contains("bangumi:")
+                && windowed.len() < DIAGNOSTIC_LOG_MAX_LINES
+            {
+                windowed.push_front(line.clone());
+            }
+        }
+        if reached_before_window || start == 0 {
+            break;
+        }
+        end = start;
+    }
+    reached_before_window
+}
+
+/// Normalize an optional diagnostic value to a trimmed, non-empty string.
+fn diagnostic_value(value: Option<&str>) -> &str {
+    value.map(str::trim).unwrap_or("")
+}
+
+/// Escape Markdown inline punctuation in diagnostic values so user-controlled
+/// media titles cannot inject links, emphasis, or raw HTML into a report
+/// pasted into a public issue. Newlines collapse to spaces for single-line
+/// fields.
+fn escape_markdown_inline(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 8);
+    for ch in value.chars() {
+        match ch {
+            '\r' | '\n' => out.push(' '),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '|' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Escape free-form multi-line diagnostic text while preventing lines from
+/// becoming blockquotes, headings, or list markers.
+fn escape_markdown_block(value: &str) -> String {
+    value
+        .split('\n')
+        .map(|raw_line| {
+            let line = raw_line.trim_end_matches('\r');
+            let leading = line.len() - line.trim_start().len();
+            let trimmed = line.trim_start();
+            let ordered_marker = {
+                let digits =
+                    trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+                digits > 0
+                    && matches!(
+                        trimmed.chars().nth(digits),
+                        Some('.') | Some(')')
+                    )
+            };
+            // CommonMark setext headings / thematic breaks (`---`, `===`) and
+            // plain rule lines must not inject block structure into the report.
+            let setext_or_rule = !trimmed.is_empty()
+                && (trimmed.chars().all(|c| c == '-')
+                    || trimmed.chars().all(|c| c == '='));
+            let mut escaped = escape_markdown_inline(line);
+            if trimmed.starts_with('#')
+                || trimmed.starts_with("- ")
+                || trimmed.starts_with("+ ")
+                || ordered_marker
+                || setext_or_rule
+            {
+                escaped.insert(leading, '\\');
+            }
+            escaped
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Choose a backtick fence longer than any backtick run in `content`, so a
+/// log line containing triple backticks cannot close the code block early.
+fn markdown_fence(content: &str) -> String {
+    let mut max_run = 0usize;
+    let mut current = 0usize;
+    for ch in content.chars() {
+        if ch == '`' {
+            current += 1;
+            max_run = max_run.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    "`".repeat(max_run.saturating_add(1).max(3))
+}
+
+/// Source of `bangumi:` log lines for
+/// [`build_diagnostic_markdown_with_source`].
+enum DiagnosticLogSource<'a> {
+    #[cfg(test)]
+    Lines(&'a [String]),
+    Files(&'a [PathBuf]),
+}
+
+/// Render the diagnostic Markdown for the record selected by `record_id`, or
+/// the newest record carrying a diagnostic when `None`.
+///
+/// Every log line and free-form reason passes through the forced masking
+/// pipeline, independent of `dev.mix_log`.
+fn build_diagnostic_markdown_with_source(
+    config: &Config,
+    records: &[etlp_server::SyncRecord],
+    record_id: Option<u64>,
+    log_source: DiagnosticLogSource<'_>,
+) -> Result<String, String> {
+    let record = match record_id {
+        Some(id) => {
+            let Some(found) = records.iter().find(|r| r.id == id) else {
+                return Err(format!("record_not_found:{id}"));
+            };
+            if found.bangumi_diagnostic.is_none() {
+                return Err("record_has_no_diagnostic".to_owned());
+            }
+            found
+        }
+        None => records
+            .iter()
+            .find(|r| r.bangumi_diagnostic.is_some())
+            .ok_or_else(|| "no_diagnostic_record".to_owned())?,
+    };
+    let Some(diag) = record.bangumi_diagnostic.as_ref() else {
+        return Err("no_diagnostic_record".to_owned());
+    };
+
+    let masker = diagnostic_masker(config);
+    let media_type = if diag.media_type.trim().is_empty() {
+        if record.is_movie { "movie" } else { "episode" }
+    } else {
+        diag.media_type.trim()
+    };
+    let media_type = escape_markdown_inline(media_type);
+    let episodes = if diag.episodes.is_empty() {
+        "-".to_owned()
+    } else {
+        diag.episodes
+            .iter()
+            .map(|ep| format!("E{ep}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let season = diag
+        .season_number
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| "-".to_owned());
+    let tmdb_id =
+        escape_markdown_inline(diagnostic_value(diag.tmdb_id.as_deref()));
+    let series_name = escape_markdown_inline(diag.series_name.trim());
+    let original_title = diag
+        .original_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(escape_markdown_inline);
+
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("### Kiseki 同步诊断 / Sync Diagnostic".to_owned());
+    lines.push(String::new());
+    lines.push(format!("- 媒体名称 / Series: {series_name}"));
+    if let Some(original) = original_title {
+        lines.push(format!("- 原始标题 / Original title: {original}"));
+    }
+    lines.push(format!("- 媒体类型 / Media type: {media_type}"));
+    lines.push(format!("- 季 / Season: {season}"));
+    lines.push(format!("- 集 / Episodes: {episodes}"));
+    if tmdb_id.is_empty() {
+        lines.push(format!("- Emby TMDB ID: {DIAGNOSTIC_MISSING_TMDB_ID}"));
+    } else {
+        lines.push(format!("- Emby TMDB ID: {tmdb_id}"));
+    }
+    lines.push(format!(
+        "- Emby 剧集首播日 / Series premiere: {}",
+        escape_markdown_inline(or_placeholder(diagnostic_value(
+            diag.emby_series_premiere.as_deref()
+        )))
+    ));
+    lines.push(format!(
+        "- Emby 本集播出日 / Episode air date: {}",
+        escape_markdown_inline(or_placeholder(diagnostic_value(
+            diag.emby_episode_air_date.as_deref()
+        )))
+    ));
+    if let Some(value) = diag
+        .tmdb_series_premiere
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        lines.push(format!(
+            "- TMDB 剧集首播日 / Series premiere: {}",
+            escape_markdown_inline(value)
+        ));
+    }
+    if let Some(value) = diag
+        .tmdb_episode_air_date
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        lines.push(format!(
+            "- TMDB 本集播出日 / Episode air date: {}",
+            escape_markdown_inline(value)
+        ));
+    }
+    if diag.timestamp_ms > 0
+        && let Ok(ms) = i64::try_from(diag.timestamp_ms)
+        && let Some(dt) = chrono::DateTime::from_timestamp_millis(ms)
+    {
+        lines.push(format!(
+            "- 记录时间 / Recorded at: {}",
+            dt.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S")
+        ));
+    }
+
+    lines.push(String::new());
+    lines.push("#### [bangumi] 配置上下文".to_owned());
+    lines.push(format!(
+        "- date_preference: {}",
+        escape_markdown_inline(or_placeholder(diag.date_preference.trim()))
+    ));
+    lines.push(format!(
+        "- genres: {}",
+        escape_markdown_inline(or_placeholder(diag.genres.trim()))
+    ));
+    lines.push(format!(
+        "- title_search_fallback: {}",
+        diag.title_search_fallback
+    ));
+    lines.push(format!(
+        "- history_follow_media_server: {}",
+        diag.history_follow_media_server
+    ));
+    lines.push(format!("- subject_map_hit: {}", diag.subject_map_hit));
+
+    lines.push(String::new());
+    lines.push("#### 失败 / 未命中原因".to_owned());
+    let reason = masker.mask(diag.reason.trim());
+    if reason.is_empty() {
+        lines.push("- (未记录原因 / no reason recorded)".to_owned());
+    } else {
+        lines.push(escape_markdown_block(reason.trim()));
+    }
+
+    lines.push(String::new());
+    lines.push("#### kiseki.log 日志片段 (`bangumi:`)".to_owned());
+    let (excerpt, used_fallback) = match log_source {
+        #[cfg(test)]
+        DiagnosticLogSource::Lines(lines) => {
+            select_diagnostic_log_lines(diag, lines)
+        }
+        DiagnosticLogSource::Files(files) => {
+            select_diagnostic_log_files(diag, files)
+        }
+    };
+    let mut log_body: Vec<String> = Vec::new();
+    if excerpt.is_empty() {
+        log_body.push(
+            "(未找到匹配时间窗的 bangumi: 日志 / no bangumi: log lines in the record window)"
+                .to_owned(),
+        );
+    } else {
+        if used_fallback {
+            log_body.push(
+                "(记录或日志缺少可用时间戳，以下为最近的 bangumi: 日志，可能包含与本次同步无关的内容 / record or log timestamps unavailable: showing the most recent bangumi: lines, which may be unrelated to this record)"
+                    .to_owned(),
+            );
+        }
+        for line in excerpt {
+            log_body.push(masker.mask(&line));
+        }
+    }
+    let log_content = log_body.join("\n");
+    let fence = markdown_fence(&log_content);
+    lines.push(format!("{fence}text"));
+    lines.push(log_content);
+    lines.push(fence);
+
+    Ok(lines.join("\n"))
+}
+
+/// Test-facing wrapper that feeds in-memory log lines through the same Markdown
+/// renderer used by the Tauri command's streaming rotated-file source.
+#[cfg(test)]
+fn build_diagnostic_markdown(
+    config: &Config,
+    records: &[etlp_server::SyncRecord],
+    record_id: Option<u64>,
+    log_lines: &[String],
+) -> Result<String, String> {
+    build_diagnostic_markdown_with_source(
+        config,
+        records,
+        record_id,
+        DiagnosticLogSource::Lines(log_lines),
+    )
+}
+
+/// Render `value` or an em dash placeholder when it is empty.
+fn or_placeholder(value: &str) -> &str {
+    if value.is_empty() { "-" } else { value }
+}
+
+/// Build a sanitized Markdown diagnostic report for one recent sync record.
+///
+/// With `record_id = None` the newest record carrying a Bangumi diagnostic is
+/// used (the Logs-page "copy latest failure" entry point).
+#[tauri::command]
+pub async fn build_sync_diagnostic_markdown(
+    state: State<'_, GuiState>,
+    record_id: Option<u64>,
+) -> Result<String, String> {
+    let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
+    let config = load_or_default_config(&cfg_dir)?;
+    let records: Vec<etlp_server::SyncRecord> = state
+        .sync_history
+        .lock()
+        .map(|buf| buf.iter().cloned().collect())
+        .unwrap_or_default();
+    let log_files = resolve_log_path(&state, None)
+        .map(|base| diagnostic_log_files(&base, config.dev.log_max_files))
+        .unwrap_or_default();
+    build_diagnostic_markdown_with_source(
+        &config,
+        &records,
+        record_id,
+        DiagnosticLogSource::Files(&log_files),
+    )
 }
 
 // ── Logs ───────────────────────────────────────────────────────────────────────
@@ -2600,13 +4339,29 @@ pub async fn restore_config(
     .await
     .map_err(|e| format!("restore task panicked: {e}"))??;
     debug!(path = %path, "config restored from backup");
+    // A restored config may carry a different Trakt Client ID, which makes
+    // the cached token unusable. Reconcile before reloading the server, and
+    // surface a cleanup failure instead of leaving a stale token behind.
+    let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
+    let restored = load_or_default_config(&cfg_dir)?;
+    let mut errors = Vec::new();
+    if let Err(e) = reconcile_trakt_client_id(&state, &restored).await {
+        warn!("trakt credential reconciliation failed after restore: {e}");
+        errors.push(format!("reconcile trakt credentials: {e}"));
+    }
     // Push the restored config into a running server, if any. The backup
     // was validated as a Config before overwriting, so this reload can
     // only fail operationally (e.g. port rebind), not on config content.
-    reload_config_locked(&state)
-        .await
-        .map_err(|e| format!("apply restored config: {e}"))?;
-    Ok(())
+    // Local deviation: config_lock is already held above, so use the
+    // locked reload instead of re-acquiring it.
+    if let Err(e) = reload_config_locked(&state).await {
+        errors.push(format!("apply restored config: {e}"));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 /// Delete a backup archive at `path`.
@@ -2639,8 +4394,24 @@ pub async fn reset_config(state: State<'_, GuiState>) -> Result<(), String> {
     let _cfg_guard = state.config_lock.lock().await;
     crate::backup::reset_config()?;
     debug!("config reset to default");
-    let _ = reload_config_locked(&state).await;
-    Ok(())
+    // Resetting drops any personal Trakt Client ID; drop its cached token too
+    // and surface cleanup failures before refreshing the running server.
+    let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
+    let fresh = load_or_default_config(&cfg_dir)?;
+    let mut errors = Vec::new();
+    if let Err(e) = reconcile_trakt_client_id(&state, &fresh).await {
+        warn!("trakt credential reconciliation failed after reset: {e}");
+        errors.push(format!("reconcile trakt credentials: {e}"));
+    }
+    // Local deviation: config_lock is already held above.
+    if let Err(e) = reload_config_locked(&state).await {
+        errors.push(format!("apply reset config: {e}"));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 // ── App info ───────────────────────────────────────────────────────────────────
@@ -2778,7 +4549,7 @@ fn version_eq(a: &str, b: &str) -> bool {
 }
 
 /// Build a HTTP client for outbound GUI requests that honours the saved
-/// proxy settings.
+/// proxy settings and certificate-verification flag.
 ///
 /// The config is read on every call, so toggling the proxy switch takes effect
 /// immediately without restarting the app. The standard [`etlp_core::UA_KISEKI`]
@@ -2786,24 +4557,43 @@ fn version_eq(a: &str, b: &str) -> bool {
 fn build_proxied_http_client() -> Result<HttpClient, String> {
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
     let config = load_or_default_config(&cfg_dir)?;
+    build_gui_http_client(&config, !config.dev.skip_certificate_verify)
+}
+
+fn build_gui_http_client(
+    config: &Config,
+    cert_verify: bool,
+) -> Result<HttpClient, String> {
     HttpClientBuilder::new()
         .proxy_http(config.dev.proxy_http.clone())
         .proxy_https(config.dev.proxy_https.clone())
         .proxy_enabled(config.dev.proxy_enabled)
-        .cert_verify(!config.dev.skip_certificate_verify)
+        .cert_verify(cert_verify)
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| format!("build http client: {e}"))
 }
 
-fn build_proxied_download_client() -> Result<reqwest::Client, String> {
+/// HTTP client for update metadata/checks/install resolution.
+///
+/// Always enforces TLS certificate verification, regardless of
+/// `dev.skip_certificate_verify` (which exists for self-signed media servers
+/// only and must never weaken update downloads).
+fn build_updater_http_client() -> Result<HttpClient, String> {
+    let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
+    let config = load_or_default_config(&cfg_dir)?;
+    build_gui_http_client(&config, true)
+}
+
+/// Download client for update assets; always enforces TLS verification.
+fn build_updater_download_client() -> Result<reqwest::Client, String> {
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
     let config = load_or_default_config(&cfg_dir)?;
     build_media_download_client(
         config.dev.proxy_http.clone(),
         config.dev.proxy_https.clone(),
         config.dev.proxy_enabled,
-        !config.dev.skip_certificate_verify,
+        true,
     )
     .map_err(|e| format!("build download client: {e}"))
 }
@@ -3887,9 +5677,13 @@ fn reset_update_staging_dir(dir: &std::path::Path) -> Result<(), String> {
 /// falling back to the REST API for legacy releases without static metadata.
 #[tauri::command]
 pub async fn check_update() -> Result<UpdateInfo, String> {
+    fetch_update_info().await
+}
+
+async fn fetch_update_info() -> Result<UpdateInfo, String> {
     let pkg_ver = env!("CARGO_PKG_VERSION");
     let channel = configured_update_channel();
-    let client = build_proxied_http_client()?;
+    let client = build_updater_http_client()?;
     let endpoints = UpdateEndpoints::github();
     let target_id = platform_target_id();
 
@@ -3937,6 +5731,123 @@ pub async fn check_update() -> Result<UpdateInfo, String> {
         "update check"
     );
     Ok(info)
+}
+
+// ── Background startup update check ───────────────────────────────────────────
+
+/// Delay before the background startup update check runs (matches the original
+/// frontend 120s quiet period after launch).
+const STARTUP_UPDATE_CHECK_DELAY_SECS: u64 = 120;
+/// Minimum interval between successful automatic update checks (6 hours).
+const STARTUP_UPDATE_COOLDOWN_MS: u64 = 6 * 60 * 60 * 1000;
+/// File under the data directory storing the last automatic check timestamp.
+const STARTUP_UPDATE_STAMP_FILE: &str = "update-last-auto-check";
+
+fn startup_update_cooldown_path() -> Option<PathBuf> {
+    platform::data_dir().map(|dir| dir.join(STARTUP_UPDATE_STAMP_FILE))
+}
+
+/// Whether a previous automatic check recorded at `last_ms` still suppresses a
+/// new one at `now_ms`.
+fn auto_update_cooldown_active(last_ms: u64, now_ms: u64) -> bool {
+    last_ms > 0
+        && now_ms >= last_ms
+        && now_ms.saturating_sub(last_ms) < STARTUP_UPDATE_COOLDOWN_MS
+}
+
+fn read_auto_update_stamp(path: &Path) -> Option<u64> {
+    std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Return the latest background startup update-check result, if one has
+/// completed in this app process. Non-consuming so a recreated window can show
+/// the banner again (frontend dismiss/version filtering still applies).
+#[tauri::command]
+pub fn get_startup_update(state: State<'_, GuiState>) -> Option<UpdateInfo> {
+    state
+        .startup_update
+        .lock()
+        .ok()
+        .and_then(|slot| slot.clone())
+}
+
+/// Background startup update check, independent of WebView lifetime.
+///
+/// Runs once 120s after app start (including silent tray starts and after the
+/// window has been destroyed), respects `gui.check_update`, the configured
+/// update channel, and the 6-hour cooldown persisted in the data directory.
+/// The result is stored in [`GuiState`] and broadcast as `update-available`
+/// when it finds a newer release.
+pub(crate) async fn run_startup_update_check(app: tauri::AppHandle) {
+    tokio::time::sleep(std::time::Duration::from_secs(
+        STARTUP_UPDATE_CHECK_DELAY_SECS,
+    ))
+    .await;
+
+    let Some(cfg_dir) = platform::config_dir() else {
+        return;
+    };
+    let config = match load_or_default_config(&cfg_dir) {
+        Ok(c) => c,
+        Err(e) => {
+            debug!(error = %e, "startup update check skipped: unreadable config");
+            return;
+        }
+    };
+    if !config.gui.check_update {
+        debug!("startup update check disabled by config");
+        return;
+    }
+
+    let stamp_path = startup_update_cooldown_path();
+    let now = now_unix_ms();
+    if let Some(last) = stamp_path.as_deref().and_then(read_auto_update_stamp)
+        && auto_update_cooldown_active(last, now)
+    {
+        debug!(last, "startup update check skipped: cooldown active");
+        return;
+    }
+
+    match fetch_update_info().await {
+        Ok(info) => {
+            if let Some(path) = stamp_path.as_deref()
+                && let Err(e) =
+                    write_file_atomic(path, &now_unix_ms().to_string())
+            {
+                warn!(
+                    path = %path.display(),
+                    "cannot persist update check timestamp: {e}"
+                );
+            }
+            {
+                use tauri::Manager as _;
+                let state = app.state::<GuiState>();
+                if let Ok(mut slot) = state.startup_update.lock() {
+                    *slot = Some(info.clone());
+                }
+            }
+            if info.has_update {
+                use tauri::Emitter as _;
+                if let Err(e) = app.emit("update-available", &info) {
+                    debug!(error = %e, "emit update-available failed");
+                }
+            }
+        }
+        Err(e) => {
+            debug!(error = %e, "startup update check failed");
+        }
+    }
 }
 
 // ── Update download / install ─────────────────────────────────────────────────
@@ -4127,7 +6038,7 @@ async fn download_file(
     dest: &std::path::Path,
     expected_sha256: Option<&str>,
 ) -> Result<(), String> {
-    let client = build_proxied_download_client()?;
+    let client = build_updater_download_client()?;
     download_to_path_with_sha256(
         &client,
         url,
@@ -4664,7 +6575,7 @@ pub async fn download_and_apply_update(
         );
     }
 
-    let client = build_proxied_http_client()?;
+    let client = build_updater_http_client()?;
     let endpoints = UpdateEndpoints::github();
     let target = resolve_download_target_with(
         &client,
@@ -4979,30 +6890,20 @@ pub async fn set_autostart(
     app: tauri::AppHandle,
     enabled: bool,
 ) -> Result<(), String> {
-    use tauri_plugin_autostart::ManagerExt;
     if enabled {
-        app.autolaunch()
-            .enable()
-            .map_err(|e| format!("enable autostart: {e}"))?;
+        crate::enable_autostart(&app)?;
     } else {
-        app.autolaunch()
-            .disable()
-            .map_err(|e| format!("disable autostart: {e}"))?;
+        crate::disable_autostart(&app)?;
     }
-    // The LaunchAgent backend reports its own state reliably, so the OS
-    // registration is the single source of truth — nothing to persist.
+    // The OS registration is the single source of truth — nothing to persist.
     Ok(())
 }
 
 #[tauri::command]
 pub async fn get_autostart(app: tauri::AppHandle) -> Result<bool, String> {
-    use tauri_plugin_autostart::ManagerExt;
-    // Query the OS directly: LaunchAgent's `is_enabled()` checks the registered
-    // plist, so it is accurate (unlike the old AppleScript backend, which forced
-    // us to mirror the choice in the config).
-    app.autolaunch()
-        .is_enabled()
-        .map_err(|e| format!("query autostart: {e}"))
+    // Query the OS directly so the reported state always matches the real
+    // registration (including the quoted Windows Run value).
+    crate::is_autostart_enabled(&app)
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────────
@@ -5017,8 +6918,10 @@ fn config_file_path() -> Result<PathBuf, String> {
 
 /// Load config, writing the default template only when no file exists at all.
 ///
-/// IO errors and parse errors preserve the user's file on disk — we return
-/// an in-memory default instead of overwriting potentially recoverable data.
+/// IO and parse errors are returned to the caller with the file path and the
+/// underlying reason, and the existing file on disk is left untouched so a
+/// later save can never overwrite a recoverable hand-edited config with
+/// defaults.
 pub(crate) fn load_or_default_config(
     cfg_dir: &std::path::Path,
 ) -> Result<Config, String> {
@@ -5056,16 +6959,16 @@ pub(crate) fn load_or_default_config(
         Err(ConfigError::Io { path, source }) => {
             error!(
                 path = %path.display(),
-                "config IO error: {source} — running with defaults"
+                "config IO error: {source}"
             );
-            Ok(Config::with_defaults(path))
+            Err(format!("read config {}: {source}", path.display()))
         }
         Err(ConfigError::Parse { path, source }) => {
             error!(
                 path = %path.display(),
-                "config parse error: {source} — running with defaults"
+                "config parse error: {source}"
             );
-            Ok(Config::with_defaults(path))
+            Err(format!("parse config {}: {source}", path.display()))
         }
     }
 }
@@ -5746,8 +7649,10 @@ mod tests {
 
     #[test]
     fn push_recent_syncs_caps_buffer_at_max_newest_first() {
+        const LIMIT: usize = super::SYNC_HISTORY_MAX;
+        assert_eq!(LIMIT, 20);
         let history = std::sync::Mutex::new(std::collections::VecDeque::new());
-        for i in 1..=(super::SYNC_HISTORY_MAX as u64 + 5) {
+        for i in 1..=(LIMIT as u64 + 5) {
             let batch = etlp_server::SyncBatchSummary {
                 timestamp_ms: i,
                 items: vec![etlp_server::SyncRecord {
@@ -5771,16 +7676,14 @@ mod tests {
                             url: None,
                         },
                     }],
+                    bangumi_diagnostic: None,
                 }],
             };
             super::push_recent_syncs(&history, &batch);
         }
         let buf = history.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(buf.len(), super::SYNC_HISTORY_MAX);
-        assert_eq!(
-            buf.front().map(|r| r.id),
-            Some(super::SYNC_HISTORY_MAX as u64 + 5)
-        );
+        assert_eq!(buf.len(), LIMIT);
+        assert_eq!(buf.front().map(|r| r.id), Some(LIMIT as u64 + 5));
         assert_eq!(buf.back().map(|r| r.id), Some(6));
     }
 
@@ -5807,6 +7710,7 @@ mod tests {
                     url: None,
                 },
             }],
+            bangumi_diagnostic: None,
         };
 
         let history = std::sync::Mutex::new(std::collections::VecDeque::new());
@@ -5833,8 +7737,9 @@ mod tests {
             assert_eq!(ids, vec![20, 21, 10, 11, 12]);
         }
 
-        // Oversized single batch: primary item (first in batch) stays at front
-        // and trailing items beyond SYNC_HISTORY_MAX are dropped instead.
+        // Oversized single batch: the primary item (first in batch)
+        // stays at front and the trailing items beyond the local cap
+        // are dropped instead.
         let large_items: Vec<_> = (1..=(super::SYNC_HISTORY_MAX as u64 + 5))
             .map(make_record)
             .collect();
@@ -5884,7 +7789,12 @@ mod tests {
             include_str!("../default_config.toml"),
         )
         .expect("embedded template writes");
-        Config::load_file(&path).expect("embedded template parses");
+        let seeded =
+            Config::load_file(&path).expect("embedded template parses");
+        // Local deviation: new installs keep the pre-Kiseki defaults, not
+        // upstream's log_level = "info" / skip_certificate_verify = false.
+        assert_eq!(seeded.dev.log_level, "debug");
+        assert!(seeded.dev.skip_certificate_verify);
     }
 
     #[test]
@@ -5958,10 +7868,15 @@ mod tests {
         // Local deviation: batch captured before clear resurrects in
         // neither memory nor file; batch after clear lands in both.
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = std::sync::Mutex::new(etlp_server::SyncHistoryStore::new(
-            dir.path().to_path_buf(),
+        let mut state = GuiState::default();
+        state.sync_history_store = Arc::new(std::sync::Mutex::new(
+            etlp_server::SyncHistoryStore::new(dir.path().to_path_buf()),
         ));
-        let history = std::sync::Mutex::new(std::collections::VecDeque::new());
+        if let Ok(mut buf) = state.sync_history.lock() {
+            buf.clear();
+        }
+        let store = &state.sync_history_store;
+        let history = &state.sync_history;
         let batch = |id: u64| etlp_server::SyncBatchSummary {
             timestamp_ms: id,
             items: vec![etlp_server::SyncRecord {
@@ -5984,24 +7899,25 @@ mod tests {
                         search_url: None,
                     },
                 }],
+                bangumi_diagnostic: None,
             }],
         };
         let epoch0 = store.lock().unwrap().epoch();
         assert!(
             super::append_and_push_recent_syncs(
-                &store,
-                &history,
+                store,
+                history,
                 &batch(1),
                 epoch0
             )
             .unwrap()
         );
         // In-flight batch captured at epoch0; clear lands first.
-        super::clear_recent_syncs_locked(&store, &history).unwrap();
+        super::clear_recent_syncs_locked(store, history).unwrap();
         assert!(
             !super::append_and_push_recent_syncs(
-                &store,
-                &history,
+                store,
+                history,
                 &batch(2),
                 epoch0
             )
@@ -6017,8 +7933,8 @@ mod tests {
         let epoch1 = store.lock().unwrap().epoch();
         assert!(
             super::append_and_push_recent_syncs(
-                &store,
-                &history,
+                store,
+                history,
                 &batch(3),
                 epoch1
             )
@@ -7203,5 +9119,953 @@ mod tests {
             !bad_path.exists(),
             "corrupt downloaded file must be deleted"
         );
+    }
+
+    // ── Recent sync history persistence ──────────────────────────────────────
+
+    /// Minimal persisted-sync record with a stable id and title.
+    fn simple_record(id: u64) -> etlp_server::SyncRecord {
+        etlp_server::SyncRecord {
+            id,
+            timestamp_ms: 1_700_000_000_000 + id,
+            title: format!("Show {id}"),
+            series_title: format!("Show {id}"),
+            season_label: Some("S1".to_owned()),
+            watched_summary: "E1".to_owned(),
+            backfill_count: 0,
+            is_movie: false,
+            results: vec![etlp_server::SyncPlatformResult {
+                platform: etlp_server::SyncPlatform::Bangumi,
+                outcome: etlp_server::SyncOutcome::Failed {
+                    target_title: format!("Show {id}"),
+                    reason: "unmatched".to_owned(),
+                    url: None,
+                    open_mapping: false,
+                    mapping_hint: None,
+                    search_url: None,
+                },
+            }],
+            bangumi_diagnostic: None,
+        }
+    }
+
+    /// Record carrying an optional Bangumi diagnostic snapshot.
+    fn record_with_diagnostic(
+        id: u64,
+        diag: Option<etlp_server::BangumiSyncDiagnostic>,
+    ) -> etlp_server::SyncRecord {
+        let mut record = simple_record(id);
+        record.bangumi_diagnostic = diag;
+        record
+    }
+
+    /// GuiState whose JSONL history store points at `dir`, with the
+    /// in-memory history reset (the default state seeds it from the
+    /// real data directory).
+    fn gui_state_with_history_dir(dir: &std::path::Path) -> GuiState {
+        let mut state = GuiState::default();
+        state.sync_history_store = Arc::new(std::sync::Mutex::new(
+            etlp_server::SyncHistoryStore::new(dir.to_path_buf()),
+        ));
+        if let Ok(mut buf) = state.sync_history.lock() {
+            buf.clear();
+        }
+        state
+    }
+
+    fn loaded_history_ids(dir: &std::path::Path) -> Vec<u64> {
+        etlp_server::SyncHistoryStore::new(dir.to_path_buf())
+            .load_recent(usize::MAX)
+            .iter()
+            .map(|r| r.id)
+            .collect()
+    }
+
+    #[test]
+    fn append_persists_jsonl_and_caps_memory_at_max() {
+        // Local scheme: persistence is always on and the in-memory
+        // list keeps only the newest SYNC_HISTORY_MAX records, while
+        // the JSONL file retains every appended batch (bounded by
+        // size rotation, not by the display cap).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = gui_state_with_history_dir(dir.path());
+        let epoch = state.sync_history_store.lock().unwrap().epoch();
+        for id in 1..=(super::SYNC_HISTORY_MAX as u64 + 5) {
+            let batch = etlp_server::SyncBatchSummary {
+                timestamp_ms: id,
+                items: vec![simple_record(id)],
+            };
+            assert!(
+                super::append_and_push_recent_syncs(
+                    &state.sync_history_store,
+                    &state.sync_history,
+                    &batch,
+                    epoch,
+                )
+                .unwrap()
+            );
+        }
+        let in_memory: Vec<u64> = state
+            .sync_history
+            .lock()
+            .map(|buf| buf.iter().map(|r| r.id).collect())
+            .unwrap_or_default();
+        assert_eq!(in_memory.len(), super::SYNC_HISTORY_MAX);
+        assert_eq!(
+            in_memory.first(),
+            Some(&(super::SYNC_HISTORY_MAX as u64 + 5))
+        );
+        assert_eq!(in_memory.last(), Some(&6));
+        assert_eq!(
+            loaded_history_ids(dir.path()).len(),
+            super::SYNC_HISTORY_MAX + 5
+        );
+    }
+
+    #[test]
+    fn startup_seed_loads_newest_max_from_jsonl() {
+        // `GuiState::default` seeds via `load_recent(SYNC_HISTORY_MAX)`;
+        // pin that the seed keeps the newest records only.
+        let dir = tempfile::tempdir().expect("tempdir");
+        {
+            let mut store =
+                etlp_server::SyncHistoryStore::new(dir.path().to_path_buf());
+            for id in 1..=(super::SYNC_HISTORY_MAX as u64 + 5) {
+                store
+                    .append_batch(&etlp_server::SyncBatchSummary {
+                        timestamp_ms: id,
+                        items: vec![simple_record(id)],
+                    })
+                    .expect("append");
+            }
+        }
+        let seeded =
+            etlp_server::SyncHistoryStore::new(dir.path().to_path_buf())
+                .load_recent(super::SYNC_HISTORY_MAX);
+        assert_eq!(seeded.len(), super::SYNC_HISTORY_MAX);
+        assert_eq!(
+            seeded.front().map(|r| r.id),
+            Some(super::SYNC_HISTORY_MAX as u64 + 5)
+        );
+        assert_eq!(seeded.back().map(|r| r.id), Some(6));
+    }
+
+    // ── Sanitized diagnostic Markdown ────────────────────────────────────────
+
+    /// Config carrying a full set of secrets, with global log masking disabled.
+    fn diagnostic_test_config() -> etlp_config::Config {
+        let mut cfg = etlp_config::Config::with_defaults(
+            std::path::PathBuf::from("config.toml"),
+        );
+        cfg.dev.mix_log = false;
+        cfg.bangumi.username = "bgmuser".to_owned();
+        cfg.bangumi.access_token = "BGMSECRETTOKEN123".to_owned();
+        cfg.bangumi.genres = "动画|anime".to_owned();
+        cfg.trakt.user_name = "traktuser".to_owned();
+        cfg.trakt.client_id = "TRAKTCUSTOMCLIENTID".to_owned();
+        cfg.trakt.client_secret = "TRAKTSECRETVALUE".to_owned();
+        cfg.tmdb.api_key = Some("TMDBKEY987654321".to_owned());
+        cfg.dev.proxy_http = Some("http://10.20.30.40:8080".to_owned());
+        cfg
+    }
+
+    /// Parse `2025-01-02 03:04:05.678+08:00` into Unix milliseconds.
+    fn sample_log_timestamp_ms() -> i64 {
+        chrono::DateTime::parse_from_str(
+            "2025-01-02 03:04:05.678+08:00",
+            "%Y-%m-%d %H:%M:%S%.3f%:z",
+        )
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or(0)
+    }
+
+    #[test]
+    fn diagnostic_markdown_lists_required_fields_and_masks_secrets() {
+        let cfg = diagnostic_test_config();
+        let ts = sample_log_timestamp_ms();
+        assert!(ts > 0, "sample log timestamp must parse");
+
+        let diag = etlp_server::BangumiSyncDiagnostic {
+            series_name: "葬送的芙莉莲".to_owned(),
+            original_title: Some("葬送のフリーレン".to_owned()),
+            media_type: "episode".to_owned(),
+            season_number: Some(2),
+            episodes: vec![1, 2],
+            tmdb_id: None,
+            emby_series_premiere: Some("2023-09-29".to_owned()),
+            emby_episode_air_date: Some("2024-01-05".to_owned()),
+            tmdb_series_premiere: Some("2023-09-29".to_owned()),
+            tmdb_episode_air_date: Some("2024-01-05".to_owned()),
+            date_preference: "emby".to_owned(),
+            genres: "动画|anime".to_owned(),
+            title_search_fallback: true,
+            history_follow_media_server: false,
+            subject_map_hit: false,
+            reason: "unmatched: no candidate; token=BGMSECRETTOKEN123"
+                .to_owned(),
+            timestamp_ms: u64::try_from(ts).unwrap_or(0),
+        };
+        let records = vec![
+            record_with_diagnostic(2, Some(diag)),
+            record_with_diagnostic(1, None),
+        ];
+        let logs = vec![
+            "2025-01-02 03:04:05.678+08:00 INFO bangumi: GET \
+             https://media.private-host.example/Items?api_key=TMDBKEY987654321 \
+             token=BGMSECRETTOKEN123 proxy=http://10.20.30.40:8080 user=bgmuser"
+                .to_owned(),
+            "2025-01-02 03:50:00.000+08:00 INFO bangumi: far away line"
+                .to_owned(),
+        ];
+
+        // `None` selects the newest record that carries a diagnostic.
+        let md = super::build_diagnostic_markdown(&cfg, &records, None, &logs)
+            .unwrap_or_default();
+        assert!(!md.is_empty(), "diagnostic markdown must assemble");
+
+        assert!(md.contains("葬送的芙莉莲"));
+        assert!(md.contains("葬送のフリーレン"));
+        assert!(md.contains("Media type: episode"));
+        assert!(md.contains("Season: 2"));
+        assert!(md.contains("E1, E2"));
+        assert!(
+            md.contains("Emby TMDB ID: 缺失"),
+            "missing TMDB id must be called out"
+        );
+        assert!(md.contains("2023-09-29"));
+        assert!(md.contains("2024-01-05"));
+        assert!(md.contains("date_preference: emby"));
+        assert!(md.contains("genres: 动画\\|anime"));
+        assert!(md.contains("title_search_fallback: true"));
+        assert!(md.contains("history_follow_media_server: false"));
+        assert!(md.contains("subject_map_hit: false"));
+        assert!(md.contains("unmatched: no candidate"));
+        assert!(md.contains("```text"));
+
+        // Only in-window `bangumi:` lines are embedded.
+        assert!(md.contains("bangumi: GET"));
+        assert!(!md.contains("far away line"));
+
+        // Forced sanitization: secrets are gone even with `mix_log = false`.
+        for secret in [
+            "BGMSECRETTOKEN123",
+            "TRAKTCUSTOMCLIENTID",
+            "TRAKTSECRETVALUE",
+            "TMDBKEY987654321",
+            "bgmuser",
+            "traktuser",
+            "media.private-host.example",
+            "10.20.30.40",
+        ] {
+            assert!(
+                !md.contains(secret),
+                "diagnostic leaked sensitive value `{secret}`"
+            );
+        }
+        assert!(
+            md.contains("_hide_api_key_"),
+            "masked api key placeholder missing"
+        );
+    }
+
+    #[test]
+    fn diagnostic_markdown_masks_enable_host_keywords() {
+        let mut cfg = diagnostic_test_config();
+        // `.` is the "every host" wildcard and must never be registered as a
+        // redaction token; localhost identifies no private host either.
+        cfg.bangumi.enable_host =
+            "emby.example.com:8096, ., localhost".to_owned();
+        cfg.trakt.enable_host = "trakt-host.example.com".to_owned();
+        let ts = sample_log_timestamp_ms();
+        assert!(ts > 0, "sample log timestamp must parse");
+
+        let diag = etlp_server::BangumiSyncDiagnostic {
+            series_name: "Host Leak Show".to_owned(),
+            media_type: "episode".to_owned(),
+            // The free-form reason mentions the Trakt host verbatim.
+            reason: "unmatched while reading trakt-host.example.com history"
+                .to_owned(),
+            timestamp_ms: u64::try_from(ts).unwrap_or(0),
+            ..Default::default()
+        };
+        let records = vec![record_with_diagnostic(1, Some(diag))];
+        let logs = vec![
+            "2025-01-02 03:04:05.678+08:00 DEBUG bangumi: sync start \
+             enable_host=emby.example.com:8096 username=bgmuser"
+                .to_owned(),
+            "2025-01-02 03:04:05.700+08:00 WARN bangumi: media server \
+             emby.example.com rejected the request"
+                .to_owned(),
+        ];
+
+        let md = super::build_diagnostic_markdown(&cfg, &records, None, &logs)
+            .expect("diagnostic markdown must assemble");
+        for leaked in ["emby.example.com", "trakt-host.example.com", "bgmuser"]
+        {
+            assert!(
+                !md.contains(leaked),
+                "diagnostic leaked `{leaked}`:\n{md}"
+            );
+        }
+        assert!(
+            !md.contains("emby.exa") && !md.contains("trakt-host."),
+            "complete registered host must not leave a half-masked prefix:\n{md}"
+        );
+        assert!(
+            md.contains("enable_host="),
+            "the log line must survive with its host masked:\n{md}"
+        );
+        assert!(
+            md.contains("Kiseki 同步诊断 / Sync Diagnostic"),
+            "the wildcard `.` keyword must not blank the report:\n{md}"
+        );
+    }
+
+    #[test]
+    fn diagnostic_markdown_reports_missing_diagnostics_and_keeps_tmdb_id() {
+        let cfg = diagnostic_test_config();
+        let ts = sample_log_timestamp_ms();
+        let records = vec![
+            record_with_diagnostic(7, Some(Default::default())),
+            record_with_diagnostic(5, None),
+        ];
+
+        // Explicit record without a snapshot is rejected with a clear reason.
+        assert_eq!(
+            super::build_diagnostic_markdown(&cfg, &records, Some(5), &[]),
+            Err("record_has_no_diagnostic".to_owned())
+        );
+        // Unknown record ids are reported verbatim.
+        let err =
+            super::build_diagnostic_markdown(&cfg, &records, Some(99), &[])
+                .err()
+                .unwrap_or_default();
+        assert!(err.contains("record_not_found"), "unexpected error: {err}");
+
+        // No diagnostic anywhere → the Logs-page entry point says so.
+        let none = vec![record_with_diagnostic(5, None)];
+        assert_eq!(
+            super::build_diagnostic_markdown(&cfg, &none, None, &[]),
+            Err("no_diagnostic_record".to_owned())
+        );
+
+        // A present TMDB id and the fallback excerpt placeholder both render.
+        let mut diag = etlp_server::BangumiSyncDiagnostic {
+            series_name: "Some Movie".to_owned(),
+            media_type: "movie".to_owned(),
+            tmdb_id: Some("123456".to_owned()),
+            timestamp_ms: u64::try_from(ts).unwrap_or(0),
+            ..Default::default()
+        };
+        diag.reason = "skip: movie".to_owned();
+        let with_id = vec![record_with_diagnostic(9, Some(diag))];
+        let md = super::build_diagnostic_markdown(&cfg, &with_id, Some(9), &[])
+            .unwrap_or_default();
+        assert!(md.contains("Emby TMDB ID: 123456"));
+        assert!(!md.contains("Emby TMDB ID: 缺失"));
+        assert!(md.contains("no bangumi: log lines"));
+    }
+
+    #[test]
+    fn diagnostic_log_window_filters_caps_and_falls_back() {
+        let ts = sample_log_timestamp_ms();
+        let anchor = u64::try_from(ts).unwrap_or(0);
+        let base = "2025-01-02 03:04:05.678+08:00";
+        let diag = etlp_server::BangumiSyncDiagnostic {
+            timestamp_ms: anchor,
+            ..Default::default()
+        };
+
+        let mut logs: Vec<String> = (0..60)
+            .map(|i| format!("{base} INFO bangumi: line {i}"))
+            .collect();
+        logs.push(
+            "2020-01-01 00:00:00.000+08:00 INFO bangumi: outside window"
+                .to_owned(),
+        );
+        logs.push(
+            "2025-01-02 03:04:05.700+08:00 INFO other: not bangumi".to_owned(),
+        );
+
+        let (selected, used_fallback) =
+            super::select_diagnostic_log_lines(&diag, &logs);
+        assert!(!used_fallback, "in-window lines are not a fallback");
+        assert_eq!(selected.len(), super::DIAGNOSTIC_LOG_MAX_LINES);
+        assert!(
+            !selected.iter().any(|line| line.contains("outside window")),
+            "lines outside the time window must be dropped"
+        );
+        assert!(
+            !selected.iter().any(|line| line.contains("not bangumi")),
+            "non-bangumi lines must be dropped"
+        );
+
+        // Timestamped log lines that simply fall outside the window yield an
+        // empty excerpt: never paste lines from another anime.
+        let far: Vec<String> = vec![
+            "2020-01-01 00:00:00.000+08:00 INFO bangumi: long ago".to_owned(),
+        ];
+        let (outside, outside_fallback) =
+            super::select_diagnostic_log_lines(&diag, &far);
+        assert!(
+            outside.is_empty(),
+            "a timestamped log with no in-window line must not fall back"
+        );
+        assert!(!outside_fallback);
+
+        // A single in-window line is returned verbatim, unflagged.
+        let (single, single_fallback) =
+            super::select_diagnostic_log_lines(&diag, &logs[..1]);
+        assert_eq!(single, vec![format!("{base} INFO bangumi: line 0")]);
+        assert!(!single_fallback);
+
+        // Lines without parseable timestamps fall back to the newest 20 and
+        // are flagged as a fallback.
+        let bare: Vec<String> =
+            (0..30).map(|i| format!("bangumi: bare line {i}")).collect();
+        let (fallback, fallback_used) = super::select_diagnostic_log_lines(
+            &etlp_server::BangumiSyncDiagnostic::default(),
+            &bare,
+        );
+        assert!(fallback_used, "timestamp-less logs must be flagged");
+        assert_eq!(
+            fallback.len(),
+            super::DIAGNOSTIC_LOG_FALLBACK_LINES,
+            "fallback must cap at 20 lines"
+        );
+        assert!(
+            fallback
+                .first()
+                .map(|line| line.contains("bare line 10"))
+                .unwrap_or(false),
+            "fallback must keep the newest lines"
+        );
+
+        assert!(
+            super::parse_log_timestamp_ms("bangumi: no timestamp").is_none()
+        );
+        assert_eq!(super::parse_log_timestamp_ms(base), Some(ts));
+    }
+
+    // ── Trakt device-auth helpers ────────────────────────────────────────────
+
+    #[test]
+    fn trakt_client_id_change_is_detected_after_trimming() {
+        assert!(!super::trakt_client_id_changed("abc", "  abc  "));
+        assert!(!super::trakt_client_id_changed("", "   "));
+        assert!(super::trakt_client_id_changed("abc", "def"));
+        assert!(super::trakt_client_id_changed("abc", ""));
+        assert!(super::trakt_client_id_changed("", "abc"));
+    }
+
+    #[test]
+    fn trakt_refresh_keeps_stored_connection_when_offline() {
+        use etlp_sync::SyncError;
+        let connected = super::trakt_connected_after_refresh;
+        // Definitive outcomes decide.
+        assert!(connected(true, &Ok(true)));
+        assert!(!connected(true, &Ok(false)));
+        assert!(!connected(true, &Err(SyncError::InvalidRefreshToken)));
+        // Transient failure (offline / IO) must not misjudge a stored
+        // connection as disconnected, nor invent one that is not stored.
+        let offline = Err(SyncError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "offline",
+        )));
+        assert!(connected(true, &offline));
+        assert!(!connected(false, &offline));
+    }
+
+    #[test]
+    fn trakt_token_usable_at_is_binding_aware() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        let mut cfg = etlp_config::Config::with_defaults(
+            std::path::PathBuf::from("config.toml"),
+        );
+        let token_json = |client_id: Option<&str>| {
+            let mut value = serde_json::json!({
+                "access_token": "acc",
+                "token_type": "Bearer",
+                "expires_in": 86400,
+                "refresh_token": "ref",
+                "created_at": 1000000,
+            });
+            if let Some(id) = client_id {
+                value["client_id"] = serde_json::json!(id);
+            }
+            value.to_string()
+        };
+
+        // Legacy unbound token: usable only with a custom Client ID.
+        std::fs::write(&path, token_json(None)).expect("write legacy");
+        cfg.trakt.client_id = "my-id".to_owned();
+        assert!(super::trakt_token_usable_at(&path, &cfg));
+        cfg.trakt.client_id = String::new();
+        // No custom ID: effective is the built-in (when this build
+        // has one) or none — either way a legacy token must not
+        // count as authorized.
+        assert!(!super::trakt_token_usable_at(&path, &cfg));
+
+        // Bound token: only its own Client ID counts.
+        std::fs::write(&path, token_json(Some("my-id"))).expect("write bound");
+        cfg.trakt.client_id = "my-id".to_owned();
+        assert!(super::trakt_token_usable_at(&path, &cfg));
+        cfg.trakt.client_id = "other-id".to_owned();
+        assert!(!super::trakt_token_usable_at(&path, &cfg));
+
+        // Missing/malformed files are not authorized.
+        std::fs::write(&path, "not json").expect("write malformed");
+        cfg.trakt.client_id = "my-id".to_owned();
+        assert!(!super::trakt_token_usable_at(&path, &cfg));
+        std::fs::remove_file(&path).expect("remove token");
+        assert!(!super::trakt_token_usable_at(&path, &cfg));
+    }
+
+    #[test]
+    fn delete_token_file_removes_owned_token_and_ignores_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        assert_eq!(super::delete_token_file_at(&path), Ok(false));
+        std::fs::write(&path, "{}").expect("write token stub");
+        assert_eq!(super::delete_token_file_at(&path), Ok(true));
+        assert!(!path.exists(), "token file must be deleted");
+        assert_eq!(super::delete_token_file_at(&path), Ok(false));
+    }
+
+    #[test]
+    fn trakt_device_errors_classify_status_and_invalid_client() {
+        assert!(super::trakt_error_is_invalid_client(
+            "API error HTTP 400: {\"error\":\"invalid_client\"}"
+        ));
+        assert!(!super::trakt_error_is_invalid_client(
+            "API error HTTP 400: {}"
+        ));
+        assert_eq!(
+            super::trakt_device_failure_status(
+                &etlp_sync::SyncError::DeviceFlowTimeout
+            ),
+            "expired"
+        );
+        assert_eq!(
+            super::trakt_device_failure_status(&etlp_sync::SyncError::Api {
+                status: 400,
+                body: "{\"error\":\"access_denied\"}".to_owned(),
+            }),
+            "denied"
+        );
+        assert_eq!(
+            super::trakt_device_failure_status(&etlp_sync::SyncError::Api {
+                status: 400,
+                body: "{\"error\":\"invalid_client\"}".to_owned(),
+            }),
+            "error"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_trakt_device_auth_signals_poll_and_bumps_epoch() {
+        let state = super::GuiState::default();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        if let Ok(mut session) = state.trakt_auth_session.lock() {
+            session.cancel = Some(tx);
+        }
+        let epoch = super::cancel_trakt_device_auth_task(&state);
+        assert_eq!(epoch, 1);
+        assert_eq!(state.trakt_auth_epoch.load(Ordering::Acquire), 1);
+        assert!(
+            rx.await.is_ok(),
+            "cancel must signal the in-flight poll to stop"
+        );
+        // The slot is drained, so a repeated cancel is a harmless bump.
+        assert_eq!(super::cancel_trakt_device_auth_task(&state), 2);
+        assert_eq!(state.trakt_auth_epoch.load(Ordering::Acquire), 2);
+    }
+
+    #[tokio::test]
+    async fn trakt_client_id_change_cancels_device_auth_without_token() {
+        // Trakt P2-7: no token (or only a legacy unbound one) is on
+        // disk, so token reconciliation has nothing to invalidate —
+        // the in-flight poll started under the old Client ID must
+        // still be cancelled, or its token lands under the new
+        // configuration.
+        let state = super::GuiState::default();
+        let epoch = super::begin_trakt_device_auth_task(&state, "client-a");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        if let Ok(mut session) = state.trakt_auth_session.lock() {
+            session.cancel = Some(tx);
+        }
+
+        // Reconciling the same Client ID leaves the poll alone.
+        assert!(!super::cancel_trakt_device_auth_if_client_id_changed(
+            &state,
+            " client-a "
+        ));
+        assert_eq!(state.trakt_auth_epoch.load(Ordering::Acquire), epoch);
+
+        // Changing it cancels: generation bumped (the poll's epoch
+        // check now fails before any save) and the poll signalled.
+        assert!(super::cancel_trakt_device_auth_if_client_id_changed(
+            &state, "client-b"
+        ));
+        assert_eq!(state.trakt_auth_epoch.load(Ordering::Acquire), epoch + 1);
+        assert!(
+            rx.await.is_ok(),
+            "client_id change must signal the in-flight poll to stop"
+        );
+
+        // The session is forgotten: reconciling again is a no-op,
+        // and a fresh session under the new ID is left alone by it.
+        assert!(!super::cancel_trakt_device_auth_if_client_id_changed(
+            &state, "client-b"
+        ));
+        let epoch = super::begin_trakt_device_auth_task(&state, "client-b");
+        assert!(!super::cancel_trakt_device_auth_if_client_id_changed(
+            &state, "client-b"
+        ));
+        assert_eq!(state.trakt_auth_epoch.load(Ordering::Acquire), epoch);
+        // Clearing the ID (switch to built-in / unconfigured) also
+        // cancels a session started under a custom ID.
+        assert!(super::cancel_trakt_device_auth_if_client_id_changed(
+            &state, ""
+        ));
+    }
+
+    #[test]
+    fn failed_device_code_request_clears_only_its_own_generation() {
+        let state = super::GuiState::default();
+        let epoch = super::begin_trakt_device_auth_task(&state, "client-a");
+        assert!(super::cancel_trakt_device_auth_generation(&state, epoch));
+        {
+            let session = state
+                .trakt_auth_session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                session.client_id.is_none(),
+                "failed request must forget its client_id"
+            );
+        }
+        let after_cancel = state.trakt_auth_epoch.load(Ordering::Acquire);
+        assert_ne!(after_cancel, epoch, "failed request must bump the epoch");
+
+        // A newer session started concurrently survives the older request's
+        // late failure cleanup.
+        let newer = super::begin_trakt_device_auth_task(&state, "client-b");
+        assert!(!super::cancel_trakt_device_auth_generation(&state, epoch));
+        let session = state
+            .trakt_auth_session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(session.client_id.as_deref(), Some("client-b"));
+        assert_eq!(state.trakt_auth_epoch.load(Ordering::Acquire), newer);
+    }
+
+    #[test]
+    fn config_dto_preserves_blank_bangumi_enable_host() {
+        let mut cfg = etlp_config::Config::with_defaults(
+            std::path::PathBuf::from("config.toml"),
+        );
+        cfg.bangumi.enable_host = String::new();
+        assert_eq!(super::ConfigDto::from(&cfg).bangumi_enable_host, "");
+
+        cfg.bangumi.enable_host = "localhost, 192.168.".to_owned();
+        assert_eq!(
+            super::ConfigDto::from(&cfg).bangumi_enable_host,
+            "localhost, 192.168."
+        );
+    }
+
+    #[test]
+    fn load_or_default_config_rejects_parse_error_and_preserves_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let broken = "[server]\nlisten_port = = 123\n";
+        std::fs::write(&path, broken).expect("write broken config");
+
+        let err = super::load_or_default_config(dir.path())
+            .expect_err("parse error must be returned to caller");
+        assert!(
+            err.contains("config.toml"),
+            "error should name the file: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read config"),
+            broken,
+            "unparseable config file must be preserved verbatim"
+        );
+    }
+
+    #[test]
+    fn merge_bangumi_maps_preserves_invalid_existing_lines() {
+        let existing = vec![
+            "garbage-not-a-mapping".to_owned(),
+            "tmdb:100|type:tv|S1 -> bgm:500".to_owned(),
+        ];
+        let imported = vec![
+            "tmdb:200|type:tv|S1 -> bgm:600".to_owned(),
+            "also invalid".to_owned(),
+        ];
+
+        let (merged, added, replaced) =
+            super::merge_bangumi_maps(&existing, &imported, false);
+
+        assert_eq!(added, 1);
+        assert_eq!(replaced, 0);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0], "garbage-not-a-mapping");
+        assert_eq!(merged[1], "tmdb:100|type:tv|S1 -> bgm:500");
+        assert_eq!(merged[2], "tmdb:200|type:tv|S1 -> bgm:600");
+    }
+
+    #[test]
+    fn requested_listen_port_normalizes_and_rejects_invalid_values() {
+        assert_eq!(
+            super::requested_listen_port(&serde_json::json!(58_001))
+                .expect("port"),
+            58_001
+        );
+        assert_eq!(
+            super::requested_listen_port(&serde_json::json!(70_000))
+                .expect("clamped"),
+            u16::MAX
+        );
+        assert_eq!(
+            super::requested_listen_port(&serde_json::json!(0)).expect("min"),
+            1
+        );
+        assert_eq!(
+            super::requested_listen_port(&serde_json::Value::Null)
+                .expect("default"),
+            etlp_config::DEFAULT_LISTEN_PORT as u16
+        );
+        assert!(
+            super::requested_listen_port(&serde_json::json!("58000")).is_err()
+        );
+        assert!(super::requested_listen_port(&serde_json::json!(-1)).is_err());
+        assert!(
+            super::requested_listen_port(&serde_json::json!(4_294_967_296_i64))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn recovery_and_kill_cleanup_are_one_shot() {
+        let state = super::GuiState::default();
+        assert!(state.claim_session_recovery());
+        assert!(!state.claim_session_recovery());
+        assert!(state.claim_kill_players_once());
+        assert!(!state.claim_kill_players_once());
+    }
+
+    #[tokio::test]
+    async fn stop_server_locked_preserves_app_state_for_reuse() {
+        let state = super::GuiState::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg =
+            etlp_config::Config::with_defaults(dir.path().join("config.toml"));
+        let reqwest_client =
+            reqwest::Client::builder().build().expect("client");
+        let dl = etlp_download::DownloadManager::new(
+            dir.path().to_path_buf(),
+            0,
+            etlp_download::DEFAULT_MAX_CONCURRENT,
+            etlp_download::DEFAULT_MAX_PER_DOMAIN,
+            reqwest_client,
+        );
+        let http = etlp_net::HttpClientBuilder::new()
+            .build()
+            .expect("http client");
+        let app_state = std::sync::Arc::new(etlp_server::AppState::new(
+            cfg,
+            dl,
+            http,
+            dir.path().to_path_buf(),
+        ));
+        *state.app_state.lock().expect("lock") = Some(app_state);
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        *state.shutdown_tx.lock().expect("lock") = Some(tx);
+        state.running.store(true, Ordering::Release);
+        state.port.store(58_123, Ordering::Release);
+
+        super::stop_server_locked(&state).await.expect("stop");
+
+        assert!(!state.running.load(Ordering::Acquire));
+        assert!(
+            state.app_state.lock().expect("lock").is_some(),
+            "AppState must survive stop so the next start reuses session tracking"
+        );
+        assert!(state.shutdown_tx.lock().expect("lock").is_none());
+        assert!(rx.await.is_ok());
+    }
+
+    #[test]
+    fn startup_update_cooldown_respects_window() {
+        assert!(!super::auto_update_cooldown_active(0, 1_000));
+        assert!(super::auto_update_cooldown_active(1_000, 1_005));
+        assert!(super::auto_update_cooldown_active(
+            1_000,
+            1_000 + super::STARTUP_UPDATE_COOLDOWN_MS - 1
+        ));
+        assert!(!super::auto_update_cooldown_active(
+            1_000,
+            1_000 + super::STARTUP_UPDATE_COOLDOWN_MS
+        ));
+        assert!(!super::auto_update_cooldown_active(1_000, 999));
+    }
+
+    #[test]
+    fn diagnostic_markdown_escapes_metadata_reason_and_log_fence() {
+        let cfg = diagnostic_test_config();
+        let ts = sample_log_timestamp_ms();
+        let diag = etlp_server::BangumiSyncDiagnostic {
+            series_name: "Bad *Show* [x](https://evil.example) <b>".to_owned(),
+            original_title: Some("Orig _Title_".to_owned()),
+            media_type: "episode".to_owned(),
+            reason: "- fake list\n1) ordered\n# heading\n---\n===\ntoken=BGMSECRETTOKEN123"
+                .to_owned(),
+            timestamp_ms: u64::try_from(ts).unwrap_or(0),
+            ..Default::default()
+        };
+        let records = vec![record_with_diagnostic(1, Some(diag))];
+        let logs = vec![
+            "2025-01-02 03:04:05.678+08:00 INFO bangumi: ```injected```"
+                .to_owned(),
+        ];
+        let md =
+            super::build_diagnostic_markdown(&cfg, &records, Some(1), &logs)
+                .expect("diagnostic markdown must assemble");
+
+        assert!(md.contains(r"Bad \*Show\* \[x\](https://evil.example) \<b\>"));
+        assert!(md.contains(r"Orig \_Title\_"));
+        assert!(md.contains(r"\- fake list"));
+        assert!(md.contains(r"\1) ordered"));
+        assert!(md.contains(r"\# heading"));
+        assert!(md.contains(r"\---"));
+        assert!(md.contains(r"\==="));
+        assert!(!md.contains("BGMSECRETTOKEN123"));
+        assert!(
+            md.contains("````text"),
+            "fence must be longer than the backtick run:\n{md}"
+        );
+        assert!(md.trim_end().ends_with("````"));
+    }
+
+    #[test]
+    fn diagnostic_log_files_scan_rotated_files_and_timestamp_zero_falls_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().join("kiseki.log");
+        let rotated_1 = super::rotated_log_path(&base, 1);
+        let rotated_2 = super::rotated_log_path(&base, 2);
+        std::fs::write(
+            &rotated_2,
+            "2025-01-02 03:03:50.000+08:00 INFO bangumi: old rotated line\n",
+        )
+        .expect("write .2");
+        std::fs::write(
+            &rotated_1,
+            "2025-01-02 03:04:10.000+08:00 INFO bangumi: newer rotated line\n",
+        )
+        .expect("write .1");
+        std::fs::write(
+            &base,
+            "2025-01-02 03:50:00.000+08:00 INFO bangumi: far away line\n",
+        )
+        .expect("write base");
+
+        let files = super::diagnostic_log_files(&base, 7);
+        assert_eq!(files.len(), 3);
+        let ts = u64::try_from(sample_log_timestamp_ms()).unwrap_or(0);
+        let diag = etlp_server::BangumiSyncDiagnostic {
+            timestamp_ms: ts,
+            ..Default::default()
+        };
+        let (lines, used_fallback) =
+            super::select_diagnostic_log_files(&diag, &files);
+        assert!(!used_fallback);
+        assert_eq!(lines.len(), 2, "both rotated matches must be kept");
+        assert!(lines[0].contains("old rotated line"));
+        assert!(lines[1].contains("newer rotated line"));
+        assert!(
+            !lines.iter().any(|line| line.contains("far away line")),
+            "active file line outside the window must be skipped"
+        );
+
+        // Missing record timestamp (legacy records) falls back to the newest
+        // bangumi lines across rotated files and is flagged.
+        let legacy = etlp_server::BangumiSyncDiagnostic::default();
+        let (fallback, flag) =
+            super::select_diagnostic_log_files(&legacy, &files);
+        assert!(flag);
+        assert_eq!(fallback.len(), 3);
+        assert!(fallback[0].contains("old rotated line"));
+        assert!(fallback[1].contains("newer rotated line"));
+        assert!(fallback[2].contains("far away line"));
+
+        // A timestamped record whose window falls entirely outside the retained
+        // logs must stay empty (never fall back to unrelated current lines).
+        let future = etlp_server::BangumiSyncDiagnostic {
+            // 3 hours later: all retained log lines fall before the window.
+            timestamp_ms: ts + 10_800_000,
+            ..Default::default()
+        };
+        let (outside, outside_fallback) =
+            super::select_diagnostic_log_files(&future, &files);
+        assert!(
+            outside.is_empty(),
+            "window outside rotated logs must not fall back: {outside:?}"
+        );
+        assert!(!outside_fallback);
+    }
+
+    #[test]
+    fn complete_host_keyword_distinguishes_hosts_from_partial_globs() {
+        assert_eq!(
+            super::complete_host_keyword("emby.example.com:8096"),
+            Some("emby.example.com")
+        );
+        assert_eq!(
+            super::complete_host_keyword("[2001:db8::1]:8096"),
+            Some("2001:db8::1")
+        );
+        assert_eq!(
+            super::complete_host_keyword("192.168.1.50"),
+            Some("192.168.1.50")
+        );
+        assert_eq!(super::complete_host_keyword("192.168.1"), None);
+        assert_eq!(super::complete_host_keyword("emby"), None);
+    }
+
+    #[test]
+    fn clear_keeps_memory_on_persisted_clear_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state = gui_state_with_history_dir(dir.path());
+        if let Ok(mut buf) = state.sync_history.lock() {
+            buf.push_back(simple_record(1));
+        }
+        // A directory at the JSONL path makes removal fail: memory must
+        // stay intact so the UI and disk remain consistent.
+        let blocking =
+            dir.path().join(etlp_server::sync_notify::SYNC_HISTORY_FILE);
+        std::fs::create_dir(&blocking).expect("create blocking dir");
+        assert!(
+            super::clear_recent_syncs_locked(
+                &state.sync_history_store,
+                &state.sync_history
+            )
+            .is_err()
+        );
+        assert_eq!(state.sync_history.lock().map(|b| b.len()).unwrap_or(0), 1);
+
+        // Once removal can succeed, both disk and memory clear.
+        std::fs::remove_dir(&blocking).expect("remove blocking dir");
+        assert!(
+            super::clear_recent_syncs_locked(
+                &state.sync_history_store,
+                &state.sync_history
+            )
+            .is_ok()
+        );
+        assert_eq!(state.sync_history.lock().map(|b| b.len()).unwrap_or(0), 0);
     }
 }

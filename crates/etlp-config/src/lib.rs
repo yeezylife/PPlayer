@@ -6,6 +6,7 @@
 
 pub mod matching;
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -97,6 +98,21 @@ pub const RESUME_REWIND_SEC_MAX: u32 = 60;
 /// userscripts and installations continue to work after migration.
 pub const DEFAULT_LISTEN_PORT: u32 = 58_000;
 
+/// Default `[dev] log_level`.
+/// Local deviation from upstream (`"info"`): keep the established
+/// pre-Kiseki `"debug"` posture. This constant, the GUI template
+/// (`default_config.toml`) and the CLI template (`DEFAULT_CONFIG_TOML`)
+/// must agree, so deleting the line from a config file never silently
+/// changes the logging posture.
+pub const DEFAULT_LOG_LEVEL: &str = "debug";
+
+/// Default `[dev] skip_certificate_verify`.
+/// Local deviation from upstream (`false`): keep the established
+/// pre-Kiseki `true` posture so self-signed media servers keep working.
+/// Same three-way agreement requirement as [`DEFAULT_LOG_LEVEL`]:
+/// deleting the line must not silently re-enable verification.
+pub const DEFAULT_SKIP_CERTIFICATE_VERIFY: bool = true;
+
 /// Smallest valid TCP port accepted for the local HTTP server.
 pub const LISTEN_PORT_MIN: u32 = 1;
 
@@ -125,11 +141,16 @@ impl Default for ServerSection {
 pub struct DevSection {
     /// Absolute path to the player binary; overrides `emby.player` for lookup.
     pub player_path: Option<String>,
-    /// mpv `--input-ipc-server` socket path; enables IPC control.
+    /// mpv `--input-ipc-server` socket path. Absent or blank means an
+    /// auto-generated unique endpoint per launch (blank is normalized to
+    /// `None` at load; passing `--input-ipc-server=` verbatim would leave
+    /// mpv with no IPC at all). A non-blank value pins every launch to
+    /// that shared endpoint.
     pub mpv_input_ipc_server: Option<String>,
     /// Enable log masking (mix sensitive tokens into placeholder text).
     pub mix_log: bool,
     /// Minimum log level: `trace` / `debug` / `info` / `warn` / `error`.
+    /// Defaults to [`DEFAULT_LOG_LEVEL`] (`"debug"`, local deviation).
     pub log_level: String,
     /// Optional path to a log file; absent means stderr only.
     pub log_file: Option<PathBuf>,
@@ -149,6 +170,8 @@ pub struct DevSection {
     /// directly.  Private IP ranges (RFC 1918) are always bypassed.
     pub proxy_enabled: bool,
     /// Disable TLS certificate verification (insecure; for local dev only).
+    /// Defaults to [`DEFAULT_SKIP_CERTIFICATE_VERIFY`] (`true`, local
+    /// deviation for self-signed media servers).
     pub skip_certificate_verify: bool,
     /// Hosts whose `.strm` files are played in-place without redirect.
     pub strm_direct_host: Vec<String>,
@@ -168,12 +191,22 @@ pub struct DevSection {
     pub subtitle_priority: Vec<String>,
     /// Prepend the server title to the player window title.
     pub pretty_title: bool,
-    /// Disable the playlist when the current episode is the last one.
-    pub last_ep_disable_playlist: bool,
     /// Fill remaining playlist slots using `version_prefer` order.
     pub version_prefer_for_playlist: bool,
-    /// Bearer token required by `GET /send_media_file`; absent disables auth.
+    /// Shared token for the local HTTP server. Required by
+    /// `GET /send_media_file`, and by every non-health route when the
+    /// request arrives from a non-loopback peer (non-loopback binds);
+    /// absent or empty makes those requests reject (fail closed).
+    /// Loopback peers never need it, so the GUI / userscript local flow
+    /// is unaffected. (The former `server_side_href` key had no consumer
+    /// left and was removed; old configs carrying it still parse, the
+    /// unknown key is ignored.)
     pub http_server_token: Option<String>,
+    /// Extra hostnames accepted in the local HTTP server's `Host` header
+    /// (loopback names and IP literals are always accepted). Useful when the
+    /// server is accessed through a LAN / mDNS / Tailscale hostname.
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
     /// Ordered keywords for cross-version subtitle fallback extraction.
     ///
     /// When the selected media version has no subtitle, etlp scans other
@@ -217,7 +250,9 @@ impl Default for DevSection {
             player_path: None,
             mpv_input_ipc_server: None,
             mix_log: true,
-            log_level: "info".to_owned(),
+            // Local deviation: "debug", not upstream "info" (see
+            // DEFAULT_LOG_LEVEL); templates must agree.
+            log_level: DEFAULT_LOG_LEVEL.to_owned(),
             log_file: None,
             log_max_size_mb: 50,
             log_max_files: 7,
@@ -225,7 +260,9 @@ impl Default for DevSection {
             proxy_http: None,
             proxy_https: None,
             proxy_enabled: true,
-            skip_certificate_verify: false,
+            // Local deviation: true, not upstream false (see
+            // DEFAULT_SKIP_CERTIFICATE_VERIFY); templates must agree.
+            skip_certificate_verify: DEFAULT_SKIP_CERTIFICATE_VERIFY,
             strm_direct_host: Vec::new(),
             stream_redirect: Vec::new(),
             redirect_check_host: Vec::new(),
@@ -234,9 +271,9 @@ impl Default for DevSection {
             version_prefer: Vec::new(),
             subtitle_priority: Vec::new(),
             pretty_title: true,
-            last_ep_disable_playlist: false,
             version_prefer_for_playlist: true,
             http_server_token: None,
+            allowed_hosts: Vec::new(),
             sub_extract_priority: Vec::new(),
             media_title_translate: String::new(),
             user_agent: None,
@@ -335,6 +372,9 @@ pub struct GuiSection {
     /// OS autostart so the app starts quietly on login.
     pub silent_start: bool,
     /// Periodically check GitHub for a newer release and surface an update hint.
+    /// Local deviation: off by default; the updater points at upstream
+    /// Kiseki releases, so PPlayer builds must not auto-check (manual
+    /// check remains available).
     pub check_update: bool,
     /// Release channel used when checking for and installing updates.
     ///
@@ -383,6 +423,15 @@ fn default_duplicate_throttle_secs() -> u64 {
     DEFAULT_DUPLICATE_THROTTLE_SECS
 }
 
+/// Public Trakt `Client ID` baked in at build time.
+///
+/// Official release builds inject `KISEKI_TRAKT_CLIENT_ID` so users can
+/// authorize Kiseki against Trakt without registering their own API
+/// application. Builds without the environment variable resolve to `None` and
+/// keep working as long as the user supplies a personal `client_id`.
+pub const TRAKT_BUILTIN_CLIENT_ID: Option<&str> =
+    option_env!("KISEKI_TRAKT_CLIENT_ID");
+
 /// `[trakt]` section — Trakt.tv scrobble integration.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -424,6 +473,53 @@ impl TraktSection {
                 MAX_DUPLICATE_THROTTLE_SECS,
             ),
         )
+    }
+
+    /// Effective Trakt `Client ID`: the user-configured value when non-empty,
+    /// otherwise the compile-time built-in [`TRAKT_BUILTIN_CLIENT_ID`].
+    ///
+    /// Returns `None` when neither source is available, which lets callers skip
+    /// Trakt work instead of issuing requests with an empty API key.
+    #[must_use]
+    pub fn effective_client_id(&self) -> Option<&str> {
+        let configured = self.client_id.trim();
+        if !configured.is_empty() {
+            return Some(configured);
+        }
+        TRAKT_BUILTIN_CLIENT_ID
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Whether this build carries a usable built-in Trakt `Client ID`.
+    #[must_use]
+    pub fn has_builtin_client_id() -> bool {
+        TRAKT_BUILTIN_CLIENT_ID
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    }
+
+    /// Whether the user configured a personal `Client ID` (legacy/app-owner
+    /// setup) rather than relying on the built-in one.
+    #[must_use]
+    pub fn using_custom_client_id(&self) -> bool {
+        !self.client_id.trim().is_empty()
+    }
+
+    /// Effective Trakt `Client Secret`: the trimmed user-configured value while
+    /// a personal `Client ID` is in use, otherwise an empty string.
+    ///
+    /// The built-in Kiseki `Client ID` is a public device-flow application that
+    /// has no secret. Forwarding a leftover `client_secret` from an earlier
+    /// personal app would send credentials that do not belong to that Client
+    /// ID, so it is always dropped in that case.
+    #[must_use]
+    pub fn effective_client_secret(&self) -> &str {
+        if self.using_custom_client_id() {
+            self.client_secret.trim()
+        } else {
+            ""
+        }
     }
 }
 
@@ -504,6 +600,17 @@ pub enum DatePreference {
     Tmdb,
 }
 
+impl DatePreference {
+    /// Stable TOML/diagnostic string representation (`"emby"` / `"tmdb"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Emby => "emby",
+            Self::Tmdb => "tmdb",
+        }
+    }
+}
+
 /// `[bangumi]` section — bgm.tv integration.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
@@ -511,7 +618,9 @@ pub struct BangumiSection {
     /// Master switch for Bangumi synchronization. Defaults to enabled.
     #[serde(default = "default_true")]
     pub enabled: bool,
-    /// Comma-separated host keywords that enable the sync; empty disables it.
+    /// Comma-separated host keywords that enable the sync; empty (the
+    /// default) disables it, and a real `.` is the all-hosts wildcard.
+    /// Local deviation from upstream, whose default is `.`.
     pub enable_host: String,
     /// bgm.tv username or UID used to read the user's own collection.
     pub username: String,
@@ -680,21 +789,75 @@ pub fn existing_config_path(dir: &Path) -> Option<PathBuf> {
 /// [`Config::load_file`] tolerates a BOM, the round-trip is lossless on every
 /// OS — a config saved on Windows still parses on macOS/Linux and vice versa.
 pub fn write_config_str(path: &Path, content: &str) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
+    // Follow a symlinked config (dotfiles setups link `config.toml` into a
+    // synced repo): replacing the link itself with a regular file would
+    // silently detach it from its target. The atomic replace below then
+    // happens on the target, in the target's directory.
+    let target = resolve_symlink_target(path);
+    let dir = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+
     let body = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut bytes = Vec::with_capacity(body.len() + 3);
     #[cfg(target_os = "windows")]
-    {
-        let mut bytes = Vec::with_capacity(body.len() + 3);
-        bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
-        bytes.extend_from_slice(body.as_bytes());
-        std::fs::write(path, bytes)
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bytes.extend_from_slice(body.as_bytes());
+
+    // Write to a sibling temp file and atomically replace the target so a
+    // crash or failed write never leaves a truncated/corrupt config behind.
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(&bytes)?;
+    tmp.as_file().sync_all()?;
+    // Preserve the existing file's permissions across the replace (the temp
+    // file would otherwise reset e.g. a deliberately tightened 0o600 or a
+    // shared 0o664 to tempfile's default). `Permissions` carries the unix
+    // mode bits, and on Windows the readonly attribute (best effort: ACLs
+    // are not carried). A brand-new file keeps tempfile's restrictive
+    // default, which suits a config holding tokens.
+    if let Ok(meta) = std::fs::metadata(&target) {
+        tmp.as_file().set_permissions(meta.permissions())?;
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        std::fs::write(path, body)
+    tmp.persist(&target).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Resolve `path` through symlinks to the file a write should replace.
+///
+/// Existing targets go through [`std::fs::canonicalize`] (whole chain).
+/// A dangling link cannot canonicalize, so its target is resolved
+/// manually (relative targets against the link's directory), following
+/// further links up to a bound; the write then creates the target file
+/// and the link stays intact. Non-links (and unresolvable loops, where
+/// the subsequent write surfaces the real error) return `path` as-is.
+fn resolve_symlink_target(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    // Bound chain following like the kernel's ELOOP limit.
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if let Ok(canonical) = std::fs::canonicalize(&current) {
+                    return canonical;
+                }
+                let Ok(link) = std::fs::read_link(&current) else {
+                    break;
+                };
+                current = if link.is_absolute() {
+                    link
+                } else {
+                    current
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(link)
+                };
+            }
+            _ => return current,
+        }
     }
+    current
 }
 
 /// Like [`write_config_str`], but never overwrites an existing file:
@@ -857,6 +1020,25 @@ impl Config {
             server.listen_port.clamp(LISTEN_PORT_MIN, LISTEN_PORT_MAX);
 
         let mut dev = raw.dev;
+        if dev
+            .player_path
+            .as_deref()
+            .is_some_and(|p| p.trim().is_empty())
+        {
+            dev.player_path = None;
+        }
+        // Blank means "auto-generated endpoint", same as absent. Left
+        // as-is it would reach mpv as `--input-ipc-server=`, which
+        // disables IPC entirely: playback starts but progress reporting
+        // can never connect and the launch only fails after the full
+        // connect-retry budget (~31s).
+        if dev
+            .mpv_input_ipc_server
+            .as_deref()
+            .is_some_and(|p| p.trim().is_empty())
+        {
+            dev.mpv_input_ipc_server = None;
+        }
         dev.log_max_size_mb = dev
             .log_max_size_mb
             .clamp(LOG_MAX_SIZE_MB_MIN, LOG_MAX_SIZE_MB_MAX);
@@ -898,6 +1080,14 @@ impl Config {
 }
 
 /// Minimal default configuration written on first run.
+///
+/// The commented values are the built-in defaults and must agree with
+/// [`DevSection::default`] (and the GUI template): in particular
+/// `log_level = "debug"` / `skip_certificate_verify = true` are local
+/// deviations from upstream `"info"` / `false`, kept identical across
+/// struct default and both templates so deleting a line from a config
+/// never silently changes posture. Guarded by
+/// `default_template_agrees_with_struct_defaults`.
 const DEFAULT_CONFIG_TOML: &str = "\
 # etlp configuration — https://github.com/your-org/etlp
 # All keys shown here are the built-in defaults; uncomment and edit as needed.
@@ -911,7 +1101,14 @@ const DEFAULT_CONFIG_TOML: &str = "\
 # listen_port = 58000
 
 [dev]
-# log_level = \"info\"
+# Local deviation: \"debug\", not upstream \"info\"; matches the built-in
+# default, so deleting this line does not change logging.
+# log_level = \"debug\"
+# Local deviation: true, not upstream false (self-signed media servers);
+# matches the built-in default, so deleting this line keeps it.
+# skip_certificate_verify = true
+# Blank or absent = auto-generated unique mpv IPC endpoint per launch.
+# mpv_input_ipc_server = \"\"
 # log_max_size_mb = 50   # rotate once the log exceeds this size (20–200 MB)
 # log_max_files = 7      # number of rotated log files to keep (1–14)
 # kill_process_at_start = true
@@ -985,7 +1182,17 @@ speed_dummy = 1.5
         // all defaulted
         assert!(!cfg.emby.disable_audio);
         assert!(cfg.dev.mix_log);
-        assert_eq!(cfg.dev.log_level, "info");
+        // Local deviations (upstream: "info" / false). Deleting these
+        // lines from a config must land on the same posture the GUI and
+        // CLI templates seed.
+        assert_eq!(cfg.dev.log_level, "debug");
+        assert_eq!(cfg.dev.log_level, DEFAULT_LOG_LEVEL);
+        assert!(cfg.dev.skip_certificate_verify);
+        assert_eq!(
+            cfg.dev.skip_certificate_verify,
+            DEFAULT_SKIP_CERTIFICATE_VERIFY
+        );
+        assert_eq!(cfg.dev.mpv_input_ipc_server, None);
         assert_eq!(cfg.dev.log_max_size_mb, 50);
         assert_eq!(cfg.dev.log_max_files, 7);
         assert!(cfg.dev.kill_process_at_start);
@@ -1166,6 +1373,93 @@ speed_dummy = 1.5
     }
 
     #[test]
+    fn bangumi_enable_host_empty_disables() {
+        let dir = tempdir().expect("tempdir");
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[bangumi]\nenable_host = \"\"\n",
+        );
+        let cfg = Config::load_from_dir(dir.path()).expect("load");
+        assert!(cfg.bangumi.enable_host.is_empty());
+    }
+
+    #[test]
+    fn blank_player_path_is_normalized_to_none() {
+        let dir = tempdir().expect("tempdir");
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[dev]\nplayer_path = \"  \\t \"\n",
+        );
+        let cfg = Config::load_from_dir(dir.path()).expect("load blank");
+        assert_eq!(cfg.dev.player_path, None);
+
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[dev]\nplayer_path = \"/opt/mpv\"\n",
+        );
+        let cfg = Config::load_from_dir(dir.path()).expect("load path");
+        assert_eq!(cfg.dev.player_path.as_deref(), Some("/opt/mpv"));
+    }
+
+    #[test]
+    fn blank_mpv_input_ipc_server_is_normalized_to_none() {
+        // `mpv_input_ipc_server = ""` must mean the auto-generated
+        // endpoint, exactly like an absent key: verbatim it becomes
+        // `--input-ipc-server=`, mpv runs with no IPC, and the launch
+        // burns the whole connect-retry budget with no progress.
+        for blank in ["", "   ", " \t "] {
+            let cfg = Config::parse_toml(
+                &format!("[dev]\nmpv_input_ipc_server = {blank:?}\n"),
+                Path::new("config.toml"),
+            )
+            .expect("parse blank ipc server");
+            assert_eq!(
+                cfg.dev.mpv_input_ipc_server, None,
+                "blank {blank:?} must normalize to None"
+            );
+        }
+
+        // A real endpoint is preserved verbatim.
+        let cfg = Config::parse_toml(
+            "[dev]\nmpv_input_ipc_server = \"/tmp/mpv.sock\"\n",
+            Path::new("config.toml"),
+        )
+        .expect("parse static ipc server");
+        assert_eq!(
+            cfg.dev.mpv_input_ipc_server.as_deref(),
+            Some("/tmp/mpv.sock")
+        );
+    }
+
+    #[test]
+    fn default_template_agrees_with_struct_defaults() {
+        // Struct default, CLI template (this string) and GUI template
+        // (default_config.toml, asserted in etlp-gui) must seed the same
+        // posture; otherwise deleting a line silently flips it.
+        assert!(
+            DEFAULT_CONFIG_TOML.contains("# log_level = \"debug\""),
+            "CLI template must show the debug default"
+        );
+        assert!(
+            DEFAULT_CONFIG_TOML.contains("# skip_certificate_verify = true"),
+            "CLI template must show the skip-verify default"
+        );
+        let cfg = Config::parse_toml(DEFAULT_CONFIG_TOML, Path::new("c.toml"))
+            .expect("default template parses");
+        let defaults = DevSection::default();
+        assert_eq!(cfg.dev.log_level, defaults.log_level);
+        assert_eq!(
+            cfg.dev.skip_certificate_verify,
+            defaults.skip_certificate_verify
+        );
+        assert_eq!(defaults.log_level, "debug");
+        assert!(defaults.skip_certificate_verify);
+    }
+
+    #[test]
     fn bangumi_section_parses_custom_values() {
         let dir = tempdir().expect("tempdir");
         write_config(
@@ -1198,6 +1492,23 @@ speed_dummy = 1.5
     }
 
     #[test]
+    fn write_config_str_replaces_existing_file() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        write_config_str(&path, "[emby]\nplayer = \"mpv\"\n")
+            .expect("write initial config");
+        write_config_str(&path, "[emby]\nplayer = \"vlc\"\n")
+            .expect("replace config");
+
+        let cfg = Config::load_file(&path).expect("load replaced config");
+        assert_eq!(cfg.emby.player, "vlc");
+        let raw = std::fs::read(&path).expect("read raw");
+        assert!(!raw.starts_with(&[0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF]));
+        let entries = std::fs::read_dir(dir.path()).expect("read dir").count();
+        assert_eq!(entries, 1, "temp file must not remain after persist");
+    }
+
+    #[test]
     fn write_config_str_roundtrips() {
         let dir = tempdir().expect("tempdir");
         let path = dir.path().join("nested").join("config.toml");
@@ -1221,6 +1532,99 @@ speed_dummy = 1.5
         let raw = std::fs::read(&path).expect("read raw");
         // The body must never contain a double BOM.
         assert!(!raw.starts_with(&[0xEF, 0xBB, 0xBF, 0xEF, 0xBB, 0xBF]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_config_str_follows_symlink_and_preserves_mode() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = tempdir().expect("tempdir");
+        let real_dir = dir.path().join("dotfiles");
+        std::fs::create_dir_all(&real_dir).expect("mkdir");
+        let target = real_dir.join("config.toml");
+        std::fs::write(&target, "[emby]\nplayer = \"mpv\"\n")
+            .expect("write target");
+        std::fs::set_permissions(
+            &target,
+            std::fs::Permissions::from_mode(0o640),
+        )
+        .expect("chmod target");
+        let link = dir.path().join("config.toml");
+        symlink(&target, &link).expect("symlink");
+
+        write_config_str(&link, "[emby]\nplayer = \"vlc\"\n")
+            .expect("write through link");
+
+        // The link survives, the target got the new content, and its
+        // mode was not reset to the temp file's default.
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("link meta")
+                .file_type()
+                .is_symlink(),
+            "config symlink must not be replaced by a regular file"
+        );
+        assert_eq!(
+            Config::load_file(&target).expect("load target").emby.player,
+            "vlc"
+        );
+        let mode = std::fs::metadata(&target)
+            .expect("target meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o640, "existing mode must be preserved");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_config_str_preserves_mode_and_creates_dangling_link_target() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = tempdir().expect("tempdir");
+        // Plain file: mode survives the atomic replace.
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[emby]\n").expect("write");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o664))
+            .expect("chmod");
+        write_config_str(&path, "[emby]\nplayer = \"vlc\"\n").expect("replace");
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode()
+            & 0o777;
+        assert_eq!(mode, 0o664);
+
+        // Dangling relative link: the target is created, link intact.
+        let link = dir.path().join("linked.toml");
+        symlink("sub/real.toml", &link).expect("dangling symlink");
+        write_config_str(&link, "[emby]\nplayer = \"iina\"\n")
+            .expect("write dangling link");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("link meta")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            Config::load_file(&dir.path().join("sub/real.toml"))
+                .expect("load created target")
+                .emby
+                .player,
+            "iina"
+        );
+    }
+
+    #[test]
+    fn removed_server_side_href_key_is_ignored() {
+        // Old configs may still carry the removed dead key; it must
+        // parse (unknown keys ignored) and not disturb live settings.
+        let cfg = Config::parse_toml(
+            "[dev]\n\
+             server_side_href = \"http://192.168.1.2:58000\"\n\
+             allowed_hosts = [\"nas.local\"]\n",
+            Path::new("config.toml"),
+        )
+        .expect("legacy config parses");
+        assert_eq!(cfg.dev.allowed_hosts, vec!["nas.local"]);
     }
 
     #[test]
@@ -1572,6 +1976,97 @@ dst = 'F:\media'
             assert_eq!(cfg.gui.sync_notify_mode, expected);
             assert_eq!(cfg.gui.sync_notify_mode.as_str(), raw);
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn gui_legacy_onboarding_and_sync_history_keys_are_ignored()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        // Local deviation: no onboarding flow and no configurable
+        // recent-sync persistence (the JSONL history is always on,
+        // capped in the GUI). Configs written by upstream builds that
+        // carry those keys must still load, with the keys ignored.
+        let dir = tempdir()?;
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[gui]\n\
+             check_update = true\n\
+             onboarding_completed = true\n\
+             persist_recent_syncs = false\n\
+             recent_sync_limit = 0\n",
+        );
+        let cfg = Config::load_from_dir(dir.path())?;
+        assert!(cfg.gui.check_update);
+        Ok(())
+    }
+
+    #[test]
+    fn trakt_effective_client_id_prefers_configured_value() {
+        let mut trakt = TraktSection::default();
+        assert!(!trakt.using_custom_client_id());
+        // With no configured value the built-in constant decides the outcome.
+        let builtin = TRAKT_BUILTIN_CLIENT_ID
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        assert_eq!(trakt.effective_client_id(), builtin);
+        assert_eq!(TraktSection::has_builtin_client_id(), builtin.is_some());
+
+        trakt.client_id = "  my-app-id  ".to_owned();
+        assert!(trakt.using_custom_client_id());
+        assert_eq!(trakt.effective_client_id(), Some("my-app-id"));
+
+        // Whitespace-only values are treated as unset so the built-in ID (when
+        // compiled in) still applies.
+        trakt.client_id = "   ".to_owned();
+        assert!(!trakt.using_custom_client_id());
+        assert_eq!(trakt.effective_client_id(), builtin);
+    }
+
+    #[test]
+    fn trakt_effective_client_secret_only_applies_to_custom_client_id() {
+        // No custom Client ID: a leftover secret must never be sent.
+        let mut trakt = TraktSection {
+            client_secret: "  leftover-secret  ".to_owned(),
+            ..TraktSection::default()
+        };
+        assert_eq!(trakt.effective_client_secret(), "");
+
+        // Custom Client ID: the trimmed secret is forwarded.
+        trakt.client_id = "my-app-id".to_owned();
+        assert_eq!(trakt.effective_client_secret(), "leftover-secret");
+
+        // Whitespace-only secret resolves to the empty string.
+        trakt.client_secret = "   ".to_owned();
+        assert_eq!(trakt.effective_client_secret(), "");
+
+        // Blank Client ID falls back to the built-in one: secret dropped again.
+        trakt.client_secret = "leftover-secret".to_owned();
+        trakt.client_id = "   ".to_owned();
+        assert_eq!(trakt.effective_client_secret(), "");
+    }
+
+    #[test]
+    fn trakt_section_keeps_legacy_fields_deserializable()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[trakt]\n\
+             client_id = \"legacy-id\"\n\
+             client_secret = \"legacy-secret\"\n\
+             user_name = \"legacy-user\"\n\
+             redirect_uri = \"http://localhost:58000/trakt_auth\"\n",
+        );
+        let cfg = Config::load_from_dir(dir.path())?;
+        assert_eq!(cfg.trakt.client_id, "legacy-id");
+        assert_eq!(cfg.trakt.client_secret, "legacy-secret");
+        assert_eq!(cfg.trakt.user_name, "legacy-user");
+        assert_eq!(cfg.trakt.redirect_uri, "http://localhost:58000/trakt_auth");
+        assert!(cfg.trakt.using_custom_client_id());
+        assert_eq!(cfg.trakt.effective_client_id(), Some("legacy-id"));
 
         Ok(())
     }

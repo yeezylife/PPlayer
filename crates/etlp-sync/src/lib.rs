@@ -42,8 +42,9 @@ pub use tmdb::TmdbClient;
 pub use trakt::{
     DeviceCodeResponse, PkcePair, ScrobbleAction, TraktApi, TraktEpisode,
     TraktHistoryItem, TraktIds, TraktItemKind, TraktResolvedIds,
-    TraktShowHistory, TraktToken, generate_pkce_pair, pkce_s256_challenge,
-    sync_history, trakt_authorize_url, trakt_pkce_authorize_url,
+    TraktShowHistory, TraktToken, TraktUserProfile, generate_pkce_pair,
+    pkce_s256_challenge, sync_history, trakt_authorize_url,
+    trakt_pkce_authorize_url,
 };
 
 /// Proxy configuration forwarded from the app config to sync HTTP clients.

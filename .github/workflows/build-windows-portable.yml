@@ -43,6 +43,7 @@ jobs:
         run: bash scripts/build-windows-portable.sh
         env:
           TAURI_SIGNING_PRIVATE_KEY: ""
+          KISEKI_TRAKT_CLIENT_ID: ${{ secrets.KISEKI_TRAKT_CLIENT_ID }}
 
       - uses: actions/upload-artifact@v6
         with:

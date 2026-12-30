@@ -131,13 +131,13 @@
 
     const TEXT = Object.freeze({
         "zh-Hans": {
-            normalTitle: "Kiseki · Aligned",
-            normalBody: "Handing off to Kiseki — this moment stays.",
-            serviceTitle: "Kiseki · Offline",
-            serviceBody: "Start the companion app and try again.",
+            normalTitle: "Kiseki · 已同步",
+            normalBody: "正在交由 Kiseki 接管——此刻为你保留。",
+            serviceTitle: "Kiseki · 离线",
+            serviceBody: "请启动配套程序后再试。",
             serviceHelp: "请先打开 Kiseki 服务，再重新尝试播放。",
-            errorTitle: "Kiseki · Offline",
-            errorBody: "Start the companion app and try again.",
+            errorTitle: "Kiseki · 离线",
+            errorBody: "请启动配套程序后再试。",
             portTitle: "端口设置",
             portBody: "脚本端口必须和配套程序设置端口一致。",
             invalidPort: "端口无效，请输入 1 到 65535 之间的整数。",
@@ -164,13 +164,13 @@
                 "请输入 Kiseki 端口。\n脚本端口必须和配套程序设置端口一致。",
         },
         "zh-Hant": {
-            normalTitle: "Kiseki · Aligned",
-            normalBody: "Handing off to Kiseki — this moment stays.",
-            serviceTitle: "Kiseki · Offline",
-            serviceBody: "Start the companion app and try again.",
+            normalTitle: "Kiseki · 已同步",
+            normalBody: "正在交由 Kiseki 接管——這一刻為你保留。",
+            serviceTitle: "Kiseki · 離線",
+            serviceBody: "請啟動配套程式後再試。",
             serviceHelp: "請先開啟 Kiseki 服務，再重新嘗試播放。",
-            errorTitle: "Kiseki · Offline",
-            errorBody: "Start the companion app and try again.",
+            errorTitle: "Kiseki · 離線",
+            errorBody: "請啟動配套程式後再試。",
             portTitle: "連接埠設定",
             portBody: "腳本連接埠必須和配套程式設定連接埠一致。",
             invalidPort: "連接埠無效，請輸入 1 到 65535 之間的整數。",
@@ -1762,7 +1762,7 @@
         return result;
     }
 
-    function correctResumeItemId(itemId) {
+    function correctResumeItemId(itemId, urlText) {
         if (runtime.serverName !== "emby") {
             return itemId;
         }
@@ -1790,6 +1790,13 @@
             itemId === firstEpisode.Id
         ) {
             return pageId;
+        }
+
+        if (
+            /serverId=/.test(window.location.href) ||
+            /serverId=/.test(String(urlText || ""))
+        ) {
+            return itemId;
         }
 
         const currentEpisode = runtime.episodesCache.find(
@@ -1843,7 +1850,7 @@
                   : null;
         runtime.episodesCache = Array.isArray(episodesInfo) ? episodesInfo : [];
 
-        const correctId = correctResumeItemId(itemId);
+        const correctId = correctResumeItemId(itemId, urlText);
         let playbackUrl = urlText.replace(`/${rawId}/`, `/${correctId}/`);
         if (correctId !== itemId) {
             itemId = correctId;

@@ -4,6 +4,7 @@ export const sk: typeof zhCN = {
     ...zhCN,
     ov_recent_sync: "Posledná synchronizácia",
     ov_recent_sync_clear: "Vymazať",
+    ov_recent_sync_clear_failed: "Failed to clear recent sync history",
     ov_recent_sync_empty: "Žiadna nedávna aktivita synchronizácie",
     ov_recent_sync_completed: "Synchronizácia pozretia",
     ov_recent_sync_backfill: "Doplnenie histórie",
@@ -14,6 +15,7 @@ export const sk: typeof zhCN = {
     ov_recent_sync_open_link_tip: "Otvoriť odkaz",
     ov_recent_sync_multi_bgm: "{count} položiek Bangumi",
     ov_recent_sync_movie: "Film",
+    ov_recent_sync_backfill_eps: "Doplnené {range}",
     ov_recent_sync_plus_eps: "+{count} ep.",
     sys_notifications: "Notifikácie",
     sys_sync_notify_mode: "Notifikácie výsledkov synchronizácie",
@@ -25,22 +27,6 @@ export const sk: typeof zhCN = {
 
     // App
     app_name: "Kiseki",
-
-    // Nav
-    nav_overview: "Prehľad",
-    nav_player: "Prehrávač",
-    nav_version_prefer: "Verzia",
-    nav_network: "Sieť",
-    nav_config: "Konfigurácia",
-    nav_system: "Systém",
-    nav_logs: "Záznamy",
-    nav_sec_play: "Prehrávanie",
-    nav_sec_settings: "Nastavenia",
-    nav_sec_sync: "Synchronizácia",
-    nav_bangumi: "Bangumi",
-    nav_trakt: "Trakt",
-    nav_sec_debug: "Ladenie",
-    nav_download: "Sťahovanie",
 
     // Common
     add: "Pridať",
@@ -102,6 +88,22 @@ export const sk: typeof zhCN = {
     pl_path_error: "Cesta sa nenašla — skontrolujte zadanie",
     pl_progress_support:
         "Hlásenie priebehu: mpv / IINA sú plne podporované — živé aktualizácie počas prehrávania, zápis pozície pokračovania pri ukončení, označenie ako pozreté, synchronizácia s Trakt / Bangumi a sledovanie podľa epizód. Ostatné prehrávače zapisujú iba konečnú pozíciu a synchronizujú pri ukončení, bez živého hlásenia počas prehrávania; VLC prehráva celú sériu súvisle, MPC a dandanplay sú pre jednu epizódu a spätné načítanie pozície v PotPlayer je iba pre Windows",
+    pl_playback: "Prehrávanie a označovanie",
+    pl_completion_percent: "Hranica dokončenia (%)",
+    pl_completion_percent_desc:
+        "Označiť ako pozreté a synchronizovať s Bangumi / Trakt, keď postup pozerania dosiahne alebo prekročí toto percento; pod ním sa pozícia uloží na pokračovanie (predvolené 90 %, rozsah 1–100).",
+    pl_completion_percent_invalid: "Hranica dokončenia musí byť medzi 1 a 100",
+    pl_resume_rewind_sec: "Vrátenie pri pokračovaní (s)",
+    pl_resume_rewind_sec_desc:
+        "Počet sekúnd vrátenia pri ukladaní nedokončenej pozície pokračovania; 0 uloží presnú pozíciu zastavenia (predvolené 2, rozsah 0–60).",
+    pl_resume_rewind_sec_invalid:
+        "Vrátenie pri pokračovaní musí byť medzi 0 a 60 sekundami",
+    pl_chapters_priority: "Vkladanie kapitol z cloudu (mpv)",
+    pl_chapters_priority_desc:
+        "Určuje, ako sa značky úvodu, titulkov a kapitol z Emby/Jellyfin vkladajú do mpv: ponechať vložené kapitoly a vkladať len vtedy, keď žiadne nie sú (predvolené), vždy prepísať kapitolami z cloudu alebo zakázať.",
+    pl_chapters_priority_fallback: "Najprv vložené (záloha)",
+    pl_chapters_priority_override: "Najprv cloud (prepísať)",
+    pl_chapters_priority_off: "Vypnuté",
 
     // Version prefer
     page_vp: "Preferencia verzie",
@@ -124,9 +126,6 @@ export const sk: typeof zhCN = {
     vp_max_eps: "Max. epizód na reláciu",
     vp_max_eps_desc:
         "Epizódy sa po dosiahnutí tohto limitu odrežú; 0 alebo prázdne znamená neobmedzene (odporúčané: 10 – 100)",
-    vp_last_ep: "Zakázať pri poslednej epizóde",
-    vp_last_ep_desc:
-        "Zapnuté: pri prehrávaní poslednej epizódy série sa nevytvorí žiadny zoznam skladieb a otvorí sa iba tá epizóda (nič za ňou nenasleduje); Vypnuté: zoznam skladieb sa vytvorí vždy (aktuálna + neskoršie epizódy)",
     vp_filter: "Odtlačok verzie",
     vp_filter_desc:
         "Extrahuje vlastnosti verzie z cesty aktuálne prehrávaného súboru ako «odtlačok». Do playlistu sa pridajú len epizódy, ktorých cesty obsahujú presne rovnakú sadu vlastností, čím sa celá séria uzamkne na rovnakú verziu. Príklad: ak regex zodpovedá «TeamX» a «1080p» v aktuálnom súbore, zahrnuté sú len epizódy obsahujúce obe slová (prázdne = vypnuté)",
@@ -225,32 +224,18 @@ export const sk: typeof zhCN = {
     sys_trakt: "Scrobbling Trakt.tv",
     sys_trakt_sync_note:
         "Keď sa prehrávanie skončí, vaše sledovanie sa automaticky synchronizuje s Trakt: dosiahnutie približne 80 % alebo viac označí epizódu ako pozretú, pod tým zostáva neoznačená; označia sa aj ostatné epizódy tej istej série, ktoré ste už dokončili na svojom mediálnom serveri, bez duplikovania už existujúcich. Pod 80 % sa vaša pozícia zapamätá, aby ste mohli pokračovať neskôr, a ďalšia epizóda sa zobrazí v sekcii „Pokračovať v sledovaní”; opätovné pozretie tej istej epizódy ju zaznamená znova — či je povolený krátky časový odstup, riadi prepínač „povoliť duplikáty” nižšie.",
-    sys_trakt_dashboard: "Otvoriť panel Trakt",
     sys_trakt_enabled: "Povoliť synchronizáciu Trakt",
     sys_trakt_enabled_desc:
         "Po vypnutí sa žiadne údaje o sledovaní nebudú synchronizovať do Trakt",
-    sys_trakt_setup_title: "Nastavenie",
-    sys_trakt_setup_step1:
-        "1. Zadajte Trakt Client ID (pre nové PKCE aplikácie nechajte Client Secret prázdne; pre staršie aplikácie alebo kompatibilné verejné údaje zadajte oboje) alebo vytvorte aplikáciu na Trakt: ",
-    sys_trakt_setup_link: "trakt.tv/oauth/applications",
-    sys_trakt_setup_step2:
-        "2. Pri vytváraní aplikácie nastavte „Redirect uri“ na adresu nižšie (vyžadované pre PKCE autorizáciu bez tajného kľúča; pri použití Client Secret s kódom zariadenia sa nemusí zhodovať):",
-    sys_trakt_setup_step3:
-        "3. Po vyplnení polí nižšie kliknite vpravo hore na „Obnoviť autorizáciu” a potvrďte na otvorenej stránke.",
-    sys_trakt_setup_copy: "Kopírovať",
-    sys_trakt_setup_copied: "URI presmerovania skopírované",
     sys_trakt_setup_copy_failed: "Kopírovanie zlyhalo — vyberte a skopírujte ručne",
     sys_trakt_id: "Client ID",
     sys_trakt_id_desc:
-        "Získané po vytvorení aplikácie na trakt.tv — nechajte prázdne na zakázanie",
-    sys_trakt_id_placeholder: "Nechajte prázdne na zakázanie Trakt",
+        "Voliteľné: nechajte prázdne pre vstavané prihlásenie Kiseki; vyplňte len pri vlastnej aplikácii Trakt",
+    sys_trakt_id_placeholder: "Voliteľné: Client ID vlastnej aplikácie Trakt",
     sys_trakt_secret: "Client Secret",
     sys_trakt_secret_desc:
-        "Voliteľné: pre nové PKCE aplikácie nechajte prázdne; po vyplnení sa použije staršia autorizácia kódom zariadenia",
-    sys_trakt_secret_placeholder: "Voliteľné (prázdne pre PKCE aplikácie)",
-    sys_trakt_user: "Používateľské meno",
-    sys_trakt_user_desc: "Vaše používateľské meno na Trakt (nie zobrazovaná prezývka)",
-    sys_trakt_user_placeholder: "napr. your_trakt_user",
+        "Voliteľné: len pre vlastnú dôvernú aplikáciu Trakt; nechajte prázdne pre prihlásenie kódom zariadenia bez kľúča",
+    sys_trakt_secret_placeholder: "Voliteľné: Client Secret vlastnej aplikácie",
     sys_trakt_host: "Povoliť hostiteľa",
     sys_trakt_host_desc:
         'Kľúčové slová hostiteľov oddelené čiarkami, nechajte prázdne na zakázanie；napr. emby.local, 192.168.1；zadajte "." pre povolenie všetkých',
@@ -261,6 +246,8 @@ export const sk: typeof zhCN = {
     sys_trakt_dup_throttle: "Obmedzenie duplicitného označovania (sekundy)",
     sys_trakt_dup_throttle_desc:
         "Účinné, keď je „Povoliť duplicitné označovanie” vypnuté: tá istá položka dokončená znova v rámci tohto počtu sekúnd sa zaznamená iba raz. Minimum 120 s",
+    sys_trakt_dup_throttle_invalid:
+        "Obmedzenie musí byť medzi 0 a 2 592 000 sekundami (30 dní); automaticky opravené",
     sys_bangumi: "Sledovanie Bangumi.tv",
     sys_bangumi_sync_note:
         "Keď sa prehrávanie skončí, vaše sledovanie sa automaticky synchronizuje s Bangumi: dosiahnutie ≥ 80 % označí aktuálnu epizódu ako pozretú, pod tým zostáva neoznačená; označia sa aj ostatné epizódy tej istej série, ktoré ste ukončili na médiaserveri, bez duplikovania. Keď nie je čo označiť (< 80 % a žiadna história), dielo sa nastaví na „pozerám” len ak efektívna doba prehrávania je ≥ 20 sekúnd, inak sa preskočí, aby sa predišlo náhodným zápisom.",
@@ -316,6 +303,11 @@ export const sk: typeof zhCN = {
     bgm_history_follow_media_server: "História sleduje multimediálny server",
     bgm_history_follow_media_server_desc:
         "Keď sezóna multimediálneho servera zodpovedá viacerým zbierkam Bangumi, doplnia sa aj skoršie zbierky označené serverom ako prehraté. Pri vypnutí sa doplní iba zbierka aktuálne sledovanej epizódy.",
+    bgm_date_preference: "Dátum vysielania na párovanie epizód",
+    bgm_date_preference_desc:
+        "Zdroj dátumu vysielania používaný na presné párovanie epizód, keď sa sezóny mediálneho servera líšia od kolekcií Bangumi (napr. rozdelené dejové oblúky, filmy alebo dlhé súvislé seriály). Výber TMDB opraví nesprávne čísla epizód spôsobené lokálnymi metadátami.",
+    bgm_date_preference_emby: "Mediálny server (predvolené)",
+    bgm_date_preference_tmdb: "TMDB",
     bgm_mark_watching: "Označiť ako pozerané",
     bgm_mark_watching_desc:
         "Zapnuté: čiastočné sledovanie označí dielo ako pozerané. Vypnuté: stav sa aktualizuje len po úplnom zhliadnutí epizódy.",
@@ -368,6 +360,28 @@ export const sk: typeof zhCN = {
     cfg_restore_confirm_title: "Obnoviť konfiguráciu",
     cfg_restore_confirm_message:
         "Prepísať aktuálnu konfiguráciu zálohou „{name}”? Toto sa nedá vrátiť späť.",
+    cfg_restore_progress_title: "Obnovuje sa konfigurácia",
+    cfg_restore_progress_message:
+        "Konfigurácia sa zapisuje a uplatňuje na lokálnu službu. Nechajte aplikáciu otvorenú, kým sa to nedokončí.",
+    cfg_restore_progress_label: "Uplatňuje sa konfigurácia {progress}%",
+    cfg_restore_progress_waiting: "Dokončuje sa uplatnenie konfigurácie…",
+    cfg_restore_failed_title: "Obnovenie zlyhalo",
+    cfg_restore_error_ack: "OK",
+    cfg_restore_error_read:
+        "Záložný súbor sa nepodarilo prečítať. Skontrolujte, či stále existuje a je prístupný.",
+    cfg_restore_error_zip:
+        "Záložný súbor sa nepodarilo spracovať. Vyberte platný zip so zálohou konfigurácie.",
+    cfg_restore_error_missing_config:
+        "V zálohe chýba obsah konfigurácie. Vyberte správny záložný súbor.",
+    cfg_restore_error_invalid_config:
+        "Formát konfigurácie v zálohe je neplatný. Vaša aktuálna konfigurácia nebola prepísaná.",
+    cfg_restore_error_write:
+        "Konfiguráciu sa nepodarilo zapísať. Skontrolujte miesto na disku a oprávnenia súborov a skúste to znova.",
+    cfg_restore_error_apply:
+        "Konfigurácia bola zapísaná, ale nepodarilo sa ju uplatniť na lokálnu službu. Reštartujte aplikáciu a skontrolujte konfiguráciu.",
+    cfg_restore_error_internal:
+        "Úloha obnovenia sa neočakávane zastavila. Reštartujte aplikáciu a skúste to znova.",
+    cfg_restore_error_generic: "Konfiguráciu sa nepodarilo obnoviť. Skúste to neskôr.",
     cfg_import_confirm_title: "Importovať a obnoviť konfiguráciu",
     cfg_import_confirm_message:
         "Importovať túto zálohu a prepísať aktuálnu konfiguráciu? Toto sa nedá vrátiť späť.",
@@ -384,6 +398,11 @@ export const sk: typeof zhCN = {
     cfg_update_auto: "Automaticky kontrolovať aktualizácie",
     cfg_update_auto_desc:
         "Pri spustení skontrolovať nové vydania na GitHub a zobraziť tip v prehľade",
+    cfg_update_channel: "Kanál aktualizácií",
+    cfg_update_channel_desc:
+        "Stable sleduje upstream vydania; Nightly sleduje vývojové zostavenia a naďalej zobrazuje aj novšie stabilné upstream vydania",
+    cfg_update_channel_stable: "Stable",
+    cfg_update_channel_nightly: "Nightly",
     cfg_update_check: "Skontrolovať teraz",
     cfg_update_check_desc: "Skontrolovať novšiu verziu na GitHub práve teraz",
     cfg_update_checking: "Kontroluje sa…",
@@ -408,16 +427,14 @@ export const sk: typeof zhCN = {
         "Overenie integrity balíka zlyhalo (nezhoda SHA-256). Inštalácia bola zrušená; skúste to znova.",
     ov_update_extracting: "Rozbaľovanie aktualizácie…",
     ov_update_installing: "Inštaluje sa nová verzia…",
+    ov_update_completed: "Aktualizované na {version}",
+    ov_update_in_progress: "Aktualizácia už prebieha",
     sys_privacy: "Súkromie",
     sys_no_progress: "Zakázať hlásenie priebehu",
     sys_no_progress_desc: "Nehlásiť priebeh prehrávania serveru Emby/Jellyfin",
-    sys_accent: "Farba zvýraznenia",
-    sys_accent_desc:
-        "Farba zvýraznenia rozhrania — ovplyvňuje tlačidlá, aktívne stavy a odznaky",
-    sys_accent_auto: "Podľa motívu",
     sys_brand_logo: "Zobraziť oblasť značky",
     sys_brand_logo_desc:
-        "Skryje logo a názov nad kartami; ponuka sa automaticky posunie nahor",
+        "Skryje názov značky vedľa ikony Kiseki v hornej lište; samotná ikona zostáva prepínačom lokálnej služby",
     sys_brand_name: "Názov značky",
     sys_brand_name_desc:
         "Nechajte prázdne, ak chcete automaticky použiť vstavaný lokalizovaný názov",
@@ -432,16 +449,11 @@ export const sk: typeof zhCN = {
         "Rozlíšenie obrázka je príliš nízke ({size}); vyžaduje sa aspoň 512x512",
     sys_app_icon_invalid: "Vyberte platný PNG obrázok",
     sys_ui_style: "Vizuálny štýl",
-    sys_ui_style_desc: "Vyberte si zo vstavaných plochých tmavých paliet",
+    sys_ui_style_desc:
+        "Štýl značky Kiseki (všetkých 12 starších paliet je stále dostupných)",
     sys_ui_style_classic: "Obsidian",
     sys_ui_style_charcoal: "Charcoal",
     sys_ui_style_slate: "Slate",
-    sys_accent_nav: "Farba zvýraznenia v bočnom paneli",
-    sys_accent_nav_desc:
-        "Zvýrazní aktívnu položku bočného panela akcentovou farbou namiesto neutrálneho pozadia",
-    sys_material_opacity: "Intenzita materiálu",
-    sys_material_opacity_desc:
-        "0% splýva so základom okna, 100% zobrazí najhutnejší materiál panela",
     sys_live_backdrop: "Živé rozmazanie pozadia",
     sys_live_backdrop_desc:
         "Vypnuté používa statický materiál, aby bolo posúvanie stabilné; zapnuté skutočne rozmazáva obsah za oknom a vyžaduje vyšší výkon",
@@ -466,6 +478,9 @@ export const sk: typeof zhCN = {
     logs_clear: "Vymazať",
     logs_clear_confirm: "Naozaj vymazať?",
     logs_clearing: "Vymazáva sa…",
+    logs_clear_failed: "Vymazanie denníka zlyhalo",
+    logs_clear_failed_detail:
+        "Vymazanie denníka zlyhalo: {kind}, fáza: {stage}, cesta: {path}",
     logs_bottom: "↓ Dole",
     logs_empty: "Čaká sa na výstup záznamu…",
     logs_no_mpv:
@@ -512,6 +527,8 @@ export const sk: typeof zhCN = {
     sys_bangumi_dup_throttle: "Čas obmedzenia duplicitných označení (sekundy)",
     sys_bangumi_dup_throttle_desc:
         "Aktívne keď Povoliť duplicitné označenia je vypnuté: rovnaká položka sa zaznamená najviac raz v tomto počte sekúnd; minimálne 120 sekúnd",
+    sys_bangumi_dup_throttle_invalid:
+        "Obmedzenie musí byť medzi 0 a 2 592 000 sekundami (30 dní); automaticky opravené",
 
     // TMDB
     sys_tmdb: "Integrácia TMDB",
@@ -520,4 +537,111 @@ export const sk: typeof zhCN = {
         "Kľúč API TMDB na načítanie chýbajúcich metadát z mediálneho servera počas synchronizácie.",
     sys_tmdb_api_link: "Vytvoriť kľúč API",
     sys_tmdb_key_placeholder: "",
+
+    // ── Brand refresh (v7) — English fallback ────────────────────────────────
+    nav_top_overview: "Trail",
+    nav_top_play: "Play",
+    nav_top_sync: "Sync",
+    nav_top_logs: "Logs",
+    nav_top_prefs: "Prefs",
+    sub_player: "Player",
+    sub_version_prefer: "Version & Subtitles",
+    sub_bangumi: "Bangumi",
+    sub_trakt: "Trakt",
+    sub_logs_app: "Kiseki Log",
+    sub_logs_mpv: "mpv Log",
+    sub_prefs_system: "System & Appearance",
+    sub_prefs_network: "Network & Paths",
+    sub_prefs_config: "Config File",
+    topbar_brand_running_tip: "Click to stop the local service ({addr} · up {uptime})",
+    topbar_brand_stopped_tip: "Click to start the local service",
+    sys_ui_style_kiseki: "Kiseki (default)",
+    sys_nav_style: "Topbar Navigation Style",
+    sys_nav_style_desc: "Soft capsule or borderless subtle glow",
+    sys_nav_style_boxed: "Soft capsule",
+    sys_nav_style_flat: "Borderless",
+    sys_bg_atmos: "Background Atmosphere",
+    sys_bg_atmos_desc: "Clean / faint corner haze / blurred top mist",
+    sys_bg_atmos_none: "Clean (default)",
+    sys_bg_atmos_corners: "Faint corner haze",
+    sys_bg_atmos_mist: "Blurred top mist",
+    sys_motion_level: "Motion",
+    sys_motion_level_desc:
+        "Controls the logo orbit and view transitions; always follows the system reduced-motion setting",
+    sys_motion_level_flow10: "Standard (slow ambient orbit)",
+    sys_motion_level_instant: "Only on start / stop",
+    sys_motion_level_static: "Reduced (static)",
+    sys_topbar_status: "Show port and uptime in the topbar",
+    sys_topbar_status_desc:
+        "Shows the local address and uptime next to the Kiseki icon; when off they stay in the hover tooltip",
+    net_proxy_section: "Proxy",
+    net_download_section: "Download & Preload",
+    ov_day_today: "Today",
+    ov_day_yesterday: "Yesterday",
+    ov_recent_sync_partial: "Partial sync",
+    ov_target_unmatched: "Unmatched · bind mapping",
+    ov_target_search: "Search",
+    ov_target_backfill_items: "+{count} backfilled",
+    ov_diag_copy: "Copy diagnostic",
+    ov_diag_copy_tip: "Copy a sanitized diagnostic snapshot for bug reports",
+    ov_diag_copied: "Diagnostic copied",
+    ov_diag_copy_failed: "Failed to copy diagnostic",
+    ov_empty_stopped_title: "Local service stopped",
+    ov_empty_stopped_sub:
+        "Click the Kiseki icon in the top-left corner to start the local service again.",
+    ov_empty_waiting_title: "Waiting for your trail",
+    ov_empty_waiting_sub:
+        "Start playing on Emby or Jellyfin in your browser and sync records will quietly gather here.",
+    ov_empty_ready_title: "Local bridge ready",
+    ov_empty_ready_sub:
+        "No sync service is enabled, so Kiseki simply hands browser playback to your local player.",
+    ov_empty_ready_cta: "Enable Bangumi / Trakt sync →",
+    logs_diag_copy: "Copy recent failure diagnostic",
+    logs_diag_copy_tip:
+        "Copy the sanitized Markdown snapshot of the latest Bangumi failure",
+    logs_diag_copied: "Diagnostic copied",
+    logs_diag_none: "No recent failure diagnostic to copy",
+    test_connection: "Test connection",
+    sys_trakt_connection: "Trakt Connection",
+    sys_trakt_connection_desc:
+        "Sign in with the built-in Kiseki app in one click — no keys required",
+    sys_trakt_credentials: "Trakt Credentials",
+    sys_trakt_custom_client_desc: "Currently using the app you registered on Trakt",
+    trakt_login: "Sign in to Trakt",
+    trakt_login_waiting: "Waiting for browser confirmation…",
+    trakt_login_cancel: "Cancel",
+    trakt_login_code_hint: "If the code is not filled in: {code} (click to copy)",
+    trakt_login_opened: "Activation page opened in your browser — please confirm",
+    trakt_login_failed: "Trakt sign-in failed",
+    trakt_code_copied: "Code copied",
+    trakt_connected: "Connected",
+    trakt_connected_user: "Connected · @{username}",
+    trakt_reauth: "Sign in again",
+    trakt_switch_builtin: "Switch to built-in Kiseki login",
+    trakt_switched_builtin: "Switched to the built-in Kiseki login",
+    trakt_custom_client_tag: "Custom Client ID",
+    trakt_advanced_title: "Advanced: use a custom Trakt API app",
+    trakt_advanced_desc:
+        "Only needed if you want to use an app you registered on trakt.tv",
+    trakt_invalid_client:
+        "This Client ID is no longer valid — switch to the built-in Kiseki login in one click.",
+    trakt_invalid_client_custom:
+        "This Client ID is no longer valid — check the Client ID and Client Secret of your own Trakt app under Advanced.",
+    trakt_no_client:
+        "This build ships without a Trakt Client ID; enter your own app Client ID here.",
+    trakt_attribution: "Kiseki uses Trakt but is not endorsed or certified by Trakt.",
+    trakt_status_expired: "The code expired, please sign in again",
+    trakt_status_denied: "Authorization was denied in the browser",
+    trakt_status_error: "Something went wrong during authorization",
+
+    // Settings polish
+    field_reveal: "Show / hide",
+    tag_expand_more: "+{count} ▾",
+    tag_collapse: "Collapse ▴",
+    bgm_test_short: "Test",
+    bgm_group_sync: "Matching & Sync",
+    bgm_group_mapping: "Custom Subject Mapping",
+    bgm_group_advanced: "Advanced",
+    trakt_not_connected_title: "Trakt account not connected",
+    trakt_not_connected_desc: "Sign in to sync your viewing history automatically",
 };

@@ -20,6 +20,8 @@ jobs:
       - name: Build binary
         shell: bash
         run: bash scripts/build-macos-binary.sh --arch amd64
+        env:
+          KISEKI_TRAKT_CLIENT_ID: ${{ secrets.KISEKI_TRAKT_CLIENT_ID }}
 
       - uses: actions/upload-artifact@v6
         with:

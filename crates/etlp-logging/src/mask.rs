@@ -76,6 +76,18 @@ pub fn mix_host_gen(netloc: &str) -> String {
     format!("{keep}_mix_host_{port}")
 }
 
+/// Whether `value` is a bracketed or bare IPv6 literal, allowing a
+/// `%zone` suffix.
+fn is_ipv6_literal(value: &str) -> bool {
+    let trimmed = value.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let addr = inner.split('%').next().unwrap_or(inner);
+    addr.contains(':') && addr.parse::<std::net::Ipv6Addr>().is_ok()
+}
+
 /// Returns `true` for loopback addresses and known public API hosts that carry
 /// no user/private-server identity and should stay readable in logs.
 #[must_use]
@@ -147,13 +159,6 @@ fn is_valid_ipv4(host: &str) -> bool {
         count += 1;
     }
     count == 4
-}
-
-/// Whether `host` (brackets already stripped) is an IPv6 literal, allowing a
-/// `%zone` suffix.
-fn is_ipv6_literal(host: &str) -> bool {
-    let addr = host.split('%').next().unwrap_or(host);
-    addr.contains(':') && addr.parse::<std::net::Ipv6Addr>().is_ok()
 }
 
 /// Strip trailing sentence punctuation captured after a host value, returning
@@ -635,9 +640,14 @@ struct Rules {
     api_key: String,
     netloc: String,
     netloc_replace: String,
-    /// User-identifying strings to redact: the OS user plus the configured
-    /// Bangumi / Trakt account names. Empty entries are never stored, so a
-    /// blank config field can never blank-replace the whole line.
+    /// Complete private host/keyword literals redacted before structured
+    /// rules, so a full `enable_host` host is hidden entirely instead of
+    /// leaving a half-redacted prefix behind.
+    hosts: Vec<String>,
+    /// User-identifying strings to redact after structured rules: the OS user,
+    /// configured account names, and partial `enable_host` keywords. Applied
+    /// last so a short keyword (`emby`, `192.168.1`) cannot rewrite the prefix
+    /// of a full host/IP before the structured rules see it.
     users: Vec<String>,
 }
 
@@ -647,18 +657,33 @@ impl Rules {
             return input.to_owned();
         }
         let mut out: Cow<'_, str> = Cow::Borrowed(input);
+        // Complete registered hosts first (upstream): a full
+        // `emby.example.com` must become `_hide_user_` entirely rather
+        // than being half-masked by the structured URL/host rules first.
+        for host in &self.hosts {
+            if !host.is_empty() && out.contains(host.as_str()) {
+                out = Cow::Owned(out.replace(host, HIDE_USER));
+            }
+        }
         if !self.api_key.is_empty() && out.contains(&self.api_key) {
             out = Cow::Owned(out.replace(&self.api_key, HIDE_API_KEY));
         }
         if !self.netloc.is_empty() && out.contains(&self.netloc) {
             out = Cow::Owned(out.replace(&self.netloc, &self.netloc_replace));
         }
+        out = match structured_rules().apply(&out) {
+            Cow::Borrowed(_) => out,
+            Cow::Owned(masked) => Cow::Owned(masked),
+        };
+        // Short/partial keywords and account names run last: a prefix such as
+        // `192.168.1` or `emby` must not pre-empt the structured host/IP rules
+        // (which skip already-masked tokens and would leave the tail exposed).
         for user in &self.users {
             if out.contains(user.as_str()) {
                 out = Cow::Owned(out.replace(user, HIDE_USER));
             }
         }
-        structured_rules().apply(&out).into_owned()
+        out.into_owned()
     }
 }
 
@@ -729,9 +754,9 @@ impl Masker {
         }
     }
 
-    /// Register an additional account name (e.g. a Bangumi / Trakt user) to
-    /// redact. Empty or already-registered names are ignored, so a blank config
-    /// field is a no-op and duplicates do not pile up.
+    /// Register an additional account name (e.g. a Bangumi / Trakt user) or
+    /// partial keyword to redact after the structured rules. Empty or
+    /// already-registered entries are ignored.
     pub fn add_user(&self, user_name: &str) {
         if user_name.is_empty() {
             return;
@@ -740,6 +765,19 @@ impl Masker {
             && !rules.users.iter().any(|u| u == user_name)
         {
             rules.users.push(user_name.to_owned());
+        }
+    }
+
+    /// Register a complete private host/keyword to redact as a whole before
+    /// structured URL/host masking runs. Empty or duplicate entries are ignored.
+    pub fn add_host(&self, host: &str) {
+        if host.is_empty() {
+            return;
+        }
+        if let Ok(mut rules) = self.rules.write()
+            && !rules.hosts.iter().any(|h| h == host)
+        {
+            rules.hosts.push(host.to_owned());
         }
     }
 
@@ -1206,5 +1244,64 @@ mod tests {
             m.mask("enable_host=[fd00::1234]:8096, emby:8096"),
             "enable_host=_hide_ip_:8096, em_mix_host_:8096"
         );
+    }
+
+    #[test]
+    fn registered_full_host_is_fully_hidden_before_structured_rules() {
+        let m = Masker::new(true);
+        m.add_host("emby.example.com");
+        let line = "enable_host=emby.example.com:8096 url=http://emby.example.com:8096";
+        let masked = m.mask(line);
+        assert!(!masked.contains("emby"), "{masked}");
+        assert!(!masked.contains("example.com"), "{masked}");
+        assert!(masked.contains("enable_host=_hide_user_:8096"), "{masked}");
+    }
+
+    #[test]
+    fn short_host_keywords_do_not_leak_ipv4_or_hostname_tails() {
+        let m = Masker::new(true);
+        m.add_user("192.168.1");
+        m.add_user("emby");
+        let line = "bangumi: sync start enable_host=192.168.1.50 url=http://emby.private.example:8096";
+        let masked = m.mask(line);
+        assert!(!masked.contains("192.168.1.50"), "{masked}");
+        assert!(!masked.contains(".50:"), "{masked}");
+        assert!(!masked.contains("emby.private.example"), "{masked}");
+        assert!(!masked.contains(".private.example"), "{masked}");
+    }
+
+    #[test]
+    fn ipv6_hosts_are_fully_redacted() {
+        let m = Masker::new(true);
+        let line =
+            "url=http://[2001:db8::1]:8096 enable_host=[2001:db8::2]:8096";
+        let masked = m.mask(line);
+        assert!(!masked.contains("2001:db8"), "{masked}");
+        assert!(!masked.contains("db8::"), "{masked}");
+        assert!(masked.contains("_hide_ip_"), "{masked}");
+        // Local conservative deviation: IP literals are hidden
+        // wholesale, no address segment survives half-redaction.
+        assert_eq!(mix_host_gen("[2001:db8::1]:8096"), "_hide_ip_:8096");
+    }
+
+    #[test]
+    fn redacts_enable_host_kv_values() {
+        let m = Masker::new(true);
+        let line = "bangumi: sync start enable_host=emby.example.com:8096";
+        let masked = m.mask(line);
+        assert!(
+            !masked.contains("emby.example.com"),
+            "enable_host must be redacted: {masked}"
+        );
+        assert!(
+            masked.contains("enable_host=")
+                && masked.contains("_mix_host_:8096"),
+            "enable_host key must be kept next to the masked host: {masked}"
+        );
+        // TOML-style spelling without the trailing quote also masks.
+        let toml_line = r#"enable_host = "media.secret.org""#;
+        let masked_toml = m.mask(toml_line);
+        assert!(!masked_toml.contains("media.secret.org"));
+        assert!(masked_toml.contains("_mix_host_"));
     }
 }

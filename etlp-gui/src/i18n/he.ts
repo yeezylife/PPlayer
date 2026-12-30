@@ -4,6 +4,7 @@ export const he: typeof zhCN = {
     ...zhCN,
     ov_recent_sync: "סנכרון אחרון",
     ov_recent_sync_clear: "נקה",
+    ov_recent_sync_clear_failed: "Failed to clear recent sync history",
     ov_recent_sync_empty: "אין פעילות סנכרון אחרונה",
     ov_recent_sync_completed: "סנכרון צפייה",
     ov_recent_sync_backfill: "השלמת היסטוריה",
@@ -14,6 +15,7 @@ export const he: typeof zhCN = {
     ov_recent_sync_open_link_tip: "פתח קישור",
     ov_recent_sync_multi_bgm: "{count} רשומות Bangumi",
     ov_recent_sync_movie: "סרט",
+    ov_recent_sync_backfill_eps: "הושלמו {range}",
     ov_recent_sync_plus_eps: "+{count} פרקים",
     sys_notifications: "התראות",
     sys_sync_notify_mode: "התראות תוצאת סנכרון",
@@ -25,22 +27,6 @@ export const he: typeof zhCN = {
 
     // App
     app_name: "Kiseki",
-
-    // Nav
-    nav_overview: "סקירה כללית",
-    nav_player: "נגן",
-    nav_version_prefer: "גרסה",
-    nav_network: "רשת",
-    nav_config: "הגדרות",
-    nav_system: "מערכת",
-    nav_logs: "יומנים",
-    nav_sec_play: "הפעלה",
-    nav_sec_settings: "הגדרות",
-    nav_sec_sync: "סנכרון",
-    nav_bangumi: "Bangumi",
-    nav_trakt: "Trakt",
-    nav_sec_debug: "ניפוי שגיאות",
-    nav_download: "הורדות",
 
     // Common
     add: "הוסף",
@@ -100,6 +86,21 @@ export const he: typeof zhCN = {
     pl_path_error: "הנתיב לא נמצא — בדוק את הקלט",
     pl_progress_support:
         "דיווח התקדמות: mpv / IINA נתמכים במלואם — עדכונים בזמן אמת במהלך הפעלה, שמירת מיקום המשך ביציאה, סימון כנצפה, סנכרון עם Trakt / Bangumi ומעקב לפי פרק. נגנים אחרים שומרים רק את המיקום הסופי ומסנכרנים ביציאה, ללא דיווח בזמן אמת; VLC מנגן עונה שלמה ברצף, MPC ו-dandanplay לפרק בודד, קריאת מיקום ב-PotPlayer עובדת רק ב-Windows",
+    pl_playback: "הפעלה וסימון",
+    pl_completion_percent: "סף השלמה (%)",
+    pl_completion_percent_desc:
+        "סימון כנצפה וסנכרון ל-Bangumi / Trakt כאשר התקדמות הצפייה מגיעה לאחוז זה או עולה עליו; מתחתיו נשמר מיקום ההפעלה להמשך (ברירת מחדל 90%, טווח 1–100).",
+    pl_completion_percent_invalid: "סף ההשלמה חייב להיות בין 1 ל-100",
+    pl_resume_rewind_sec: "החזרה לאחור בהמשך צפייה (שניות)",
+    pl_resume_rewind_sec_desc:
+        "השניות שיש להחזיר לאחור בעת שמירת מיקום המשך לא גמור; 0 שומר את מיקום העצירה המדויק (ברירת מחדל 2, טווח 0–60).",
+    pl_resume_rewind_sec_invalid: "ההחזרה לאחור בהמשך צפייה חייבת להיות בין 0 ל-60 שניות",
+    pl_chapters_priority: "הזרקת פרקי ענן (mpv)",
+    pl_chapters_priority_desc:
+        "שולט באופן הזרקת סמני הפתיח, הקרדיטים והפרקים של Emby/Jellyfin לתוך mpv: שמירת פרקים מוטמעים והזרקה רק כשאין כאלה (ברירת מחדל), דריסה תמיד בפרקי ענן, או השבתה.",
+    pl_chapters_priority_fallback: "מוטמעים תחילה (גיבוי)",
+    pl_chapters_priority_override: "ענן תחילה (דריסה)",
+    pl_chapters_priority_off: "כבוי",
 
     // Version prefer
     page_vp: "העדפת גרסה",
@@ -121,9 +122,6 @@ export const he: typeof zhCN = {
     vp_max_eps: "מקס׳ פרקים לפגישה",
     vp_max_eps_desc:
         "פרקים נחתכים כשמגיעים למגבלה זו; 0 או ריק = ללא הגבלה (מומלץ: 10–100)",
-    vp_last_ep: "עצור בפרק האחרון",
-    vp_last_ep_desc:
-        "מופעל: בהפעלת הפרק האחרון של העונה לא נוצרת רשימה ורק פרק זה נפתח (אין המשך); כבוי: רשימה תמיד נוצרת (נוכחי + פרקים הבאים)",
     vp_filter: "טביעת אצבע של גרסה",
     vp_filter_desc:
         'מחלץ מאפייני גרסה מהנתיב של הקובץ המושמע כ"טביעת אצבע". רק פרקים שנתיביהם תואמים את אותה קבוצת מאפיינים בדיוק מתווספים לרשימת ההשמעה, ומנעלים את כל העונה לאותה גרסה. דוגמה: אם הביטוי הרגולרי תואם «TeamX» ו-«1080p» בקובץ הנוכחי, יכללו רק פרקים המכילים שני המונחים (ריק = ללא מסנן)',
@@ -218,30 +216,17 @@ export const he: typeof zhCN = {
     sys_trakt: "Scrobbling ב-Trakt.tv",
     sys_trakt_sync_note:
         "כשההפעלה מסתיימת, הצפייה שלך מסונכרנת אוטומטית עם Trakt: הגעה לכ-80% ומעלה מסמנת את הפרק כנצפה, פחות נשאר לא מסומן; פרקים אחרים של אותה עונה שסיימת בשרת המדיה גם מסומנים, ללא כפילות קיימים. מתחת ל-80% מיקומך נשמר להמשך מאוחר יותר, והפרק הבא מופיע ב'המשך צפייה'; הפעלה מחדש של אותו פרק מתעדת אותו שוב — האם מותר מרווח קצר נשלט על ידי מתג 'אפשר כפילות' למטה.",
-    sys_trakt_dashboard: "פתח לוח Trakt",
     sys_trakt_enabled: "הפעל סנכרון Trakt",
     sys_trakt_enabled_desc: "כאשר כבוי, נתוני צפייה לא יסונכרנו ל-Trakt",
-    sys_trakt_setup_title: "הגדרה",
-    sys_trakt_setup_step1:
-        "1. הזן Trakt Client ID (השאר את Client Secret ריק עבור אפליקציות PKCE חדשות; הזן את שניהם עבור אפליקציות ישנות או פרטים ציבוריים תואמים), או צור אפליקציה ב-Trakt: ",
-    sys_trakt_setup_link: "trakt.tv/oauth/applications",
-    sys_trakt_setup_step2:
-        '2. בעת יצירת האפליקציה, הגדר את "Redirect uri" לכתובת למטה (נדרש עבור אימות PKCE ללא סוד; לא נדרש בעת שימוש ב-Client Secret עם אימות קוד מכשיר):',
-    sys_trakt_setup_step3:
-        '3. לאחר מילוי השדות למטה, לחץ על "רענן הרשאה" בפינה העליונה ואשר בדף שייפתח.',
-    sys_trakt_setup_copy: "העתק",
-    sys_trakt_setup_copied: "URI ההפניה הועתק",
     sys_trakt_setup_copy_failed: "ההעתקה נכשלה — בחר והעתק ידנית",
     sys_trakt_id: "Client ID",
-    sys_trakt_id_desc: "מתקבל בעת יצירת אפליקציה ב-trakt.tv — השאר ריק להשבתה",
-    sys_trakt_id_placeholder: "השאר ריק להשבתת Trakt",
+    sys_trakt_id_desc:
+        "אופציונלי: השאר ריק כדי להשתמש בכניסת Kiseki המובנית; מלא רק אם אתה משתמש באפליקציית Trakt משלך",
+    sys_trakt_id_placeholder: "אופציונלי: Client ID של אפליקציית Trakt שלך",
     sys_trakt_secret: "Client Secret",
     sys_trakt_secret_desc:
-        "אופציונלי: השאר ריק עבור אפליקציות PKCE חדשות; מלא כדי להשתמש באימות קוד מכשיר ישן",
-    sys_trakt_secret_placeholder: "אופציונלי (השאר ריק ל-PKCE)",
-    sys_trakt_user: "שם משתמש",
-    sys_trakt_user_desc: "שם המשתמש שלך ב-Trakt (לא שם הצג)",
-    sys_trakt_user_placeholder: "לדוג׳ your_trakt_user",
+        "אופציונלי: רק עבור אפליקציית Trakt סודית משלך; השאר ריק לכניסה בקוד מכשיר ללא מפתח",
+    sys_trakt_secret_placeholder: "אופציונלי: Client Secret של האפליקציה שלך",
     sys_trakt_host: "הפעל מארח",
     sys_trakt_host_desc:
         'מילות מפתח מארח מופרדות בפסיקות, השאר ריק להשבתה；לדוג׳ emby.local, 192.168.1；הזן "." להפעלת הכול',
@@ -252,6 +237,8 @@ export const he: typeof zhCN = {
     sys_trakt_dup_throttle: "ויסות סימון מחדש (שניות)",
     sys_trakt_dup_throttle_desc:
         "פעיל כש'אפשר סימון מחדש' כבוי: אותו פריט שהסתיים שוב בתוך מספר שניות זה מסומן רק פעם אחת. מינימום 120 שנ׳",
+    sys_trakt_dup_throttle_invalid:
+        "ההגבלה חייבת להיות בין 0 ל-2,592,000 שניות (30 יום); תוקנה אוטומטית",
     sys_bangumi: "מעקב Bangumi.tv",
     sys_bangumi_sync_note:
         "כשההפעלה מסתיימת, הצפייה שלך מסונכרנת אוטומטית עם Bangumi: הגעה ל-≥ 80% מסמנת את הפרק הנוכחי כנצפה, פחות נשאר לא מסומן; פרקים אחרים של אותה עונה שסיימת בשרת המדיה מתווספים גם הם, ללא כפילות. אם אין מה לסמן (< 80% ואין היסטוריה), היצירה מוגדרת ל'צופה' רק אם זמן ההפעלה האפקטיבי הוא ≥ 20 שניות, אחרת מדלגים כדי למנוע הוספות מקריות.",
@@ -303,6 +290,11 @@ export const he: typeof zhCN = {
     bgm_history_follow_media_server: "ההיסטוריה עוקבת אחר שרת המדיה",
     bgm_history_follow_media_server_desc:
         "כאשר עונה בשרת המדיה ממופה למספר אוספים ב-Bangumi, מולאים גם האוספים הקודמים שהשרת מסמן כנוגנו. כשמכובה, מתמלא רק האוסף של הפרק שאתה צופה בו.",
+    bgm_date_preference: "תאריך שידור להתאמת פרקים",
+    bgm_date_preference_desc:
+        "מקור תאריך השידור המשמש להתאמה מדויקת של פרקים כאשר עונות שרת המדיה שונות מאוספי Bangumi (למשל קשתות מפוצלות, סרטים או סדרות ארוכות רציפות). בחירת TMDB מתקנת מספרי פרקים שגויים בגלל שגיאות מטא-נתונים מקומיים.",
+    bgm_date_preference_emby: "שרת מדיה (ברירת מחדל)",
+    bgm_date_preference_tmdb: "TMDB",
     bgm_mark_watching: "סמן כצופה",
     bgm_mark_watching_desc:
         "מופעל: צפייה חלקית מסמנת את היצירה כצופה. מכובה: הסטטוס מתעדכן רק לאחר צפייה מלאה בפרק.",
@@ -354,6 +346,27 @@ export const he: typeof zhCN = {
     cfg_restore_confirm_title: "שחזר הגדרות",
     cfg_restore_confirm_message:
         "לדרוס את ההגדרות הנוכחיות עם גיבוי '{name}'? לא ניתן לבטל פעולה זו.",
+    cfg_restore_progress_title: "משחזר הגדרות",
+    cfg_restore_progress_message:
+        "ההגדרות נכתבות ומוחלות על השירות המקומי. השאירו את האפליקציה פתוחה עד לסיום.",
+    cfg_restore_progress_label: "מחיל הגדרות {progress}%",
+    cfg_restore_progress_waiting: "מסיים את החלת ההגדרות…",
+    cfg_restore_failed_title: "השחזור נכשל",
+    cfg_restore_error_ack: "אישור",
+    cfg_restore_error_read: "לא ניתן לקרוא את קובץ הגיבוי. בדקו שהוא עדיין קיים ונגיש.",
+    cfg_restore_error_zip:
+        "לא ניתן לנתח את קובץ הגיבוי. בחרו קובץ zip תקין של גיבוי הגדרות.",
+    cfg_restore_error_missing_config:
+        "בגיבוי חסר תוכן ההגדרות. בחרו את קובץ הגיבוי הנכון.",
+    cfg_restore_error_invalid_config:
+        "פורמט ההגדרות בגיבוי אינו תקין. ההגדרות הנוכחיות לא נדרסו.",
+    cfg_restore_error_write:
+        "לא ניתן לכתוב את ההגדרות. בדקו שטח דיסק והרשאות קבצים ונסו שוב.",
+    cfg_restore_error_apply:
+        "ההגדרות נכתבו, אך לא ניתן להחילן על השירות המקומי. הפעילו מחדש את האפליקציה ובדקו את ההגדרות.",
+    cfg_restore_error_internal:
+        "משימת השחזור נעצרה באופן בלתי צפוי. הפעילו מחדש את האפליקציה ונסו שוב.",
+    cfg_restore_error_generic: "לא ניתן לשחזר את ההגדרות. נסו שוב מאוחר יותר.",
     cfg_import_confirm_title: "ייבא ושחזר הגדרות",
     cfg_import_confirm_message:
         "לייבא גיבוי זה ולדרוס את ההגדרות הנוכחיות? לא ניתן לבטל פעולה זו.",
@@ -369,6 +382,11 @@ export const he: typeof zhCN = {
     cfg_update_title: "עדכון",
     cfg_update_auto: "בדוק עדכונים אוטומטית",
     cfg_update_auto_desc: "בדוק גרסאות חדשות ב-GitHub בהפעלה והצג רמז בסקירה הכללית",
+    cfg_update_channel: "ערוץ עדכונים",
+    cfg_update_channel_desc:
+        "Stable עוקב אחר מהדורות upstream; Nightly עוקב אחר בניית פיתוח וממשיך להציג גם מהדורות יציבות חדשות יותר של upstream",
+    cfg_update_channel_stable: "Stable",
+    cfg_update_channel_nightly: "Nightly",
     cfg_update_check: "בדוק עכשיו",
     cfg_update_check_desc: "בדוק גרסה חדשה יותר ב-GitHub עכשיו",
     cfg_update_checking: "בודק…",
@@ -392,15 +410,14 @@ export const he: typeof zhCN = {
         "אימות שלמות חבילת העדכון נכשל (אי-התאמת SHA-256). ההתקנה בוטלה; נסה שוב.",
     ov_update_extracting: "מחלץ עדכון…",
     ov_update_installing: "מתקין את הגרסה החדשה…",
+    ov_update_completed: "עודכן ל-{version}",
+    ov_update_in_progress: "עדכון כבר מתבצע",
     sys_privacy: "פרטיות",
     sys_no_progress: "בטל דיווח התקדמות",
     sys_no_progress_desc: "אל תדווח על התקדמות הפעלה לשרת Emby/Jellyfin",
-    sys_accent: "צבע הדגשה",
-    sys_accent_desc: "צבע הדגשת הממשק — משפיע על כפתורים, מצבים פעילים וסמלים",
-    sys_accent_auto: "לפי ערכת הנושא",
     sys_brand_logo: "הצג אזור מותג",
     sys_brand_logo_desc:
-        "כאשר כבוי, לוגו ושם המותג מעל הלשוניות מוסתרים והתפריט עולה אוטומטית",
+        "כאשר כבוי, שם המותג שלצד סמל Kiseki בסרגל העליון מוסתר; הסמל עצמו נשאר מתג השירות המקומי",
     sys_brand_name: "שם מותג",
     sys_brand_name_desc: "השאר ריק כדי להשתמש אוטומטית בשם המותג המקומי המובנה",
     sys_app_icon: "סמל מותאם אישית",
@@ -412,15 +429,10 @@ export const he: typeof zhCN = {
     sys_app_icon_too_small: "רזולוציית התמונה נמוכה מדי ({size}); נדרש לפחות 512x512",
     sys_app_icon_invalid: "בחר תמונת PNG תקינה",
     sys_ui_style: "סגנון חזותי",
-    sys_ui_style_desc: "בחר מתוך ערכות הצבעים הכהות האחידות המובנות",
+    sys_ui_style_desc: "סגנון המותג Kiseki (כל 12 ערכות הצבעים הישנות עדיין זמינות)",
     sys_ui_style_classic: "Obsidian",
     sys_ui_style_charcoal: "Charcoal",
     sys_ui_style_slate: "Slate",
-    sys_accent_nav: "הדגשת פריט פעיל בצבע הדגשה",
-    sys_accent_nav_desc: "הדגש את הפריט הפעיל בסרגל הצד בצבע ההדגשה במקום רקע ניטרלי",
-    sys_material_opacity: "עוצמת החומר",
-    sys_material_opacity_desc:
-        "0% משתלב עם בסיס החלון, 100% מציג את חומר הלוח המוצק ביותר",
     sys_live_backdrop: "טשטוש רקע בזמן אמת",
     sys_live_backdrop_desc:
         "כשהאפשרות כבויה נעשה שימוש בחומר סטטי לשמירה על גלילה יציבה; כשהיא פעילה התוכן שמאחורי החלון מטושטש באמת ונדרש ביצועים גבוהים יותר",
@@ -445,6 +457,8 @@ export const he: typeof zhCN = {
     logs_clear: "נקה",
     logs_clear_confirm: "לאשר ניקוי?",
     logs_clearing: "מנקה…",
+    logs_clear_failed: "ניקוי היומן נכשל",
+    logs_clear_failed_detail: "ניקוי היומן נכשל: {kind}, שלב: {stage}, נתיב: {path}",
     logs_bottom: "↓ לתחתית",
     logs_empty: "ממתין לפלט יומן…",
     logs_no_mpv: "יומן mpv לא נמצא — לחץ 'בחר יומן mpv' לטעינה",
@@ -490,6 +504,8 @@ export const he: typeof zhCN = {
     sys_bangumi_dup_throttle: "זמן מיגבול סימונים כפולים (שניות)",
     sys_bangumi_dup_throttle_desc:
         "פעיל כאשר אפשר סימונים כפולים כבוי: אותו פריט מוקלט לכל היותר פעם אחת בתוך מספר שניות זה; מינימום 120 שניות",
+    sys_bangumi_dup_throttle_invalid:
+        "ההגבלה חייבת להיות בין 0 ל-2,592,000 שניות (30 יום); תוקנה אוטומטית",
 
     // TMDB
     sys_tmdb: "שילוב TMDB",
@@ -497,4 +513,111 @@ export const he: typeof zhCN = {
     sys_tmdb_key_desc: "מפתח TMDB API לאחזור מטא-נתונים חסרים משרת המדיה במהלך הסנכרון.",
     sys_tmdb_api_link: "צור מפתח API",
     sys_tmdb_key_placeholder: "",
+
+    // ── Brand refresh (v7) — English fallback ────────────────────────────────
+    nav_top_overview: "Trail",
+    nav_top_play: "Play",
+    nav_top_sync: "Sync",
+    nav_top_logs: "Logs",
+    nav_top_prefs: "Prefs",
+    sub_player: "Player",
+    sub_version_prefer: "Version & Subtitles",
+    sub_bangumi: "Bangumi",
+    sub_trakt: "Trakt",
+    sub_logs_app: "Kiseki Log",
+    sub_logs_mpv: "mpv Log",
+    sub_prefs_system: "System & Appearance",
+    sub_prefs_network: "Network & Paths",
+    sub_prefs_config: "Config File",
+    topbar_brand_running_tip: "Click to stop the local service ({addr} · up {uptime})",
+    topbar_brand_stopped_tip: "Click to start the local service",
+    sys_ui_style_kiseki: "Kiseki (default)",
+    sys_nav_style: "Topbar Navigation Style",
+    sys_nav_style_desc: "Soft capsule or borderless subtle glow",
+    sys_nav_style_boxed: "Soft capsule",
+    sys_nav_style_flat: "Borderless",
+    sys_bg_atmos: "Background Atmosphere",
+    sys_bg_atmos_desc: "Clean / faint corner haze / blurred top mist",
+    sys_bg_atmos_none: "Clean (default)",
+    sys_bg_atmos_corners: "Faint corner haze",
+    sys_bg_atmos_mist: "Blurred top mist",
+    sys_motion_level: "Motion",
+    sys_motion_level_desc:
+        "Controls the logo orbit and view transitions; always follows the system reduced-motion setting",
+    sys_motion_level_flow10: "Standard (slow ambient orbit)",
+    sys_motion_level_instant: "Only on start / stop",
+    sys_motion_level_static: "Reduced (static)",
+    sys_topbar_status: "Show port and uptime in the topbar",
+    sys_topbar_status_desc:
+        "Shows the local address and uptime next to the Kiseki icon; when off they stay in the hover tooltip",
+    net_proxy_section: "Proxy",
+    net_download_section: "Download & Preload",
+    ov_day_today: "Today",
+    ov_day_yesterday: "Yesterday",
+    ov_recent_sync_partial: "Partial sync",
+    ov_target_unmatched: "Unmatched · bind mapping",
+    ov_target_search: "Search",
+    ov_target_backfill_items: "+{count} backfilled",
+    ov_diag_copy: "Copy diagnostic",
+    ov_diag_copy_tip: "Copy a sanitized diagnostic snapshot for bug reports",
+    ov_diag_copied: "Diagnostic copied",
+    ov_diag_copy_failed: "Failed to copy diagnostic",
+    ov_empty_stopped_title: "Local service stopped",
+    ov_empty_stopped_sub:
+        "Click the Kiseki icon in the top-left corner to start the local service again.",
+    ov_empty_waiting_title: "Waiting for your trail",
+    ov_empty_waiting_sub:
+        "Start playing on Emby or Jellyfin in your browser and sync records will quietly gather here.",
+    ov_empty_ready_title: "Local bridge ready",
+    ov_empty_ready_sub:
+        "No sync service is enabled, so Kiseki simply hands browser playback to your local player.",
+    ov_empty_ready_cta: "Enable Bangumi / Trakt sync →",
+    logs_diag_copy: "Copy recent failure diagnostic",
+    logs_diag_copy_tip:
+        "Copy the sanitized Markdown snapshot of the latest Bangumi failure",
+    logs_diag_copied: "Diagnostic copied",
+    logs_diag_none: "No recent failure diagnostic to copy",
+    test_connection: "Test connection",
+    sys_trakt_connection: "Trakt Connection",
+    sys_trakt_connection_desc:
+        "Sign in with the built-in Kiseki app in one click — no keys required",
+    sys_trakt_credentials: "Trakt Credentials",
+    sys_trakt_custom_client_desc: "Currently using the app you registered on Trakt",
+    trakt_login: "Sign in to Trakt",
+    trakt_login_waiting: "Waiting for browser confirmation…",
+    trakt_login_cancel: "Cancel",
+    trakt_login_code_hint: "If the code is not filled in: {code} (click to copy)",
+    trakt_login_opened: "Activation page opened in your browser — please confirm",
+    trakt_login_failed: "Trakt sign-in failed",
+    trakt_code_copied: "Code copied",
+    trakt_connected: "Connected",
+    trakt_connected_user: "Connected · @{username}",
+    trakt_reauth: "Sign in again",
+    trakt_switch_builtin: "Switch to built-in Kiseki login",
+    trakt_switched_builtin: "Switched to the built-in Kiseki login",
+    trakt_custom_client_tag: "Custom Client ID",
+    trakt_advanced_title: "Advanced: use a custom Trakt API app",
+    trakt_advanced_desc:
+        "Only needed if you want to use an app you registered on trakt.tv",
+    trakt_invalid_client:
+        "This Client ID is no longer valid — switch to the built-in Kiseki login in one click.",
+    trakt_invalid_client_custom:
+        "This Client ID is no longer valid — check the Client ID and Client Secret of your own Trakt app under Advanced.",
+    trakt_no_client:
+        "This build ships without a Trakt Client ID; enter your own app Client ID here.",
+    trakt_attribution: "Kiseki uses Trakt but is not endorsed or certified by Trakt.",
+    trakt_status_expired: "The code expired, please sign in again",
+    trakt_status_denied: "Authorization was denied in the browser",
+    trakt_status_error: "Something went wrong during authorization",
+
+    // Settings polish
+    field_reveal: "Show / hide",
+    tag_expand_more: "+{count} ▾",
+    tag_collapse: "Collapse ▴",
+    bgm_test_short: "Test",
+    bgm_group_sync: "Matching & Sync",
+    bgm_group_mapping: "Custom Subject Mapping",
+    bgm_group_advanced: "Advanced",
+    trakt_not_connected_title: "Trakt account not connected",
+    trakt_not_connected_desc: "Sign in to sync your viewing history automatically",
 };

@@ -358,7 +358,6 @@ async fn smoke_emby_parse_playback_data() {
         // a subtitle with DisplayTitle = "Chinese".
         subtitle_priority: vec!["chinese".to_owned()],
         pretty_title: true,
-        last_ep_disable_playlist: true,
         ..EmbyParseConfig::default()
     };
     let http = HttpClient::new().expect("http client");

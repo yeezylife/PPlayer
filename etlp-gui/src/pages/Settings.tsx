@@ -6,22 +6,16 @@ import {
     useRef,
     useMemo,
 } from "react";
-import type { CSSProperties, ReactNode } from "react";
+import type { ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import type {
-    LangMode,
-    DisplaySettings,
-    AccentColor,
-    FixedAccentColor,
-    UiStyle,
-} from "../display";
-import { ACCENT_PALETTES, THEME_ACCENT_SWATCHES } from "../display";
+import type { LangMode, ThemeMode, DisplaySettings, UiStyle } from "../display";
 import { useI18n } from "../i18n";
 import type { I18nKey } from "../i18n";
 import type { MappingJumpIntent, UpdateInstallState } from "../App";
-import { mapUpdateError, runManualUpdateCheck } from "../updateHelpers";
+import { mapUpdateError } from "../updateHelpers";
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -36,7 +30,6 @@ interface ConfigDto {
     sub_extract_priority: string[];
     pretty_title: boolean;
     kill_process_at_start: boolean;
-    last_ep_disable_playlist: boolean;
     version_prefer_for_playlist: boolean;
     proxy_http: string;
     proxy_https: string;
@@ -63,6 +56,8 @@ interface ConfigDto {
     trakt_client_id: string;
     trakt_client_secret: string;
     trakt_user_name: string;
+    /** Whether a stored Trakt token exists (no network call required). */
+    trakt_token_present?: boolean;
     trakt_enabled: boolean;
     trakt_enable_host: string;
     trakt_allow_duplicate: boolean;
@@ -554,58 +549,6 @@ function SegmentedRow({
     );
 }
 
-function SliderRow({
-    label,
-    desc,
-    value,
-    min,
-    max,
-    step,
-    disabled,
-    valueLabel,
-    onChange,
-}: {
-    label: string;
-    desc?: string;
-    value: number;
-    min: number;
-    max: number;
-    step?: number;
-    disabled?: boolean;
-    valueLabel: (v: number) => string;
-    onChange: (v: number) => void;
-}) {
-    const range = max - min;
-    const rawFill = range <= 0 ? 0 : ((value - min) / range) * 100;
-    const sliderFill = Math.min(100, Math.max(0, rawFill));
-    const sliderStyle = {
-        "--slider-fill": `${sliderFill}%`,
-    } as CSSProperties;
-
-    return (
-        <div className={`row${disabled ? " row-disabled" : ""}`}>
-            <div className="row-label">
-                <div>{label}</div>
-                {desc && <div className="row-desc">{desc}</div>}
-            </div>
-            <div className="row-control slider-control">
-                <input
-                    className="slider"
-                    type="range"
-                    value={value}
-                    min={min}
-                    max={max}
-                    step={step ?? 1}
-                    disabled={disabled}
-                    style={sliderStyle}
-                    onChange={(e) => onChange(Number(e.target.value))}
-                />
-                <span className="slider-value">{valueLabel(value)}</span>
-            </div>
-        </div>
-    );
-}
-
 // ── Proxy row ─────────────────────────────────────────────────────────────────
 
 type ProxyScheme = "http" | "https";
@@ -728,6 +671,9 @@ function tagIndexAtPoint(x: number, y: number): number | null {
     return Number.isInteger(idx) ? idx : null;
 }
 
+/** Chips rendered inline on the row before a long list collapses to a drawer. */
+const TAG_ROW_PREVIEW = 4;
+
 function TagListRow({
     label,
     desc,
@@ -747,6 +693,10 @@ function TagListRow({
 }) {
     const t = useI18n();
     const [input, setInput] = useState("");
+    // Long lists show a handful of preview chips on the row and unfold the full
+    // drag-to-reorder list in a drawer; short lists just swap "+" for an input.
+    const [expanded, setExpanded] = useState(false);
+    const [adding, setAdding] = useState(false);
     // Pointer-driven reordering instead of HTML5 drag-and-drop: Tauri's WebView
     // intercepts native drag-and-drop at the OS level, so `dragstart`/`drop`
     // never reach the document. The dragged tag follows the cursor live and
@@ -756,6 +706,11 @@ function TagListRow({
     const [dragDelta, setDragDelta] = useState({ x: 0, y: 0 });
     // Drag-to-reorder is opt-in: only ordered priority lists pass onReorder.
     const reorderable = Boolean(onReorder);
+    const collapsible = tags.length > TAG_ROW_PREVIEW;
+    const drawerOpen = collapsible && expanded;
+    // A list that grew past the preview threshold while the inline field was
+    // open switches to the drawer mode, so drop the stale inline-add state.
+    if (collapsible && adding) setAdding(false);
     const handleAdd = () => {
         const tag = input.trim();
         if (tag && !tags.includes(tag)) {
@@ -852,76 +807,156 @@ function TagListRow({
         }
     }, [tags]);
 
+    // One chip renderer for both the inline preview and the drawer list; only
+    // drawer chips carry the drag hit-testing data attributes.
+    const renderChip = (tag: string, i: number, draggable: boolean) => {
+        const dragging = draggable && dragIndex === i;
+        const over =
+            draggable && dragIndex !== null && dragIndex !== i && overIndex === i;
+        return (
+            <span
+                key={tag}
+                data-tag-index={draggable ? i : undefined}
+                data-tag-key={draggable ? tag : undefined}
+                className={`tag${draggable && reorderable ? " tag-draggable" : ""}${
+                    dragging ? " tag-dragging" : ""
+                }${over ? " tag-over" : ""}`}
+                style={
+                    dragging
+                        ? {
+                              transform: `translate(${dragDelta.x}px, ${dragDelta.y}px)`,
+                              pointerEvents: "none",
+                              position: "relative",
+                              zIndex: 20,
+                          }
+                        : undefined
+                }
+                onPointerDown={
+                    draggable && reorderable ? (e) => startDrag(e, i) : undefined
+                }
+            >
+                {tag}
+                <button
+                    type="button"
+                    className="tag-remove"
+                    title={t("map_remove")}
+                    aria-label={`${t("map_remove")} ${tag}`}
+                    onClick={() => onRemove(i)}
+                >
+                    ×
+                </button>
+            </span>
+        );
+    };
+
+    const collapse = () => {
+        setExpanded(false);
+        setInput("");
+    };
+
     return (
-        <div
-            className="row"
-            style={{ flexDirection: "column", alignItems: "flex-start", gap: 10 }}
-        >
-            <div className="row-label">
-                <div>{label}</div>
-                {desc && <div className="row-desc">{desc}</div>}
+        <>
+            <div className={`row tag-row${drawerOpen ? " tag-row-open" : ""}`}>
+                <div className="row-label">
+                    <div>{label}</div>
+                    {desc && <div className="row-desc">{desc}</div>}
+                </div>
+                <div
+                    className={`row-control tag-row-control${
+                        !collapsible && dragIndex !== null ? " dragging" : ""
+                    }`}
+                    ref={!collapsible ? listRef : undefined}
+                >
+                    {collapsible ? (
+                        <>
+                            {tags
+                                .slice(0, TAG_ROW_PREVIEW)
+                                .map((tag, i) => renderChip(tag, i, false))}
+                            <button
+                                type="button"
+                                className="tag-toggle"
+                                aria-expanded={drawerOpen}
+                                onClick={() =>
+                                    drawerOpen ? collapse() : setExpanded(true)
+                                }
+                            >
+                                {drawerOpen
+                                    ? t("tag_collapse")
+                                    : t("tag_expand_more", {
+                                          count: tags.length - TAG_ROW_PREVIEW,
+                                      })}
+                            </button>
+                        </>
+                    ) : (
+                        <>
+                            {tags.map((tag, i) => renderChip(tag, i, reorderable))}
+                            {adding ? (
+                                <input
+                                    className="tag-inline-input"
+                                    value={input}
+                                    placeholder={placeholder ?? t("add_placeholder")}
+                                    autoFocus
+                                    onChange={(e) => setInput(e.target.value)}
+                                    onBlur={() => {
+                                        if (!input.trim()) {
+                                            setInput("");
+                                            setAdding(false);
+                                        }
+                                    }}
+                                    onKeyDown={(e) => {
+                                        if (e.key === "Enter") handleAdd();
+                                        else if (e.key === "Escape") {
+                                            setInput("");
+                                            setAdding(false);
+                                        }
+                                    }}
+                                />
+                            ) : (
+                                <button
+                                    type="button"
+                                    className="tag-add-btn"
+                                    title={t("add")}
+                                    aria-label={t("add")}
+                                    onClick={() => setAdding(true)}
+                                >
+                                    +
+                                </button>
+                            )}
+                        </>
+                    )}
+                </div>
             </div>
-            <div style={{ width: "100%" }}>
-                {tags.length > 0 && (
+            {drawerOpen && (
+                <div className="tag-drawer">
                     <div
                         className={`tag-list${dragIndex !== null ? " dragging" : ""}`}
                         ref={listRef}
                     >
-                        {tags.map((tag, i) => (
-                            <span
-                                key={tag}
-                                data-tag-index={i}
-                                data-tag-key={tag}
-                                className={`tag${reorderable ? " tag-draggable" : ""}${
-                                    dragIndex === i ? " tag-dragging" : ""
-                                }${
-                                    overIndex === i &&
-                                    dragIndex !== null &&
-                                    dragIndex !== i
-                                        ? " tag-over"
-                                        : ""
-                                }`}
-                                style={
-                                    dragIndex === i
-                                        ? {
-                                              transform: `translate(${dragDelta.x}px, ${dragDelta.y}px)`,
-                                              pointerEvents: "none",
-                                              position: "relative",
-                                              zIndex: 20,
-                                          }
-                                        : undefined
-                                }
-                                onPointerDown={
-                                    reorderable ? (e) => startDrag(e, i) : undefined
-                                }
-                            >
-                                {tag}
-                                <button
-                                    className="tag-remove"
-                                    onClick={() => onRemove(i)}
-                                >
-                                    ×
-                                </button>
-                            </span>
-                        ))}
+                        {tags.map((tag, i) => renderChip(tag, i, true))}
                     </div>
-                )}
-                <div className="tag-add-row">
-                    <input
-                        className="tag-input"
-                        value={input}
-                        placeholder={placeholder ?? t("add_placeholder")}
-                        onChange={(e) => setInput(e.target.value)}
-                        onKeyDown={(e) => {
-                            if (e.key === "Enter") handleAdd();
-                        }}
-                    />
-                    <button className="btn" onClick={handleAdd}>
-                        {t("add")}
-                    </button>
+                    <div className="tag-drawer-footer">
+                        <div className="tag-add-row">
+                            <input
+                                className="tag-input"
+                                value={input}
+                                placeholder={placeholder ?? t("add_placeholder")}
+                                onChange={(e) => setInput(e.target.value)}
+                                onKeyDown={(e) => {
+                                    if (e.key === "Enter") handleAdd();
+                                    else if (e.key === "Escape") collapse();
+                                }}
+                            />
+                            <button type="button" className="btn" onClick={handleAdd}>
+                                {t("add")}
+                            </button>
+                        </div>
+                        <button type="button" className="btn-text" onClick={collapse}>
+                            {t("tag_collapse")}
+                        </button>
+                    </div>
                 </div>
-            </div>
-        </div>
+            )}
+        </>
     );
 }
 
@@ -1098,111 +1133,6 @@ function PlayerPathRow({
                     {t("pl_path_error")}
                 </div>
             )}
-        </div>
-    );
-}
-
-// ── Accent color picker row ────────────────────────────────────────────────────
-
-const ACCENT_NAMES: Record<FixedAccentColor, string> = {
-    blue: "蓝色",
-    indigo: "靛蓝",
-    purple: "紫色",
-    pink: "粉色",
-    red: "红色",
-    orange: "橙色",
-    teal: "青色",
-    green: "绿色",
-};
-
-function AccentColorRow({
-    uiStyle,
-    value,
-    onChange,
-}: {
-    uiStyle: UiStyle;
-    value: AccentColor;
-    onChange: (v: AccentColor) => void;
-}) {
-    const t = useI18n();
-    const [swatchLight, swatchDark] =
-        THEME_ACCENT_SWATCHES[uiStyle] ?? THEME_ACCENT_SWATCHES.classic;
-    const autoActive = value === "auto";
-    return (
-        <div className="row">
-            <div className="row-label">
-                <div>{t("sys_accent")}</div>
-                <div className="row-desc">{t("sys_accent_desc")}</div>
-            </div>
-            <div className="row-control">
-                <div
-                    style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 7,
-                        flexWrap: "wrap",
-                    }}
-                >
-                    <button
-                        key="auto"
-                        title={t("sys_accent_auto")}
-                        aria-label={t("sys_accent_auto")}
-                        onClick={() => onChange("auto")}
-                        style={{
-                            width: 24,
-                            height: 24,
-                            borderRadius: "50%",
-                            background: `linear-gradient(135deg, ${swatchLight} 0% 50%, ${swatchDark} 50% 100%)`,
-                            border: "none",
-                            boxShadow: autoActive
-                                ? `0 0 0 2px var(--surface), 0 0 0 4px ${swatchDark}`
-                                : "none",
-                            cursor: "pointer",
-                            padding: 0,
-                            flexShrink: 0,
-                            transition: "box-shadow 0.15s",
-                            outline: "none",
-                        }}
-                    />
-                    <span
-                        aria-hidden="true"
-                        style={{
-                            width: 1,
-                            height: 14,
-                            background: "var(--border)",
-                            flexShrink: 0,
-                        }}
-                    />
-                    {(Object.keys(ACCENT_PALETTES) as FixedAccentColor[]).map((key) => {
-                        const [light] = ACCENT_PALETTES[key];
-                        const active = value === key;
-                        return (
-                            <button
-                                key={key}
-                                title={ACCENT_NAMES[key]}
-                                onClick={() => onChange(key)}
-                                style={{
-                                    width: 24,
-                                    height: 24,
-                                    borderRadius: "50%",
-                                    background: light,
-                                    border: active
-                                        ? `3px solid ${light}`
-                                        : "3px solid transparent",
-                                    boxShadow: active
-                                        ? `0 0 0 2px var(--surface), 0 0 0 4px ${light}`
-                                        : "none",
-                                    cursor: "pointer",
-                                    padding: 0,
-                                    flexShrink: 0,
-                                    transition: "box-shadow 0.15s",
-                                    outline: "none",
-                                }}
-                            />
-                        );
-                    })}
-                </div>
-            </div>
         </div>
     );
 }
@@ -1421,7 +1351,7 @@ export default function Settings({
     useEffect(() => {
         const init = setTimeout(loadConfig, 0);
         return () => clearTimeout(init);
-    }, [loadConfig]);
+    }, [loadConfig, section]);
 
     const update = useCallback(
         async (sec: string, key: string, value: unknown) => {
@@ -1507,7 +1437,14 @@ export default function Settings({
             />
         );
     if (section === "trakt")
-        return <TraktSection cfg={cfg} update={update} addToast={addToast} />;
+        return (
+            <TraktSection
+                cfg={cfg}
+                update={update}
+                addToast={addToast}
+                reloadConfig={loadConfig}
+            />
+        );
     if (section === "download") return <DownloadSection cfg={cfg} update={update} />;
     if (section === "system")
         return (
@@ -1552,7 +1489,6 @@ function PlayerSection({
 
     return (
         <>
-            <div className="page-title">{t("page_player")}</div>
             <div className="settings-group">
                 <SelectRow
                     label={t("pl_type")}
@@ -1642,8 +1578,9 @@ function VersionPreferSection({
     const t = useI18n();
     return (
         <>
-            <div className="page-title">{t("page_vp")}</div>
-            <div className="settings-group-title">{t("vp_priority")}</div>
+            <div className="settings-group-title" style={{ marginTop: 0 }}>
+                {t("vp_priority")}
+            </div>
             <div className="settings-group">
                 <TagListRow
                     label={t("vp_keywords")}
@@ -1739,12 +1676,6 @@ function VersionPreferSection({
                     min={0}
                     onCommit={(v) => update("playlist", "item_limit", v)}
                 />
-                <ToggleRow
-                    label={t("vp_last_ep")}
-                    desc={t("vp_last_ep_desc")}
-                    checked={cfg.last_ep_disable_playlist}
-                    onChange={(v) => update("dev", "last_ep_disable_playlist", v)}
-                />
                 <TextareaRow
                     label={t("vp_filter")}
                     desc={t("vp_filter_desc")}
@@ -1784,7 +1715,9 @@ function NetworkSection({
     const t = useI18n();
     return (
         <>
-            <div className="page-title">{t("page_network")}</div>
+            <div className="settings-group-title" style={{ marginTop: 0 }}>
+                {t("net_proxy_section")}
+            </div>
             <div className="settings-group">
                 <ProxyRow
                     label={t("net_proxy_http")}
@@ -1835,6 +1768,7 @@ function NetworkSection({
                     }
                 />
             </div>
+            <DownloadSettings cfg={cfg} update={update} />
         </>
     );
 }
@@ -1928,6 +1862,7 @@ function ConfigSection({
         try {
             const port = await invoke<number>("restart_server");
             addToast(t("toast_restarted", { port }));
+            await onConfigRestored();
         } catch (e) {
             addToast(mapBackendError(e, t), true);
         } finally {
@@ -2045,8 +1980,6 @@ function ConfigSection({
 
     return (
         <>
-            <div className="page-title">{t("page_config")}</div>
-
             {/* Config file */}
             <div className="settings-group-title" style={{ marginTop: 0 }}>
                 {t("cfg_file_title")}
@@ -2274,7 +2207,8 @@ function ConfigSection({
 
 // ── Download ───────────────────────────────────────────────────────────────────
 
-function DownloadSection({
+/** Download folder + speed limit; rendered inside `网络与路径`. */
+function DownloadSettings({
     cfg,
     update,
 }: {
@@ -2323,7 +2257,7 @@ function DownloadSection({
 
     return (
         <>
-            <div className="page-title">{t("page_download")}</div>
+            <div className="settings-group-title">{t("net_download_section")}</div>
             <div className="settings-group">
                 <div
                     className="row"
@@ -2394,6 +2328,17 @@ function DownloadSection({
             </div>
         </>
     );
+}
+
+/** Standalone download route (kept for the legacy `SectionTab` union). */
+function DownloadSection({
+    cfg,
+    update,
+}: {
+    cfg: ConfigDto;
+    update: (s: string, k: string, v: unknown) => void;
+}) {
+    return <DownloadSettings cfg={cfg} update={update} />;
 }
 
 function SystemSection({
@@ -2476,12 +2421,10 @@ function SystemSection({
         setChecking(true);
         setUpdateResult(null);
         try {
-            // runManualUpdateCheck records the auto-check cooldown on
-            // success and failure alike, so a restart does not
-            // immediately re-hit GitHub.
-            const info = await runManualUpdateCheck(() =>
-                invoke<UpdateInfo>("check_update"),
-            );
+            // The automatic-check cooldown lives in the backend
+            // (startup check + persisted stamp); a manual check here
+            // is a plain invoke.
+            const info = await invoke<UpdateInfo>("check_update");
             setUpdateResult(info);
         } catch (e) {
             addToast(mapUpdateError(e, t) ?? t("cfg_update_check_failed"), true);
@@ -2548,28 +2491,95 @@ function SystemSection({
 
     return (
         <>
-            <div className="page-title">{t("page_system")}</div>
-
             {/* Appearance */}
-            <div className="settings-group-title">{t("sys_appearance")}</div>
+            <div className="settings-group-title" style={{ marginTop: 0 }}>
+                {t("sys_appearance")}
+            </div>
             <div className="settings-group">
+                <SelectRow
+                    label={t("sys_theme")}
+                    desc={t("sys_theme_desc")}
+                    value={display.theme}
+                    options={[
+                        { value: "system", label: t("sys_theme_system") },
+                        { value: "dark", label: t("sys_theme_dark") },
+                        { value: "light", label: t("sys_theme_light") },
+                    ]}
+                    onChange={(v) => onDisplayChange({ theme: v as ThemeMode })}
+                />
+                <SelectRow
+                    label={t("sys_ui_style")}
+                    desc={t("sys_ui_style_desc")}
+                    value={display.uiStyle ?? "kiseki"}
+                    options={[
+                        { value: "kiseki", label: t("sys_ui_style_kiseki") },
+                        { value: "classic", label: t("sys_ui_style_classic") },
+                        { value: "charcoal", label: t("sys_ui_style_charcoal") },
+                        { value: "slate", label: t("sys_ui_style_slate") },
+                        { value: "vesper", label: "Vesper" },
+                        { value: "github-dark", label: "GitHub Dark" },
+                        { value: "vscode", label: "VS Code Dark+" },
+                        { value: "one-dark", label: "One Dark Pro" },
+                        { value: "tokyo-night", label: "Tokyo Night" },
+                        { value: "catppuccin", label: "Catppuccin Mocha" },
+                        { value: "dracula", label: "Dracula" },
+                        { value: "everforest", label: "Everforest" },
+                        { value: "nord", label: "Nord" },
+                    ]}
+                    onChange={(v) => onDisplayChange({ uiStyle: v as UiStyle })}
+                />
+                <SelectRow
+                    label={t("sys_nav_style")}
+                    desc={t("sys_nav_style_desc")}
+                    value={display.navStyle ?? "boxed"}
+                    options={[
+                        { value: "boxed", label: t("sys_nav_style_boxed") },
+                        { value: "flat", label: t("sys_nav_style_flat") },
+                    ]}
+                    onChange={(v) =>
+                        onDisplayChange({ navStyle: v as DisplaySettings["navStyle"] })
+                    }
+                />
+                <SelectRow
+                    label={t("sys_bg_atmos")}
+                    desc={t("sys_bg_atmos_desc")}
+                    value={display.bgAtmos ?? "none"}
+                    options={[
+                        { value: "none", label: t("sys_bg_atmos_none") },
+                        { value: "corners", label: t("sys_bg_atmos_corners") },
+                        { value: "mist", label: t("sys_bg_atmos_mist") },
+                    ]}
+                    onChange={(v) =>
+                        onDisplayChange({ bgAtmos: v as DisplaySettings["bgAtmos"] })
+                    }
+                />
+                <SelectRow
+                    label={t("sys_motion_level")}
+                    desc={t("sys_motion_level_desc")}
+                    value={display.motionLevel ?? "flow10"}
+                    options={[
+                        { value: "flow10", label: t("sys_motion_level_flow10") },
+                        { value: "instant", label: t("sys_motion_level_instant") },
+                        { value: "static", label: t("sys_motion_level_static") },
+                    ]}
+                    onChange={(v) =>
+                        onDisplayChange({
+                            motionLevel: v as DisplaySettings["motionLevel"],
+                        })
+                    }
+                />
+                <ToggleRow
+                    label={t("sys_topbar_status")}
+                    desc={t("sys_topbar_status_desc")}
+                    checked={display.showTopbarStatus ?? false}
+                    onChange={(v) => onDisplayChange({ showTopbarStatus: v })}
+                />
                 <SelectRow
                     label={t("sys_lang")}
                     desc={t("sys_lang_desc")}
                     value={display.lang}
                     options={LANG_OPTIONS}
                     onChange={(v) => onDisplayChange({ lang: v as LangMode })}
-                />
-                <AccentColorRow
-                    uiStyle={display.uiStyle ?? "classic"}
-                    value={display.accentColor ?? "auto"}
-                    onChange={(v) => onDisplayChange({ accentColor: v })}
-                />
-                <ToggleRow
-                    label={t("sys_accent_nav")}
-                    desc={t("sys_accent_nav_desc")}
-                    checked={display.accentSidebarActive ?? false}
-                    onChange={(v) => onDisplayChange({ accentSidebarActive: v })}
                 />
                 <ToggleRow
                     label={t("sys_brand_logo")}
@@ -2588,35 +2598,6 @@ function SystemSection({
                     value={display.customBrandName ?? ""}
                     placeholder={t("app_name")}
                     onCommit={(v) => onDisplayChange({ customBrandName: v.trim() })}
-                />
-                <SelectRow
-                    label={t("sys_ui_style")}
-                    desc={t("sys_ui_style_desc")}
-                    value={display.uiStyle ?? "classic"}
-                    options={[
-                        { value: "classic", label: t("sys_ui_style_classic") },
-                        { value: "charcoal", label: t("sys_ui_style_charcoal") },
-                        { value: "slate", label: t("sys_ui_style_slate") },
-                        { value: "vesper", label: "Vesper" },
-                        { value: "github-dark", label: "GitHub Dark" },
-                        { value: "vscode", label: "VS Code Dark+" },
-                        { value: "one-dark", label: "One Dark Pro" },
-                        { value: "tokyo-night", label: "Tokyo Night" },
-                        { value: "catppuccin", label: "Catppuccin Mocha" },
-                        { value: "dracula", label: "Dracula" },
-                        { value: "everforest", label: "Everforest" },
-                        { value: "nord", label: "Nord" },
-                    ]}
-                    onChange={(v) => onDisplayChange({ uiStyle: v as UiStyle })}
-                />
-                <SliderRow
-                    label={t("sys_material_opacity")}
-                    desc={t("sys_material_opacity_desc")}
-                    value={display.materialOpacity ?? 100}
-                    min={0}
-                    max={100}
-                    valueLabel={(v) => `${v}%`}
-                    onChange={(v) => onDisplayChange({ materialOpacity: v })}
                 />
             </div>
 
@@ -3014,28 +2995,110 @@ function useSyncAuth(
     };
 }
 
-function SyncTabHeader({
-    title,
+/** Eye / eye-with-slash glyph for the masked token field. */
+function EyeIcon({ open }: { open: boolean }) {
+    return (
+        <svg
+            viewBox="0 0 16 16"
+            width="14"
+            height="14"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.3"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            aria-hidden="true"
+            focusable="false"
+        >
+            <path d="M1.5 8s2.4-4 6.5-4 6.5 4 6.5 4-2.4 4-6.5 4S1.5 8 1.5 8z" />
+            <circle cx="8" cy="8" r="1.8" />
+            {open && <path d="M2.5 13.5l11-11" />}
+        </svg>
+    );
+}
+
+/**
+ * Access Token row: password-masked mono input with an inline reveal toggle,
+ * the compact `测试` authorization probe right beside it, and the refresh-auth
+ * icon button that keeps the browser authorization flow one click away.
+ */
+function BangumiTokenRow({
+    label,
+    desc,
+    value,
+    placeholder,
+    testing,
     busy,
+    onCommit,
+    onTest,
     onRefresh,
 }: {
-    title: string;
+    label: string;
+    desc?: ReactNode;
+    value: string;
+    placeholder?: string;
+    testing: boolean;
     busy: boolean;
+    onCommit: (v: string) => void;
+    onTest: () => void;
     onRefresh: () => void;
 }) {
     const t = useI18n();
+    const [local, setLocal] = useState(value);
+    const [prevValue, setPrevValue] = useState(value);
+    const [reveal, setReveal] = useState(false);
+    if (prevValue !== value) {
+        setPrevValue(value);
+        setLocal(value);
+    }
     return (
-        <div className="page-title-row">
-            <div className="page-title">{title}</div>
-            <button
-                className="btn btn-with-icon"
-                title={t("sync_refresh")}
-                onClick={onRefresh}
-                disabled={busy}
-            >
-                <IconRefresh spinning={busy} />
-                <span>{busy ? t("sync_refreshing") : t("sync_refresh")}</span>
-            </button>
+        <div className="row">
+            <div className="row-label">
+                <div>{label}</div>
+                {desc && <div className="row-desc">{desc}</div>}
+            </div>
+            <div className="row-control token-control">
+                <div className="token-field">
+                    <input
+                        className="input code token-input"
+                        type={reveal ? "text" : "password"}
+                        value={local}
+                        placeholder={placeholder ?? ""}
+                        autoComplete="off"
+                        spellCheck={false}
+                        onChange={(e) => setLocal(e.target.value)}
+                        onBlur={() => {
+                            if (local !== value) onCommit(local);
+                        }}
+                        onKeyDown={(e) => {
+                            if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+                        }}
+                    />
+                    <button
+                        type="button"
+                        className="token-reveal"
+                        title={t("field_reveal")}
+                        aria-label={t("field_reveal")}
+                        aria-pressed={reveal}
+                        onClick={() => setReveal((v) => !v)}
+                    >
+                        <EyeIcon open={reveal} />
+                    </button>
+                </div>
+                <button type="button" className="btn" disabled={testing} onClick={onTest}>
+                    {testing ? t("sync_testing") : t("bgm_test_short")}
+                </button>
+                <button
+                    type="button"
+                    className="btn btn-icon"
+                    title={t("sync_refresh")}
+                    aria-label={t("sync_refresh")}
+                    disabled={busy}
+                    onClick={onRefresh}
+                >
+                    <IconRefresh spinning={busy} />
+                </button>
+            </div>
         </div>
     );
 }
@@ -3880,25 +3943,48 @@ function BangumiSection({
         t,
         complete,
     );
+    // The token description carries the bgm.tv generator link; render it as a
+    // real anchor so it opens in the system browser instead of the WebView.
+    const tokenDesc = (() => {
+        const raw = t("sys_bangumi_token_desc");
+        const idx = raw.indexOf(BGM_TOKEN_URL_DISPLAY);
+        if (idx === -1) return raw;
+        return (
+            <>
+                {raw.slice(0, idx)}
+                <a
+                    href={BGM_TOKEN_URL}
+                    onClick={(e) => {
+                        e.preventDefault();
+                        void openUrl(BGM_TOKEN_URL);
+                    }}
+                >
+                    {BGM_TOKEN_URL_DISPLAY}
+                </a>
+                {raw.slice(idx + BGM_TOKEN_URL_DISPLAY.length)}
+            </>
+        );
+    })();
 
     return (
         <>
-            <SyncTabHeader
-                title={t("sys_bangumi")}
-                busy={auth.busy}
-                onRefresh={() => void auth.onRefreshClick()}
-            />
-
-            <div className="settings-group">
-                <div className="settings-note">{t("sys_bangumi_sync_note")}</div>
-            </div>
-
             <div className="settings-group">
                 <ToggleRow
                     label={t("sys_bangumi_enabled")}
                     desc={t("sys_bangumi_enabled_desc")}
                     checked={cfg.bangumi_enabled}
                     onChange={(v) => update("bangumi", "enabled", v)}
+                />
+                <BangumiTokenRow
+                    label={t("sys_bangumi_token")}
+                    desc={tokenDesc}
+                    value={cfg.bangumi_access_token}
+                    placeholder={t("sys_bangumi_token_placeholder")}
+                    testing={auth.testing}
+                    busy={auth.busy}
+                    onCommit={(v) => update("bangumi", "access_token", v)}
+                    onTest={() => void auth.doTest()}
+                    onRefresh={() => void auth.onRefreshClick()}
                 />
                 <TagListRow
                     label={t("sys_bangumi_host")}
@@ -3922,6 +4008,10 @@ function BangumiSection({
                         )
                     }
                 />
+            </div>
+
+            <div className="sec-k">{t("bgm_group_sync")}</div>
+            <div className="settings-group">
                 <InputRow
                     label={t("sys_bangumi_user")}
                     desc={t("sys_bangumi_user_desc")}
@@ -3929,33 +4019,6 @@ function BangumiSection({
                     placeholder={t("sys_bangumi_user_placeholder")}
                     mono
                     onCommit={(v) => update("bangumi", "username", v)}
-                />
-                <InputRow
-                    label={t("sys_bangumi_token")}
-                    desc={(() => {
-                        const raw = t("sys_bangumi_token_desc");
-                        const idx = raw.indexOf(BGM_TOKEN_URL_DISPLAY);
-                        if (idx === -1) return raw;
-                        return (
-                            <>
-                                {raw.slice(0, idx)}
-                                <a
-                                    href={BGM_TOKEN_URL}
-                                    onClick={(e) => {
-                                        e.preventDefault();
-                                        void openUrl(BGM_TOKEN_URL);
-                                    }}
-                                >
-                                    {BGM_TOKEN_URL_DISPLAY}
-                                </a>
-                                {raw.slice(idx + BGM_TOKEN_URL_DISPLAY.length)}
-                            </>
-                        );
-                    })()}
-                    value={cfg.bangumi_access_token}
-                    placeholder={t("sys_bangumi_token_placeholder")}
-                    mono
-                    onCommit={(v) => update("bangumi", "access_token", v)}
                 />
                 <ToggleRow
                     label={t("sys_bangumi_private")}
@@ -3999,15 +4062,6 @@ function BangumiSection({
                     mono
                     onCommit={(v) => update("bangumi", "genres", v)}
                 />
-                <GroupedSubjectMap
-                    label={t("sys_bangumi_map")}
-                    desc={t("sys_bangumi_map_desc")}
-                    items={cfg.bangumi_subject_map}
-                    onUpdate={(newItems) => update("bangumi", "subject_map", newItems)}
-                    addToast={addToast}
-                    pendingMappingJump={pendingMappingJump}
-                    onConsumeMappingJump={onConsumeMappingJump}
-                />
                 <ToggleRow
                     label={t("sys_bangumi_dup")}
                     desc={t("sys_bangumi_dup_desc")}
@@ -4024,16 +4078,23 @@ function BangumiSection({
                     onCommit={(v) => update("bangumi", "duplicate_throttle_secs", v)}
                     onClamp={() => addToast(t("sys_bangumi_dup_throttle_invalid"), true)}
                 />
-                <ButtonRow
-                    label={t("sync_test")}
-                    desc={t("sync_test_desc")}
-                    button={auth.testing ? t("sync_testing") : t("sync_test")}
-                    onClick={() => void auth.doTest()}
+            </div>
+
+            <div className="sec-k">{t("bgm_group_mapping")}</div>
+            <div className="settings-group">
+                <GroupedSubjectMap
+                    label={t("sys_bangumi_map")}
+                    desc={t("sys_bangumi_map_desc")}
+                    items={cfg.bangumi_subject_map}
+                    onUpdate={(newItems) => update("bangumi", "subject_map", newItems)}
+                    addToast={addToast}
+                    pendingMappingJump={pendingMappingJump}
+                    onConsumeMappingJump={onConsumeMappingJump}
                 />
             </div>
 
-            <div className="settings-group" style={{ paddingTop: 14 }}>
-                <div className="settings-group-title">{t("sys_tmdb")}</div>
+            <div className="sec-k">{t("sys_tmdb")}</div>
+            <div className="settings-group">
                 <InputRow
                     label={t("sys_tmdb_key")}
                     desc={
@@ -4078,63 +4139,78 @@ const TMDB_EXAMPLE_KEY = "C2ZNPRRG8GPQXMKB9MUOHO2NWIPPLJSJ";
 
 // ── Trakt ──────────────────────────────────────────────────────────────────────
 
-const TRAKT_APPS_URL = "https://trakt.tv/oauth/applications";
-const TRAKT_DASHBOARD_URL = "https://trakt.tv/dashboard";
+// ── Trakt ──────────────────────────────────────────────────────────────────────
 
-function traktRedirectUri(port: number): string {
-    const safePort =
-        Number.isInteger(port) && port >= LISTEN_PORT_MIN && port <= LISTEN_PORT_MAX
-            ? port
-            : 58000;
-    return `http://localhost:${safePort}/trakt_auth`;
+/** Account/credential status reported by `get_trakt_account_status`. */
+interface TraktAccountStatus {
+    has_builtin_client_id: boolean;
+    using_custom_client_id: boolean;
+    has_effective_client_id: boolean;
+    authorized: boolean;
+    username: string | null;
 }
 
-/** Inline setup instructions for creating a Trakt application: a link to the
- *  Trakt apps page and the redirect URI to register, with a copy button. */
-function TraktSetupGuide({
-    port,
-    addToast,
-}: {
-    port: number;
-    addToast: (msg: string, err?: boolean) => void;
-}) {
-    const t = useI18n();
-    const redirectUri = traktRedirectUri(port);
-    const copyRedirect = async () => {
-        try {
-            await navigator.clipboard.writeText(redirectUri);
-            addToast(t("sys_trakt_setup_copied"));
-        } catch {
-            addToast(t("sys_trakt_setup_copy_failed"), true);
-        }
-    };
+/** Payload returned by `start_trakt_device_auth`. */
+interface TraktDeviceAuthStart {
+    user_code: string;
+    verification_url: string;
+    activation_url: string;
+    expires_in: number;
+    interval: number;
+}
+
+/** Payload of the `trakt-device-auth-status` Tauri event. */
+interface TraktDeviceAuthStatus {
+    status: "authorized" | "expired" | "denied" | "cancelled" | "error";
+    username?: string | null;
+    error?: string | null;
+    invalid_client?: boolean;
+}
+
+const TRAKT_USERNAME_CACHE_KEY = "kiseki-trakt-username";
+
+/// Read the last known Trakt username so the Trakt settings tab can render
+/// the connected account from local state alone: mounting the tab performs
+/// no network request, so this cache (refreshed on login / explicit test)
+/// is the name source until the next explicit refresh.
+function readCachedTraktUsername(): string | null {
+    try {
+        const value = localStorage.getItem(TRAKT_USERNAME_CACHE_KEY)?.trim();
+        return value ? value : null;
+    } catch {
+        return null;
+    }
+}
+
+function writeCachedTraktUsername(username: string | null): void {
+    try {
+        if (username) localStorage.setItem(TRAKT_USERNAME_CACHE_KEY, username);
+        else localStorage.removeItem(TRAKT_USERNAME_CACHE_KEY);
+    } catch {
+        /* ignore storage failures */
+    }
+}
+
+function ChevronIcon({ open }: { open: boolean }) {
     return (
-        <div className="settings-note">
-            <ol>
-                <li>
-                    {t("sys_trakt_setup_step1")}
-                    <a
-                        href={TRAKT_APPS_URL}
-                        onClick={(e) => {
-                            e.preventDefault();
-                            void openUrl(TRAKT_APPS_URL);
-                        }}
-                    >
-                        {t("sys_trakt_setup_link")}
-                    </a>
-                </li>
-                <li>
-                    {t("sys_trakt_setup_step2")}
-                    <div className="settings-note-copy">
-                        <code>{redirectUri}</code>
-                        <button className="btn" onClick={() => void copyRedirect()}>
-                            {t("sys_trakt_setup_copy")}
-                        </button>
-                    </div>
-                </li>
-                <li>{t("sys_trakt_setup_step3")}</li>
-            </ol>
-        </div>
+        <svg
+            viewBox="0 0 16 16"
+            width="12"
+            height="12"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.5"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            style={{
+                transform: open ? "rotate(180deg)" : "none",
+                transition: "transform 0.18s ease",
+            }}
+            aria-hidden="true"
+            focusable="false"
+        >
+            <path d="M4 6l4 4 4-4" />
+        </svg>
     );
 }
 
@@ -4142,55 +4218,325 @@ function TraktSection({
     cfg,
     update,
     addToast,
+    reloadConfig,
 }: {
     cfg: ConfigDto;
     update: (s: string, k: string, v: unknown) => void;
     addToast: (msg: string, err?: boolean) => void;
+    reloadConfig: () => Promise<void>;
 }) {
     const t = useI18n();
-    const complete =
-        cfg.trakt_client_id.trim() !== "" &&
-        cfg.trakt_user_name.trim() !== "" &&
-        cfg.trakt_enable_host.trim() !== "";
-    const auth = useSyncAuth(
-        "refresh_trakt_auth",
-        "test_trakt_auth",
+    const [acct, setAcct] = useState<TraktAccountStatus | null>(null);
+    const [cachedUsername, setCachedUsername] = useState<string | null>(() =>
+        readCachedTraktUsername(),
+    );
+    const [starting, setStarting] = useState(false);
+    const [awaiting, setAwaiting] = useState(false);
+    const [deviceCode, setDeviceCode] = useState<string | null>(null);
+    const [advancedOpen, setAdvancedOpen] = useState(false);
+    const [testing, setTesting] = useState(false);
+    const [switching, setSwitching] = useState(false);
+    const [invalidClient, setInvalidClient] = useState(false);
+    const authGenRef = useRef(0);
+
+    // Latest `has_builtin_client_id`, readable from async handlers without
+    // re-subscribing the device-auth event listener every time the account
+    // status refreshes.
+    const hasBuiltinRef = useRef(true);
+    useEffect(() => {
+        hasBuiltinRef.current = acct?.has_builtin_client_id !== false;
+    }, [acct]);
+
+    /**
+     * Wording for a rejected Client ID. Only promise the one-click switch to
+     * the built-in login when this build actually ships a built-in Client ID.
+     */
+    const invalidClientToast = useCallback(
+        () =>
+            hasBuiltinRef.current
+                ? t("trakt_invalid_client")
+                : t("trakt_invalid_client_custom"),
+        [t],
+    );
+
+    // Local deviation: `refresh = false` (mount and post-action re-reads)
+    // reads config + stored token only — no Trakt network request. Only an
+    // explicit user action (the connection test below) passes `true`, which
+    // validates the token and re-fetches the username; offline, the backend
+    // still reports the stored connection instead of "disconnected".
+    const refreshAccount = useCallback(async (refresh = false) => {
+        try {
+            const status = await invoke<TraktAccountStatus>("get_trakt_account_status", {
+                refresh,
+            });
+            setAcct(status);
+            if (status.authorized) {
+                if (status.username) {
+                    writeCachedTraktUsername(status.username);
+                    setCachedUsername(status.username);
+                }
+            } else {
+                writeCachedTraktUsername(null);
+                setCachedUsername(null);
+            }
+            // No compile-time built-in Client ID: surface the manual fields.
+            if (!status.has_builtin_client_id) setAdvancedOpen(true);
+        } catch {
+            /* ignore: older backend without the command */
+        }
+    }, []);
+
+    useEffect(() => {
+        const init = setTimeout(() => void refreshAccount(), 0);
+        return () => clearTimeout(init);
+    }, [refreshAccount]);
+
+    // Device-code flow result arrives on a Tauri event from the backend poll.
+    // Leaving this page does not cancel the backend poll: the user may finish
+    // browser approval after switching tabs, and returning later reflects the
+    // saved account status via get_trakt_account_status.
+    useEffect(() => {
+        let cancelled = false;
+        let unlisten: (() => void) | undefined;
+        listen<TraktDeviceAuthStatus>("trakt-device-auth-status", (event) => {
+            const payload = event.payload;
+            if (payload.status === "cancelled" && payload.error) {
+                // The cancelled session's token could not be removed from
+                // disk (backend already retried once): toast and re-read
+                // the account status so the UI shows the truth (likely
+                // still authorized) instead of a clean cancel. Do not
+                // reset the waiting UI or bump the generation here — a
+                // newer login may already be in flight, and the manual
+                // cancel / credential switch that caused this already
+                // reset its own UI. Recorded residual: the toast shows
+                // the raw English backend error, not localized — same
+                // style as the `error` branch below.
+                addToast(payload.error, true);
+                void refreshAccount();
+                return;
+            }
+            setStarting(false);
+            setAwaiting(false);
+            setDeviceCode(null);
+            if (payload.status === "cancelled") {
+                authGenRef.current += 1;
+                return;
+            }
+            if (payload.status === "authorized") {
+                setInvalidClient(false);
+                if (payload.username) {
+                    writeCachedTraktUsername(payload.username);
+                    setCachedUsername(payload.username);
+                }
+                addToast(
+                    payload.username
+                        ? t("trakt_connected_user", { username: payload.username })
+                        : t("trakt_connected"),
+                );
+                void refreshAccount();
+            } else if (payload.status === "expired") {
+                addToast(t("trakt_status_expired"), true);
+            } else if (payload.status === "denied") {
+                addToast(t("trakt_status_denied"), true);
+            } else if (payload.status === "error") {
+                if (payload.invalid_client) {
+                    setInvalidClient(true);
+                    setAdvancedOpen(true);
+                    addToast(invalidClientToast(), true);
+                } else {
+                    addToast(payload.error || t("trakt_status_error"), true);
+                }
+            }
+        })
+            .then((fn) => {
+                if (cancelled) fn();
+                else unlisten = fn;
+            })
+            .catch(() => {});
+        return () => {
+            cancelled = true;
+            unlisten?.();
+        };
+    }, [addToast, t, refreshAccount, invalidClientToast]);
+
+    const startLogin = useCallback(async () => {
+        if (awaiting || starting) return;
+        const gen = ++authGenRef.current;
+        setStarting(true);
+        setInvalidClient(false);
+        try {
+            const start = await invoke<TraktDeviceAuthStart>("start_trakt_device_auth");
+            if (gen !== authGenRef.current) return;
+            setDeviceCode(start.user_code);
+            setAwaiting(true);
+            addToast(t("trakt_login_opened"));
+        } catch (e) {
+            if (gen !== authGenRef.current) return;
+            const msg = String(e);
+            if (msg.includes("trakt_auth_cancelled")) return;
+            if (msg.includes("invalid_client")) {
+                setInvalidClient(true);
+                setAdvancedOpen(true);
+                addToast(invalidClientToast(), true);
+            } else {
+                addToast(`${t("trakt_login_failed")}: ${msg}`, true);
+            }
+        } finally {
+            if (gen === authGenRef.current) setStarting(false);
+        }
+    }, [awaiting, starting, addToast, t, invalidClientToast]);
+
+    const cancelLogin = useCallback(async () => {
+        authGenRef.current += 1;
+        setStarting(false);
+        setAwaiting(false);
+        setDeviceCode(null);
+        try {
+            await invoke("cancel_trakt_device_auth");
+        } catch {
+            /* ignore */
+        }
+    }, []);
+
+    const copyCode = useCallback(async () => {
+        if (!deviceCode) return;
+        try {
+            await navigator.clipboard.writeText(deviceCode);
+            addToast(t("trakt_code_copied"));
+        } catch {
+            addToast(t("sys_trakt_setup_copy_failed"), true);
+        }
+    }, [deviceCode, addToast, t]);
+
+    const switchToBuiltin = useCallback(async () => {
+        if (switching || awaiting || starting) return;
+        // The custom credentials are about to be replaced: invalidate any
+        // in-flight device-code poll and drop the waiting UI first so a stale
+        // result can neither land on the new credentials nor leave the panel
+        // stuck in the "waiting for browser" state.
+        authGenRef.current += 1;
+        setStarting(false);
+        setAwaiting(false);
+        setDeviceCode(null);
+        setInvalidClient(false);
+        setSwitching(true);
+        try {
+            await invoke("switch_trakt_to_builtin");
+            // The backend already cleared the custom credentials and reloaded
+            // the config; re-read it instead of issuing redundant writes.
+            await reloadConfig();
+            setInvalidClient(false);
+            addToast(t("trakt_switched_builtin"));
+            await refreshAccount();
+        } catch (e) {
+            addToast(mapBackendError(e, t), true);
+        } finally {
+            setSwitching(false);
+        }
+    }, [
+        switching,
+        awaiting,
+        starting,
+        reloadConfig,
         addToast,
         t,
-        complete,
-    );
+        refreshAccount,
+    ]);
+
+    const testAuth = useCallback(async () => {
+        if (testing) return;
+        setTesting(true);
+        try {
+            const ok = await invoke<boolean>("test_trakt_auth");
+            addToast(ok ? t("sync_test_ok") : t("sync_test_fail"), !ok);
+            // Explicit action: also refresh the account name. The token was
+            // just validated, so this adds only the `/users/settings` read.
+            if (ok) await refreshAccount(true);
+        } catch (e) {
+            const msg = String(e);
+            if (msg.includes("NOT_CONFIGURED")) {
+                addToast(t("sync_incomplete"), true);
+            } else {
+                addToast(mapBackendError(e, t), true);
+            }
+        } finally {
+            setTesting(false);
+        }
+    }, [testing, addToast, t, refreshAccount]);
+
+    // Until the local account status lands, trust the local token file
+    // reported by `get_config` (plus the cached username) so an
+    // already-connected user never sees the "登录 Trakt" button flash.
+    const authorized =
+        acct === null
+            ? cfg.trakt_token_present === true || cachedUsername !== null
+            : acct.authorized === true;
+    const displayUsername =
+        authorized && acct?.authorized !== false
+            ? (acct?.username ?? cachedUsername)
+            : null;
+    const connectedLabel = displayUsername
+        ? t("trakt_connected_user", { username: displayUsername })
+        : t("trakt_connected");
 
     return (
         <>
-            <SyncTabHeader
-                title={t("sys_trakt")}
-                busy={auth.busy}
-                onRefresh={() => void auth.onRefreshClick()}
-            />
-
             <div className="settings-group">
-                <div className="settings-note">
-                    {t("sys_trakt_sync_note")}{" "}
-                    <a
-                        href={TRAKT_DASHBOARD_URL}
-                        onClick={(e) => {
-                            e.preventDefault();
-                            void openUrl(TRAKT_DASHBOARD_URL);
-                        }}
-                    >
-                        {t("sys_trakt_dashboard")}
-                    </a>
+                {/* One-click Trakt connection */}
+                <div className="row">
+                    <div className="row-label">
+                        <div>{t("sys_trakt_connection")}</div>
+                        <div className="row-desc">
+                            {authorized ? connectedLabel : t("trakt_not_connected_title")}
+                        </div>
+                    </div>
+                    <div className="row-control">
+                        {awaiting ? (
+                            <>
+                                <button type="button" className="btn" disabled>
+                                    {t("trakt_login_waiting")}
+                                </button>
+                                <button
+                                    type="button"
+                                    className="btn-text"
+                                    onClick={() => void cancelLogin()}
+                                >
+                                    {t("trakt_login_cancel")}
+                                </button>
+                            </>
+                        ) : authorized ? (
+                            <>
+                                <button
+                                    type="button"
+                                    className="btn-text"
+                                    disabled={starting}
+                                    onClick={() => void startLogin()}
+                                >
+                                    {t("trakt_reauth")}
+                                </button>
+                                <button
+                                    type="button"
+                                    className="btn-text"
+                                    disabled={testing}
+                                    onClick={() => void testAuth()}
+                                >
+                                    {testing ? t("sync_testing") : t("test_connection")}
+                                </button>
+                            </>
+                        ) : (
+                            <button
+                                type="button"
+                                className="btn btn-ink"
+                                title={t("trakt_not_connected_desc")}
+                                disabled={starting}
+                                onClick={() => void startLogin()}
+                            >
+                                {t("trakt_login")}
+                            </button>
+                        )}
+                    </div>
                 </div>
-            </div>
 
-            <div className="settings-group-title" style={{ marginTop: 0 }}>
-                {t("sys_trakt_setup_title")}
-            </div>
-            <div className="settings-group">
-                <TraktSetupGuide port={cfg.listen_port} addToast={addToast} />
-            </div>
-
-            <div className="settings-group">
                 <ToggleRow
                     label={t("sys_trakt_enabled")}
                     desc={t("sys_trakt_enabled_desc")}
@@ -4219,30 +4565,55 @@ function TraktSection({
                         )
                     }
                 />
-                <InputRow
-                    label={t("sys_trakt_id")}
-                    desc={t("sys_trakt_id_desc")}
-                    value={cfg.trakt_client_id}
-                    placeholder={t("sys_trakt_id_placeholder")}
-                    mono
-                    onCommit={(v) => update("trakt", "client_id", v)}
-                />
-                <InputRow
-                    label={t("sys_trakt_secret")}
-                    desc={t("sys_trakt_secret_desc")}
-                    value={cfg.trakt_client_secret}
-                    placeholder={t("sys_trakt_secret_placeholder")}
-                    mono
-                    onCommit={(v) => update("trakt", "client_secret", v)}
-                />
-                <InputRow
-                    label={t("sys_trakt_user")}
-                    desc={t("sys_trakt_user_desc")}
-                    value={cfg.trakt_user_name}
-                    placeholder={t("sys_trakt_user_placeholder")}
-                    mono
-                    onCommit={(v) => update("trakt", "user_name", v)}
-                />
+
+                {awaiting && deviceCode && (
+                    <button
+                        type="button"
+                        className="btn-text dim trakt-code-hint"
+                        onClick={() => void copyCode()}
+                    >
+                        {t("trakt_login_code_hint", { code: deviceCode })}
+                    </button>
+                )}
+
+                {acct?.using_custom_client_id && (
+                    <div className="row">
+                        <div className="row-label">
+                            <div>
+                                {t("sys_trakt_credentials")}
+                                <span className="inline-tag">
+                                    {t("trakt_custom_client_tag")}
+                                </span>
+                            </div>
+                            <div className="row-desc">
+                                {t("sys_trakt_custom_client_desc")}
+                            </div>
+                        </div>
+                        {acct.has_builtin_client_id && (
+                            <div className="row-control">
+                                <button
+                                    type="button"
+                                    className="btn-text"
+                                    disabled={switching || awaiting || starting}
+                                    onClick={() => void switchToBuiltin()}
+                                >
+                                    {t("trakt_switch_builtin")}
+                                </button>
+                            </div>
+                        )}
+                    </div>
+                )}
+
+                {(invalidClient || acct?.has_effective_client_id === false) && (
+                    <div className="settings-note trakt-hint">
+                        {invalidClient
+                            ? acct?.has_builtin_client_id === false
+                                ? t("trakt_invalid_client_custom")
+                                : t("trakt_invalid_client")
+                            : t("trakt_no_client")}
+                    </div>
+                )}
+
                 <ToggleRow
                     label={t("sys_trakt_dup")}
                     desc={t("sys_trakt_dup_desc")}
@@ -4259,24 +4630,61 @@ function TraktSection({
                     onCommit={(v) => update("trakt", "duplicate_throttle_secs", v)}
                     onClamp={() => addToast(t("sys_trakt_dup_throttle_invalid"), true)}
                 />
-                <ButtonRow
-                    label={t("sync_test")}
-                    desc={t("sync_test_desc")}
-                    button={auth.testing ? t("sync_testing") : t("sync_test")}
-                    onClick={() => void auth.doTest()}
-                />
             </div>
 
-            {auth.confirmRefresh && (
-                <ConfirmModal
-                    title={t("sync_refresh_confirm_title")}
-                    message={t("sync_refresh_confirm_message")}
-                    confirmLabel={t("sync_refresh_confirm_ok")}
-                    cancelLabel={t("cache_confirm_cancel")}
-                    onConfirm={() => void auth.doRefresh()}
-                    onCancel={() => auth.setConfirmRefresh(false)}
-                />
-            )}
+            {/* Advanced: custom Trakt API application */}
+            <div className="settings-group">
+                <div
+                    className="row"
+                    style={{ cursor: "pointer" }}
+                    onClick={() => setAdvancedOpen((v) => !v)}
+                >
+                    <div className="row-label">
+                        <div>{t("trakt_advanced_title")}</div>
+                        <div className="row-desc">{t("trakt_advanced_desc")}</div>
+                    </div>
+                    <div className="row-control">
+                        <ChevronIcon open={advancedOpen} />
+                    </div>
+                </div>
+                {advancedOpen && (
+                    <>
+                        <InputRow
+                            label={t("sys_trakt_id")}
+                            desc={t("sys_trakt_id_desc")}
+                            value={cfg.trakt_client_id}
+                            placeholder={t("sys_trakt_id_placeholder")}
+                            mono
+                            onCommit={(v) => {
+                                // Changing the Client ID invalidates the token
+                                // and aborts any device-auth poll backend-side.
+                                authGenRef.current += 1;
+                                setStarting(false);
+                                setAwaiting(false);
+                                setDeviceCode(null);
+                                setInvalidClient(false);
+                                Promise.resolve(update("trakt", "client_id", v)).finally(
+                                    () => {
+                                        void refreshAccount();
+                                    },
+                                );
+                            }}
+                        />
+                        <InputRow
+                            label={t("sys_trakt_secret")}
+                            desc={t("sys_trakt_secret_desc")}
+                            value={cfg.trakt_client_secret}
+                            placeholder={t("sys_trakt_secret_placeholder")}
+                            mono
+                            onCommit={(v) => update("trakt", "client_secret", v)}
+                        />
+                    </>
+                )}
+            </div>
+
+            <div className="settings-note trakt-attribution">
+                {t("trakt_attribution")}
+            </div>
         </>
     );
 }

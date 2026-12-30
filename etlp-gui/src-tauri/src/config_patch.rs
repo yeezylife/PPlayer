@@ -42,6 +42,12 @@ pub fn patch_field(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("read config: {e}")),
     };
+    if !content.is_empty() {
+        // Refuse to edit a file the app itself cannot parse: a hand-edited
+        // typo elsewhere must be surfaced, never silently rewritten.
+        etlp_config::Config::parse_toml(&content, path)
+            .map_err(|e| format!("parse config: {e}"))?;
+    }
 
     let mut doc = content
         .parse::<toml_edit::DocumentMut>()
@@ -302,6 +308,55 @@ log_level = \"info\"
         assert_eq!(
             std::fs::read(&path).expect("read preserved"),
             b"[emby]\nplayer = \"\xff\"\n"
+        );
+    }
+
+    #[test]
+    fn patch_gui_fields() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[gui]\nsilent_start = false\n").expect("write");
+
+        patch_field(
+            &path,
+            "gui",
+            "silent_start",
+            &serde_json::Value::Bool(true),
+        )
+        .expect("patch silent_start");
+        patch_field(
+            &path,
+            "gui",
+            "check_update",
+            &serde_json::Value::Bool(true),
+        )
+        .expect("patch check_update");
+
+        let content = std::fs::read_to_string(&path).expect("read");
+        assert!(content.contains("silent_start = true"));
+        assert!(content.contains("check_update = true"));
+    }
+
+    #[test]
+    fn patch_refuses_unparseable_config_and_preserves_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        // Syntactically valid TOML but semantically invalid for `Config`.
+        let broken = "[server]\nlisten_port = \"not-a-number\"\n";
+        std::fs::write(&path, broken).expect("write broken config");
+
+        let err = patch_field(
+            &path,
+            "dev",
+            "log_level",
+            &serde_json::Value::String("info".to_owned()),
+        )
+        .expect_err("unparseable config must be rejected");
+        assert!(err.contains("parse config"), "unexpected error: {err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read config"),
+            broken,
+            "broken config must remain untouched"
         );
     }
 

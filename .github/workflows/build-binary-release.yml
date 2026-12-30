@@ -51,6 +51,8 @@ jobs:
       - name: Build binary
         shell: bash
         run: bash scripts/build-${{ matrix.platform }}-binary.sh --arch ${{ matrix.arch }}
+        env:
+          KISEKI_TRAKT_CLIENT_ID: ${{ secrets.KISEKI_TRAKT_CLIENT_ID }}
 
 
       - uses: actions/setup-go@v6

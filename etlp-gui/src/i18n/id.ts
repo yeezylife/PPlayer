@@ -4,6 +4,7 @@ export const id: typeof zhCN = {
     ...zhCN,
     ov_recent_sync: "Sinkronisasi Terbaru",
     ov_recent_sync_clear: "Hapus",
+    ov_recent_sync_clear_failed: "Failed to clear recent sync history",
     ov_recent_sync_empty: "Tidak ada aktivitas sinkronisasi terbaru",
     ov_recent_sync_completed: "Sinkronisasi selesai",
     ov_recent_sync_backfill: "Pengisian riwayat",
@@ -14,6 +15,7 @@ export const id: typeof zhCN = {
     ov_recent_sync_open_link_tip: "Buka tautan",
     ov_recent_sync_multi_bgm: "{count} entri Bangumi",
     ov_recent_sync_movie: "Film",
+    ov_recent_sync_backfill_eps: "Diisi ulang {range}",
     ov_recent_sync_plus_eps: "+{count} ep.",
     sys_notifications: "Notifikasi",
     sys_sync_notify_mode: "Notifikasi Hasil Sinkronisasi",
@@ -25,22 +27,6 @@ export const id: typeof zhCN = {
 
     // App
     app_name: "Kiseki",
-
-    // Nav
-    nav_overview: "Ikhtisar",
-    nav_player: "Pemutar",
-    nav_version_prefer: "Versi",
-    nav_network: "Jaringan",
-    nav_config: "Konfigurasi",
-    nav_system: "Sistem",
-    nav_logs: "Log",
-    nav_sec_play: "Pemutaran",
-    nav_sec_settings: "Pengaturan",
-    nav_sec_sync: "Sinkronisasi",
-    nav_bangumi: "Bangumi",
-    nav_trakt: "Trakt",
-    nav_sec_debug: "Debug",
-    nav_download: "Unduhan",
 
     // Common
     add: "Tambah",
@@ -101,6 +87,21 @@ export const id: typeof zhCN = {
     pl_path_error: "Path tidak ditemukan — periksa input",
     pl_progress_support:
         "Pelaporan kemajuan: mpv / IINA didukung penuh — pembaruan real-time selama pemutaran, simpan posisi lanjut saat keluar, tandai sebagai ditonton, sinkronisasi dengan Trakt / Bangumi, dan pelacakan per episode. Pemutar lain hanya menyimpan posisi akhir dan menyinkronkan saat keluar, tanpa pelaporan real-time; VLC memutar seluruh musim secara berurutan, MPC dan dandanplay untuk satu episode, pembacaan posisi di PotPlayer hanya berfungsi di Windows",
+    pl_playback: "Pemutaran & Penandaan",
+    pl_completion_percent: "Ambang Selesai (%)",
+    pl_completion_percent_desc:
+        "Tandai sebagai sudah ditonton dan sinkronkan ke Bangumi / Trakt saat progres mencapai atau melewati persentase ini; di bawahnya, posisi disimpan untuk dilanjutkan (bawaan 90%, rentang 1–100).",
+    pl_completion_percent_invalid: "Ambang selesai harus antara 1 dan 100",
+    pl_resume_rewind_sec: "Mundur saat Melanjutkan (dtk)",
+    pl_resume_rewind_sec_desc:
+        "Detik yang dimundurkan saat menyimpan posisi lanjutan yang belum selesai; 0 menyimpan posisi berhenti yang tepat (bawaan 2, rentang 0–60).",
+    pl_resume_rewind_sec_invalid: "Mundur saat melanjutkan harus antara 0 dan 60 detik",
+    pl_chapters_priority: "Injeksi Bab Cloud (mpv)",
+    pl_chapters_priority_desc:
+        "Mengontrol cara penanda intro, kredit, dan bab Emby/Jellyfin diinjeksikan ke mpv: pertahankan bab tertanam dan injeksi hanya jika tidak ada (bawaan), selalu timpa dengan bab cloud, atau nonaktifkan.",
+    pl_chapters_priority_fallback: "Tertanam Dulu (Cadangan)",
+    pl_chapters_priority_override: "Cloud Dulu (Timpa)",
+    pl_chapters_priority_off: "Nonaktif",
 
     // Version prefer
     page_vp: "Preferensi Versi",
@@ -123,9 +124,6 @@ export const id: typeof zhCN = {
     vp_max_eps: "Maks. Episode Per Sesi",
     vp_max_eps_desc:
         "Episode dipotong ketika batas ini tercapai; 0 atau kosong berarti tidak terbatas (disarankan: 10–100)",
-    vp_last_ep: "Berhenti di Episode Terakhir",
-    vp_last_ep_desc:
-        "Aktif: saat memutar episode terakhir musim, daftar tidak dibuat dan hanya episode itu yang dibuka (tidak ada lagi setelahnya); Nonaktif: daftar selalu dibuat (saat ini + episode berikutnya)",
     vp_filter: "Sidik Jari Versi",
     vp_filter_desc:
         "Mengekstrak fitur versi dari jalur file yang sedang diputar sebagai «sidik jari». Hanya episode yang jalurnya cocok dengan set fitur yang persis sama yang ditambahkan ke daftar putar, mengunci seluruh musim ke versi yang sama. Contoh: jika regex cocok dengan «TeamX» dan «1080p» di file saat ini, hanya episode yang berisi kedua kata tersebut yang disertakan (kosong = nonaktif)",
@@ -223,32 +221,18 @@ export const id: typeof zhCN = {
     sys_trakt: "Scrobbling Trakt.tv",
     sys_trakt_sync_note:
         "Saat pemutaran selesai, tontonan Anda secara otomatis disinkronkan dengan Trakt: mencapai sekitar 80% atau lebih menandai episode sebagai ditonton, kurang dari itu tidak ditandai; episode lain dari musim yang sama yang telah Anda selesaikan di server media juga ditandai, tanpa menduplikasi yang sudah ada. Di bawah 80% posisi Anda disimpan untuk dilanjutkan nanti, dan episode berikutnya muncul di 'Lanjutkan Menonton'; memutar ulang episode yang sama mencatatnya lagi — apakah interval singkat diizinkan dikendalikan oleh toggle 'izinkan duplikat' di bawah.",
-    sys_trakt_dashboard: "Buka Dashboard Trakt",
     sys_trakt_enabled: "Aktifkan Sinkronisasi Trakt",
     sys_trakt_enabled_desc:
         "Jika mati, tidak ada data tontonan yang disinkronkan ke Trakt",
-    sys_trakt_setup_title: "Pengaturan",
-    sys_trakt_setup_step1:
-        "1. Masukkan Client ID Trakt (biarkan Client Secret kosong untuk aplikasi PKCE baru; isi keduanya untuk aplikasi lama atau kredensial publik yang kompatibel), atau buat aplikasi di Trakt: ",
-    sys_trakt_setup_link: "trakt.tv/oauth/applications",
-    sys_trakt_setup_step2:
-        '2. Saat membuat aplikasi, atur "Redirect uri" ke alamat di bawah ini (diperlukan untuk otorisasi PKCE tanpa secret; tidak perlu cocok saat memakai Client Secret dengan kode perangkat):',
-    sys_trakt_setup_step3:
-        '3. Setelah mengisi kolom di bawah, klik "Perbarui Otorisasi" di kanan atas lalu setujui di halaman yang terbuka.',
-    sys_trakt_setup_copy: "Salin",
-    sys_trakt_setup_copied: "Redirect URI disalin",
     sys_trakt_setup_copy_failed: "Gagal menyalin — pilih dan salin secara manual",
     sys_trakt_id: "Client ID",
     sys_trakt_id_desc:
-        "Diperoleh saat membuat aplikasi di trakt.tv — biarkan kosong untuk menonaktifkan",
-    sys_trakt_id_placeholder: "Biarkan kosong untuk menonaktifkan Trakt",
+        "Opsional: biarkan kosong untuk memakai login bawaan Kiseki; isi hanya jika memakai aplikasi Trakt Anda sendiri",
+    sys_trakt_id_placeholder: "Opsional: Client ID aplikasi Trakt Anda",
     sys_trakt_secret: "Client Secret",
     sys_trakt_secret_desc:
-        "Opsional: biarkan kosong untuk aplikasi PKCE baru; isi untuk menggunakan otorisasi kode perangkat lama",
-    sys_trakt_secret_placeholder: "Opsional (kosongkan untuk aplikasi PKCE)",
-    sys_trakt_user: "Nama Pengguna",
-    sys_trakt_user_desc: "Nama pengguna Trakt Anda (bukan nama tampilan)",
-    sys_trakt_user_placeholder: "mis. your_trakt_user",
+        "Opsional: hanya untuk aplikasi Trakt rahasia milik Anda; biarkan kosong untuk login kode perangkat tanpa kunci",
+    sys_trakt_secret_placeholder: "Opsional: Client Secret aplikasi Anda",
     sys_trakt_host: "Aktifkan Host",
     sys_trakt_host_desc:
         'Kata kunci host yang dipisahkan koma, kosong untuk menonaktifkan；mis. emby.local, 192.168.1；masukkan "." untuk mengaktifkan semua',
@@ -259,6 +243,8 @@ export const id: typeof zhCN = {
     sys_trakt_dup_throttle: "Throttle Penandaan Ulang (detik)",
     sys_trakt_dup_throttle_desc:
         "Aktif saat 'Izinkan Penandaan Ulang' dinonaktifkan: item yang sama diselesaikan lagi dalam jumlah detik ini hanya ditandai sekali. Minimum 120 detik",
+    sys_trakt_dup_throttle_invalid:
+        "Pembatasan harus antara 0 dan 2.592.000 detik (30 hari); diperbaiki otomatis",
     sys_bangumi: "Pelacakan Bangumi.tv",
     sys_bangumi_sync_note:
         "Saat pemutaran selesai, tontonan Anda secara otomatis disinkronkan dengan Bangumi: mencapai ≥ 80% menandai episode saat ini sebagai ditonton, kurang dari itu tidak ditandai; episode lain dari musim yang sama yang telah Anda selesaikan di server media juga ditambahkan, tanpa menduplikasi yang sudah ada. Jika tidak ada yang ditandai (< 80% dan tidak ada riwayat), karya diatur ke status 'sedang menonton' hanya jika durasi pemutaran efektif ≥ 20 detik, jika tidak dilewati untuk mencegah penambahan tidak sengaja.",
@@ -314,6 +300,11 @@ export const id: typeof zhCN = {
     bgm_history_follow_media_server: "Riwayat Mengikuti Server Media",
     bgm_history_follow_media_server_desc:
         "Saat satu musim server media memetakan ke beberapa koleksi Bangumi, koleksi sebelumnya yang ditandai telah diputar oleh server juga diisi. Saat nonaktif, hanya koleksi episode yang sedang ditonton yang diisi.",
+    bgm_date_preference: "Tanggal Tayang untuk Pencocokan Episode",
+    bgm_date_preference_desc:
+        "Sumber tanggal tayang untuk mencocokkan episode secara akurat saat musim di server media berbeda dari koleksi Bangumi (mis. arc terpisah, film, atau seri panjang berkelanjutan). TMDB memperbaiki nomor episode yang salah akibat metadata lokal.",
+    bgm_date_preference_emby: "Server Media (Bawaan)",
+    bgm_date_preference_tmdb: "TMDB",
     bgm_mark_watching: "Tandai Sedang Ditonton",
     bgm_mark_watching_desc:
         "Aktif: penayangan sebagian menandai karya sebagai sedang ditonton. Nonaktif: status diperbarui hanya setelah episode selesai ditonton.",
@@ -368,6 +359,28 @@ export const id: typeof zhCN = {
     cfg_restore_confirm_title: "Pulihkan Konfigurasi",
     cfg_restore_confirm_message:
         "Timpa konfigurasi saat ini dengan cadangan '{name}'? Tindakan ini tidak dapat dibatalkan.",
+    cfg_restore_progress_title: "Memulihkan konfigurasi",
+    cfg_restore_progress_message:
+        "Konfigurasi sedang ditulis dan diterapkan ke layanan lokal. Biarkan aplikasi tetap terbuka hingga selesai.",
+    cfg_restore_progress_label: "Menerapkan konfigurasi {progress}%",
+    cfg_restore_progress_waiting: "Menyelesaikan penerapan konfigurasi…",
+    cfg_restore_failed_title: "Pemulihan gagal",
+    cfg_restore_error_ack: "OK",
+    cfg_restore_error_read:
+        "File cadangan tidak dapat dibaca. Periksa apakah file masih ada dan dapat diakses.",
+    cfg_restore_error_zip:
+        "File cadangan tidak dapat diurai. Pilih zip cadangan konfigurasi yang valid.",
+    cfg_restore_error_missing_config:
+        "Cadangan tidak berisi konten konfigurasi. Pilih file cadangan yang benar.",
+    cfg_restore_error_invalid_config:
+        "Format konfigurasi dalam cadangan tidak valid. Konfigurasi saat ini tidak ditimpa.",
+    cfg_restore_error_write:
+        "Konfigurasi tidak dapat ditulis. Periksa ruang disk dan izin file, lalu coba lagi.",
+    cfg_restore_error_apply:
+        "Konfigurasi telah ditulis, tetapi tidak dapat diterapkan ke layanan lokal. Mulai ulang aplikasi dan periksa konfigurasi.",
+    cfg_restore_error_internal:
+        "Tugas pemulihan berhenti tak terduga. Mulai ulang aplikasi dan coba lagi.",
+    cfg_restore_error_generic: "Konfigurasi tidak dapat dipulihkan. Coba lagi nanti.",
     cfg_import_confirm_title: "Impor dan Pulihkan Konfigurasi",
     cfg_import_confirm_message:
         "Impor cadangan ini dan timpa konfigurasi saat ini? Tindakan ini tidak dapat dibatalkan.",
@@ -384,6 +397,11 @@ export const id: typeof zhCN = {
     cfg_update_auto: "Periksa Pembaruan Otomatis",
     cfg_update_auto_desc:
         "Periksa versi baru di GitHub saat startup dan tampilkan prompt di ikhtisar",
+    cfg_update_channel: "Saluran pembaruan",
+    cfg_update_channel_desc:
+        "Stable mengikuti rilis upstream; Nightly mengikuti build pengembangan sambil tetap menampilkan rilis stabil upstream yang lebih baru",
+    cfg_update_channel_stable: "Stable",
+    cfg_update_channel_nightly: "Nightly",
     cfg_update_check: "Periksa Sekarang",
     cfg_update_check_desc: "Periksa versi yang lebih baru di GitHub sekarang",
     cfg_update_checking: "Memeriksa…",
@@ -407,16 +425,14 @@ export const id: typeof zhCN = {
         "Verifikasi integritas paket gagal (SHA-256 tidak cocok). Pemasangan dibatalkan; silakan coba lagi.",
     ov_update_extracting: "Mengekstrak pembaruan…",
     ov_update_installing: "Memasang versi baru…",
+    ov_update_completed: "Diperbarui ke {version}",
+    ov_update_in_progress: "Pembaruan sudah berlangsung",
     sys_privacy: "Privasi",
     sys_no_progress: "Nonaktifkan Pelaporan Kemajuan",
     sys_no_progress_desc: "Jangan laporkan kemajuan pemutaran ke server Emby/Jellyfin",
-    sys_accent: "Warna Aksen",
-    sys_accent_desc:
-        "Warna sorotan antarmuka — memengaruhi tombol, status aktif, dan ikon",
-    sys_accent_auto: "Ikuti tema",
     sys_brand_logo: "Tampilkan Area Merek",
     sys_brand_logo_desc:
-        "Menyembunyikan logo dan nama merek di atas tab; menu otomatis naik",
+        "Menyembunyikan teks nama merek di samping ikon Kiseki pada bilah atas; ikonnya sendiri tetap tombol layanan lokal",
     sys_brand_name: "Nama Merek",
     sys_brand_name_desc:
         "Biarkan kosong untuk otomatis memakai nama merek bawaan yang dilokalkan",
@@ -431,16 +447,10 @@ export const id: typeof zhCN = {
         "Resolusi gambar terlalu rendah ({size}); minimal 512x512 diperlukan",
     sys_app_icon_invalid: "Pilih gambar PNG yang valid",
     sys_ui_style: "Gaya Visual",
-    sys_ui_style_desc: "Pilih dari palet warna gelap datar bawaan",
+    sys_ui_style_desc: "Gaya khas Kiseki (12 palet lama tetap tersedia)",
     sys_ui_style_classic: "Obsidian",
     sys_ui_style_charcoal: "Charcoal",
     sys_ui_style_slate: "Slate",
-    sys_accent_nav: "Warna Aksen di Bilah Samping",
-    sys_accent_nav_desc:
-        "Sorot item bilah samping aktif dengan warna aksen alih-alih latar netral",
-    sys_material_opacity: "Kekuatan Material",
-    sys_material_opacity_desc:
-        "0% menyatu dengan dasar jendela; 100% menampilkan material panel paling solid",
     sys_live_backdrop: "Blur Latar Langsung",
     sys_live_backdrop_desc:
         "Saat mati, aplikasi memakai material statis agar scroll tetap stabil; saat aktif, konten di balik jendela benar-benar diblur dan membutuhkan performa lebih tinggi",
@@ -465,6 +475,9 @@ export const id: typeof zhCN = {
     logs_clear: "Bersihkan",
     logs_clear_confirm: "Yakin bersihkan?",
     logs_clearing: "Membersihkan…",
+    logs_clear_failed: "Gagal membersihkan log",
+    logs_clear_failed_detail:
+        "Gagal membersihkan log: {kind}, tahap: {stage}, jalur: {path}",
     logs_bottom: "↓ Ke Bawah",
     logs_empty: "Menunggu output log…",
     logs_no_mpv: "Log mpv tidak ditemukan — klik 'Pilih Log mpv' untuk memuat",
@@ -510,6 +523,8 @@ export const id: typeof zhCN = {
     sys_bangumi_dup_throttle: "Waktu pembatasan penandaan duplikat (detik)",
     sys_bangumi_dup_throttle_desc:
         "Aktif saat Izinkan Penandaan Duplikat dinonaktifkan: entri yang sama dicatat maksimal sekali dalam detik ini; minimal 120 detik",
+    sys_bangumi_dup_throttle_invalid:
+        "Pembatasan harus antara 0 dan 2.592.000 detik (30 hari); diperbaiki otomatis",
 
     // TMDB
     sys_tmdb: "Integrasi TMDB",
@@ -518,4 +533,111 @@ export const id: typeof zhCN = {
         "Kunci API TMDB untuk mengambil metadata yang hilang dari server media saat sinkronisasi.",
     sys_tmdb_api_link: "Buat kunci API",
     sys_tmdb_key_placeholder: "",
+
+    // ── Brand refresh (v7) — English fallback ────────────────────────────────
+    nav_top_overview: "Trail",
+    nav_top_play: "Play",
+    nav_top_sync: "Sync",
+    nav_top_logs: "Logs",
+    nav_top_prefs: "Prefs",
+    sub_player: "Player",
+    sub_version_prefer: "Version & Subtitles",
+    sub_bangumi: "Bangumi",
+    sub_trakt: "Trakt",
+    sub_logs_app: "Kiseki Log",
+    sub_logs_mpv: "mpv Log",
+    sub_prefs_system: "System & Appearance",
+    sub_prefs_network: "Network & Paths",
+    sub_prefs_config: "Config File",
+    topbar_brand_running_tip: "Click to stop the local service ({addr} · up {uptime})",
+    topbar_brand_stopped_tip: "Click to start the local service",
+    sys_ui_style_kiseki: "Kiseki (default)",
+    sys_nav_style: "Topbar Navigation Style",
+    sys_nav_style_desc: "Soft capsule or borderless subtle glow",
+    sys_nav_style_boxed: "Soft capsule",
+    sys_nav_style_flat: "Borderless",
+    sys_bg_atmos: "Background Atmosphere",
+    sys_bg_atmos_desc: "Clean / faint corner haze / blurred top mist",
+    sys_bg_atmos_none: "Clean (default)",
+    sys_bg_atmos_corners: "Faint corner haze",
+    sys_bg_atmos_mist: "Blurred top mist",
+    sys_motion_level: "Motion",
+    sys_motion_level_desc:
+        "Controls the logo orbit and view transitions; always follows the system reduced-motion setting",
+    sys_motion_level_flow10: "Standard (slow ambient orbit)",
+    sys_motion_level_instant: "Only on start / stop",
+    sys_motion_level_static: "Reduced (static)",
+    sys_topbar_status: "Show port and uptime in the topbar",
+    sys_topbar_status_desc:
+        "Shows the local address and uptime next to the Kiseki icon; when off they stay in the hover tooltip",
+    net_proxy_section: "Proxy",
+    net_download_section: "Download & Preload",
+    ov_day_today: "Today",
+    ov_day_yesterday: "Yesterday",
+    ov_recent_sync_partial: "Partial sync",
+    ov_target_unmatched: "Unmatched · bind mapping",
+    ov_target_search: "Search",
+    ov_target_backfill_items: "+{count} backfilled",
+    ov_diag_copy: "Copy diagnostic",
+    ov_diag_copy_tip: "Copy a sanitized diagnostic snapshot for bug reports",
+    ov_diag_copied: "Diagnostic copied",
+    ov_diag_copy_failed: "Failed to copy diagnostic",
+    ov_empty_stopped_title: "Local service stopped",
+    ov_empty_stopped_sub:
+        "Click the Kiseki icon in the top-left corner to start the local service again.",
+    ov_empty_waiting_title: "Waiting for your trail",
+    ov_empty_waiting_sub:
+        "Start playing on Emby or Jellyfin in your browser and sync records will quietly gather here.",
+    ov_empty_ready_title: "Local bridge ready",
+    ov_empty_ready_sub:
+        "No sync service is enabled, so Kiseki simply hands browser playback to your local player.",
+    ov_empty_ready_cta: "Enable Bangumi / Trakt sync →",
+    logs_diag_copy: "Copy recent failure diagnostic",
+    logs_diag_copy_tip:
+        "Copy the sanitized Markdown snapshot of the latest Bangumi failure",
+    logs_diag_copied: "Diagnostic copied",
+    logs_diag_none: "No recent failure diagnostic to copy",
+    test_connection: "Test connection",
+    sys_trakt_connection: "Trakt Connection",
+    sys_trakt_connection_desc:
+        "Sign in with the built-in Kiseki app in one click — no keys required",
+    sys_trakt_credentials: "Trakt Credentials",
+    sys_trakt_custom_client_desc: "Currently using the app you registered on Trakt",
+    trakt_login: "Sign in to Trakt",
+    trakt_login_waiting: "Waiting for browser confirmation…",
+    trakt_login_cancel: "Cancel",
+    trakt_login_code_hint: "If the code is not filled in: {code} (click to copy)",
+    trakt_login_opened: "Activation page opened in your browser — please confirm",
+    trakt_login_failed: "Trakt sign-in failed",
+    trakt_code_copied: "Code copied",
+    trakt_connected: "Connected",
+    trakt_connected_user: "Connected · @{username}",
+    trakt_reauth: "Sign in again",
+    trakt_switch_builtin: "Switch to built-in Kiseki login",
+    trakt_switched_builtin: "Switched to the built-in Kiseki login",
+    trakt_custom_client_tag: "Custom Client ID",
+    trakt_advanced_title: "Advanced: use a custom Trakt API app",
+    trakt_advanced_desc:
+        "Only needed if you want to use an app you registered on trakt.tv",
+    trakt_invalid_client:
+        "This Client ID is no longer valid — switch to the built-in Kiseki login in one click.",
+    trakt_invalid_client_custom:
+        "This Client ID is no longer valid — check the Client ID and Client Secret of your own Trakt app under Advanced.",
+    trakt_no_client:
+        "This build ships without a Trakt Client ID; enter your own app Client ID here.",
+    trakt_attribution: "Kiseki uses Trakt but is not endorsed or certified by Trakt.",
+    trakt_status_expired: "The code expired, please sign in again",
+    trakt_status_denied: "Authorization was denied in the browser",
+    trakt_status_error: "Something went wrong during authorization",
+
+    // Settings polish
+    field_reveal: "Show / hide",
+    tag_expand_more: "+{count} ▾",
+    tag_collapse: "Collapse ▴",
+    bgm_test_short: "Test",
+    bgm_group_sync: "Matching & Sync",
+    bgm_group_mapping: "Custom Subject Mapping",
+    bgm_group_advanced: "Advanced",
+    trakt_not_connected_title: "Trakt account not connected",
+    trakt_not_connected_desc: "Sign in to sync your viewing history automatically",
 };

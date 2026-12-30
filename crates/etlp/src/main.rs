@@ -11,7 +11,7 @@
 
 mod cli;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -19,15 +19,18 @@ use clap::Parser as _;
 use tokio::net::TcpListener;
 use tower::Layer as _;
 use tower_http::normalize_path::NormalizePathLayer;
-use tracing::info;
+use tracing::{info, warn};
 
-use etlp_config::Config;
+use etlp_config::{CONFIG_FILE_NAME, Config, ConfigError};
 use etlp_download::{
     DEFAULT_MAX_CONCURRENT, DEFAULT_MAX_PER_DOMAIN, DownloadManager,
 };
 use etlp_logging::{LogRotation, Masker, init as init_logging};
 use etlp_net::HttpClientBuilder;
-use etlp_server::{AppState, build_router, platform};
+use etlp_server::router::{
+    MIN_HTTP_SERVER_TOKEN_LEN, http_server_token_acceptable, is_loopback_ip,
+};
+use etlp_server::{AppState, build_router_for_bind, platform};
 
 use cli::{Cli, Commands};
 
@@ -60,9 +63,15 @@ async fn main() {
         return;
     }
 
-    // Resolve the config file, searching XDG dirs and generating a default if
-    // none exists.
-    let config_path = resolve_config(&cli);
+    // Resolve the config file, searching XDG dirs and generating a default only
+    // when no config exists yet.
+    let config_path = match resolve_config(&cli) {
+        Ok(path) => path,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    };
     let config = match Config::load_file(&config_path) {
         Ok(c) => c,
         Err(e) => {
@@ -112,11 +121,7 @@ async fn main() {
     );
 
     if config.dev.kill_process_at_start {
-        let _ = etlp_server::platform::kill_matching_processes(
-            r"(embyToLocalPlayer\.py|autohotkey_tool|mpv.*exe|mpc-.*exe|\
-              vlc\.exe|PotPlayer.*exe|/IINA|/VLC|/mpv)",
-            r"(tmux|greasyfork|github)",
-        );
+        platform::kill::kill_player_processes();
     }
 
     let cert_verify = !config.dev.skip_certificate_verify;
@@ -163,12 +168,29 @@ async fn main() {
     );
     dl_manager.start_update_db_loop(30);
 
+    let port = resolve_port(&cli, &config);
+    let http_token = config.dev.http_server_token.clone();
+    // Fail closed before binding: a non-loopback bind guarded by a
+    // short token would look protected while being trivially
+    // guessable, so refuse to start until it is lengthened/removed.
+    if let Err(e) = check_bind_token(cli.host, http_token.as_deref()) {
+        warn!("{e}");
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
     let state =
         Arc::new(AppState::new(config, dl_manager, http_client, data_dir));
 
-    let addr: SocketAddr = format!("{}:{}", cli.host, cli.port)
-        .parse()
-        .unwrap_or(SocketAddr::from(([127, 0, 0, 1], 58000)));
+    // Recover orphaned player sessions exactly once per process, after the
+    // shared state exists and before serving requests.
+    let recover_state = state.clone();
+    tokio::spawn(async move {
+        etlp_server::routes::play::recover_active_sessions(recover_state).await;
+    });
+
+    // `cli.host` is a parsed IP literal (clap rejects anything else),
+    // so there is no silent fallback to loopback here.
+    let addr = SocketAddr::new(cli.host, port);
 
     let listener = match TcpListener::bind(addr).await {
         Ok(l) => l,
@@ -178,9 +200,41 @@ async fn main() {
         }
     };
 
+    if is_loopback_ip(addr.ip()) {
+        if http_token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            // The token does not guard loopback peers — including a
+            // reverse proxy/tunnel forwarding from loopback, whose
+            // clients would all inherit full local trust unchecked.
+            warn!(
+                "binding loopback {addr} with dev.http_server_token set: \
+                 the token only guards /send_media_file here; loopback \
+                 peers (including any reverse proxy/tunnel forwarding \
+                 to this port) are trusted without it — do not expose \
+                 this port through a proxy/tunnel unless the proxy \
+                 authenticates every client itself"
+            );
+        }
+    } else if http_server_token_acceptable(http_token.as_deref()) {
+        warn!(
+            "binding non-loopback {addr} over plain HTTP: remote peers \
+             must present dev.http_server_token (Authorization: Bearer \
+             or ?token=) for every route except the health probe; the \
+             token and payloads cross the network unencrypted, so use \
+             this only on a trusted LAN/VPN"
+        );
+    } else {
+        warn!(
+            "binding non-loopback {addr} without dev.http_server_token: \
+             remote peers will be rejected (health probe excepted); \
+             set dev.http_server_token (at least \
+             {MIN_HTTP_SERVER_TOKEN_LEN} characters, ideally a long \
+             random value) to allow authenticated remote access over \
+             plain HTTP on a trusted LAN/VPN"
+        );
+    }
     info!("serving at http://{addr}");
 
-    let router = build_router(state);
+    let router = build_router_for_bind(state, addr.ip());
     // NormalizePathLayer must wrap the entire Router as the outermost service
     // so it strips trailing slashes BEFORE axum's routing logic runs.
     // Router::layer() only wraps matched route handlers, so it cannot affect
@@ -195,41 +249,81 @@ async fn main() {
     }
 }
 
-/// Locate the config file, searching XDG dirs and generating a default if absent.
-fn resolve_config(cli: &Cli) -> PathBuf {
+/// Refuse a non-loopback bind whose configured token is present but
+/// too short to guard remote access. No token at all is allowed (the
+/// guard then rejects every remote peer), as is any token on a
+/// loopback bind (it only guards `/send_media_file` there).
+fn check_bind_token(
+    bind_ip: IpAddr,
+    token: Option<&str>,
+) -> Result<(), String> {
+    let configured = token.is_some_and(|t| !t.trim().is_empty());
+    if !is_loopback_ip(bind_ip)
+        && configured
+        && !http_server_token_acceptable(token)
+    {
+        return Err(format!(
+            "refusing to bind non-loopback {bind_ip}: \
+             dev.http_server_token is shorter than \
+             {MIN_HTTP_SERVER_TOKEN_LEN} characters; set a long random \
+             token (or remove it to reject all remote peers)"
+        ));
+    }
+    Ok(())
+}
+
+/// Locate the config file, searching XDG dirs and generating a default only
+/// when the selected directory has no config yet. Parse/IO errors surface via
+/// the subsequent load instead of being overwritten or silently ignored.
+fn resolve_config(cli: &Cli) -> Result<PathBuf, String> {
     // Explicit --config-file / --config-dir flags take priority.
     if let Some(file) = &cli.config_file {
-        return file.clone();
+        return Ok(file.clone());
     }
-    if let Some(dir) = &cli.config_dir
-        && let Ok(c) = Config::load_from_dir(dir)
-    {
-        return c.path().to_path_buf();
+    if let Some(dir) = &cli.config_dir {
+        return resolve_config_in_dir(dir);
     }
 
     // Search XDG / platform config dir.
     if let Some(cfg_dir) = platform::config_dir() {
-        if let Ok(c) = Config::load_from_dir(&cfg_dir) {
-            return c.path().to_path_buf();
-        }
-        // Nothing found — generate a default config.
-        let default = cfg_dir.join("config.toml");
-        match Config::write_default(&default) {
-            Ok(()) => {
-                eprintln!(
-                    "no config found; created default at {}",
-                    default.display()
-                );
-                return default;
-            }
-            Err(e) => {
-                eprintln!("could not write default config: {e}");
-            }
-        }
+        return resolve_config_in_dir(&cfg_dir);
     }
 
     // Last resort: current directory.
-    PathBuf::from("config.toml")
+    Ok(PathBuf::from(CONFIG_FILE_NAME))
+}
+
+/// Resolve `config.toml` inside `dir`, creating a default only when absent.
+///
+/// Existing files that fail to read or parse are returned as their path so the
+/// caller's load reports the real error without touching the original file.
+fn resolve_config_in_dir(dir: &std::path::Path) -> Result<PathBuf, String> {
+    match Config::load_from_dir(dir) {
+        Ok(c) => Ok(c.path().to_path_buf()),
+        Err(ConfigError::NotFound(_)) => {
+            let default = dir.join(CONFIG_FILE_NAME);
+            Config::write_default(&default).map_err(|e| {
+                format!(
+                    "could not write default config {}: {e}",
+                    default.display()
+                )
+            })?;
+            eprintln!(
+                "no config found; created default at {}",
+                default.display()
+            );
+            Ok(default)
+        }
+        Err(_) => Ok(dir.join(CONFIG_FILE_NAME)),
+    }
+}
+
+/// Resolve the listen port: explicit `--port` wins, otherwise the configured
+/// `[server].listen_port` (already clamped to a valid `u16` range at load).
+fn resolve_port(cli: &Cli, config: &Config) -> u16 {
+    cli.port.unwrap_or_else(|| {
+        u16::try_from(config.server.listen_port).unwrap_or(58_000)
+    })
 }
 
 async fn run_command(
@@ -299,28 +393,48 @@ async fn run_trakt_auth(
         .or_else(|_| Config::load_from_dir(std::path::Path::new(".")))
         .ok();
 
-    let client_id = config
-        .as_ref()
-        .map(|c| c.trakt.client_id.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("TRAKT_CLIENT_ID").ok())
-        .ok_or(
-            "trakt client_id required (set in config [trakt].client_id or \
-             TRAKT_CLIENT_ID env var)",
-        )?;
-
-    let client_secret = config
-        .as_ref()
-        .map(|c| c.trakt.client_secret.trim().to_owned())
+    // Client ID precedence: explicit `TRAKT_CLIENT_ID` env var for CLI usage
+    // first, then the effective configured/built-in value from `[trakt]`.
+    let client_id = std::env::var("TRAKT_CLIENT_ID")
+        .ok()
+        .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .or_else(|| {
-            std::env::var("TRAKT_CLIENT_SECRET")
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
+            config
+                .as_ref()
+                .and_then(|c| c.trakt.effective_client_id())
+                .map(str::to_owned)
         })
-        .unwrap_or_default();
+        .ok_or(
+            "trakt client_id required (set TRAKT_CLIENT_ID env var, \
+             [trakt].client_id in config, or use a build with the built-in \
+             Kiseki Client ID)",
+        )?;
 
+    // A `client_secret` only belongs to a personal application: never forward
+    // one alongside the built-in public Kiseki `Client ID`.
+    let using_builtin_client_id = etlp_config::TRAKT_BUILTIN_CLIENT_ID
+        .map(str::trim)
+        .is_some_and(|builtin| builtin == client_id);
+    let client_secret = if using_builtin_client_id {
+        String::new()
+    } else {
+        config
+            .as_ref()
+            .map(|c| c.trakt.effective_client_secret().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("TRAKT_CLIENT_SECRET")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_default()
+    };
+
+    // Legacy `[trakt].user_name`, forwarded for backwards compatibility only:
+    // history lookups target the authorized account (`users/me/...`), so an
+    // empty value is perfectly valid.
     let user_name = config
         .as_ref()
         .map(|c| c.trakt.user_name.clone())
@@ -342,6 +456,10 @@ async fn run_trakt_auth(
         platform::data_dir().unwrap_or_else(|| working_dir.to_path_buf());
     let _ = std::fs::create_dir_all(&token_dir);
     let token_path = token_dir.join(TraktApi::TOKEN_FILE_NAME);
+    // Env/config-supplied ID is the user's own app; only the
+    // compile-time built-in ID counts as non-custom (legacy
+    // unbound tokens stay usable under the former, never the
+    // latter).
     let mut api = TraktApi::new(
         &client_id,
         &client_secret,
@@ -349,7 +467,8 @@ async fn run_trakt_auth(
         &token_path,
         TraktApi::DEFAULT_BASE_URL,
         sync_proxy,
-    )?;
+    )?
+    .with_custom_client_id(!using_builtin_client_id);
 
     let code_resp =
         device_flow_step(api.request_device_code(), &client_secret).await?;
@@ -376,7 +495,7 @@ async fn run_trakt_auth(
         &client_secret,
     )
     .await?;
-    api.save_token(&token)?;
+    api.save_token(&token).await?;
     println!(
         "Trakt authentication successful. Token saved to {}",
         token_path.display()
@@ -431,6 +550,26 @@ mod tests {
         std::io::Error::other(msg.to_owned())
     }
 
+    #[test]
+    fn bind_token_check_fails_closed_only_for_short_token_remote_bind() {
+        let remote: IpAddr = "0.0.0.0".parse().expect("ip");
+        let loopback: IpAddr = "127.0.0.1".parse().expect("ip");
+        let mapped_loopback: IpAddr = "::ffff:127.0.0.1".parse().expect("ip");
+        // Short token + non-loopback bind: refuse, naming the floor
+        // but never the token value.
+        let err = check_bind_token(remote, Some("s3cret"))
+            .expect_err("short token must be refused");
+        assert!(err.contains("16"), "{err}");
+        assert!(!err.contains("s3cret"), "{err}");
+        // No token (remote peers rejected by the guard), an acceptable
+        // token, and any token on loopback binds all start fine.
+        assert!(check_bind_token(remote, None).is_ok());
+        assert!(check_bind_token(remote, Some("  ")).is_ok());
+        assert!(check_bind_token(remote, Some("0123456789abcdef")).is_ok());
+        assert!(check_bind_token(loopback, Some("s3cret")).is_ok());
+        assert!(check_bind_token(mapped_loopback, Some("s3cret")).is_ok());
+    }
+
     #[tokio::test]
     async fn device_flow_step_empty_secret_adds_pkce_guidance() {
         // Both steps (device-code request, token poll) share this
@@ -481,5 +620,83 @@ mod tests {
         );
         assert!(prod.contains("device_flow_step(api.request_device_code()"));
         assert!(prod.contains("api.poll_device_token("));
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let dir = std::env::temp_dir()
+            .join(format!("kiseki-{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn explicit_config_file_is_returned_without_creating_it() {
+        let dir = temp_dir("config-file");
+        let path = dir.join("custom.toml");
+        let cli = Cli::try_parse_from([
+            "kiseki",
+            "--config-file",
+            path.to_str().expect("utf8 path"),
+        ])
+        .expect("parse cli");
+        assert_eq!(resolve_config(&cli), Ok(path.clone()));
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn explicit_missing_config_dir_creates_default() {
+        let dir = temp_dir("config-dir-missing");
+        let cli = Cli::try_parse_from([
+            "kiseki",
+            "--config-dir",
+            dir.to_str().expect("utf8 path"),
+        ])
+        .expect("parse cli");
+        let resolved = resolve_config(&cli).expect("resolve");
+        assert_eq!(resolved, dir.join("config.toml"));
+        assert!(Config::load_file(&resolved).is_ok());
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn explicit_invalid_config_dir_surfaces_path_without_overwrite() {
+        let dir = temp_dir("config-dir-invalid");
+        let path = dir.join("config.toml");
+        let original = "[emby]\nplayer = ";
+        std::fs::write(&path, original).expect("write invalid config");
+        let cli = Cli::try_parse_from([
+            "kiseki",
+            "--config-dir",
+            dir.to_str().expect("utf8 path"),
+        ])
+        .expect("parse cli");
+        let resolved = resolve_config(&cli).expect("resolve");
+        assert_eq!(resolved, path);
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read config"),
+            original
+        );
+        assert!(matches!(
+            Config::load_file(&path),
+            Err(ConfigError::Parse { .. })
+        ));
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn port_prefers_explicit_cli_value_over_config() {
+        let mut config = Config::with_defaults(PathBuf::from("config.toml"));
+        config.server.listen_port = 58_123;
+        let cli = Cli::try_parse_from(["kiseki"]).expect("parse cli");
+        assert_eq!(resolve_port(&cli, &config), 58_123);
+
+        let cli = Cli::try_parse_from(["kiseki", "--port", "1234"])
+            .expect("parse cli");
+        assert_eq!(resolve_port(&cli, &config), 1234);
     }
 }

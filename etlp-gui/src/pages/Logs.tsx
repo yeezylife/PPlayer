@@ -2,6 +2,7 @@ import {
     memo,
     useState,
     useEffect,
+    useLayoutEffect,
     useRef,
     useCallback,
     useDeferredValue,
@@ -12,6 +13,15 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { useI18n } from "../i18n";
 import { useDocumentVisible } from "../hooks/useDocumentVisible";
 import { maskSensitive } from "../logMask";
+import {
+    appendCappedLogLines,
+    createLogLoadGuard,
+    isNearLogBottom,
+    isSameLogBufferIdentity,
+    logAppendCap,
+    logBufferIdentity,
+    prependCappedLogLines,
+} from "./logLoadLogic";
 
 interface LogResponse {
     lines: string[];
@@ -49,9 +59,30 @@ const MPV_CUSTOM_KEY = "logs_mpv_custom_path";
 const POLL_MS = 800;
 // One page = newest 200 lines; older pages are fetched on scroll-up.
 const PAGE_SIZE = 200;
-// Hard cap on rendered lines so the DOM stays bounded even after live tailing
-// and several older pages; trimming only happens at the bottom (live append).
+// Caps on rendered lines so the DOM stays bounded even after live tailing
+// and several older pages (see logLoadLogic.ts). While pinned to the
+// bottom, live appends trim the oldest end back to MAX_LINES. While
+// scrolled up reading, appends must not trim under the reader — the
+// viewport would jump by the trimmed height — so the buffer may grow to
+// the separate HARD_MAX_LINES bound, and only there does trimming resume.
+// Older-page prepends (a scrolled-up activity) likewise cap at the hard
+// bound, trimming the newest end; returning to the bottom lets the next
+// append trim back to MAX_LINES.
 const MAX_LINES = 3000;
+const HARD_MAX_LINES = MAX_LINES * 2;
+
+/**
+ * One buffered log row. `id` is assigned once when the row enters
+ * the buffer and never reused, so React keys (and the memoized
+ * line view) track the row itself through prepends and cap
+ * trims — an index key would shift every row onto its
+ * neighbour's component on each older page, re-parsing the
+ * whole buffer.
+ */
+interface LogEntry {
+    id: number;
+    raw: string;
+}
 
 // Parse a tracing/log4rs formatted line.
 // Expected formats:
@@ -111,17 +142,17 @@ function parseLine(raw: string): ParsedLine {
     return { time: "", level: "raw", content: raw };
 }
 
-const LogLineView = memo(function LogLineView({ raw }: { raw: string }) {
+const LogLineView = memo(function LogLineView({ id, raw }: { id: number; raw: string }) {
     const p = parseLine(raw);
     if (p.level === "raw") {
         return (
-            <div className="log-line">
+            <div className="log-line" data-log-id={id}>
                 <span className="log-content">{raw}</span>
             </div>
         );
     }
     return (
-        <div className="log-line">
+        <div className="log-line" data-log-id={id}>
             {p.time && <span className="log-time">{p.time.slice(11)}</span>}
             <span className={`log-badge log-badge-${p.level}`}>
                 {p.level.toUpperCase()}
@@ -165,7 +196,7 @@ export default function Logs({
     addToast: (message: string, error?: boolean) => void;
 }) {
     const t = useI18n();
-    const [lines, setLines] = useState<string[]>([]);
+    const [lines, setLines] = useState<LogEntry[]>([]);
     const [autoScroll, setAutoScroll] = useState(true);
     const [filter, setFilter] = useState("");
     // Display-only anonymous mode; persisted so it survives a tab switch.
@@ -173,6 +204,11 @@ export default function Logs({
     const [paths, setPaths] = useState<LogPaths | null>(null);
     const [loadingOlder, setLoadingOlder] = useState(false);
     const [hasOlder, setHasOlder] = useState(false);
+    // Bumped by a successful clear to restart the init/poll
+    // effect: the reset buffer is uninitialized, so the tail page
+    // must reload (with its cursors) instead of the poll pulling
+    // the whole file from byte 0 with paging dead at oldest = 0.
+    const [reloadNonce, setReloadNonce] = useState(0);
     const [clearing, setClearing] = useState(false);
     const [confirmClear, setConfirmClear] = useState(false);
     const [copyingDiag, setCopyingDiag] = useState(false);
@@ -194,9 +230,39 @@ export default function Logs({
     // synchronous gate so high-frequency wheel events cannot queue many
     // read_log_before IPC calls before `loadingOlder` renders.
     const loadingOlderRef = useRef(false);
-    const loadEpochRef = useRef(0);
+    // Shared epoch + tail in-flight guard for every read racing the
+    // buffer (initial page, live poll, older pages): a source switch
+    // or a clear invalidates it, so a read started against the old
+    // buffer discards its rows and cursor instead of appending them
+    // to the new one (see logLoadLogic.ts).
+    const loadGuardRef = useRef(createLogLoadGuard());
+    // Monotonic row-id source, never reset: ids stay unique
+    // across source switches and clears, so a row from the new
+    // buffer can never inherit a dead row's component.
+    const lineIdRef = useRef(0);
+    const assignEntries = useCallback(
+        (rawLines: readonly string[]): LogEntry[] =>
+            rawLines.map((raw) => ({ id: ++lineIdRef.current, raw })),
+        [],
+    );
     const scrollRafRef = useRef<number | null>(null);
     const confirmClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    // Drop the buffer for a different log file. Invalidating the
+    // guard first makes every read still in flight against the old
+    // file discard its rows/cursor on resolution; the loading-older
+    // flag is reset here because that read's own cleanup only runs
+    // while its epoch is current.
+    const resetLogBuffer = useCallback(() => {
+        loadGuardRef.current.invalidate();
+        loadingOlderRef.current = false;
+        posRef.current = 0;
+        oldestRef.current = 0;
+        initializedRef.current = false;
+        setLines([]);
+        setHasOlder(false);
+        setLoadingOlder(false);
+    }, []);
 
     const resetConfirmClear = useCallback(() => {
         if (confirmClearTimerRef.current !== null) {
@@ -230,77 +296,155 @@ export default function Logs({
     // The mpv log to read: a user-picked file wins over the config default.
     const effectiveMpvPath = mpvCustomPath ?? paths?.mpv_log ?? null;
 
-    // Append newly-written lines (live tail). Trims from the top only while the
-    // user is at the bottom, so scrolling up to read older pages is not undone.
+    // Identity of the buffer on screen, for a clear resolving after
+    // the user switched source mid-invoke (see logLoadLogic.ts).
+    // Layout-updated, so the ref already names the new source when
+    // the passive buffer reset / reload runs and before any clear
+    // continuation can observe the switch.
+    const bufferIdentityRef = useRef(logBufferIdentity(source, effectiveMpvPath));
+    useLayoutEffect(() => {
+        bufferIdentityRef.current = logBufferIdentity(source, effectiveMpvPath);
+    }, [source, effectiveMpvPath]);
+
+    // Mirror of the filter for fetchTail, whose stable callback
+    // must see the filter as of append time without restarting
+    // the poll effect on every keystroke. Layout-updated like
+    // the buffer identity, so a poll resolving after the user
+    // typed (or cleared) a filter caps against the new state.
+    const filterActiveRef = useRef(false);
+    useLayoutEffect(() => {
+        filterActiveRef.current = filter !== "";
+    }, [filter]);
+
+    // Append newly-written lines (live tail). Trims from the top only while
+    // the user is at the bottom (hard cap aside), so scrolling up to read
+    // older pages is not undone by the viewport jumping. The at-bottom test
+    // reads the DOM synchronously at append time, not the autoScroll state:
+    // that state lags a scroll by a frame, and a poll landing in the gap
+    // would trim under a reader who just scrolled up.
+    // The cursor is read and advanced here, under the guard, rather than by
+    // the caller: a read that resolves after a source switch or clear must
+    // neither append its rows nor overwrite the reset cursor with its stale
+    // offset, and a poll tick overlapping a slow read is skipped instead of
+    // re-reading (and re-appending) from the same cursor.
     const fetchTail = useCallback(
-        async (since: number, path: string | null): Promise<number> => {
+        async (path: string | null) => {
+            const guard = loadGuardRef.current;
+            const epoch = guard.currentEpoch();
+            if (!guard.tryBeginTail(epoch)) return;
             try {
                 const resp = await invoke<LogResponse>("get_log_lines", {
-                    sinceBytes: since,
+                    sinceBytes: posRef.current,
                     path,
                 });
+                if (!guard.isCurrent(epoch)) return;
                 if (resp.lines.length > 0) {
-                    setLines((prev) => {
-                        const merged = [...prev, ...resp.lines];
-                        return merged.length > MAX_LINES
-                            ? merged.slice(-MAX_LINES)
-                            : merged;
-                    });
+                    const entries = assignEntries(resp.lines);
+                    // Hard cap unless visibly pinned to the
+                    // unfiltered bottom: hidden (zeroed metrics)
+                    // and filtered views cannot prove the reader
+                    // is at the buffer's bottom (see logAppendCap).
+                    const cap = logAppendCap(
+                        bodyRef.current,
+                        filterActiveRef.current,
+                        MAX_LINES,
+                        HARD_MAX_LINES,
+                    );
+                    setLines((prev) => appendCappedLogLines(prev, entries, cap));
                 }
-                return resp.next_bytes;
+                posRef.current = resp.next_bytes;
             } catch {
-                return since;
+                /* ignore: the next poll retries from the same cursor */
+            } finally {
+                guard.endTail(epoch);
             }
         },
-        [],
+        [assignEntries],
     );
 
     // Load an older page (scroll-up), preserving the visual scroll position by
     // restoring the distance from the bottom after the prepend.
-    const loadOlder = useCallback(async (path: string | null) => {
-        if (loadingOlderRef.current || oldestRef.current <= 0) {
-            setHasOlder(oldestRef.current > 0);
-            return;
-        }
-        loadingOlderRef.current = true;
-        setLoadingOlder(true);
-        const epoch = loadEpochRef.current;
-        const el = bodyRef.current;
-        const prevHeight = el?.scrollHeight ?? 0;
-        const prevTop = el?.scrollTop ?? 0;
-        try {
-            const resp = await invoke<BeforeResponse>("read_log_before", {
-                beforeBytes: oldestRef.current,
-                maxLines: PAGE_SIZE,
-                path,
-            });
-            if (epoch !== loadEpochRef.current) return;
-            if (resp.lines.length > 0) {
-                oldestRef.current = resp.start_bytes;
-                setHasOlder(resp.start_bytes > 0);
-                setLines((prev) => [...resp.lines, ...prev]);
-                // Restore scroll so the viewport stays on the same lines.
-                requestAnimationFrame(() => {
-                    const node = bodyRef.current;
-                    if (node) {
-                        node.scrollTop = node.scrollHeight - prevHeight + prevTop;
-                    }
+    const loadOlder = useCallback(
+        async (path: string | null) => {
+            if (loadingOlderRef.current || oldestRef.current <= 0) {
+                setHasOlder(oldestRef.current > 0);
+                return;
+            }
+            loadingOlderRef.current = true;
+            setLoadingOlder(true);
+            const guard = loadGuardRef.current;
+            const epoch = guard.currentEpoch();
+            // Anchor on the first rendered row: the prepend grows the
+            // buffer above it and the cap trims below it, so restoring
+            // by scrollHeight delta would undershoot by the trimmed
+            // height. The row's stable id finds it again after render.
+            const el = bodyRef.current;
+            const anchorEl = el?.querySelector<HTMLElement>("[data-log-id]");
+            const anchorId = anchorEl?.dataset.logId;
+            const anchorOffset =
+                el && anchorEl
+                    ? anchorEl.getBoundingClientRect().top -
+                      el.getBoundingClientRect().top
+                    : null;
+            try {
+                const resp = await invoke<BeforeResponse>("read_log_before", {
+                    beforeBytes: oldestRef.current,
+                    maxLines: PAGE_SIZE,
+                    path,
                 });
-            } else {
-                setHasOlder(false);
+                if (!guard.isCurrent(epoch)) return;
+                if (resp.lines.length > 0) {
+                    oldestRef.current = resp.start_bytes;
+                    setHasOlder(resp.start_bytes > 0);
+                    const entries = assignEntries(resp.lines);
+                    // Hard cap, not MAX_LINES: paging happens
+                    // scrolled up, where the buffer may already
+                    // hold up to HARD_MAX_LINES; capping the
+                    // prepend at MAX_LINES would drop half the
+                    // newest rows in one page instead of the
+                    // page-sized slice the cap exists to trim.
+                    setLines((prev) =>
+                        prependCappedLogLines(entries, prev, HARD_MAX_LINES),
+                    );
+                    // Restore scroll so the viewport stays on the same
+                    // lines: shift by however far the anchor row moved.
+                    // A filter change mid-load may have removed it; then
+                    // the scroll position is the filter's to decide.
+                    requestAnimationFrame(() => {
+                        const node = bodyRef.current;
+                        if (!node || anchorId === undefined || anchorOffset === null) {
+                            return;
+                        }
+                        const anchor = node.querySelector<HTMLElement>(
+                            `[data-log-id="${anchorId}"]`,
+                        );
+                        if (!anchor) return;
+                        node.scrollTop +=
+                            anchor.getBoundingClientRect().top -
+                            node.getBoundingClientRect().top -
+                            anchorOffset;
+                    });
+                } else {
+                    setHasOlder(false);
+                }
+            } catch {
+                /* ignore: paging is best-effort */
+            } finally {
+                // A stale epoch's flag was already reset by the source
+                // switch / clear that invalidated it; clearing it here
+                // could drop a newer read's hold.
+                if (guard.isCurrent(epoch)) {
+                    loadingOlderRef.current = false;
+                    setLoadingOlder(false);
+                }
             }
-        } catch {
-            /* ignore: paging is best-effort */
-        } finally {
-            if (epoch === loadEpochRef.current) {
-                loadingOlderRef.current = false;
-                setLoadingOlder(false);
-            }
-        }
-    }, []);
+        },
+        [assignEntries],
+    );
 
-    // Empty the active log file on disk, then reset the view to match. The live
-    // poll keeps running and will pick up anything written afterwards.
+    // Empty the active log file on disk, then reset the view to match: the
+    // tail page reloads against the cleared file and the live poll resumes
+    // from its cursor, picking up anything written afterwards.
     const clearLog = useCallback(async () => {
         if (clearing) return;
         const logPath = source === "mpv" ? effectiveMpvPath : null;
@@ -308,6 +452,10 @@ export default function Logs({
             setLines([]);
             return;
         }
+        // The file this clear empties, captured before the invoke:
+        // the closure's source/path are stale by resolution if the
+        // user switched source while the clear was in flight.
+        const target = logBufferIdentity(source, effectiveMpvPath);
         setClearing(true);
         try {
             await invoke("clear_log_file", { path: logPath });
@@ -328,12 +476,37 @@ export default function Logs({
         } finally {
             setClearing(false);
         }
-        setLines([]);
-        posRef.current = 0;
-        oldestRef.current = 0;
-        setHasOlder(false);
+        // Switched away while the clear flew: the buffer on screen
+        // is a different file, already reset and possibly reloaded
+        // by the switch. Resetting it here would wipe its rows and
+        // zero its cursors while it stays initialized — the poll
+        // would re-pull the whole file and scroll-up paging would
+        // never page again — so leave it, its epoch, and its
+        // in-flight reads untouched. Identity, not epoch: an ABA
+        // switch back to the cleared file still lands here and
+        // resets, dropping any pre-clear page it reloaded (the
+        // init loop then reloads against the cleared file).
+        if (!isSameLogBufferIdentity(target, bufferIdentityRef.current)) return;
+        // Invalidate with the reset, not before the invoke: reads
+        // resolving during the clear append pre-clear rows that this
+        // reset then drops, while reads still in flight afterwards
+        // discard theirs instead of resurrecting cleared rows and
+        // overwriting the zeroed cursor with a pre-clear offset
+        // (which would skip every row written below it). A failed
+        // clear never reaches here, so its in-flight reads apply
+        // normally and nothing is lost. The full buffer reset
+        // (not just zeroed cursors) marks the buffer
+        // uninitialized, and the nonce bump restarts the init
+        // effect so the tail page reloads against the cleared
+        // file with fresh cursors — zeroing pos/oldest alone left
+        // the poll pulling the whole file from byte 0 and
+        // scroll-up paging dead. While hidden/inactive the
+        // restarted effect stays gated and the next activation
+        // loads the tail page as usual.
+        resetLogBuffer();
         setAutoScroll(true);
-    }, [clearing, source, effectiveMpvPath, paths?.app_log, addToast, t]);
+        setReloadNonce((nonce) => nonce + 1);
+    }, [clearing, source, effectiveMpvPath, paths?.app_log, addToast, t, resetLogBuffer]);
 
     const handleClearClick = useCallback(() => {
         if (clearing) return;
@@ -359,19 +532,11 @@ export default function Logs({
     }, [source, effectiveMpvPath, active, resetConfirmClear]);
 
     // Reset the buffer when the log source changes (cleanup runs before the
-    // polling effect restarts), so a source swap drops the old file's lines.
+    // polling effect restarts), so a source swap drops the old file's lines
+    // and discards any read still in flight against it.
     useEffect(() => {
-        return () => {
-            loadEpochRef.current += 1;
-            loadingOlderRef.current = false;
-            posRef.current = 0;
-            oldestRef.current = 0;
-            initializedRef.current = false;
-            setLines([]);
-            setHasOlder(false);
-            setLoadingOlder(false);
-        };
-    }, [source, effectiveMpvPath]);
+        return resetLogBuffer;
+    }, [source, effectiveMpvPath, resetLogBuffer]);
 
     // Initialize with the newest page, then live-poll for appended lines. Gated
     // on `active` and `documentVisible` so the loop pauses while the tab or
@@ -388,32 +553,51 @@ export default function Logs({
         const init = setTimeout(() => {
             void (async () => {
                 // First activation for this source: load the tail page.
-                if (!initializedRef.current) {
+                // A clear landing mid-load invalidates the epoch (the
+                // page describes the pre-clear file), so reload it
+                // against the cleared file instead of applying it or
+                // leaving the buffer uninitialized with the poll
+                // gated off. A source switch / hide ends the loop via
+                // `live` and the next effect run loads afresh.
+                while (live.ok && !initializedRef.current) {
+                    const guard = loadGuardRef.current;
+                    const epoch = guard.currentEpoch();
+                    let resp: TailResponse;
                     try {
-                        const resp = await invoke<TailResponse>("tail_log", {
+                        resp = await invoke<TailResponse>("tail_log", {
                             maxLines: PAGE_SIZE,
                             path: logPath,
                         });
-                        if (!live.ok) return;
-                        setLines(resp.lines);
-                        posRef.current = resp.next_bytes;
-                        oldestRef.current = resp.start_bytes;
-                        setHasOlder(resp.start_bytes > 0);
-                        initializedRef.current = true;
                     } catch {
-                        return;
+                        // A failed first page must not gate the
+                        // poll off forever: retry on the poll
+                        // cadence while this effect run is live
+                        // (active + visible). Cleanup flips `live`
+                        // and the loop exits after the delay
+                        // without another invoke; the next
+                        // activation loads afresh.
+                        await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+                        continue;
                     }
+                    if (!live.ok) return;
+                    if (!guard.isCurrent(epoch)) continue;
+                    setLines(assignEntries(resp.lines));
+                    posRef.current = resp.next_bytes;
+                    oldestRef.current = resp.start_bytes;
+                    setHasOlder(resp.start_bytes > 0);
+                    initializedRef.current = true;
                 }
+                if (!live.ok) return;
                 // Catch up on anything written since the cursor.
-                const next = await fetchTail(posRef.current, logPath);
-                if (live.ok) posRef.current = next;
+                await fetchTail(logPath);
             })();
         }, 0);
 
-        const iv = setInterval(async () => {
+        const iv = setInterval(() => {
             if (!live.ok || !initializedRef.current) return;
-            const next = await fetchTail(posRef.current, logPath);
-            if (live.ok) posRef.current = next;
+            // Overlapping ticks are dropped inside fetchTail while a
+            // slower read is in flight; the next tick catches up.
+            void fetchTail(logPath);
         }, POLL_MS);
 
         return () => {
@@ -421,7 +605,15 @@ export default function Logs({
             clearTimeout(init);
             clearInterval(iv);
         };
-    }, [active, documentVisible, source, effectiveMpvPath, fetchTail]);
+    }, [
+        active,
+        documentVisible,
+        source,
+        effectiveMpvPath,
+        fetchTail,
+        assignEntries,
+        reloadNonce,
+    ]);
 
     useEffect(() => {
         if (autoScroll && bodyRef.current) {
@@ -433,16 +625,20 @@ export default function Logs({
     // expensive filtering runs at lower priority and is memoized.
     const deferredFilter = useDeferredValue(filter);
     const displayed = useMemo(() => {
-        const base = anon ? lines.map(maskSensitive) : lines;
+        // Masking/filtering preserve each row's id, so toggling
+        // anon or typing a filter reuses the same components.
+        const base = anon
+            ? lines.map((entry) => ({ id: entry.id, raw: maskSensitive(entry.raw) }))
+            : lines;
         if (!deferredFilter) return base;
         const needle = deferredFilter.toLowerCase();
-        return base.filter((l) => l.toLowerCase().includes(needle));
+        return base.filter((entry) => entry.raw.toLowerCase().includes(needle));
     }, [lines, deferredFilter, anon]);
     const handleScrollFrame = useCallback(() => {
         scrollRafRef.current = null;
         const el = bodyRef.current;
         if (!el) return;
-        setAutoScroll(el.scrollHeight - el.scrollTop - el.clientHeight < 40);
+        setAutoScroll(isNearLogBottom(el.scrollHeight, el.scrollTop, el.clientHeight));
         // Near the top → page in older lines.
         if (el.scrollTop < 60 && hasOlder && !loadingOlderRef.current) {
             const logPath = source === "mpv" ? effectiveMpvPath : null;
@@ -483,26 +679,31 @@ export default function Logs({
             localStorage.setItem(MPV_CUSTOM_KEY, selected);
             setMpvCustomPath(selected);
             onSourceChange?.("mpv");
-            setLines([]);
-            posRef.current = 0;
-            oldestRef.current = 0;
-            initializedRef.current = false;
-            setHasOlder(false);
+            // Re-picking the file already on screen changes neither
+            // source nor effective path, so no effect restarts to
+            // reload the buffer: resetting it here would leave the
+            // poll gated on an initialization that never re-runs.
+            // A real change resets now (discarding in-flight reads
+            // against the old file) and again in the effect cleanup.
+            if (source !== "mpv" || selected !== effectiveMpvPath) {
+                resetLogBuffer();
+            }
         }
     };
 
     // Forget the remembered pick and fall back to the config-derived default
-    // mpv log under the log folder. The source-reset is handled by the effect
-    // keyed on `effectiveMpvPath`, so we only clear the buffer cursors here.
+    // mpv log under the log folder.
     const handleResetMpvLog = () => {
         localStorage.removeItem(MPV_CUSTOM_KEY);
         setMpvCustomPath(null);
         onSourceChange?.("mpv");
-        setLines([]);
-        posRef.current = 0;
-        oldestRef.current = 0;
-        initializedRef.current = false;
-        setHasOlder(false);
+        // Same no-change guard as picking: a remembered pick that
+        // already names the default file (or no pick at all) leaves
+        // source and effective path untouched, so the live buffer
+        // and its poll must be left alone.
+        if (source !== "mpv" || (paths?.mpv_log ?? null) !== effectiveMpvPath) {
+            resetLogBuffer();
+        }
     };
 
     // Fallback diagnostic entry: copies the most recent Bangumi failure
@@ -547,6 +748,20 @@ export default function Logs({
                         <span className="log-line-count">
                             {lines.length} {t("logs_lines")}
                         </span>
+                    )}
+                    {!autoScroll && lines.length > 0 && (
+                        <button
+                            type="button"
+                            className="btn-text log-jump-latest"
+                            onClick={() => {
+                                if (bodyRef.current)
+                                    bodyRef.current.scrollTop =
+                                        bodyRef.current.scrollHeight;
+                                setAutoScroll(true);
+                            }}
+                        >
+                            {t("logs_latest")}
+                        </button>
                     )}
                 </div>
 
@@ -637,24 +852,16 @@ export default function Logs({
                                         : t("logs_scroll_older")}
                                 </div>
                             )}
-                            {displayed.map((line, i) => (
-                                <LogLineView key={i} raw={line} />
+                            {displayed.map((entry) => (
+                                <LogLineView
+                                    key={entry.id}
+                                    id={entry.id}
+                                    raw={entry.raw}
+                                />
                             ))}
                         </>
                     )}
                 </div>
-                {!autoScroll && (
-                    <button
-                        className="btn btn-ink log-toolbar-btn log-bottom-fab"
-                        onClick={() => {
-                            if (bodyRef.current)
-                                bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
-                            setAutoScroll(true);
-                        }}
-                    >
-                        {t("logs_bottom")}
-                    </button>
-                )}
             </div>
         </div>
     );

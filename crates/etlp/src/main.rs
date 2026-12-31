@@ -472,18 +472,18 @@ async fn run_trakt_auth(
 
     let code_resp =
         device_flow_step(api.request_device_code(), &client_secret).await?;
-    let verification_url = if code_resp.verification_url.trim().is_empty() {
-        TraktApi::DEFAULT_ACTIVATE_URL
-    } else {
-        code_resp.verification_url.as_str()
-    };
+    // Server-supplied URL: only Trakt's own https hosts may be
+    // printed as the place to type the code or opened; anything
+    // else falls back to the default activation page.
+    let verification_url =
+        TraktApi::validated_verification_url(&code_resp.verification_url);
     println!(
         "Visit {} and enter code: {}",
         verification_url, code_resp.user_code
     );
 
     // Automatically open the verification URL in the system's default browser.
-    let _ = platform::open_url(verification_url);
+    let _ = platform::open_url(&verification_url);
     println!("Waiting for authorization in browser...");
 
     let token = device_flow_step(

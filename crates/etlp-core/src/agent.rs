@@ -52,7 +52,12 @@ pub fn device_name() -> String {
         .or_else(|_| std::env::var("HOSTNAME"))
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .or_else(|| {
+            crate::fs::read_regular_file_to_string(std::path::Path::new(
+                "/etc/hostname",
+            ))
+            .ok()
+        })
         .unwrap_or_default();
     let cleaned: String = raw
         .chars()

@@ -6,10 +6,12 @@ import {
     useRef,
     useLayoutEffect,
     useMemo,
+    useSyncExternalStore,
     type MouseEvent,
 } from "react";
 import { usePlatform } from "./hooks/usePlatform";
 import { useDocumentVisible } from "./hooks/useDocumentVisible";
+import { useModalFocusTrap } from "./hooks/useModalFocusTrap";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -25,14 +27,27 @@ import {
     KisekiStaticLogo,
     type LogoAnim,
 } from "./components/KisekiLogo";
+import { BangumiIcon, TraktIcon } from "./components/PlatformIcons";
 import {
     type DisplaySettings,
     loadDisplay,
     applyDisplay,
     displayZoomFactor,
+    prefersReducedMotion,
+    resolveThemeMode,
 } from "./display";
 import Overview from "./pages/Overview";
 import Settings, { type SectionTab } from "./pages/Settings";
+import { configGateRegistry, serviceGate, updateGate } from "./pages/configGates";
+import {
+    createLatestRequestGuard,
+    isSharedGateBlocked,
+    releaseAllSharedGates,
+    releaseSharedGate,
+    subscribeSharedGate,
+    tryAcquireAllSharedGates,
+    tryAcquireSharedGate,
+} from "./pages/sharedGateLogic";
 import Logs from "./pages/Logs";
 import { formatUptimeShort } from "./uptime";
 import { mapUpdateError } from "./updateHelpers";
@@ -53,6 +68,11 @@ export interface ServerStatus {
     port: number;
     /** Seconds since the service started, or null while stopped. */
     uptime_secs: number | null;
+}
+
+/** Custom app icon (`data/custom-app-icon.png`) reported by the backend. */
+interface CustomIconInfo {
+    data_url: string;
 }
 
 let pendingAboutPromise: Promise<boolean> | null = null;
@@ -177,7 +197,7 @@ function WindowControls() {
         };
 
     return (
-        <div className="right-area" data-tauri-drag-region aria-label="Window controls">
+        <div className="right-area" aria-label="Window controls">
             <button
                 type="button"
                 className="win-btn"
@@ -347,8 +367,19 @@ function AboutModal({
     iconUrl: string | null;
     onClose: () => void;
 }) {
+    const overlayRef = useModalFocusTrap<HTMLDivElement>({
+        onEscape: onClose,
+    });
     return (
-        <div className="modal-overlay" onClick={onClose}>
+        <div
+            ref={overlayRef}
+            className="modal-overlay"
+            role="dialog"
+            aria-modal="true"
+            aria-label={brandName}
+            tabIndex={-1}
+            onClick={onClose}
+        >
             <AboutCard brandName={brandName} iconUrl={iconUrl} onClose={onClose} />
         </div>
     );
@@ -494,10 +525,6 @@ export interface UpdateInstallState {
     startInstall: (version: string, channel?: string | null) => Promise<void>;
 }
 
-interface CustomIconInfo {
-    data_url: string;
-}
-
 // Stores the version the user dismissed so the banner stays hidden until a
 // newer release appears.
 const UPDATE_DISMISS_KEY = "etlp-update-dismissed";
@@ -607,6 +634,9 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     const [showAbout, setShowAbout] = useState(false);
     const [mappingJump, setMappingJump] = useState<MappingJumpIntent | null>(null);
     const mappingJumpSeqRef = useRef(0);
+    // One-shot notification-click intent: Overview consumes it to reveal
+    // the timeline transiently (no remount, no curtain-pref overwrite).
+    const [pendingTimelineJump, setPendingTimelineJump] = useState(false);
     const [update, setUpdate] = useState<UpdateInfo | null>(null);
     const [downloadingUpdate, setDownloadingUpdate] = useState(false);
     const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(
@@ -616,10 +646,34 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     const installToastedRef = useRef(false);
     const downloadingUpdateRef = useRef(false);
     const [windowFocused, setWindowFocused] = useState(true);
+    const [reducedMotion, setReducedMotion] = useState(() => prefersReducedMotion());
     const [customIconUrl, setCustomIconUrl] = useState<string | null>(null);
+    // Orders the initial icon read against pick/reset writes: a
+    // write landing while the mount read is still in flight
+    // invalidates it, so the pre-write snapshot cannot overwrite
+    // the icon the user just picked (or resurrect a reset one).
+    const customIconSeqRef = useRef(createLatestRequestGuard());
+    const handleCustomIconChange = useCallback((url: string | null) => {
+        customIconSeqRef.current.invalidate();
+        setCustomIconUrl(url);
+    }, []);
     const toastIdRef = useRef(0);
     const brandName = display.customBrandName.trim() || t("app_name");
-    const appIconUrl = customIconUrl ?? null;
+    const viewportRef = useRef<HTMLElement>(null);
+    const lastNavDragAtRef = useRef(0);
+    const staticMotion = display.motionLevel === "static" || reducedMotion;
+
+    useEffect(() => {
+        let mq: MediaQueryList | null = null;
+        try {
+            mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+        } catch {
+            return;
+        }
+        const onChange = () => setReducedMotion(mq?.matches ?? false);
+        mq.addEventListener("change", onChange);
+        return () => mq?.removeEventListener("change", onChange);
+    }, []);
 
     // ── Local service status (drives the brand button + topbar readout) ───────
     const [status, setStatus] = useState<ServerStatus>({
@@ -627,7 +681,35 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
         port: 58000,
         uptime_secs: null,
     });
-    const [serverBusy, setServerBusy] = useState(false);
+    // Rendered twin of the registered service gate (configGates):
+    // true while a start/stop toggle is in flight and while a
+    // whole-registry holder (restart/restore/reset) excludes one,
+    // so the brand button and Overview dial disable through both.
+    // The synchronous acquisition in toggleService is the
+    // authority — state alone would let a same-tick double click
+    // start two toggles before the disabled render lands.
+    const subscribeServiceGate = useCallback(
+        (listener: () => void) => subscribeSharedGate(serviceGate, listener),
+        [],
+    );
+    const serverBusy = useSyncExternalStore(subscribeServiceGate, () =>
+        isSharedGateBlocked(serviceGate),
+    );
+    // Rendered twin of the registered update-install gate: true
+    // while an install is in flight (it holds the whole registry,
+    // this gate included) and while another whole-registry holder
+    // (restart/restore/reset) excludes one, so the banner install
+    // button disables through both. The synchronous acquisition
+    // in startInstallUpdate is the authority (the Settings
+    // install button relies on it and its refusal toast, e.g.
+    // while a scalar patch the twin cannot see is in flight).
+    const subscribeUpdateGate = useCallback(
+        (listener: () => void) => subscribeSharedGate(updateGate, listener),
+        [],
+    );
+    const updateGateBusy = useSyncExternalStore(subscribeUpdateGate, () =>
+        isSharedGateBlocked(updateGate),
+    );
     const statusLoadedRef = useRef(false);
     const prevRunningRef = useRef<boolean | null>(null);
     const [logoAnim, setLogoAnim] = useState<LogoAnim>("none");
@@ -639,9 +721,18 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
         setTimeout(() => setToasts((prev) => prev.filter((tst) => tst.id !== id)), 3000);
     }, []);
 
+    // Latest poll wins: overlapping 5s polls (and the visibility
+    // re-entry read) can resolve out of order, and an older
+    // status landing last must not resurrect a stopped/running
+    // state the newer read already replaced. toggleService
+    // invalidates in-flight polls so a pre-toggle snapshot
+    // cannot land over its own result either.
+    const statusSeqRef = useRef(createLatestRequestGuard());
     const refreshStatus = useCallback(async () => {
+        const seq = statusSeqRef.current.next();
         try {
             const s = await invoke<ServerStatus>("get_server_status");
+            if (!statusSeqRef.current.isCurrent(seq)) return;
             if (!statusLoadedRef.current) {
                 prevRunningRef.current = s.running;
                 statusLoadedRef.current = true;
@@ -692,23 +783,33 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
         prevRunningRef.current = status.running;
         setLogoAnim(status.running ? "just-started" : "just-stopped");
         setLogoAnimKey((k) => k + 1);
-        const ms = status.running ? 1150 : 640;
+        const ms = status.running ? 1240 : 1280;
         const id = setTimeout(() => setLogoAnim("none"), ms);
         return () => clearTimeout(id);
     }, [status.running]);
 
     const toggleService = useCallback(async () => {
-        if (serverBusy) return;
-        setServerBusy(true);
+        // Acquire the registered service gate synchronously, before
+        // any await: a second toggle in the same tick refuses, and
+        // so does a toggle racing a restart/restore/reset holding
+        // the whole registry — starting or stopping the service
+        // mid-restart would interleave two server lifecycle
+        // writers. Refusal is silent: the rendered twin already
+        // disables both buttons while the gate is held, so a
+        // refusal here is the same-tick double click. No config is
+        // written, so settlement owes no snapshot reload.
+        if (!tryAcquireSharedGate(serviceGate, { reloadOnSettle: false })) return;
+        // Polls already in flight describe the pre-toggle
+        // service; discard them instead of letting one land
+        // over the toggle's own status update below.
+        statusSeqRef.current.invalidate();
         try {
             if (status.running) {
                 await invoke("stop_server");
                 setStatus((s) => ({ ...s, running: false, uptime_secs: null }));
-                addToast(t("toast_stopped"));
             } else {
                 const port = await invoke<number>("start_server");
                 setStatus({ running: true, port, uptime_secs: 0 });
-                addToast(t("toast_started", { port }));
             }
         } catch (e) {
             addToast(
@@ -716,9 +817,17 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                 true,
             );
         } finally {
-            setServerBusy(false);
+            // A poll that started during the toggle may still
+            // hold a pre-toggle snapshot; invalidate again so
+            // only polls starting after the toggle apply.
+            statusSeqRef.current.invalidate();
+            // Always release as success: the gate is not a
+            // credential write, and recording a toggle failure
+            // would only poison `failedGeneration` for a queue
+            // that never reads this gate.
+            releaseSharedGate(serviceGate);
         }
-    }, [status.running, serverBusy, addToast, t]);
+    }, [status.running, addToast, t]);
 
     // The service status + address stay reachable on hover even when the
     // optional topbar readout is turned off.
@@ -830,31 +939,68 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
 
     const startInstallUpdate = useCallback(
         async (version: string, channel?: string | null) => {
+            // An install already in flight (including the exiting
+            // handoff, which keeps downloading set) refuses
+            // silently — that is the double click, and its gate
+            // is the one this very flow holds.
             if (downloadingUpdateRef.current) return;
-            downloadingUpdateRef.current = true;
-            setDownloadingUpdate(true);
-            setUpdateInstallErr(null);
-            setUpdateProgress(null);
-            installToastedRef.current = false;
+            // Acquire the whole gate registry synchronously,
+            // before any await, exactly like restart/restore/
+            // reset: holding only the update gate would exclude
+            // those whole-registry holders, but every other
+            // registered writer — a scalar patch shared-holding
+            // the config-file gate, a gated field writer, the
+            // service toggle — could still start (or be in
+            // flight) while the app is downloaded, replaced, and
+            // exited under it. Acquire-all refuses while any of
+            // them is in flight (shared holds and settle reloads
+            // included) and disables/refuses them all for the
+            // install's duration, the update gate's own rendered
+            // twins included. No config is written, so every
+            // gate opts out of settle reload: settlement must
+            // not reload the Settings snapshot or block writers
+            // behind one.
+            const heldGates = tryAcquireAllSharedGates(
+                configGateRegistry.gates.values(),
+                { reloadOnSettle: false },
+            );
+            if (!heldGates) {
+                addToast(t("cfg_write_in_progress"), true);
+                return;
+            }
+            // Release in `finally`, not per-branch: an exception
+            // anywhere below (error mapping, toast, a state
+            // setter) must not wedge the whole gate registry
+            // behind an install that is no longer running. Only
+            // the exiting handoff keeps the gates, so no writer
+            // re-enables behind the installer.
+            let exiting = false;
             try {
-                const exiting = await invoke<boolean>("download_and_apply_update", {
-                    version,
-                    channel: channel ?? null,
-                });
+                downloadingUpdateRef.current = true;
+                setDownloadingUpdate(true);
+                setUpdateInstallErr(null);
+                setUpdateProgress(null);
+                installToastedRef.current = false;
+                try {
+                    exiting = await invoke<boolean>("download_and_apply_update", {
+                        version,
+                        channel: channel ?? null,
+                    });
+                } catch (e) {
+                    const raw = String(e);
+                    const alreadyInProgress = raw.includes("update already in progress");
+                    const msg = mapUpdateError(e, t) ?? raw;
+                    addToast(msg, true);
+                    if (!alreadyInProgress) {
+                        setUpdateInstallErr(msg);
+                    }
+                }
+            } finally {
                 if (!exiting) {
                     downloadingUpdateRef.current = false;
                     setDownloadingUpdate(false);
+                    releaseAllSharedGates(heldGates);
                 }
-            } catch (e) {
-                const raw = String(e);
-                const alreadyInProgress = raw.includes("update already in progress");
-                const msg = mapUpdateError(e, t) ?? raw;
-                addToast(msg, true);
-                if (!alreadyInProgress) {
-                    setUpdateInstallErr(msg);
-                }
-                downloadingUpdateRef.current = false;
-                setDownloadingUpdate(false);
             }
         },
         [addToast, t],
@@ -867,11 +1013,16 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
         startInstall: startInstallUpdate,
     };
 
+    // Portable custom icon: the backend owns `data/custom-app-icon.png`;
+    // the GUI mirrors it in the topbar brand button, About, and Settings.
     useEffect(() => {
         let cancelled = false;
+        const seq = customIconSeqRef.current.next();
         invoke<CustomIconInfo | null>("get_custom_app_icon")
             .then((info) => {
-                if (!cancelled) setCustomIconUrl(info?.data_url ?? null);
+                if (!cancelled && customIconSeqRef.current.isCurrent(seq)) {
+                    setCustomIconUrl(info?.data_url ?? null);
+                }
             })
             .catch(() => {});
         return () => {
@@ -905,7 +1056,11 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
             setWindowFocused(payload);
         })
             .then((fn) => {
-                unlisten = fn;
+                // Cleanup may have run before registration
+                // resolved; unlisten immediately instead of
+                // leaking the listener for the app's lifetime.
+                if (cancelled) fn();
+                else unlisten = fn;
             })
             .catch(() => {});
 
@@ -976,15 +1131,41 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     const handleSectionChange = useCallback((id: SectionId) => {
         setSection(id);
         if (id !== "sync") setMappingJump(null);
+        // Leaving Overview drops an unconsumed notification intent so it
+        // cannot fire stale on a later manual return.
+        if (id !== "overview") setPendingTimelineJump(false);
+    }, []);
+
+    const handleNotificationTimeline = useCallback(() => {
+        // Reveal the timeline for this visit only: do not remount Overview
+        // (state + fetches survive) and do not overwrite the persisted
+        // curtain preference.
+        handleSectionChange("overview");
+        setPendingTimelineJump(true);
+    }, [handleSectionChange]);
+
+    const handleConsumeTimelineJump = useCallback(() => {
+        setPendingTimelineJump(false);
     }, []);
 
     const handleSubChange = useCallback(
         (sub: string) => {
             if (section === "overview") return;
+            if (sub === activeSub) {
+                viewportRef.current?.scrollTo({
+                    top: 0,
+                    behavior:
+                        prefersReducedMotion() || display.motionLevel === "static"
+                            ? "auto"
+                            : "smooth",
+                });
+                return;
+            }
             setSubs((prev) => ({ ...prev, [section]: sub }));
             if (!(section === "sync" && sub === "bangumi")) setMappingJump(null);
+            viewportRef.current?.scrollTo({ top: 0, behavior: "auto" });
         },
-        [section],
+        [section, activeSub, display.motionLevel],
     );
 
     const handleOpenBangumiMapping = useCallback((prefill?: string) => {
@@ -1006,7 +1187,7 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     useEffect(() => {
         let cancelled = false;
         let unlisten: (() => void) | undefined;
-        const goOverview = () => handleSectionChange("overview");
+        const goOverview = () => handleNotificationTimeline();
 
         // Register the live listener before signaling backend readiness,
         // retrying registration: without a listener the backend must stay
@@ -1038,7 +1219,7 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
             cancelled = true;
             unlisten?.();
         };
-    }, [handleSectionChange]);
+    }, [handleNotificationTimeline]);
 
     // ── Sliding indicators ─────────────────────────────────────────────────────
     const navShellRef = useRef<HTMLElement>(null);
@@ -1052,28 +1233,24 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
             const active = container.querySelector<HTMLElement>(".is-active-tab");
             if (!active) return;
             const apply = () => {
-                const baseWidth = container.clientWidth;
-                if (!baseWidth || !active.offsetWidth) return;
-                // The indicator spans the whole tab strip and is sized with
-                // scaleX (transform only): no width transition triggers layout
-                // on every animation frame.
-                const scale = active.offsetWidth / baseWidth;
-                slider.style.transform = `translateX(${active.offsetLeft}px) scaleX(${scale})`;
-                if (slider.classList.contains("nav-slider")) {
-                    // `scaleX` compresses horizontal corner radii too; widen
-                    // the local horizontal radius so the rendered pill keeps
-                    // its CSS 5.5px radius instead of turning pointy.
-                    slider.style.borderRadius = `${(5.5 / scale).toFixed(3)}px / 5.5px`;
-                }
+                const width = active.offsetWidth;
+                if (!width) return false;
+                // Size directly by target width + translateX instead of full-width
+                // `scaleX` + oversized corner-radius compensation, preventing
+                // WebView2 DirectComposition origin artifacts at x = 0 above 轨迹.
+                slider.style.width = `${width}px`;
+                slider.style.transform = `translateX(${active.offsetLeft}px)`;
+                slider.style.opacity = "1";
+                return true;
             };
             if (slider.dataset.ready !== "1") {
-                // First placement must not animate in from x = 0.
                 slider.style.transition = "none";
-                apply();
-                slider.dataset.ready = "1";
-                requestAnimationFrame(() => {
-                    slider.style.transition = "";
-                });
+                if (apply()) {
+                    slider.dataset.ready = "1";
+                    requestAnimationFrame(() => {
+                        slider.style.transition = "";
+                    });
+                }
                 return;
             }
             apply();
@@ -1114,14 +1291,58 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
         if (navShellRef.current) obs.observe(navShellRef.current);
         if (subTabsRef.current) obs.observe(subTabsRef.current);
         window.addEventListener("resize", handler);
+        let cancelled = false;
+        void document.fonts?.ready.then(() => {
+            if (!cancelled) handler();
+        });
         return () => {
+            cancelled = true;
             obs.disconnect();
             window.removeEventListener("resize", handler);
         };
     }, [section, syncNav, syncSub]);
 
+    // Unified single-channel topbar drag controller (replaces conflicting
+    // `data-tauri-drag-region` + `onMouseDown` double-triggers). Blank chrome
+    // drags immediately; primary nav tabs drag once pointer moves >= 4px.
+    const handleTopbarMouseDown = useCallback((event: MouseEvent<HTMLElement>) => {
+        if (event.button !== 0 || event.detail > 1) return;
+        const target = event.target as HTMLElement | null;
+        if (target?.closest(".win-btn, .window-controls, .brand-btn, a, input, select")) {
+            return;
+        }
+        if (target?.closest(".nav-shell")) {
+            const startX = event.clientX;
+            const startY = event.clientY;
+            const cleanup = () => {
+                window.removeEventListener("mousemove", onMove);
+                window.removeEventListener("mouseup", cleanup);
+                window.removeEventListener("blur", cleanup);
+            };
+            const onMove = (moveEvt: globalThis.MouseEvent) => {
+                if ((moveEvt.buttons & 1) === 0) {
+                    cleanup();
+                    return;
+                }
+                const dx = moveEvt.clientX - startX;
+                const dy = moveEvt.clientY - startY;
+                if (dx * dx + dy * dy >= 16) {
+                    lastNavDragAtRef.current = Date.now();
+                    cleanup();
+                    void getCurrentWindow().startDragging();
+                }
+            };
+            window.addEventListener("mousemove", onMove);
+            window.addEventListener("mouseup", cleanup);
+            window.addEventListener("blur", cleanup);
+            return;
+        }
+        void getCurrentWindow().startDragging();
+    }, []);
+
     // ── Render ─────────────────────────────────────────────────────────────────
     const isWindows = platform === "windows";
+    const isHome = section === "overview";
 
     const appClass = [
         "app",
@@ -1197,6 +1418,7 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
             </span>
             <button
                 className="update-banner-btn"
+                disabled={updateGateBusy}
                 onClick={() =>
                     void updateInstall.startInstall(update.latest, update.channel ?? null)
                 }
@@ -1223,44 +1445,44 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
 
             <header
                 className="topbar"
-                data-tauri-drag-region
-                onMouseDown={(event) => {
-                    // Explicit Tauri v2 drag start on primary single-click over
-                    // any non-interactive topbar chrome (e.g. empty brand/right
-                    // space or readout text) without blocking double-click
-                    // maximize or interactive controls.
-                    if (event.button !== 0 || event.detail > 1) return;
-                    const target = event.target as HTMLElement | null;
-                    if (target?.closest("button, a, input, select, nav")) {
-                        return;
-                    }
-                    void getCurrentWindow().startDragging();
-                }}
+                onMouseDown={handleTopbarMouseDown}
                 onDoubleClick={(event) => {
                     if (!isWindows) return;
-                    // Only empty chrome should maximize: a double-click that
-                    // lands on a control (nav tab, brand toggle, input…) must
-                    // not also toggle the window.
                     const target = event.target as HTMLElement | null;
-                    if (target?.closest("button, a, input, select, nav")) {
+                    if (
+                        target?.closest(
+                            "button, a, input, select, nav, .win-btn, .window-controls",
+                        )
+                    ) {
                         return;
                     }
                     void getCurrentWindow().toggleMaximize();
                 }}
             >
-                <div className="brand-area" data-tauri-drag-region>
+                <div className="brand-area">
                     <button
                         type="button"
                         className="brand-btn"
                         onClick={() => void toggleService()}
+                        disabled={serverBusy}
                         title={brandTooltip}
                         aria-label={brandTooltip}
                     >
-                        <KisekiLiveLogo
-                            running={status.running}
-                            anim={logoAnim}
-                            animKey={logoAnimKey}
-                        />
+                        {customIconUrl ? (
+                            <span
+                                className={`k-logo-box brand-custom-icon${
+                                    status.running ? " is-running" : " is-stopped"
+                                }`}
+                            >
+                                <img src={customIconUrl} alt="" />
+                            </span>
+                        ) : (
+                            <KisekiLiveLogo
+                                running={status.running}
+                                anim={logoAnim}
+                                animKey={logoAnimKey}
+                            />
+                        )}
                         {display.showBrandLogo && (
                             <span className="brand-name">{brandName}</span>
                         )}
@@ -1281,7 +1503,12 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                             key={tab.id}
                             type="button"
                             className={`nav-tab${section === tab.id ? " is-active-tab active" : ""}`}
-                            onClick={() => handleSectionChange(tab.id)}
+                            onClick={() => {
+                                if (Date.now() - lastNavDragAtRef.current < 300) {
+                                    return;
+                                }
+                                handleSectionChange(tab.id);
+                            }}
                         >
                             {t(tab.labelKey)}
                         </button>
@@ -1289,25 +1516,27 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                 </nav>
 
                 {isWindows && <WindowControls />}
-                {!isWindows && (
-                    <div
-                        className="right-area"
-                        data-tauri-drag-region
-                        aria-hidden="true"
-                    />
-                )}
+                {!isWindows && <div className="right-area" aria-hidden="true" />}
             </header>
 
-            <main className="viewport">
-                <div className="canvas">
+            <main
+                className={`viewport${isHome ? " viewport--home" : ""}`}
+                ref={viewportRef}
+            >
+                <div className={`canvas${isHome ? " canvas--home" : ""}`}>
                     {updateBanner}
 
                     {section === "overview" && (
                         <Overview
+                            pendingTimelineJump={pendingTimelineJump}
+                            onConsumeTimelineJump={handleConsumeTimelineJump}
                             addToast={addToast}
                             status={status}
+                            staticMotion={staticMotion}
                             onOpenBangumiMapping={handleOpenBangumiMapping}
                             onOpenSync={handleOpenBangumiSync}
+                            onToggleService={toggleService}
+                            serviceBusy={serverBusy}
                         />
                     )}
 
@@ -1326,7 +1555,20 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                                             }`}
                                             onClick={() => handleSubChange(tab.id)}
                                         >
-                                            {t(tab.labelKey)}
+                                            {section === "sync" &&
+                                                tab.id === "bangumi" && (
+                                                    <BangumiIcon
+                                                        size={14}
+                                                        className="subnav-plat-icon"
+                                                    />
+                                                )}
+                                            {section === "sync" && tab.id === "trakt" && (
+                                                <TraktIcon
+                                                    size={14}
+                                                    className="subnav-plat-icon"
+                                                />
+                                            )}
+                                            <span>{t(tab.labelKey)}</span>
                                         </button>
                                     ))}
                                     <span
@@ -1344,7 +1586,7 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                                     display={display}
                                     onDisplayChange={onDisplayChange}
                                     customIconUrl={customIconUrl}
-                                    onCustomIconChange={setCustomIconUrl}
+                                    onCustomIconChange={handleCustomIconChange}
                                     onAbout={() => setShowAbout(true)}
                                     updateInstall={updateInstall}
                                     pendingMappingJump={mappingJump}
@@ -1380,7 +1622,7 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
             {showAbout && (
                 <AboutModal
                     brandName={brandName}
-                    iconUrl={appIconUrl}
+                    iconUrl={customIconUrl}
                     onClose={() => setShowAbout(false)}
                 />
             )}
@@ -1396,6 +1638,7 @@ export default function App() {
     useEffect(() => {
         applyDisplay(display);
         localStorage.setItem("etlp-display", JSON.stringify(display));
+        const mode = resolveThemeMode(display.theme);
 
         try {
             void getCurrentWebview()
@@ -1403,6 +1646,7 @@ export default function App() {
                 .catch(() => {});
             void invoke("set_window_visual_style", {
                 style: display.uiStyle,
+                mode,
             }).catch(() => {});
         } catch {
             // Standalone browser previews do not provide Tauri's webview API.
@@ -1420,7 +1664,17 @@ export default function App() {
         } catch {
             return;
         }
-        const onChange = () => applyDisplay(display);
+        const onChange = () => {
+            applyDisplay(display);
+            try {
+                void invoke("set_window_visual_style", {
+                    style: display.uiStyle,
+                    mode: resolveThemeMode(display.theme),
+                }).catch(() => {});
+            } catch {
+                /* ignore */
+            }
+        };
         for (const q of queries) q.addEventListener("change", onChange);
         return () => {
             for (const q of queries) q.removeEventListener("change", onChange);

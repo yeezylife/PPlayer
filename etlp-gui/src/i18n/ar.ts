@@ -2,6 +2,8 @@ import { zhCN } from "./zh-CN";
 
 export const ar: typeof zhCN = {
     ...zhCN,
+    ov_addr_copy_failed: "Failed to copy local address",
+    vp_filter_checking: "Checking…",
     ov_recent_sync: "المزامنة الأخيرة",
     ov_recent_sync_clear: "مسح",
     ov_recent_sync_clear_failed: "Failed to clear recent sync history",
@@ -21,6 +23,9 @@ export const ar: typeof zhCN = {
     sys_sync_notify_mode: "إشعارات نتائج المزامنة",
     sys_sync_notify_mode_desc:
         "تحكم في عرض إشعارات سطح المكتب لنتائج مزامنة Bangumi / Trakt (تُجمع في نافذة منبثقة واحدة كحد أقصى لكل جلسة)",
+    sys_local_playback_history: "سجل التشغيل المحلي",
+    sys_local_playback_history_desc:
+        "حفظ التشغيل المكتمل بدون نتائج مزامنة في السجل المحلي",
     sys_sync_notify_off: "إيقاف",
     sys_sync_notify_failure_only: "الأخطاء فقط",
     sys_sync_notify_all: "كل النتائج",
@@ -234,7 +239,7 @@ export const ar: typeof zhCN = {
     sys_trakt_secret_placeholder: "اختياري: Client Secret لتطبيقك الخاص",
     sys_trakt_host: "تفعيل المضيف",
     sys_trakt_host_desc:
-        'كلمات مضيف مفصولة بفواصل، اتركه فارغًا للتعطيل؛ مثال: emby.local, 192.168.1؛ أدخل "." لتفعيل الكل',
+        "كلمات مضيف مفصولة بفواصل، اتركه فارغًا للتعطيل؛ مثال: emby.local, 192.168.1",
     sys_trakt_host_placeholder: "مثال: localhost, 192.168., emby.example.com",
     sys_trakt_dup: "السماح بوضع علامة مكرّرة",
     sys_trakt_dup_desc:
@@ -251,7 +256,7 @@ export const ar: typeof zhCN = {
     sys_bangumi_enabled_desc: "عند الإيقاف، لن تتم مزامنة أي بيانات مشاهدة إلى Bangumi",
     sys_bangumi_host: "تفعيل المضيف",
     sys_bangumi_host_desc:
-        'كلمات مضيف مفصولة بفواصل، اتركه فارغًا للتعطيل؛ مثال: emby.local, 192.168.1؛ أدخل "." لتفعيل الكل',
+        "كلمات مضيف مفصولة بفواصل، اتركه فارغًا للتعطيل؛ مثال: emby.local, 192.168.1",
     sys_bangumi_host_placeholder: "مثال: localhost, 192.168., emby.example.com",
     sys_bangumi_user: "اسم المستخدم / UID",
     sys_bangumi_user_desc: "اسم مستخدم bgm.tv أو الأرقام في bgm.tv/user/123456",
@@ -290,6 +295,7 @@ export const ar: typeof zhCN = {
     map_import_url_placeholder: "https://example.com/bangumi_map.json",
     map_import_url_confirm: "استيراد",
     cfg_backup_busy: "جارٍ النسخ الاحتياطي…",
+    cfg_write_in_progress: "جارٍ حفظ تغيير آخر في الإعدادات — حاول مرة أخرى بعد لحظة",
     cfg_importing: "جارٍ الاستيراد…",
     bgm_auto_mark_subject_watched: "التحديد التلقائي كمُشاهَد",
     bgm_auto_mark_subject_watched_desc:
@@ -525,7 +531,7 @@ export const ar: typeof zhCN = {
     sys_tmdb_key_placeholder: "",
 
     // ── Brand refresh (v7) — English fallback ────────────────────────────────
-    nav_top_overview: "Trail",
+    nav_top_overview: "الرئيسية",
     nav_top_play: "Play",
     nav_top_sync: "Sync",
     nav_top_logs: "Logs",
@@ -554,7 +560,7 @@ export const ar: typeof zhCN = {
     sys_motion_level: "Motion",
     sys_motion_level_desc:
         "Controls the logo orbit and view transitions; always follows the system reduced-motion setting",
-    sys_motion_level_flow10: "Standard (slow ambient orbit)",
+    sys_motion_level_flow10: "Standard (continuous orbit flow)",
     sys_motion_level_instant: "Only on start / stop",
     sys_motion_level_static: "Reduced (static)",
     sys_topbar_status: "Show port and uptime in the topbar",
@@ -578,6 +584,9 @@ export const ar: typeof zhCN = {
     ov_empty_waiting_title: "Waiting for your trail",
     ov_empty_waiting_sub:
         "Start playing on Emby or Jellyfin in your browser and sync records will quietly gather here.",
+    ov_home_facade_records_sub: "بعد أن يسدل الستار، تبقى هذه اللحظة.",
+    ov_home_timeline_lift: "عرض Timeline",
+    ov_home_curtain_pull: "إظهار القرص",
     ov_empty_ready_title: "Local bridge ready",
     ov_empty_ready_sub:
         "No sync service is enabled, so Kiseki simply hands browser playback to your local player.",
@@ -630,4 +639,45 @@ export const ar: typeof zhCN = {
     bgm_group_advanced: "Advanced",
     trakt_not_connected_title: "Trakt account not connected",
     trakt_not_connected_desc: "Sign in to sync your viewing history automatically",
+
+    // Phase 10 visual polish & modernized settings
+    sys_accent_color: "Accent Color",
+    sys_accent_color_desc:
+        "Monochrome ink by default, or pick any tint from the palette for active controls",
+    accent_mono: "Monochrome (default)",
+    accent_lavender: "Lavender",
+    accent_rose: "Rose",
+    accent_cobalt: "Cobalt",
+    accent_amber: "Amber",
+    accent_teal: "Teal",
+    accent_coral: "Coral",
+    accent_custom: "Custom color",
+    sync_host_scope: "Active Servers",
+    sync_host_scope_desc:
+        "Applies to all Emby / Jellyfin servers by default, or restrict to specific domains",
+    sync_host_scope_all: "All servers",
+    sync_host_scope_custom: "Specific domains",
+    tag_add_duplicate: "يتم تخطي الإدخالات المكررة",
+    tag_add_invalid: "أدخل قيمة صالحة",
+    tag_add_failed: "تعذر الحفظ — تم الاحتفاظ بإدخالك؛ حاول مرة أخرى",
+    sync_host_scope_wildcard:
+        "«.» تعني جميع الخوادم ولا يمكن إضافتها هنا — اختر «جميع الخوادم» أعلاه أو احذفها",
+    trakt_queued: "في قائمة الانتظار: {action} — سيعمل عند انتهاء التغيير الحالي",
+    trakt_queued_cancel: "إلغاء الانتظار",
+    trakt_queued_dropped: "تم إلغاء الإجراء المنتظر: {action}",
+    vp_filter_empty: "Not configured",
+    vp_filter_edit: "Edit rule",
+    unit_eps: "eps",
+    unit_items: "items",
+    unit_files: "files",
+    trakt_limit_hint:
+        "If Trakt says you hit the connected-apps limit, revoke an old app under Trakt Connected Apps and try again.",
+    ov_addr_copied: "Copied {addr}",
+    ov_copy_addr_tip: "Click to copy {addr}",
+    ov_dial_start_tip: "Click to start the local service",
+    ov_dial_stop_tip: "Click to stop the local service",
+    ov_node_open_tip: "Open in {server}",
+    ov_unmatched_short: "Unmatched",
+    ov_search_in_bgm: "Search “{title}” on Bangumi",
+    logs_latest: "↓ Latest",
 };

@@ -87,6 +87,25 @@ pub struct Downloader {
     client: reqwest::Client,
 }
 
+/// Whether `path` names the platform null device, the
+/// documented discard sink for prefetch-only downloads.
+///
+/// `NUL` is a device only on Windows; on Unix it is an ordinary
+/// file name, and treating it as a sink would silently discard
+/// a download the caller asked to keep.
+#[cfg(windows)]
+fn is_null_sink(path: &Path) -> bool {
+    path == Path::new("/dev/null")
+        || path
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("NUL"))
+}
+
+#[cfg(not(windows))]
+fn is_null_sink(path: &Path) -> bool {
+    path == Path::new("/dev/null")
+}
+
 impl Downloader {
     /// Construct a downloader for `url` with the given `id`.
     ///
@@ -153,7 +172,10 @@ impl Downloader {
             pause: self.pause.load(Ordering::Relaxed),
         };
         let json = serde_json::to_string_pretty(&state)?;
-        std::fs::write(self.file_lock.task_path.as_path(), json)?;
+        etlp_core::write_regular_file(
+            self.file_lock.task_path.as_path(),
+            json.as_bytes(),
+        )?;
         Ok(())
     }
 
@@ -161,9 +183,9 @@ impl Downloader {
     ///
     /// Returns `true` if state was found and applied, `false` otherwise.
     pub fn restore_state(&mut self) -> bool {
-        let Ok(content) =
-            std::fs::read_to_string(self.file_lock.task_path.as_path())
-        else {
+        let Ok(content) = etlp_core::read_regular_file_to_string(
+            self.file_lock.task_path.as_path(),
+        ) else {
             return false;
         };
         let Ok(state): Result<TaskState, _> = serde_json::from_str(&content)
@@ -219,22 +241,88 @@ impl Downloader {
     ) -> Result<u64, DownloadError> {
         use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
+        // `/dev/null` / `NUL` is the documented prefetch-only
+        // sink: writes are discarded through `tokio::io::sink`
+        // instead of opening the device, so the regular-file
+        // closure below never has to exempt a device path.
+        let null_sink = is_null_sink(&self.file);
+
+        // Open (and thereby validate) the data file BEFORE any
+        // request: a non-regular file at the data path
+        // (symlink to /dev/null, FIFO) must fail here, not
+        // after a Range GET has been sent — the retry loop in
+        // `percent_download` would otherwise re-request once
+        // a minute forever against a path that can never
+        // become writable. It also classifies that failure
+        // non-retryable (InvalidData, ENXIO normalized).
+        let mut opened: Option<tokio::fs::File> = None;
+        if !null_sink && start > 0 && self.file.exists() {
+            opened = Some(tokio::fs::File::from_std(
+                etlp_core::open_regular_file_with_options(
+                    &self.file,
+                    std::fs::OpenOptions::new().write(true),
+                )?,
+            ));
+        }
+
         let size = self.get_size().await?;
 
-        if start == 0 && self.file.exists() {
-            std::fs::remove_file(&self.file)?;
+        if !null_sink {
+            // A dangling symlink at the data path is invisible
+            // to `exists()`: without removing the link itself
+            // first, pre-allocation below would follow it and
+            // create/truncate its target. `start == 0`
+            // discards whatever is there anyway (the link,
+            // never its target); a dangling link has no data
+            // to resume from at any start.
+            let dangling_link = std::fs::symlink_metadata(&self.file)
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+                && !self.file.exists();
+            if (start == 0 || dangling_link)
+                && std::fs::symlink_metadata(&self.file).is_ok()
+            {
+                std::fs::remove_file(&self.file)?;
+            }
         }
-        if !self.file.exists() {
+        if !null_sink && !self.file.exists() {
             // Pre-allocate a sparse file (Linux/macOS: truly sparse; Windows:
-            // zero-filled). Ignored for save_path = /dev/null / NUL.
+            // zero-filled). `create_new`, not `create` +
+            // `truncate`: anything planted at the path after
+            // the checks above (a dangling symlink above
+            // all) must fail with `AlreadyExists` — which
+            // the next retry resolves by removing it —
+            // instead of being followed and truncated.
             if let Some(parent) = self.file.parent()
                 && !parent.as_os_str().is_empty()
             {
                 std::fs::create_dir_all(parent)?;
             }
-            let f = std::fs::File::create(&self.file)?;
+            let f = etlp_core::open_regular_file_with_options(
+                &self.file,
+                std::fs::OpenOptions::new().create_new(true).write(true),
+            )?;
             f.set_len(size)?;
         }
+
+        // Still before the GET: open the (possibly just
+        // pre-allocated) data file so an open failure never
+        // costs a request.
+        let mut file: std::pin::Pin<Box<dyn tokio::io::AsyncWrite + Send>> =
+            if null_sink {
+                Box::pin(tokio::io::sink())
+            } else {
+                let mut file = match opened {
+                    Some(file) => file,
+                    None => tokio::fs::File::from_std(
+                        etlp_core::open_regular_file_with_options(
+                            &self.file,
+                            std::fs::OpenOptions::new().write(true),
+                        )?,
+                    ),
+                };
+                file.seek(std::io::SeekFrom::Start(start)).await?;
+                Box::pin(file)
+            };
 
         let range_header = format!("bytes={start}-{end}");
         let mut resp = self
@@ -243,12 +331,6 @@ impl Downloader {
             .header(reqwest::header::RANGE, &range_header)
             .send()
             .await?;
-
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .open(&self.file)
-            .await?;
-        file.seek(std::io::SeekFrom::Start(start)).await?;
 
         let mut pos = start;
         // Throttle: sleep so throughput ≈ speed_bps.
@@ -321,6 +403,20 @@ impl Downloader {
                 Err(DownloadError::Cancelled | DownloadError::Paused) => {
                     return Err(DownloadError::Paused);
                 }
+                // A non-regular file at the data path can
+                // never become writable by retrying; failing
+                // fast also stops the once-a-minute Range GET
+                // this loop would otherwise send forever.
+                Err(DownloadError::Io(e))
+                    if e.kind() == std::io::ErrorKind::InvalidData =>
+                {
+                    error!(
+                        "dl: data path is not a regular file, \
+                         not retrying: {e}. {}",
+                        self.id
+                    );
+                    return Err(DownloadError::Io(e));
+                }
                 Err(e) => {
                     error!("dl: error {e}, retrying. {}", self.id);
                     tokio::time::sleep(retry_sleep).await;
@@ -361,7 +457,11 @@ impl Downloader {
             self.file.clone(),
         ];
         for path in &paths {
-            if path.exists() {
+            // `symlink_metadata`, not `exists`: a dangling
+            // symlink at any of these paths is still a file
+            // to clean up, and `remove_file` removes the
+            // link itself.
+            if std::fs::symlink_metadata(path).is_ok() {
                 match std::fs::remove_file(path) {
                     Ok(()) => deleted = true,
                     Err(e) => info!(
@@ -389,6 +489,25 @@ mod tests {
 
     fn make_client() -> reqwest::Client {
         reqwest::Client::new()
+    }
+
+    #[test]
+    fn null_sink_is_platform_specific() {
+        assert!(is_null_sink(Path::new("/dev/null")));
+        assert!(!is_null_sink(Path::new("/dev/null2")));
+        assert!(!is_null_sink(Path::new("video.mkv")));
+        // `NUL` discards only where it names the Windows device;
+        // elsewhere it is a regular file that must be written.
+        #[cfg(windows)]
+        {
+            assert!(is_null_sink(Path::new("NUL")));
+            assert!(is_null_sink(Path::new(r"C:\cache\nul")));
+        }
+        #[cfg(not(windows))]
+        {
+            assert!(!is_null_sink(Path::new("NUL")));
+            assert!(!is_null_sink(Path::new("/cache/nul")));
+        }
     }
 
     #[test]
@@ -547,5 +666,151 @@ mod tests {
         dl.cancel_download().await;
         // Task JSON should be gone.
         assert!(!dl.file_lock.task_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_regular_data_path_fails_without_any_get() {
+        // Symlink to /dev/null (or a FIFO) at the data path
+        // with start > 0: percent_download must fail fast
+        // with InvalidData and send zero GETs, not retry
+        // once a minute forever.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(206))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let tmp = TempDir::new().unwrap();
+        let url = format!("{}/v.mkv", server.uri());
+        let mut dl = Downloader::new(
+            url,
+            "v.mkv".into(),
+            make_client(),
+            tmp.path(),
+            None,
+        )
+        .unwrap();
+        dl.size = Some(1_000_000);
+        std::os::unix::fs::symlink("/dev/null", &dl.file)
+            .expect("symlink data path to /dev/null");
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            dl.percent_download(0.5, 0.6, 0, true),
+        )
+        .await
+        .expect("must not retry forever")
+        .expect_err("non-regular data path must error");
+        assert!(
+            matches!(
+                err,
+                DownloadError::Io(ref e)
+                    if e.kind() == std::io::ErrorKind::InvalidData
+            ),
+            "expected InvalidData, got {err:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dangling_symlink_data_path_is_replaced_not_followed() {
+        // A dangling symlink at the data path is invisible
+        // to `exists()`; pre-allocation must remove the
+        // link and create a fresh regular file instead of
+        // following it and creating/truncating its target.
+        // Both entry shapes: fresh download (start == 0)
+        // and resume (start > 0, nothing to resume from).
+        let data = vec![0xCDu8; 1024];
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v.mkv"))
+            .respond_with(ResponseTemplate::new(206).set_body_bytes(data))
+            .mount(&server)
+            .await;
+
+        for (start_frac, end_frac) in [(0.0, 0.1), (0.5, 0.6)] {
+            let tmp = TempDir::new().unwrap();
+            let url = format!("{}/v.mkv", server.uri());
+            let mut dl = Downloader::new(
+                url,
+                "v.mkv".into(),
+                make_client(),
+                tmp.path(),
+                None,
+            )
+            .unwrap();
+            dl.size = Some(1024);
+            let victim = tmp.path().join("victim.bin");
+            std::os::unix::fs::symlink(&victim, &dl.file)
+                .expect("plant dangling symlink at data path");
+            dl.percent_download(start_frac, end_frac, 0, true)
+                .await
+                .unwrap();
+            assert!(
+                !victim.exists(),
+                "dangling link target must not be created"
+            );
+            let meta = std::fs::symlink_metadata(&dl.file).unwrap();
+            assert!(
+                meta.file_type().is_file(),
+                "data path must be a fresh regular file, not a link"
+            );
+            // Pre-allocated to full size; the mock chunk
+            // may extend it further on the resume shape.
+            assert!(meta.len() >= 1024);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_download_removes_dangling_symlink() {
+        let tmp = TempDir::new().unwrap();
+        let mut dl = Downloader::new(
+            "http://example.com/v.mkv".into(),
+            "v.mkv".into(),
+            make_client(),
+            tmp.path(),
+            None,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("gone.bin"), &dl.file)
+            .expect("plant dangling symlink at data path");
+        assert!(dl.cancel_download().await);
+        assert!(
+            std::fs::symlink_metadata(&dl.file).is_err(),
+            "dangling link itself must be removed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn task_json_fifo_save_and_restore_fail_fast() {
+        let tmp = TempDir::new().unwrap();
+        let mut dl = Downloader::new(
+            "http://example.com/video.mkv".into(),
+            "video.mkv".into(),
+            make_client(),
+            tmp.path(),
+            None,
+        )
+        .unwrap();
+        let fifo = tmp.path().join("task.json.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        dl.file_lock.task_path = fifo;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let restored = dl.restore_state();
+            let saved = dl.save_state();
+            let _ = tx.send((restored, saved.is_err()));
+        });
+        let (restored, save_failed) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("task JSON save/restore blocked on FIFO");
+        assert!(!restored, "FIFO task JSON restores nothing");
+        assert!(save_failed, "save to FIFO must error");
     }
 }

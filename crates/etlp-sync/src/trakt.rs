@@ -600,13 +600,14 @@ impl TokenFileLock {
         let mut lock_os = token_path.as_os_str().to_os_string();
         lock_os.push(".lock");
         let lock_path = PathBuf::from(lock_os);
-        let file = match std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-        {
+        let file = match etlp_core::open_regular_file_with_options(
+            &lock_path,
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true),
+        ) {
             Ok(file) => file,
             Err(e) => {
                 debug!(
@@ -688,24 +689,197 @@ fn parse_token_content(content: Option<&str>) -> Option<TraktToken> {
         .map(TraktToken::normalized)
 }
 
+/// Enforcement gate for a legacy unbound token whose Client ID
+/// change is *known* (explicit edit, switch to built-in, or an
+/// in-process reconcile observing the effective ID change) but
+/// whose token file could not be deleted.
+///
+/// Local deviation (legacy-gate closure): the unknown-baseline
+/// marker only accounted for provenance; nothing stopped the
+/// next settlement from replaying the unbound grant under the
+/// new custom Client ID when deletion failed. The gate lives
+/// beside the token file — the one location every load path
+/// (settlement snapshot, GUI probe, refresh) already knows —
+/// and records the Client ID the token was known under plus a
+/// fingerprint of the grant, so a stale gate never blocks a
+/// different token. While it exists, that exact unbound token
+/// is usable only under the recorded ID (restoring it revives
+/// the token; re-auth/refresh-rotation binds a token and clears
+/// the gate). It is never written on an unknown baseline and
+/// never binds the token: refresh rotation remains the only
+/// binding proof, and a user's existing custom ID + legacy
+/// token with no known change keeps working untouched. Gate
+/// and token reads are regular-file-only
+/// ([`etlp_core::read_regular_file_to_string`]): several run
+/// under the GUI config lock / token-file lock, where a FIFO
+/// at either path would otherwise wedge every operation
+/// behind the lock; a non-regular gate fails closed exactly
+/// like an unreadable one.
+#[derive(Debug, Serialize, Deserialize)]
+struct LegacyTokenGate {
+    known_client_id: String,
+    token_sha256: String,
+}
+
+/// Gate file beside the token file (see [`LegacyTokenGate`]).
+fn legacy_token_gate_path(token_path: &Path) -> PathBuf {
+    token_path.with_file_name(".trakt-legacy-token-gate.json")
+}
+
+/// Fingerprint of a grant's identity (both halves), so a gate
+/// applies to exactly the token it was recorded for.
+fn token_fingerprint(token: &TraktToken) -> String {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(token.access_token.trim().as_bytes());
+    hasher.update([0]);
+    hasher.update(token.refresh_token.trim().as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Whether the legacy-token gate beside `token_path` allows
+/// `token` under the effective `client_id`. No gate, a gate for
+/// a different grant, or a bound token (binding already
+/// governs) allows; a gate for this grant allows only its
+/// recorded ID; an unreadable/malformed gate fails closed for
+/// an unbound token.
+fn legacy_token_gate_allows(
+    token_path: &Path,
+    token: &TraktToken,
+    client_id: &str,
+) -> bool {
+    if !token.client_id.trim().is_empty() {
+        return true;
+    }
+    let gate_path = legacy_token_gate_path(token_path);
+    let content = match etlp_core::read_regular_file_to_string(&gate_path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(e) => {
+            warn!(
+                path = %gate_path.display(),
+                "trakt: cannot read legacy token gate; treating \
+                 unbound token as not authorized: {e}"
+            );
+            return false;
+        }
+    };
+    let Ok(gate) = serde_json::from_str::<LegacyTokenGate>(&content) else {
+        warn!(
+            path = %gate_path.display(),
+            "trakt: malformed legacy token gate; treating \
+             unbound token as not authorized"
+        );
+        return false;
+    };
+    gate.token_sha256 != token_fingerprint(token)
+        || gate.known_client_id.trim() == client_id.trim()
+}
+
+/// Record the legacy-token gate for the token at `token_path`,
+/// known under `known_client_id`, before a known Client ID
+/// change tries to delete it. Returns `Ok(true)` when a gate
+/// for this grant is in force afterwards (a gate already
+/// recorded for the same grant keeps its first known ID — later
+/// changes do not rewrite provenance), `Ok(false)` when there
+/// is nothing to gate (no token or a malformed token). A bound
+/// token is gated too: its binding already enforces usability,
+/// but if the binding field is later stripped by hand the gate
+/// still keeps the grant from replaying under another ID.
+///
+/// # Errors
+/// Returns an IO error when the token file exists but cannot be
+/// read, or the gate cannot be written; the caller must surface
+/// it, because without the gate a failed token deletion leaves
+/// the grant usable under the new ID.
+pub fn record_legacy_token_gate(
+    token_path: &Path,
+    known_client_id: &str,
+) -> Result<bool> {
+    let data = match etlp_core::read_regular_file_to_string(token_path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(false);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let Some(token) = parse_token_content(Some(&data)) else {
+        return Ok(false);
+    };
+    let fingerprint = token_fingerprint(&token);
+    let gate_path = legacy_token_gate_path(token_path);
+    if let Ok(content) = etlp_core::read_regular_file_to_string(&gate_path)
+        && let Ok(gate) = serde_json::from_str::<LegacyTokenGate>(&content)
+        && gate.token_sha256 == fingerprint
+    {
+        return Ok(true);
+    }
+    let gate = LegacyTokenGate {
+        known_client_id: known_client_id.trim().to_owned(),
+        token_sha256: fingerprint,
+    };
+    let json = serde_json::to_string_pretty(&gate)?;
+    let tmp = write_token_temp(token_path, &json)?;
+    if let Err(e) = rename_token_file(&tmp, &gate_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    sync_parent_dir(&gate_path);
+    Ok(true)
+}
+
+/// Clear the legacy-token gate beside `token_path` (token
+/// deleted, or a bound token saved by re-auth/rotation).
+///
+/// # Errors
+/// Returns an IO error when a gate file exists but cannot be
+/// removed.
+pub fn clear_legacy_token_gate(token_path: &Path) -> Result<()> {
+    match std::fs::remove_file(legacy_token_gate_path(token_path)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Best-effort gate clear for paths where the token state has
+/// already settled (bound save, token removal): a leftover gate
+/// is fingerprint-scoped, so it cannot block a different token,
+/// and failing the settled operation over it would be wrong.
+fn clear_legacy_token_gate_best_effort(token_path: &Path) {
+    if let Err(e) = clear_legacy_token_gate(token_path) {
+        warn!(
+            path = %legacy_token_gate_path(token_path).display(),
+            "trakt: cannot clear legacy token gate: {e}"
+        );
+    }
+}
+
 /// Whether the persisted token at `path` may be used with the
-/// effective `client_id` (see [`client_id_binding_matches`]).
+/// effective `client_id` (see [`client_id_binding_matches`] and
+/// the legacy-token gate).
 ///
 /// `false` when the file is missing, malformed, bound to a
-/// different Client ID, or a legacy unbound token while the
-/// built-in ID is in use. Lets the GUI report "not authorized"
-/// without a network round-trip.
+/// different Client ID, a legacy unbound token while the
+/// built-in ID is in use, or a gated legacy token under an ID
+/// other than the one it was known under. Lets the GUI report
+/// "not authorized" without a network round-trip.
 #[must_use]
 pub fn token_file_usable_with(
     path: &Path,
     client_id: &str,
     client_id_is_custom: bool,
 ) -> bool {
-    let data = std::fs::read_to_string(path).ok();
+    let data = etlp_core::read_regular_file_to_string(path).ok();
     let Some(token) = parse_token_content(data.as_deref()) else {
         return false;
     };
     client_id_binding_matches(&token.client_id, client_id, client_id_is_custom)
+        && legacy_token_gate_allows(path, &token, client_id)
 }
 
 /// Read the `client_id` bound to a persisted token file.
@@ -714,7 +888,7 @@ pub fn token_file_usable_with(
 /// written by an older build without the binding field.
 #[must_use]
 pub fn token_client_id_at(path: &Path) -> Option<String> {
-    let data = std::fs::read_to_string(path).ok()?;
+    let data = etlp_core::read_regular_file_to_string(path).ok()?;
     let value: serde_json::Value = serde_json::from_str(&data).ok()?;
     value
         .get("client_id")
@@ -773,7 +947,7 @@ async fn remove_token_if_matches_once(
     let _file_guard = TRAKT_TOKEN_FILE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let data = match std::fs::read_to_string(path) {
+    let data = match etlp_core::read_regular_file_to_string(path) {
         Ok(data) => data,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(false);
@@ -792,7 +966,13 @@ async fn remove_token_if_matches_once(
         return Ok(false);
     }
     match std::fs::remove_file(path) {
-        Ok(()) => Ok(true),
+        Ok(()) => {
+            // The gated grant is gone; its gate must not
+            // outlive it. A failed removal keeps the gate, which
+            // is what enforces the Client ID change.
+            clear_legacy_token_gate_best_effort(path);
+            Ok(true)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
     }
@@ -815,7 +995,13 @@ pub async fn remove_token_file(path: &Path) -> Result<bool> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match std::fs::remove_file(path) {
-        Ok(()) => Ok(true),
+        Ok(()) => {
+            // The gated grant is gone; its gate must not
+            // outlive it. A failed removal keeps the gate, which
+            // is what enforces the Client ID change.
+            clear_legacy_token_gate_best_effort(path);
+            Ok(true)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
     }
@@ -900,7 +1086,7 @@ fn write_token_temp(token_path: &Path, json: &str) -> Result<PathBuf> {
             use std::os::unix::fs::OpenOptionsExt as _;
             options.mode(0o600);
         }
-        match options.open(&tmp) {
+        match etlp_core::open_regular_file_with_options(&tmp, &mut options) {
             Ok(mut file) => {
                 let written = file
                     .write_all(json.as_bytes())
@@ -987,17 +1173,29 @@ fn sync_parent_dir(path: &Path) {
 
 /// Device-flow polling interval state (RFC 8628 §3.5): starts at
 /// the server-supplied minimum (floored at 1s, never shortened),
-/// and each `slow_down` permanently adds 5s for subsequent polls.
+/// each `slow_down` permanently adds 5s for subsequent polls, and
+/// the upstream progressive backoff ([`device_poll_sleep_secs`]:
+/// floor 10s after 60s elapsed, 15s after 180s) raises the
+/// effective interval for long-pending authorizations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DevicePollInterval {
+    base_secs: u64,
     current_secs: u64,
 }
 
 impl DevicePollInterval {
     fn new(server_interval_secs: u64) -> Self {
         Self {
+            base_secs: server_interval_secs,
             current_secs: server_interval_secs.max(1),
         }
+    }
+
+    /// Effective interval: the `slow_down`-adjusted current value,
+    /// raised to the progressive-backoff floor for `elapsed_secs`.
+    fn effective_secs(&self, elapsed_secs: u64) -> u64 {
+        self.current_secs
+            .max(device_poll_sleep_secs(self.base_secs, elapsed_secs))
     }
 
     /// Sleep before the next poll after `authorization_pending`,
@@ -1007,16 +1205,44 @@ impl DevicePollInterval {
     /// interval, it does not require sleeping past expiry, and
     /// the loop re-checks the deadline before polling again,
     /// so the cap never causes an early poll).
-    fn pending_sleep(&self, remaining: Duration) -> Duration {
-        Duration::from_secs(self.current_secs).min(remaining)
+    fn pending_sleep(
+        &self,
+        remaining: Duration,
+        elapsed_secs: u64,
+    ) -> Duration {
+        Duration::from_secs(self.effective_secs(elapsed_secs)).min(remaining)
     }
 
     /// Register a `slow_down` and return the sleep before the
-    /// next poll; the +5s increase persists for later polls.
-    /// Capped at the deadline like [`Self::pending_sleep`].
-    fn slow_down_sleep(&mut self, remaining: Duration) -> Duration {
-        self.current_secs = self.current_secs.saturating_add(5);
+    /// next poll; the +5s increase (over the effective interval,
+    /// so it is never absorbed by the progressive floor) persists
+    /// for later polls. Capped at the deadline like
+    /// [`Self::pending_sleep`].
+    fn slow_down_sleep(
+        &mut self,
+        remaining: Duration,
+        elapsed_secs: u64,
+    ) -> Duration {
+        self.current_secs = self.effective_secs(elapsed_secs).saturating_add(5);
         Duration::from_secs(self.current_secs).min(remaining)
+    }
+}
+
+/// Compute the progressive polling sleep duration (in seconds) for the Trakt
+/// device-code flow.
+///
+/// Returns `0` when `base_interval_secs == 0` so unit tests stay instantaneous.
+/// Otherwise the delay never drops below the server-supplied interval and backs
+/// off after 60s and 180s.
+fn device_poll_sleep_secs(base_interval_secs: u64, elapsed_secs: u64) -> u64 {
+    if base_interval_secs == 0 {
+        0
+    } else if elapsed_secs < 60 {
+        base_interval_secs
+    } else if elapsed_secs < 180 {
+        base_interval_secs.max(10)
+    } else {
+        base_interval_secs.max(15)
     }
 }
 
@@ -1035,6 +1261,69 @@ impl TraktApi {
     /// omits `verification_url`.
     pub const DEFAULT_ACTIVATE_URL: &'static str =
         "https://auth.trakt.tv/activate";
+
+    /// Validate a device-flow `verification_url` from the API
+    /// response before it is shown to or opened for the user.
+    ///
+    /// The response is server-supplied data, not a trusted
+    /// constant: a compromised or spoofed endpoint must not be
+    /// able to send the user (and their freshly typed code) to
+    /// an arbitrary site, or to a non-HTTPS / non-browser scheme
+    /// the OS opener would hand to another application. Only
+    /// `https` URLs on Trakt's own hosts pass, with no userinfo
+    /// or non-default port; query and fragment are dropped so
+    /// the activation path below cannot be smuggled into them.
+    /// Anything else falls back to [`Self::DEFAULT_ACTIVATE_URL`].
+    #[must_use]
+    pub fn validated_verification_url(verification_url: &str) -> String {
+        let Ok(mut url) = url::Url::parse(verification_url.trim()) else {
+            return Self::DEFAULT_ACTIVATE_URL.to_owned();
+        };
+        let host_ok =
+            matches!(url.host_str(), Some("auth.trakt.tv" | "trakt.tv"));
+        if url.scheme() != "https"
+            || !host_ok
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.port().is_some()
+        {
+            return Self::DEFAULT_ACTIVATE_URL.to_owned();
+        }
+        url.set_query(None);
+        url.set_fragment(None);
+        url.as_str().trim_end_matches('/').to_owned()
+    }
+
+    /// Activation URL for `user_code`: the validated
+    /// verification page with the code appended as one
+    /// percent-encoded path segment, so a code containing `/`,
+    /// `?`, `#`, or whitespace cannot reshape the URL.
+    #[must_use]
+    pub fn device_activation_url(
+        verification_url: &str,
+        user_code: &str,
+    ) -> String {
+        let base = Self::validated_verification_url(verification_url);
+        let mut encoded = String::with_capacity(user_code.len());
+        for byte in user_code.bytes() {
+            match byte {
+                b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'0'..=b'9'
+                | b'-'
+                | b'.'
+                | b'_'
+                | b'~' => {
+                    encoded.push(byte as char);
+                }
+                _ => {
+                    use std::fmt::Write as _;
+                    let _ = write!(encoded, "%{byte:02X}");
+                }
+            }
+        }
+        format!("{base}/{encoded}")
+    }
 
     /// Canonical filename for the persisted OAuth token.
     pub const TOKEN_FILE_NAME: &'static str = "trakt_token.json";
@@ -1270,7 +1559,8 @@ impl TraktApi {
         if self.token_snapshot {
             // Recheck inside the lock, immediately before the
             // rename (local deviation P2-7).
-            let current = std::fs::read_to_string(&self.token_path).ok();
+            let current =
+                etlp_core::read_regular_file_to_string(&self.token_path).ok();
             if current != self.token_file_snapshot {
                 let _ = std::fs::remove_file(&tmp);
                 tracing::warn!(
@@ -1286,6 +1576,10 @@ impl TraktApi {
             return Err(e.into());
         }
         sync_parent_dir(&self.token_path);
+        // The saved token is bound to the effective ID, so any
+        // legacy-token gate is settled (re-auth or refresh
+        // rotation proof) and must not outlive it.
+        clear_legacy_token_gate_best_effort(&self.token_path);
         self.persisted_refresh_token = Some(bound.refresh_token.clone());
         if self.token_snapshot {
             // Own rotation: subsequent saves guard against the new
@@ -1329,13 +1623,17 @@ impl TraktApi {
     /// Whether `token` may be used with this client's effective
     /// `Client ID`: bound tokens only under their own ID, legacy
     /// unbound tokens only under a custom configured ID, never
-    /// under the built-in one (see [`client_id_binding_matches`]).
+    /// under the built-in one (see [`client_id_binding_matches`]),
+    /// and a gated legacy token only under the ID it was known
+    /// under (see [`LegacyTokenGate`]). Every load/adopt/refresh
+    /// path funnels through here, so the gate is enforcement,
+    /// not accounting, with zero added requests.
     fn token_binding_matches(&self, token: &TraktToken) -> bool {
         client_id_binding_matches(
             &token.client_id,
             &self.client_id,
             self.client_id_is_custom,
-        )
+        ) && legacy_token_gate_allows(&self.token_path, token, &self.client_id)
     }
 
     /// Fetch the authenticated account's username (`GET
@@ -1362,13 +1660,14 @@ impl TraktApi {
         // rename saves (P2-7) the read sees a complete old or new
         // token, and a file deleted in between is simply "no
         // token", not an IO error.
-        let data = match std::fs::read_to_string(&self.token_path) {
-            Ok(data) => data,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(false);
-            }
-            Err(e) => return Err(e.into()),
-        };
+        let data =
+            match etlp_core::read_regular_file_to_string(&self.token_path) {
+                Ok(data) => data,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(false);
+                }
+                Err(e) => return Err(e.into()),
+            };
         let tok: TraktToken = serde_json::from_str(&data)?;
         let tok = tok.normalized();
         if !self.token_binding_matches(&tok) {
@@ -1395,8 +1694,11 @@ impl TraktApi {
 
     /// Step 1 of the Device Flow: request a device code.
     ///
-    /// Display `response.user_code` and `response.verification_url` to the
-    /// user so they can authorize the app in a browser.
+    /// Display `response.user_code` and the
+    /// [`Self::validated_verification_url`] of
+    /// `response.verification_url` to the user so they can
+    /// authorize the app in a browser; never open the raw
+    /// server-supplied URL.
     pub async fn request_device_code(&self) -> Result<DeviceCodeResponse> {
         let body = serde_json::json!({ "client_id": self.client_id });
         let resp = self
@@ -1454,6 +1756,7 @@ impl TraktApi {
         }
         let body = serde_json::Value::Object(payload);
 
+        let started_at = tokio::time::Instant::now();
         loop {
             if tokio::time::Instant::now() >= deadline {
                 return Err(SyncError::DeviceFlowTimeout);
@@ -1505,9 +1808,10 @@ impl TraktApi {
                         // RFC 8628 §3.5: `slow_down` increases the
                         // polling interval by 5s, persistently.
                         Some("slow_down") => {
-                            tokio::time::sleep(
-                                poll_interval.slow_down_sleep(remaining()),
-                            )
+                            tokio::time::sleep(poll_interval.slow_down_sleep(
+                                remaining(),
+                                started_at.elapsed().as_secs(),
+                            ))
                             .await;
                             continue;
                         }
@@ -1518,18 +1822,20 @@ impl TraktApi {
                             });
                         }
                     }
-                    info!("trakt: device flow pending: {}", text);
-                    tokio::time::sleep(
-                        poll_interval.pending_sleep(remaining()),
-                    )
+                    debug!("trakt: device flow pending: {}", text);
+                    tokio::time::sleep(poll_interval.pending_sleep(
+                        remaining(),
+                        started_at.elapsed().as_secs(),
+                    ))
                     .await;
                 }
                 429 => {
                     // Rate limited == slow_down: RFC 8628 §3.5
                     // persistent +5s interval increase.
-                    tokio::time::sleep(
-                        poll_interval.slow_down_sleep(remaining()),
-                    )
+                    tokio::time::sleep(poll_interval.slow_down_sleep(
+                        remaining(),
+                        started_at.elapsed().as_secs(),
+                    ))
                     .await;
                 }
                 status => {
@@ -1804,7 +2110,7 @@ impl TraktApi {
             flock_timed_out,
         )
         .await;
-        std::fs::read_to_string(&self.token_path).ok()
+        etlp_core::read_regular_file_to_string(&self.token_path).ok()
     }
 
     /// Adopt a valid file `candidate` written by a concurrent
@@ -1913,7 +2219,8 @@ impl TraktApi {
                 flock_timed_out,
             )
             .await;
-            let current = std::fs::read_to_string(&self.token_path).ok();
+            let current =
+                etlp_core::read_regular_file_to_string(&self.token_path).ok();
             let candidate = parse_token_content(current.as_deref());
             let same_grant = candidate.as_ref().is_some_and(|c| {
                 c.refresh_token == grant_refresh
@@ -3007,6 +3314,80 @@ mod tests {
         .with_custom_client_id(true)
     }
 
+    // ── Device-flow verification URL validation ─────────────────────────────
+
+    #[test]
+    fn verification_url_accepts_only_trakt_https_hosts() {
+        for (input, expected) in [
+            (
+                "https://auth.trakt.tv/activate",
+                "https://auth.trakt.tv/activate",
+            ),
+            ("https://trakt.tv/activate/", "https://trakt.tv/activate"),
+            (
+                "  https://AUTH.TRAKT.TV/activate  ",
+                "https://auth.trakt.tv/activate",
+            ),
+            // Query/fragment cannot smuggle the code segment.
+            (
+                "https://trakt.tv/activate?next=/evil#frag",
+                "https://trakt.tv/activate",
+            ),
+        ] {
+            assert_eq!(
+                TraktApi::validated_verification_url(input),
+                expected,
+                "input: {input}"
+            );
+        }
+        for input in [
+            "",
+            "   ",
+            "not a url",
+            "http://auth.trakt.tv/activate",
+            "https://evil.example/activate",
+            "https://auth.trakt.tv.evil.example/activate",
+            "https://evil-auth.trakt.tv/activate",
+            // Userinfo tricks: the real host is evil.example, and
+            // even a Trakt host with userinfo is not the plain
+            // activation page.
+            "https://auth.trakt.tv@evil.example/activate",
+            "https://user@auth.trakt.tv/activate",
+            "https://auth.trakt.tv:8443/activate",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "//auth.trakt.tv/activate",
+        ] {
+            assert_eq!(
+                TraktApi::validated_verification_url(input),
+                TraktApi::DEFAULT_ACTIVATE_URL,
+                "input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_activation_url_encodes_user_code_as_one_segment() {
+        assert_eq!(
+            TraktApi::device_activation_url(
+                "https://trakt.tv/activate",
+                "ABCD-1234"
+            ),
+            "https://trakt.tv/activate/ABCD-1234"
+        );
+        assert_eq!(
+            TraktApi::device_activation_url(
+                "https://evil.example/activate",
+                "ABCD-1234"
+            ),
+            "https://auth.trakt.tv/activate/ABCD-1234"
+        );
+        assert_eq!(
+            TraktApi::device_activation_url("", "AB/CD?x=1#y z%2e"),
+            "https://auth.trakt.tv/activate/AB%2FCD%3Fx%3D1%23y%20z%252e"
+        );
+    }
+
     // ── TraktToken::is_valid ──────────────────────────────────────────────────
 
     #[test]
@@ -3322,6 +3703,208 @@ mod tests {
         let mut builtin = builtin_api(&token_path);
         assert!(builtin.load_token().unwrap());
         assert!(builtin.ensure_auth().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn legacy_token_gate_blocks_other_custom_id_without_network() {
+        // Known Client ID change + failed token deletion: the
+        // gate recorded under the outgoing ID is enforcement —
+        // the surviving unbound grant must not load, snapshot-
+        // replay, or refresh under a different custom ID (zero
+        // requests), while the known ID keeps working and its
+        // refresh rotation binds the token and clears the gate.
+        let server = MockServer::start().await;
+        let rotated = valid_token("rotated_acc", "rotated_ref");
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::to_value(&rotated).unwrap()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join(TraktApi::TOKEN_FILE_NAME);
+        let gate_path = legacy_token_gate_path(&token_path);
+        let write_legacy = |tok: &TraktToken| {
+            let json = serde_json::json!({
+                "access_token": tok.access_token,
+                "token_type": tok.token_type,
+                "expires_in": tok.expires_in,
+                "refresh_token": tok.refresh_token,
+                "created_at": tok.created_at,
+            });
+            std::fs::write(&token_path, json.to_string()).unwrap();
+        };
+        let custom_api = |client_id: &str| {
+            TraktApi::new(
+                client_id,
+                "csec",
+                "user1",
+                &token_path,
+                server.uri(),
+                crate::SyncProxy::default(),
+            )
+            .unwrap()
+            .with_custom_client_id(true)
+        };
+
+        // No gate: the user's existing custom setup works, and
+        // recording a gate for a bound/missing token is a no-op.
+        write_legacy(&test_token());
+        assert!(token_file_usable_with(&token_path, "other-id", true));
+        assert!(record_legacy_token_gate(&token_path, "my-id").unwrap());
+        assert!(gate_path.is_file());
+        // First known ID wins: a later change does not rewrite
+        // provenance for the same grant.
+        assert!(record_legacy_token_gate(&token_path, "other-id").unwrap());
+        assert!(!token_file_usable_with(&token_path, "other-id", true));
+        assert!(token_file_usable_with(&token_path, "my-id", true));
+
+        // Expired gated token: other ID cannot load/refresh it,
+        // including via a settlement snapshot of the same grant.
+        let mut expired = test_token();
+        expired.expires_in = 0;
+        expired.created_at = 0;
+        write_legacy(&expired);
+        // Same grant halves, so the gate still applies.
+        assert!(!token_file_usable_with(&token_path, "other-id", true));
+        let mut other = custom_api("other-id");
+        assert!(!other.load_token().unwrap());
+        assert!(!other.ensure_auth().await.unwrap());
+        let mut snapshot = custom_api("other-id");
+        let content = std::fs::read_to_string(&token_path).unwrap();
+        snapshot.set_snapshot_token(Some(expired.clone()), Some(content));
+        assert!(!snapshot.ensure_auth().await.unwrap());
+        assert_eq!(token_client_id_at(&token_path), None);
+
+        // Known ID: refresh rotation succeeds (the one expected
+        // POST), binds the token, and clears the gate.
+        let mut mine = custom_api("my-id");
+        assert!(mine.ensure_auth().await.unwrap());
+        assert_eq!(token_client_id_at(&token_path).as_deref(), Some("my-id"));
+        assert!(!gate_path.exists(), "bound save must clear the gate");
+
+        // A stale gate for a different grant does not block a
+        // newly dropped legacy token, and a malformed gate fails
+        // closed for unbound tokens only.
+        write_legacy(&test_token());
+        assert!(record_legacy_token_gate(&token_path, "my-id").unwrap());
+        let mut different = test_token();
+        different.access_token = "different_acc".into();
+        different.refresh_token = "different_ref".into();
+        write_legacy(&different);
+        assert!(token_file_usable_with(&token_path, "other-id", true));
+        std::fs::write(&gate_path, "not json").unwrap();
+        assert!(!token_file_usable_with(&token_path, "other-id", true));
+        let mut bound = different.clone();
+        bound.client_id = "other-id".into();
+        std::fs::write(&token_path, serde_json::to_string(&bound).unwrap())
+            .unwrap();
+        assert!(token_file_usable_with(&token_path, "other-id", true));
+        // Bound tokens are gated too, so hand-stripping the
+        // binding cannot resurrect the grant under another ID.
+        assert!(record_legacy_token_gate(&token_path, "my-id").unwrap());
+        assert!(token_file_usable_with(&token_path, "other-id", true));
+        write_legacy(&different);
+        assert!(!token_file_usable_with(&token_path, "other-id", true));
+        assert!(token_file_usable_with(&token_path, "my-id", true));
+        std::fs::remove_file(&token_path).unwrap();
+        assert!(
+            !record_legacy_token_gate(&token_path, "my-id").unwrap(),
+            "missing token needs no gate"
+        );
+    }
+
+    /// Non-regular-file closure: a FIFO at the gate or token
+    /// path must fail fast (gate unreadable => fail closed;
+    /// token unreadable => error / not usable), never block
+    /// the config/token locks. Thread + timeout so a
+    /// regression fails instead of hanging the suite.
+    #[cfg(unix)]
+    #[test]
+    fn fifo_gate_and_token_fail_fast_without_blocking() {
+        fn without_hanging<T: Send + 'static>(
+            f: impl FnOnce() -> T + Send + 'static,
+        ) -> T {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(f());
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("operation blocked (FIFO read regression?)")
+        }
+        fn make_fifo(path: &Path) {
+            let status = std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success(), "mkfifo {}", path.display());
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join(TraktApi::TOKEN_FILE_NAME);
+        let gate_path = legacy_token_gate_path(&token_path);
+        std::fs::write(
+            &token_path,
+            serde_json::to_string(&test_token()).unwrap(),
+        )
+        .unwrap();
+
+        // FIFO gate + regular legacy token: fail closed under
+        // every ID, exactly like a malformed gate.
+        make_fifo(&gate_path);
+        let p = token_path.clone();
+        assert!(!without_hanging(move || {
+            token_file_usable_with(&p, "my-id", true)
+        }));
+        // Recording the gate self-heals: the unreadable FIFO
+        // gate is replaced by the recorded regular gate via
+        // the atomic rename, and enforcement then applies.
+        let p = token_path.clone();
+        assert!(
+            without_hanging(move || { record_legacy_token_gate(&p, "my-id") })
+                .unwrap()
+        );
+        assert!(gate_path.is_file(), "FIFO gate replaced by real gate");
+        assert!(token_file_usable_with(&token_path, "my-id", true));
+        assert!(!token_file_usable_with(&token_path, "other-id", true));
+
+        // FIFO token: every read entry point errors / reports
+        // unusable promptly instead of blocking on open.
+        std::fs::remove_file(&token_path).unwrap();
+        make_fifo(&token_path);
+        let p = token_path.clone();
+        assert!(!without_hanging(move || {
+            token_file_usable_with(&p, "my-id", true)
+        }));
+        let p = token_path.clone();
+        assert_eq!(without_hanging(move || token_client_id_at(&p)), None);
+        let p = token_path.clone();
+        assert!(
+            without_hanging(move || record_legacy_token_gate(&p, "my-id"))
+                .is_err(),
+            "FIFO token must surface as a gate-recording error"
+        );
+        let p = token_path.clone();
+        assert!(
+            without_hanging(move || {
+                let mut api = TraktApi::new(
+                    "my-id",
+                    "csec",
+                    "user1",
+                    &p,
+                    "http://x",
+                    crate::SyncProxy::default(),
+                )
+                .unwrap()
+                .with_custom_client_id(true);
+                api.load_token()
+            })
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -4194,30 +4777,45 @@ mod tests {
         let plenty = Duration::from_secs(3600);
         // Server interval is a minimum: never shortened.
         let mut interval = DevicePollInterval::new(120);
-        assert_eq!(interval.pending_sleep(plenty), Duration::from_secs(120));
+        assert_eq!(interval.pending_sleep(plenty, 0), Duration::from_secs(120));
         // slow_down adds 5s and the increase persists.
-        assert_eq!(interval.slow_down_sleep(plenty), Duration::from_secs(125));
-        assert_eq!(interval.pending_sleep(plenty), Duration::from_secs(125));
-        assert_eq!(interval.slow_down_sleep(plenty), Duration::from_secs(130));
-        assert_eq!(interval.pending_sleep(plenty), Duration::from_secs(130));
+        assert_eq!(
+            interval.slow_down_sleep(plenty, 0),
+            Duration::from_secs(125)
+        );
+        assert_eq!(interval.pending_sleep(plenty, 0), Duration::from_secs(125));
+        assert_eq!(
+            interval.slow_down_sleep(plenty, 0),
+            Duration::from_secs(130)
+        );
+        assert_eq!(interval.pending_sleep(plenty, 0), Duration::from_secs(130));
         // interval=0 floors at 1s instead of busy-polling.
         assert_eq!(
-            DevicePollInterval::new(0).pending_sleep(plenty),
+            DevicePollInterval::new(0).pending_sleep(plenty, 0),
             Duration::from_secs(1)
         );
+        // Progressive backoff raises the floor for a small base
+        // interval as authorization drags on, and a slow_down adds
+        // 5s over the raised floor instead of being absorbed by it.
+        let mut small = DevicePollInterval::new(5);
+        assert_eq!(small.pending_sleep(plenty, 0), Duration::from_secs(5));
+        assert_eq!(small.pending_sleep(plenty, 60), Duration::from_secs(10));
+        assert_eq!(small.pending_sleep(plenty, 180), Duration::from_secs(15));
+        assert_eq!(small.slow_down_sleep(plenty, 180), Duration::from_secs(20));
+        assert_eq!(small.pending_sleep(plenty, 180), Duration::from_secs(20));
         // A malformed huge interval is capped at the time left
         // until the deadline, on both sleep paths, without
         // overflowing the +5s slow_down increase.
         let mut huge = DevicePollInterval::new(u64::MAX);
         assert_eq!(
-            huge.pending_sleep(Duration::from_secs(7)),
+            huge.pending_sleep(Duration::from_secs(7), 0),
             Duration::from_secs(7)
         );
         assert_eq!(
-            huge.slow_down_sleep(Duration::from_secs(7)),
+            huge.slow_down_sleep(Duration::from_secs(7), 0),
             Duration::from_secs(7)
         );
-        assert_eq!(huge.pending_sleep(Duration::ZERO), Duration::ZERO);
+        assert_eq!(huge.pending_sleep(Duration::ZERO, 0), Duration::ZERO);
     }
 
     #[tokio::test]
@@ -4488,6 +5086,27 @@ mod tests {
         let api = make_api(&server).await;
         let err = api.request_device_code().await.unwrap_err();
         assert!(matches!(err, SyncError::Api { status: 403, .. }));
+    }
+
+    #[test]
+    fn device_poll_sleep_secs_applies_progressive_backoff() {
+        // Zero interval keeps mock tests instantaneous regardless of elapsed.
+        assert_eq!(super::device_poll_sleep_secs(0, 0), 0);
+        assert_eq!(super::device_poll_sleep_secs(0, 120), 0);
+        assert_eq!(super::device_poll_sleep_secs(0, 300), 0);
+
+        // base=5 backs off at 60s and 180s.
+        assert_eq!(super::device_poll_sleep_secs(5, 0), 5);
+        assert_eq!(super::device_poll_sleep_secs(5, 59), 5);
+        assert_eq!(super::device_poll_sleep_secs(5, 60), 10);
+        assert_eq!(super::device_poll_sleep_secs(5, 179), 10);
+        assert_eq!(super::device_poll_sleep_secs(5, 180), 15);
+        assert_eq!(super::device_poll_sleep_secs(5, 600), 15);
+
+        // Server interval > backoff threshold is never shortened.
+        assert_eq!(super::device_poll_sleep_secs(20, 0), 20);
+        assert_eq!(super::device_poll_sleep_secs(20, 60), 20);
+        assert_eq!(super::device_poll_sleep_secs(20, 180), 20);
     }
 
     // ── poll_device_token ─────────────────────────────────────────────────────

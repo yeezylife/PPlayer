@@ -2,6 +2,8 @@ import { zhCN } from "./zh-CN";
 
 export const id: typeof zhCN = {
     ...zhCN,
+    ov_addr_copy_failed: "Failed to copy local address",
+    vp_filter_checking: "Checking…",
     ov_recent_sync: "Sinkronisasi Terbaru",
     ov_recent_sync_clear: "Hapus",
     ov_recent_sync_clear_failed: "Failed to clear recent sync history",
@@ -21,6 +23,9 @@ export const id: typeof zhCN = {
     sys_sync_notify_mode: "Notifikasi Hasil Sinkronisasi",
     sys_sync_notify_mode_desc:
         "Atur apakah notifikasi desktop ditampilkan untuk hasil sinkronisasi Bangumi / Trakt (digabung menjadi paling banyak satu popup per sesi)",
+    sys_local_playback_history: "Riwayat Pemutaran Lokal",
+    sys_local_playback_history_desc:
+        "Simpan pemutaran selesai tanpa hasil sinkronisasi ke riwayat lokal",
     sys_sync_notify_off: "Mati",
     sys_sync_notify_failure_only: "Hanya Kegagalan",
     sys_sync_notify_all: "Semua Hasil",
@@ -235,7 +240,7 @@ export const id: typeof zhCN = {
     sys_trakt_secret_placeholder: "Opsional: Client Secret aplikasi Anda",
     sys_trakt_host: "Aktifkan Host",
     sys_trakt_host_desc:
-        'Kata kunci host yang dipisahkan koma, kosong untuk menonaktifkan；mis. emby.local, 192.168.1；masukkan "." untuk mengaktifkan semua',
+        "Kata kunci host yang dipisahkan koma, kosong untuk menonaktifkan；mis. emby.local, 192.168.1",
     sys_trakt_host_placeholder: "mis. localhost, 192.168., emby.example.com",
     sys_trakt_dup: "Izinkan Penandaan Ulang",
     sys_trakt_dup_desc:
@@ -253,7 +258,7 @@ export const id: typeof zhCN = {
         "Jika mati, tidak ada data tontonan yang disinkronkan ke Bangumi",
     sys_bangumi_host: "Aktifkan Host",
     sys_bangumi_host_desc:
-        'Kata kunci host yang dipisahkan koma, kosong untuk menonaktifkan；mis. emby.local, 192.168.1；masukkan "." untuk mengaktifkan semua',
+        "Kata kunci host yang dipisahkan koma, kosong untuk menonaktifkan；mis. emby.local, 192.168.1",
     sys_bangumi_host_placeholder: "mis. localhost, 192.168., emby.example.com",
     sys_bangumi_user: "Nama Pengguna / UID",
     sys_bangumi_user_desc: "Nama pengguna bgm.tv atau angka di bgm.tv/user/123456",
@@ -293,6 +298,8 @@ export const id: typeof zhCN = {
     map_import_url_placeholder: "https://example.com/bangumi_map.json",
     map_import_url_confirm: "Impor",
     cfg_backup_busy: "Sedang mencadangkan…",
+    cfg_write_in_progress:
+        "Perubahan pengaturan lain masih disimpan — coba lagi sebentar lagi",
     cfg_importing: "Sedang mengimpor…",
     bgm_auto_mark_subject_watched: "Tandai Ditonton Otomatis",
     bgm_auto_mark_subject_watched_desc:
@@ -535,7 +542,7 @@ export const id: typeof zhCN = {
     sys_tmdb_key_placeholder: "",
 
     // ── Brand refresh (v7) — English fallback ────────────────────────────────
-    nav_top_overview: "Trail",
+    nav_top_overview: "Beranda",
     nav_top_play: "Play",
     nav_top_sync: "Sync",
     nav_top_logs: "Logs",
@@ -564,7 +571,7 @@ export const id: typeof zhCN = {
     sys_motion_level: "Motion",
     sys_motion_level_desc:
         "Controls the logo orbit and view transitions; always follows the system reduced-motion setting",
-    sys_motion_level_flow10: "Standard (slow ambient orbit)",
+    sys_motion_level_flow10: "Standard (continuous orbit flow)",
     sys_motion_level_instant: "Only on start / stop",
     sys_motion_level_static: "Reduced (static)",
     sys_topbar_status: "Show port and uptime in the topbar",
@@ -588,6 +595,9 @@ export const id: typeof zhCN = {
     ov_empty_waiting_title: "Waiting for your trail",
     ov_empty_waiting_sub:
         "Start playing on Emby or Jellyfin in your browser and sync records will quietly gather here.",
+    ov_home_facade_records_sub: "Setelah tirai turun, momen ini tetap tinggal.",
+    ov_home_timeline_lift: "Lihat Timeline",
+    ov_home_curtain_pull: "Tampilkan dial",
     ov_empty_ready_title: "Local bridge ready",
     ov_empty_ready_sub:
         "No sync service is enabled, so Kiseki simply hands browser playback to your local player.",
@@ -640,4 +650,45 @@ export const id: typeof zhCN = {
     bgm_group_advanced: "Advanced",
     trakt_not_connected_title: "Trakt account not connected",
     trakt_not_connected_desc: "Sign in to sync your viewing history automatically",
+
+    // Phase 10 visual polish & modernized settings
+    sys_accent_color: "Accent Color",
+    sys_accent_color_desc:
+        "Monochrome ink by default, or pick any tint from the palette for active controls",
+    accent_mono: "Monochrome (default)",
+    accent_lavender: "Lavender",
+    accent_rose: "Rose",
+    accent_cobalt: "Cobalt",
+    accent_amber: "Amber",
+    accent_teal: "Teal",
+    accent_coral: "Coral",
+    accent_custom: "Custom color",
+    sync_host_scope: "Active Servers",
+    sync_host_scope_desc:
+        "Applies to all Emby / Jellyfin servers by default, or restrict to specific domains",
+    sync_host_scope_all: "All servers",
+    sync_host_scope_custom: "Specific domains",
+    tag_add_duplicate: "Entri duplikat dilewati",
+    tag_add_invalid: "Masukkan entri yang valid",
+    tag_add_failed: "Gagal menyimpan — entri Anda tetap dipertahankan; coba lagi",
+    sync_host_scope_wildcard:
+        "“.” berarti semua server dan tidak dapat ditambahkan di sini — pilih “Semua server” di atas atau hapus",
+    trakt_queued: "Dalam antrean: {action} — berjalan setelah perubahan saat ini selesai",
+    trakt_queued_cancel: "Batalkan antrean",
+    trakt_queued_dropped: "Tindakan dalam antrean dibatalkan: {action}",
+    vp_filter_empty: "Not configured",
+    vp_filter_edit: "Edit rule",
+    unit_eps: "eps",
+    unit_items: "items",
+    unit_files: "files",
+    trakt_limit_hint:
+        "If Trakt says you hit the connected-apps limit, revoke an old app under Trakt Connected Apps and try again.",
+    ov_addr_copied: "Copied {addr}",
+    ov_copy_addr_tip: "Click to copy {addr}",
+    ov_dial_start_tip: "Click to start the local service",
+    ov_dial_stop_tip: "Click to stop the local service",
+    ov_node_open_tip: "Open in {server}",
+    ov_unmatched_short: "Unmatched",
+    ov_search_in_bgm: "Search “{title}” on Bangumi",
+    logs_latest: "↓ Latest",
 };

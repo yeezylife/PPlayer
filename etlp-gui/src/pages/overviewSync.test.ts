@@ -7,6 +7,7 @@ import {
     isOpenableSyncUrl,
     syncPillAction,
     syncSubtitleKind,
+    syncRecordsSignature,
     syncSubtitleShowsMultiBgm,
 } from "./overviewSync.ts";
 
@@ -185,7 +186,7 @@ const failedMapping = (fields: Record<string, unknown> = {}) => ({
     ...fields,
 });
 
-test("pill: subject URL wins over mapping jump", () => {
+test("pill: unmatched prefers search link, mapping half beside it", () => {
     assert.deepEqual(
         syncPillAction(
             "bangumi",
@@ -194,95 +195,154 @@ test("pill: subject URL wins over mapping jump", () => {
                 search_url: "https://bgm.tv/subject_search/x",
             }),
         ),
-        { kind: "link", url: "https://bgm.tv/subject/1" },
-    );
-});
-
-test("pill: split only with a guard-passing search URL", () => {
-    assert.deepEqual(
-        syncPillAction(
-            "bangumi",
-            failedMapping({ search_url: "https://bgm.tv/subject_search/x" }),
-        ),
         {
-            kind: "split",
+            linkUrl: "https://bgm.tv/subject_search/x",
+            linkIsSearch: true,
+            hasMapping: true,
             mappingHint: "bangumi:",
-            searchUrl: "https://bgm.tv/subject_search/x",
         },
     );
+    // No usable search URL: the subject URL links instead, and the
+    // mapping half still renders beside it.
     for (const search_url of [null, "", "http://bgm.tv/subject_search/x", "file:///x"]) {
-        assert.deepEqual(syncPillAction("bangumi", failedMapping({ search_url })), {
-            kind: "mapping",
-            mappingHint: "bangumi:",
-        });
+        assert.deepEqual(
+            syncPillAction(
+                "bangumi",
+                failedMapping({ url: "https://bgm.tv/subject/1", search_url }),
+            ),
+            {
+                linkUrl: "https://bgm.tv/subject/1",
+                linkIsSearch: false,
+                hasMapping: true,
+                mappingHint: "bangumi:",
+            },
+        );
     }
 });
 
+test("pill: dead URLs fall through, mapping survives beside static pill", () => {
+    for (const search_url of [null, "", "http://bgm.tv/subject_search/x", "file:///x"]) {
+        assert.deepEqual(syncPillAction("bangumi", failedMapping({ search_url })), {
+            linkUrl: null,
+            linkIsSearch: false,
+            hasMapping: true,
+            mappingHint: "bangumi:",
+        });
+    }
+    // Non-https subject URL does not block the search fallback.
+    assert.deepEqual(
+        syncPillAction(
+            "bangumi",
+            failedMapping({
+                url: "http://bgm.tv/subject/1",
+                search_url: "https://bgm.tv/subject_search/x",
+            }),
+        ),
+        {
+            linkUrl: "https://bgm.tv/subject_search/x",
+            linkIsSearch: true,
+            hasMapping: true,
+            mappingHint: "bangumi:",
+        },
+    );
+});
+
 test("pill: mapping requires bangumi failed + open_mapping", () => {
+    // Trakt / no-mapping failures still link (subject preferred,
+    // search as fallback) but never render the mapping half.
     assert.deepEqual(
         syncPillAction("trakt", failedMapping({ search_url: "https://x.example" })),
-        { kind: "static" },
+        {
+            linkUrl: "https://x.example",
+            linkIsSearch: true,
+            hasMapping: false,
+            mappingHint: undefined,
+        },
     );
-    assert.deepEqual(syncPillAction("bangumi", failedMapping({ open_mapping: false })), {
-        kind: "static",
-    });
+    assert.deepEqual(
+        syncPillAction(
+            "bangumi",
+            failedMapping({
+                open_mapping: false,
+                url: "https://bgm.tv/subject/1",
+                search_url: "https://bgm.tv/subject_search/x",
+            }),
+        ),
+        {
+            linkUrl: "https://bgm.tv/subject/1",
+            linkIsSearch: false,
+            hasMapping: false,
+            mappingHint: undefined,
+        },
+    );
     assert.deepEqual(syncPillAction("bangumi", { kind: "succeeded", url: null }), {
-        kind: "static",
+        linkUrl: null,
+        linkIsSearch: false,
+        hasMapping: false,
+        mappingHint: undefined,
     });
-    // Absent hint normalizes to undefined for the mapping prefill.
+    // Absent hint normalizes to undefined for the mapping prefill,
+    // while hasMapping still renders the jump.
     assert.deepEqual(syncPillAction("bangumi", failedMapping({ mapping_hint: null })), {
-        kind: "mapping",
+        linkUrl: null,
+        linkIsSearch: false,
+        hasMapping: true,
         mappingHint: undefined,
     });
 });
 
-test("pill: https subject URL is a link for trakt and already-watched", () => {
-    // The link shape is platform- and kind-agnostic: any outcome with a
-    // guard-passing URL links, not just Bangumi successes.
-    assert.deepEqual(
-        syncPillAction("trakt", {
+test("pill: https subject URL links for trakt and already-watched", () => {
+    // The link half is platform- and kind-agnostic: any outcome
+    // with a guard-passing subject URL links, not just Bangumi
+    // successes. Non-failed outcomes never fall back to search.
+    for (const [platform, outcome, linkUrl] of [
+        [
+            "trakt",
+            { kind: "succeeded", url: "https://trakt.tv/shows/x" },
+            "https://trakt.tv/shows/x",
+        ],
+        [
+            "trakt",
+            { kind: "already_watched", url: "https://trakt.tv/shows/x" },
+            "https://trakt.tv/shows/x",
+        ],
+        [
+            "bangumi",
+            { kind: "already_watched", url: "https://bgm.tv/subject/1" },
+            "https://bgm.tv/subject/1",
+        ],
+        [
+            "bangumi",
+            { kind: "partial", url: "https://bgm.tv/subject/1" },
+            "https://bgm.tv/subject/1",
+        ],
+    ] as const) {
+        assert.deepEqual(syncPillAction(platform, outcome), {
+            linkUrl,
+            linkIsSearch: false,
+            hasMapping: false,
+            mappingHint: undefined,
+        });
+    }
+    // Already-watched / succeeded without a usable subject URL
+    // stays static — a stray search_url does not link.
+    for (const outcome of [
+        { kind: "already_watched", url: null },
+        { kind: "already_watched", url: "http://trakt.tv/shows/x" },
+        { kind: "succeeded", url: "http://trakt.tv/x" },
+        {
             kind: "succeeded",
-            url: "https://trakt.tv/shows/x",
-        }),
-        { kind: "link", url: "https://trakt.tv/shows/x" },
-    );
-    assert.deepEqual(
-        syncPillAction("trakt", {
-            kind: "already_watched",
-            url: "https://trakt.tv/shows/x",
-        }),
-        { kind: "link", url: "https://trakt.tv/shows/x" },
-    );
-    assert.deepEqual(
-        syncPillAction("bangumi", {
-            kind: "already_watched",
-            url: "https://bgm.tv/subject/1",
-        }),
-        { kind: "link", url: "https://bgm.tv/subject/1" },
-    );
-    // Already-watched without a usable URL stays a static pill (no
-    // mapping jump: that requires failed + open_mapping).
-    assert.deepEqual(syncPillAction("bangumi", { kind: "already_watched", url: null }), {
-        kind: "static",
-    });
-    assert.deepEqual(
-        syncPillAction("trakt", {
-            kind: "already_watched",
-            url: "http://trakt.tv/shows/x",
-        }),
-        { kind: "static" },
-    );
-});
-
-test("pill: non-https subject URL falls through instead of a dead link", () => {
-    assert.deepEqual(
-        syncPillAction("bangumi", failedMapping({ url: "http://bgm.tv/subject/1" })),
-        { kind: "mapping", mappingHint: "bangumi:" },
-    );
-    assert.deepEqual(
-        syncPillAction("trakt", { kind: "succeeded", url: "http://trakt.tv/x" }),
-        { kind: "static" },
-    );
+            url: null,
+            search_url: "https://bgm.tv/subject_search/x",
+        },
+    ]) {
+        assert.deepEqual(syncPillAction("trakt", outcome), {
+            linkUrl: null,
+            linkIsSearch: false,
+            hasMapping: false,
+            mappingHint: undefined,
+        });
+    }
 });
 
 test("multi-BGM suffix: backfill and completed, only when >1 subject", () => {
@@ -294,4 +354,22 @@ test("multi-BGM suffix: backfill and completed, only when >1 subject", () => {
     assert.equal(syncSubtitleShowsMultiBgm("completed", 1), false);
     assert.equal(syncSubtitleShowsMultiBgm("failed", 2), false);
     assert.equal(syncSubtitleShowsMultiBgm("already", 2), false);
+});
+
+test("sync records signature: same-id in-place update changes it", () => {
+    const before = [
+        {
+            id: 1,
+            timestamp_ms: 5,
+            results: [{ outcome: { kind: "failed", reason: "a" } }],
+        },
+    ];
+    const after = [
+        { id: 1, timestamp_ms: 5, results: [{ outcome: { kind: "succeeded" } }] },
+    ];
+    assert.notEqual(syncRecordsSignature(before), syncRecordsSignature(after));
+    assert.equal(
+        syncRecordsSignature(before),
+        syncRecordsSignature(structuredClone(before)),
+    );
 });

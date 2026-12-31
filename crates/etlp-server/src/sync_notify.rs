@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -83,7 +84,16 @@ impl PlaybackLaunchOutcome {
 /// found past the playing playlist's tail (silent toast).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostEvent {
-    SyncBatch(SyncBatchSummary),
+    SyncBatch {
+        batch: SyncBatchSummary,
+        /// [`SyncHistoryStore`] clear epoch captured when the
+        /// batch was emitted into the channel (Local deviation),
+        /// not when the host receives it: a clear landing while
+        /// the batch sits in the channel must drop it instead of
+        /// letting the consumer stamp it with the post-clear
+        /// epoch and resurrect cleared history.
+        history_epoch: u64,
+    },
     PlaybackLaunchFailed {
         media_title: String,
         outcome: PlaybackLaunchOutcome,
@@ -192,6 +202,65 @@ pub fn new_episode_play_failure_notification(
 /// Channel sender used by `etlp-server` to emit host events to an
 /// optional GUI host. `None` in headless CLI mode.
 pub type SyncNotifySender = tokio::sync::mpsc::UnboundedSender<HostEvent>;
+
+/// Shared clear epoch of a [`SyncHistoryStore`] (Local deviation).
+/// Clones all observe the same counter: the store bumps it on every
+/// successful clear, and the emit side captures it into each
+/// [`HostEvent::SyncBatch`] so a batch enqueued before a clear is
+/// recognisably stale whenever the host finally receives it.
+#[derive(Debug, Clone, Default)]
+pub struct SyncHistoryEpoch(Arc<AtomicU64>);
+
+impl SyncHistoryEpoch {
+    /// Current epoch value.
+    #[must_use]
+    pub fn capture(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Invalidate every epoch captured so far.
+    fn bump(&self) {
+        self.0.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Host-event channel bundled with the history epoch its sync
+/// batches must be stamped with (Local deviation). Bundling makes
+/// the stamp inseparable from the send: there is no emit path that
+/// enqueues a batch without capturing the epoch at emit time.
+#[derive(Debug, Clone)]
+pub struct SyncNotifySink {
+    tx: SyncNotifySender,
+    history_epoch: SyncHistoryEpoch,
+}
+
+impl SyncNotifySink {
+    #[must_use]
+    pub fn new(tx: SyncNotifySender, history_epoch: SyncHistoryEpoch) -> Self {
+        Self { tx, history_epoch }
+    }
+
+    /// Enqueue a sync batch stamped with the epoch current at
+    /// emit time.
+    pub fn send_sync_batch(
+        &self,
+        batch: SyncBatchSummary,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<HostEvent>> {
+        self.tx.send(HostEvent::SyncBatch {
+            batch,
+            history_epoch: self.history_epoch.capture(),
+        })
+    }
+
+    /// Enqueue a non-history host event (never persisted, so no
+    /// epoch stamp).
+    pub fn send(
+        &self,
+        event: HostEvent,
+    ) -> Result<(), tokio::sync::mpsc::error::SendError<HostEvent>> {
+        self.tx.send(event)
+    }
+}
 
 static NEXT_RECORD_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -437,6 +506,192 @@ pub struct BangumiSyncDiagnostic {
     pub timestamp_ms: u64,
 }
 
+/// Safe, credential-free local playback metadata attached to a [`SyncRecord`].
+///
+/// Enables timeline node jump-back to Emby / Jellyfin item pages and renders
+/// a local-only activity timeline even when no third-party sync provider is
+/// configured. Never stores API keys, tokens, headers, or local file paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlaybackMeta {
+    /// Lowercase media server identifier (`"emby"`, `"jellyfin"`, `"plex"`).
+    pub server: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season_number: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_type: Option<String>,
+    /// Safe `host[:port]` label with credentials, paths, and queries stripped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_label: Option<String>,
+    /// Validated `http`/`https` item page URL for Emby or Jellyfin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_url: Option<String>,
+    /// Opaque account dimension for toast de-duplication (see
+    /// [`toast_account_key`]): a domain-separated hash of the media
+    /// server account id, never the raw id, username, or token.
+    /// `None` when the playback carried no account id (legacy
+    /// records, servers that do not report one); those records keep
+    /// the account-less identity they had before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_key: Option<String>,
+}
+
+/// Opaque, stable account key for toast de-duplication.
+///
+/// Two accounts on the same server watching the same show must not
+/// share a WinRT tag and replace each other's sync toast, but the
+/// raw account id (let alone a username or token) must not ride in
+/// the tag, the persisted record, or a log line. A domain-separated
+/// SHA-256 of the id, truncated to 128 bits of hex, gives a stable
+/// dimension that reveals nothing beyond equality. Returns `None`
+/// for a blank id: unknown account, not a shared pseudo-account.
+#[must_use]
+pub fn toast_account_key(account_id: &str) -> Option<String> {
+    use sha2::{Digest as _, Sha256};
+
+    let id = account_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"kiseki-toast-account-v1");
+    hasher.update((id.len() as u64).to_be_bytes());
+    hasher.update(id.as_bytes());
+    let digest = hasher.finalize();
+    let mut key = String::with_capacity(32);
+    for byte in digest.iter().take(16) {
+        use std::fmt::Write as _;
+        let _ = write!(key, "{byte:02x}");
+    }
+    Some(key)
+}
+
+/// Sanitize a media-server `netloc` down to a credential-free `host[:port]`
+/// label. Returns `None` if empty or malformed.
+#[must_use]
+pub fn sanitize_host_label(netloc: &str) -> Option<String> {
+    let trimmed = netloc.trim();
+    if trimmed.is_empty() || trimmed.contains('\\') {
+        return None;
+    }
+    // Truncate any path/query/fragment BEFORE stripping `userinfo@` so an `@`
+    // inside a path or query string can never hijack the host authority.
+    let authority = trimmed.split(['/', '?', '#']).next().unwrap_or("").trim();
+    // Strip any embedded userinfo (`user:pass@host`) so secrets never persist.
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
+        .trim();
+    if host.is_empty()
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    Some(host.to_owned())
+}
+
+/// Percent-encode a media server item ID for safe inclusion in a query string.
+fn percent_encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        if byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'_' | b'.' | b'~')
+        {
+            out.push(char::from(*byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// Whether `segment` is a WHATWG double-dot path segment (`..`, `.%2e`,
+/// `%2e.`, or `%2e%2e`, matched ASCII case-insensitively).
+fn is_whatwg_double_dot_segment(segment: &str) -> bool {
+    segment.to_ascii_lowercase().replace("%2e", ".") == ".."
+}
+
+/// Split a media-server `netloc` into a credential-free `host[:port]` and a
+/// validated base path prefix (empty when absent, leading/trailing `/` stripped).
+///
+/// Rejects `?`/`#`, backslashes, whitespace/control characters, and WHATWG
+/// double-dot path segments so reverse-proxy subpaths stay inside the
+/// configured base.
+fn split_netloc_for_web_url(netloc: &str) -> Option<(String, String)> {
+    let trimmed = netloc.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
+        return None;
+    }
+    let (authority, raw_path) = match trimmed.split_once('/') {
+        Some((authority, rest)) => (authority, Some(rest)),
+        None => (trimmed, None),
+    };
+    let host = sanitize_host_label(authority)?;
+    let base_path = match raw_path {
+        None => String::new(),
+        Some(raw) => {
+            if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return None;
+            }
+            let path = raw.trim_matches('/');
+            if path.is_empty() {
+                String::new()
+            } else {
+                if path.split('/').any(is_whatwg_double_dot_segment) {
+                    return None;
+                }
+                format!("/{path}")
+            }
+        }
+    };
+    Some((host, base_path))
+}
+
+/// Construct a safe, external-browser item URL for Emby or Jellyfin.
+///
+/// Only accepts `http`/`https` schemes, strips any userinfo from `netloc`,
+/// preserves a validated reverse-proxy base path, and returns `None` for
+/// Plex or missing/malformed inputs.
+#[must_use]
+pub fn build_playback_web_url(
+    server: &str,
+    scheme: &str,
+    netloc: &str,
+    item_id: &str,
+) -> Option<String> {
+    let scheme_lc = scheme.trim().to_ascii_lowercase();
+    if scheme_lc != "http" && scheme_lc != "https" {
+        return None;
+    }
+    let (host, base_path) = split_netloc_for_web_url(netloc)?;
+    let id = item_id.trim();
+    if id.is_empty() || id.chars().any(char::is_control) {
+        return None;
+    }
+    let encoded = percent_encode_query_component(id);
+    if server.eq_ignore_ascii_case("emby") {
+        Some(format!(
+            "{scheme_lc}://{host}{base_path}/web/index.html#!/item?id={encoded}"
+        ))
+    } else if server.eq_ignore_ascii_case("jellyfin") {
+        Some(format!(
+            "{scheme_lc}://{host}{base_path}/web/index.html#!/details?id={encoded}"
+        ))
+    } else {
+        None
+    }
+}
+
 /// One media/season entry shown in the Overview recent-sync list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncRecord {
@@ -458,6 +713,10 @@ pub struct SyncRecord {
     /// or were already watched, so persisted history carries no extra weight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bangumi_diagnostic: Option<BangumiSyncDiagnostic>,
+    /// Optional safe media-server playback metadata for local-only timelines
+    /// and click-through back to the Emby / Jellyfin item page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback: Option<PlaybackMeta>,
 }
 
 impl SyncRecord {
@@ -467,13 +726,17 @@ impl SyncRecord {
         self.results.iter().any(|r| r.outcome.is_failure_like())
     }
 
-    /// Whether this record contains at least one actionable (non-NoOp) result.
+    /// Whether this record contains at least one actionable sync result or
+    /// local playback metadata for the timeline.
     #[must_use]
     pub fn is_actionable(&self) -> bool {
         self.results.iter().any(|r| r.outcome.is_actionable())
+            || self.playback.is_some()
     }
 
-    /// Whether this record contains at least one newly marked or failed result.
+    /// Whether this record contains at least one newly marked or failed sync
+    /// result. Local-only playback records always return `false` so they never
+    /// emit sync desktop notifications.
     #[must_use]
     pub fn has_progress_or_failure(&self) -> bool {
         self.results
@@ -512,13 +775,15 @@ pub struct SyncBatchSummary {
 }
 
 impl SyncBatchSummary {
-    /// Remove any `NoOp` platform results and empty records.
+    /// Remove any `NoOp` platform results and records that carry neither
+    /// actionable sync results nor local playback metadata.
     #[must_use]
     pub fn retain_actionable(mut self) -> Self {
         for item in &mut self.items {
             item.results.retain(|r| r.outcome.is_actionable());
         }
-        self.items.retain(|item| !item.results.is_empty());
+        self.items
+            .retain(|item| !item.results.is_empty() || item.playback.is_some());
         self
     }
 
@@ -528,14 +793,15 @@ impl SyncBatchSummary {
         self.items.iter().any(SyncRecord::has_failure)
     }
 
-    /// Whether this batch has any actionable result at all.
+    /// Whether this batch has any actionable result or local playback record.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         !self.items.iter().any(SyncRecord::is_actionable)
     }
 
     /// Whether this batch has at least one newly marked progress or failure
-    /// result (batches with only `AlreadyWatched` / `NoOp` return `false`).
+    /// result (batches with only `AlreadyWatched` / `NoOp` / local-only
+    /// playback return `false`).
     #[must_use]
     pub fn has_progress_or_failure(&self) -> bool {
         self.items.iter().any(SyncRecord::has_progress_or_failure)
@@ -563,11 +829,14 @@ pub struct SyncHistoryStore {
     cap_bytes: u64,
     current_bytes: Option<u64>,
     /// Bumped by every successful [`Self::clear`] (Local deviation).
-    /// An append that captured the epoch before a clear landed is
-    /// stale: [`Self::append_batch_if_epoch`] drops it instead of
-    /// resurrecting cleared history in the file (and, via the GUI
-    /// consumer holding the store lock across append+push, in memory).
-    epoch: u64,
+    /// A batch stamped at emit time with an epoch from before a
+    /// clear landed is stale: [`Self::append_batch_if_epoch`] drops
+    /// it instead of resurrecting cleared history in the file (and,
+    /// via the GUI consumer holding the store lock across
+    /// append+push, in memory). Shared with the emit side through
+    /// [`Self::epoch_handle`] so the stamp is taken when the batch
+    /// enters the channel, not when the host receives it.
+    epoch: SyncHistoryEpoch,
 }
 
 impl SyncHistoryStore {
@@ -582,7 +851,7 @@ impl SyncHistoryStore {
             dir,
             cap_bytes,
             current_bytes: None,
-            epoch: 0,
+            epoch: SyncHistoryEpoch::default(),
         }
     }
 
@@ -607,22 +876,29 @@ impl SyncHistoryStore {
     /// degrades to appending anyway (entry kept, cap retried next time);
     /// append failure is returned for the caller to log — persistence
     /// must never block settlement or the toast.
-    /// Current clear epoch; capture before an in-flight append and
-    /// pass to [`Self::append_batch_if_epoch`].
+    /// Current clear epoch.
     #[must_use]
     pub fn epoch(&self) -> u64 {
-        self.epoch
+        self.epoch.capture()
+    }
+
+    /// Handle sharing this store's clear epoch, for the emit side
+    /// to stamp batches with (see [`SyncNotifySink`]).
+    #[must_use]
+    pub fn epoch_handle(&self) -> SyncHistoryEpoch {
+        self.epoch.clone()
     }
 
     /// Append only if no successful clear landed since `epoch` was
-    /// captured. Returns `Ok(false)` when the batch was dropped as
-    /// stale (cleared while in flight), `Ok(true)` when appended.
+    /// stamped at emit time. Returns `Ok(false)` when the batch was
+    /// dropped as stale (cleared while it sat in the channel),
+    /// `Ok(true)` when appended.
     pub fn append_batch_if_epoch(
         &mut self,
         batch: &SyncBatchSummary,
         epoch: u64,
     ) -> std::io::Result<bool> {
-        if epoch != self.epoch {
+        if epoch != self.epoch.capture() {
             return Ok(false);
         }
         self.append_batch(batch)?;
@@ -653,10 +929,11 @@ impl SyncHistoryStore {
                 }
             }
         }
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.current_path())?;
+        // Regular-file append: a FIFO at the history path must
+        // fail fast (reported, settlement unblocked), never
+        // block the store lock until a reader appears.
+        let mut file =
+            etlp_core::open_regular_file_append(&self.current_path())?;
         file.write_all(&line)?;
         if let Some(bytes) = self.current_bytes.as_mut() {
             *bytes += line_len;
@@ -721,7 +998,9 @@ impl SyncHistoryStore {
         record_count: &mut usize,
     ) {
         const CHUNK: u64 = 64 * 1024;
-        let Ok(mut file) = std::fs::File::open(path) else {
+        // Regular-file open: a FIFO history file loads as
+        // empty instead of blocking startup on open.
+        let Ok(mut file) = etlp_core::open_regular_file(path) else {
             return;
         };
         let Ok(mut pos) = file.metadata().map(|m| m.len()) else {
@@ -799,7 +1078,7 @@ impl SyncHistoryStore {
                 // Invalidate appends captured before this clear. A
                 // failed clear keeps the epoch (and the in-memory
                 // list), so in-flight batches still land.
-                self.epoch = self.epoch.wrapping_add(1);
+                self.epoch.bump();
                 Ok(())
             }
             Some(e) => {
@@ -810,11 +1089,31 @@ impl SyncHistoryStore {
     }
 }
 
-/// Rendered plain-text desktop notification (title + body).
+/// One aligned two-column row for clean native Windows Toast rendering (N3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastRow {
+    /// Left muted column (`"Bangumi"`, `"Trakt"`, or `""` for consecutive
+    /// Bangumi rows to avoid repeating the platform label).
+    pub label: String,
+    /// Right value column — concise and free of rough status symbols.
+    pub value: String,
+    pub is_failure: bool,
+}
+
+/// Rendered desktop notification (plain-text fallback + N3 structured fields).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormattedNotification {
     pub title: String,
     pub body: String,
+    /// Clean two-column rows for native Windows WinRT `<group><subgroup>` XML.
+    pub rows: Vec<ToastRow>,
+    /// Muted bottom attribution footer (`placement="attribution"`).
+    pub attribution: String,
+    /// Stable WinRT notification group identifier for in-place replacement.
+    pub dedup_group: String,
+    /// Stable WinRT notification tag (≤ 16 ASCII chars) scoped to the batch's
+    /// media identity so repeat notifications replace in place.
+    pub dedup_tag: String,
 }
 
 /// Structured breakdown of newly watched vs. backfilled episodes.
@@ -1312,9 +1611,317 @@ const MAX_TOAST_BODY_LINES: usize = 4;
 
 struct ToastLineEntry {
     line: String,
+    /// Clean N3 right-column value with no `✓`/`✗`/`✕`/`⚠` symbols.
+    clean_value: String,
     priority: u8,
     is_failure: bool,
     backfill_count: usize,
+}
+
+fn format_clean_collapsed_bgm_value(
+    collapsed: &[ToastLineEntry],
+    all_collapsed: bool,
+    chinese: bool,
+) -> String {
+    let count = collapsed.len();
+    let has_error = collapsed.iter().any(|e| e.is_failure);
+    let total_eps: usize = collapsed
+        .iter()
+        .fold(0usize, |acc, e| acc.saturating_add(e.backfill_count));
+    if has_error {
+        if chinese {
+            if all_collapsed {
+                format!("{count} 个条目（含异常）")
+            } else {
+                format!("另有 {count} 个条目（含异常）")
+            }
+        } else if all_collapsed {
+            format!("{count} subjects (with errors)")
+        } else {
+            format!("{count} more subjects (with errors)")
+        }
+    } else if total_eps > 0 {
+        if chinese {
+            if all_collapsed {
+                format!("{count} 个条目 +{total_eps} 集")
+            } else {
+                format!("另有 {count} 个条目 +{total_eps} 集")
+            }
+        } else if all_collapsed {
+            format!("{count} subjects +{total_eps} eps")
+        } else {
+            format!("{count} more subjects +{total_eps} eps")
+        }
+    } else if chinese {
+        if all_collapsed {
+            format!("{count} 个条目已同步")
+        } else {
+            format!("另有 {count} 个条目已同步")
+        }
+    } else if all_collapsed {
+        format!("{count} subjects synced")
+    } else {
+        format!("{count} more subjects synced")
+    }
+}
+
+fn format_clean_collapsed_trakt_value(
+    collapsed: &[ToastLineEntry],
+    all_collapsed: bool,
+    chinese: bool,
+) -> String {
+    let count = collapsed.len();
+    let has_error = collapsed.iter().any(|e| e.is_failure);
+    if has_error {
+        if chinese {
+            if all_collapsed {
+                format!("{count} 项（含异常）")
+            } else {
+                format!("另有 {count} 项（含异常）")
+            }
+        } else if all_collapsed {
+            format!("{count} items (with errors)")
+        } else {
+            format!("{count} more items (with errors)")
+        }
+    } else if chinese {
+        if all_collapsed {
+            format!("{count} 项已同步")
+        } else {
+            format!("另有 {count} 项已同步")
+        }
+    } else if all_collapsed {
+        format!("{count} items synced")
+    } else {
+        format!("{count} more items synced")
+    }
+}
+
+fn push_budgeted_rows(
+    out: &mut Vec<ToastRow>,
+    entries: &[ToastLineEntry],
+    budget: usize,
+    is_bgm: bool,
+    chinese: bool,
+) {
+    if budget == 0 || entries.is_empty() {
+        return;
+    }
+    let platform_label = if is_bgm { "Bangumi" } else { "Trakt" };
+    let mut emitted_for_platform = false;
+    let mut push_one = |value: String, is_failure: bool| {
+        let label = if emitted_for_platform {
+            String::new()
+        } else {
+            emitted_for_platform = true;
+            platform_label.to_owned()
+        };
+        out.push(ToastRow {
+            label,
+            value,
+            is_failure,
+        });
+    };
+
+    if entries.len() <= budget {
+        for e in entries {
+            push_one(e.clean_value.clone(), e.is_failure);
+        }
+        return;
+    }
+    if budget == 1 {
+        let value = if is_bgm {
+            format_clean_collapsed_bgm_value(entries, true, chinese)
+        } else {
+            format_clean_collapsed_trakt_value(entries, true, chinese)
+        };
+        let is_failure = entries.iter().any(|e| e.is_failure);
+        push_one(value, is_failure);
+        return;
+    }
+    let keep = budget - 1;
+    for e in entries.iter().take(keep) {
+        push_one(e.clean_value.clone(), e.is_failure);
+    }
+    if let Some(rest) = entries.get(keep..) {
+        let value = if is_bgm {
+            format_clean_collapsed_bgm_value(rest, false, chinese)
+        } else {
+            format_clean_collapsed_trakt_value(rest, false, chinese)
+        };
+        let is_failure = rest.iter().any(|e| e.is_failure);
+        push_one(value, is_failure);
+    }
+}
+
+/// Strip legacy plain-text platform prefix and rough status symbols (`✓`/`✗`/
+/// `✕`/`⚠`) so N3 two-column rows stay clean and restrained.
+fn strip_toast_prefix_and_symbols(line: &str, prefix: &str) -> String {
+    let rest = line.strip_prefix(prefix).unwrap_or(line).trim_start();
+    let rest = rest.trim_start_matches(['✓', '✗', '✕', '⚠']).trim_start();
+    // Drop verbose parenthesized mapping hint suffix in clean Toast rows;
+    // the Overview page already provides the inline mapping action.
+    rest.replace("（可加 ID 映射）", "")
+        .replace(" (add an ID mapping)", "")
+        .trim()
+        .to_owned()
+}
+
+/// Server identity for toast de-duplication: the item page URL's
+/// scheme + authority + base path (query/fragment stripped, scheme and
+/// authority lowercased — hostnames are case-insensitive, reverse-proxy
+/// base paths are not), falling back to the sanitized `host[:port]`
+/// label. Item/series ids are only unique within one media server, so
+/// without this dimension the same id on two servers (or two servers
+/// behind one host) would share a WinRT tag and overwrite each other's
+/// notifications. Empty when the record carries no host information at
+/// all; the title-based key then remains the only identity available.
+fn toast_server_identity(pb: &PlaybackMeta) -> String {
+    if let Some(url) = pb.web_url.as_deref() {
+        let base = url.split(['#', '?']).next().unwrap_or("");
+        if let Some((scheme, rest)) = base.split_once("://") {
+            let (authority, path) = match rest.split_once('/') {
+                Some((authority, path)) => (authority, path),
+                None => (rest, ""),
+            };
+            if !authority.is_empty() {
+                return format!(
+                    "{}://{}/{path}",
+                    scheme.to_ascii_lowercase(),
+                    authority.to_ascii_lowercase()
+                );
+            }
+        }
+    }
+    pb.host_label
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default()
+}
+
+/// Append one field to a toast-identity tuple as
+/// `len(field) as u64 BE || field`, so field boundaries can never
+/// be forged by embedding the separator in a value: the tuples
+/// `("a:b", "c")` and `("a", "b:c")` encode differently, unlike a
+/// `:`-joined string.
+fn push_identity_field(tuple: &mut Vec<u8>, field: &[u8]) {
+    tuple.extend_from_slice(&(field.len() as u64).to_be_bytes());
+    tuple.extend_from_slice(field);
+}
+
+/// Identity tuple for one record in a toast batch. Every dimension
+/// that makes two settlements *different* notifications is a field:
+/// server kind, server identity (host/base path), account (opaque
+/// key), item type / movie-vs-TV, which id the identity came from
+/// (a series id, an item id, and a title that happen to spell the
+/// same string are different identities), the id/title itself, and
+/// the season. Records without playback metadata keep a title-based
+/// tuple under its own branch tag, so they cannot collide with a
+/// playback record whose server identity is empty.
+fn toast_record_identity(rec: &SyncRecord) -> Vec<u8> {
+    let mut tuple = Vec::new();
+    match &rec.playback {
+        Some(pb) => {
+            push_identity_field(&mut tuple, b"playback");
+            push_identity_field(
+                &mut tuple,
+                pb.server.to_ascii_lowercase().as_bytes(),
+            );
+            push_identity_field(
+                &mut tuple,
+                toast_server_identity(pb).as_bytes(),
+            );
+            push_identity_field(
+                &mut tuple,
+                pb.account_key.as_deref().unwrap_or("").as_bytes(),
+            );
+            // Movie vs TV is its own dimension even when a server
+            // reuses one id space: a movie and a series with the
+            // same id must not replace each other's toast. The raw
+            // item type rides along so e.g. Episode vs Season
+            // records for one series stay distinct too.
+            push_identity_field(
+                &mut tuple,
+                if rec.is_movie { b"movie" } else { b"tv" },
+            );
+            push_identity_field(
+                &mut tuple,
+                pb.item_type
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_bytes(),
+            );
+            // Identity selection preserves the pre-existing
+            // semantics: the series id when the record carries
+            // one, else the item id, else the title. An *empty*
+            // series id means "series unknown", so it falls back
+            // to the title rather than downgrading to the episode
+            // item id, which would split one show's toasts per
+            // episode instead of replacing in place.
+            let (id_kind, item): (&[u8], &str) =
+                match (pb.series_id.as_deref(), pb.item_id.as_deref()) {
+                    (Some(id), _) if !id.trim().is_empty() => {
+                        (b"series_id", id)
+                    }
+                    (None, Some(id)) if !id.trim().is_empty() => {
+                        (b"item_id", id)
+                    }
+                    _ => (b"title", rec.base_title()),
+                };
+            push_identity_field(&mut tuple, id_kind);
+            push_identity_field(&mut tuple, item.as_bytes());
+        }
+        None => {
+            push_identity_field(&mut tuple, b"title-only");
+            push_identity_field(&mut tuple, rec.base_title().as_bytes());
+            push_identity_field(
+                &mut tuple,
+                if rec.is_movie { b"movie" } else { b"tv" },
+            );
+        }
+    }
+    push_identity_field(
+        &mut tuple,
+        rec.season_label.as_deref().unwrap_or("").as_bytes(),
+    );
+    tuple
+}
+
+/// Compute a short, deterministic WinRT `Tag` (≤ 16 ASCII chars) scoped to the
+/// batch's media items so repeat notifications for the same show/item replace
+/// in place without colliding across different shows, media servers, or
+/// accounts on one server.
+fn build_toast_dedup_tag(
+    active_records: &[(&SyncRecord, Vec<&SyncPlatformResult>)],
+) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let mut keys: Vec<Vec<u8>> = active_records
+        .iter()
+        .map(|(rec, _)| toast_record_identity(rec))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    // SHA-256 over the domain tag and the sorted, length-prefixed
+    // identity tuples -> 14 lowercase hex chars (56 bits) plus the
+    // `s-` prefix, exactly the 16-char WinRT tag budget.
+    let mut hasher = Sha256::new();
+    hasher.update(b"kiseki-toast-dedup-v2");
+    hasher.update((keys.len() as u64).to_be_bytes());
+    for key in &keys {
+        hasher.update((key.len() as u64).to_be_bytes());
+        hasher.update(key);
+    }
+    let digest = hasher.finalize();
+    let mut tag = String::with_capacity(16);
+    tag.push_str("s-");
+    for byte in digest.iter().take(7) {
+        use std::fmt::Write as _;
+        let _ = write!(tag, "{byte:02x}");
+    }
+    tag
 }
 
 fn format_collapsed_bgm_summary(
@@ -1589,8 +2196,11 @@ pub fn format_notification(
                         same_show_multi_season,
                         chinese,
                     ) {
+                        let clean_value =
+                            strip_toast_prefix_and_symbols(&line, "BGM");
                         bgm_entries.push(ToastLineEntry {
                             line,
+                            clean_value,
                             priority: r.outcome.display_priority(),
                             is_failure: r.outcome.is_failure_like(),
                             backfill_count: r.outcome.backfill_count(),
@@ -1616,11 +2226,12 @@ pub fn format_notification(
 
     let mut trakt_entries: Vec<ToastLineEntry> = Vec::new();
     if can_merge_trakt {
-        let mut parts: Vec<String> = Vec::new();
+        let mut entries: Vec<(String, String)> = Vec::new();
         let mut min_prio = 3u8;
         for (rec, outcome) in &trakt_raw {
             min_prio = min_prio.min(outcome.display_priority());
             if let SyncOutcome::Succeeded {
+                target_title,
                 current_summary,
                 backfill_summary,
                 backfill_count,
@@ -1658,13 +2269,45 @@ pub fn format_notification(
                     seg.push_str(&bf);
                 }
                 if !seg.is_empty() {
-                    parts.push(seg);
+                    let show = clean_trakt_toast_target_title(
+                        target_title,
+                        rec.base_title(),
+                        rec.season_label.as_deref(),
+                    );
+                    entries.push((show, seg));
                 }
             }
         }
-        if !parts.is_empty() {
+        if !entries.is_empty() {
+            let joined = entries
+                .iter()
+                .map(|(_, seg)| seg.as_str())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let first_show = entries
+                .first()
+                .map(|(show, _)| show.as_str())
+                .unwrap_or_default();
+            let clean_value = if !first_show.is_empty()
+                && entries.iter().all(|(show, _)| show == first_show)
+            {
+                format!("{first_show} {joined}")
+            } else {
+                entries
+                    .iter()
+                    .map(|(show, seg)| {
+                        if show.is_empty() {
+                            seg.clone()
+                        } else {
+                            format!("{show} {seg}")
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            };
             trakt_entries.push(ToastLineEntry {
-                line: format!("Trakt ✓ {}", parts.join(" · ")),
+                line: format!("Trakt ✓ {joined}"),
+                clean_value,
                 priority: min_prio,
                 is_failure: false,
                 backfill_count: 0,
@@ -1672,11 +2315,12 @@ pub fn format_notification(
         }
     } else {
         for (rec, outcome) in trakt_raw {
-            if let Some(line) =
-                format_trakt_toast_line(rec, outcome, single_show, chinese)
+            if let Some((line, clean_value)) =
+                format_trakt_toast_entry(rec, outcome, single_show, chinese)
             {
                 trakt_entries.push(ToastLineEntry {
                     line,
+                    clean_value,
                     priority: outcome.display_priority(),
                     is_failure: outcome.is_failure_like(),
                     backfill_count: outcome.backfill_count(),
@@ -1714,12 +2358,65 @@ pub fn format_notification(
         chinese,
     );
 
+    let mut rows: Vec<ToastRow> = Vec::with_capacity(MAX_TOAST_BODY_LINES);
+    push_budgeted_rows(&mut rows, &bgm_entries, bgm_budget, true, chinese);
+    push_budgeted_rows(&mut rows, &trakt_entries, trakt_budget, false, chinese);
+
     if lines.is_empty() {
         None
     } else {
+        let has_success = active_records.iter().any(|(_, res)| {
+            res.iter().any(|r| {
+                matches!(
+                    r.outcome,
+                    SyncOutcome::Succeeded { .. }
+                        | SyncOutcome::AlreadyWatched { .. }
+                )
+            })
+        });
+        let has_backfill = active_records.iter().any(|(rec, res)| {
+            rec.backfill_count > 0
+                || res.iter().any(|r| r.outcome.backfill_count() > 0)
+        });
+        let attribution = if is_error {
+            if has_success {
+                if chinese {
+                    "部分异常 · 点击查看轨迹"
+                } else {
+                    "Partial issue · Click to view trail"
+                }
+            } else if chinese {
+                "同步异常 · 点击查看轨迹"
+            } else {
+                "Sync error · Click to view trail"
+            }
+        } else if has_backfill {
+            if chinese {
+                "同步完成 · 含历史回补"
+            } else {
+                "Sync complete · Includes backfill"
+            }
+        } else if rows.len() > 2 {
+            if chinese {
+                "多条目同步完成"
+            } else {
+                "Multi-entry sync complete"
+            }
+        } else if chinese {
+            "同步完成"
+        } else {
+            "Sync complete"
+        }
+        .to_owned();
+
+        let dedup_tag = build_toast_dedup_tag(&active_records);
         Some(FormattedNotification {
             title,
             body: lines.join("\n"),
+            rows,
+            attribution,
+            dedup_group: "kiseki-sync".to_owned(),
+            dedup_tag,
         })
     }
 }
@@ -1875,15 +2572,438 @@ fn format_bgm_toast_line(
     }
 }
 
-fn format_trakt_toast_line(
+fn normalize_trakt_char(ch: char) -> char {
+    let code = u32::from(ch);
+    if (0xFF01..=0xFF5E).contains(&code) {
+        match char::from_u32(code - 0xFEE0) {
+            Some(mapped) => mapped,
+            None => ch,
+        }
+    } else if ch == '\u{3000}' {
+        ' '
+    } else {
+        ch
+    }
+}
+
+fn normalize_trakt_width(raw: &str) -> String {
+    raw.chars().map(normalize_trakt_char).collect()
+}
+
+fn strip_outer_bracket_chars(s: &str) -> Option<&str> {
+    let mut chars = s.chars();
+    let first = chars.next()?;
+    let last = chars.next_back()?;
+    let expected = match first {
+        '(' => ')',
+        '[' => ']',
+        '【' => '】',
+        _ => return None,
+    };
+    if last != expected {
+        return None;
+    }
+    let end = s.len().checked_sub(last.len_utf8())?;
+    if first.len_utf8() >= end {
+        return None;
+    }
+    s.get(first.len_utf8()..end)
+}
+
+/// Canonical season key: ASCII/fullwidth-insensitive, whitespace-insensitive,
+/// case-insensitive, zero-padding-insensitive, and bracket-insensitive
+/// (`S1`, `s01`, `Season 1`, `Ｓ１`, `(S1)` all normalize to `s1`).
+fn canonical_trakt_season(raw: &str) -> String {
+    let compact: String = normalize_trakt_width(raw)
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let compact = strip_outer_bracket_chars(&compact)
+        .map(str::to_owned)
+        .unwrap_or(compact);
+    if compact.is_empty() {
+        return String::new();
+    }
+    let digits = compact
+        .strip_prefix("season")
+        .or_else(|| compact.strip_prefix('s'))
+        .map(str::to_owned);
+    let Some(digits) = digits else {
+        return compact;
+    };
+    if digits.is_empty() || !digits.chars().all(|ch| ch.is_ascii_digit()) {
+        return compact;
+    }
+    let trimmed = digits.trim_start_matches('0');
+    let normalized = if trimmed.is_empty() { "0" } else { trimmed };
+    format!("s{normalized}")
+}
+
+fn closing_trakt_bracket(open: char) -> Option<char> {
+    match open {
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '【' => Some('】'),
+        _ => None,
+    }
+}
+
+fn is_trakt_trailing_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        ':' | '：'
+            | '!'
+            | '！'
+            | ','
+            | '，'
+            | '.'
+            | '。'
+            | ';'
+            | '；'
+            | '-'
+            | '–'
+            | '—'
+    )
+}
+
+fn is_trakt_dangling_separator(token: &str) -> bool {
+    !token.is_empty()
+        && token.chars().all(|ch| {
+            matches!(ch, '-' | '－' | '–' | '—' | ':' | '：' | '/' | '·' | '|')
+        })
+}
+
+fn trim_trakt_dangling_trailing_sep(token: &str) -> &str {
+    token.trim_end_matches([':', '：', '-', '－', '–', '—'])
+}
+
+/// Match a bracket-wrapped season designator starting anywhere in
+/// `tokens[start]` (for example `Show(S1)`, `Show(S1`, `1)`, `Show( S1 )`,
+/// `Show(Sub(S1))`, or `Show(S1):`), optionally closing in a later token.
+///
+/// Tracks matching bracket depth so nested brackets like `Show(Sub(S1))`
+/// match only the inner `(S1)`, and preserves trailing punctuation or outer
+/// closing brackets immediately after the matched closer.
+/// Returns `(prefix, suffix, end_token_index)`.
+fn bracket_season_match(
+    tokens: &[&str],
+    start: usize,
+    target: &str,
+) -> Option<(String, String, usize)> {
+    let token = *tokens.get(start)?;
+    let original_chars: Vec<char> = token.chars().collect();
+    let normalized_chars: Vec<char> = original_chars
+        .iter()
+        .map(|&ch| normalize_trakt_char(ch))
+        .collect();
+    for (open_pos, open_norm) in normalized_chars.iter().copied().enumerate() {
+        let Some(close) = closing_trakt_bracket(open_norm) else {
+            continue;
+        };
+        let mut depth = 0usize;
+        let mut end = start;
+        let mut matched_close: Option<(usize, usize)> = None;
+        while let Some(candidate) = tokens.get(end).copied() {
+            let start_char = if end == start {
+                open_pos.saturating_add(1)
+            } else {
+                0
+            };
+            for (pos, ch) in candidate.chars().enumerate().skip(start_char) {
+                let norm = normalize_trakt_char(ch);
+                if norm == open_norm {
+                    depth = depth.saturating_add(1);
+                } else if norm == close {
+                    if depth == 0 {
+                        matched_close = Some((end, pos));
+                        break;
+                    }
+                    depth = depth.saturating_sub(1);
+                }
+            }
+            if matched_close.is_some() {
+                break;
+            }
+            end = end.saturating_add(1);
+        }
+        let Some((close_tok, close_pos)) = matched_close else {
+            continue;
+        };
+        let close_chars: Vec<char> = tokens
+            .get(close_tok)
+            .copied()
+            .unwrap_or_default()
+            .chars()
+            .collect();
+        let suffix: String = close_chars
+            .iter()
+            .skip(close_pos.saturating_add(1))
+            .copied()
+            .collect();
+        let valid_suffix = suffix.is_empty()
+            || suffix.chars().all(|ch| {
+                let norm = normalize_trakt_char(ch);
+                matches!(norm, ')' | ']' | '】')
+                    || is_trakt_trailing_punct(norm)
+            });
+        if !valid_suffix {
+            continue;
+        }
+        let inner = if close_tok == start {
+            let inner_len =
+                close_pos.saturating_sub(open_pos.saturating_add(1));
+            if inner_len == 0 {
+                String::new()
+            } else {
+                original_chars
+                    .iter()
+                    .skip(open_pos.saturating_add(1))
+                    .take(inner_len)
+                    .copied()
+                    .collect()
+            }
+        } else {
+            let mut parts: Vec<String> = Vec::new();
+            let first_rest: String = original_chars
+                .iter()
+                .skip(open_pos.saturating_add(1))
+                .copied()
+                .collect();
+            if !first_rest.is_empty() {
+                parts.push(first_rest);
+            }
+            let mut middle = start.saturating_add(1);
+            while middle < close_tok {
+                if let Some(part) = tokens.get(middle).copied()
+                    && !part.is_empty()
+                {
+                    parts.push(part.to_owned());
+                }
+                middle = middle.saturating_add(1);
+            }
+            let last_prefix: String =
+                close_chars.iter().take(close_pos).copied().collect();
+            if !last_prefix.is_empty() {
+                parts.push(last_prefix);
+            }
+            parts.join(" ")
+        };
+        if !inner.is_empty() && canonical_trakt_season(&inner) == target {
+            let prefix: String =
+                original_chars.iter().take(open_pos).copied().collect();
+            return Some((prefix, suffix, close_tok));
+        }
+    }
+    None
+}
+
+fn strip_trakt_season_designators(
+    raw: &str,
+    target_season: Option<&str>,
+) -> (String, bool) {
+    let Some(target) = target_season.filter(|target| !target.is_empty()) else {
+        return (raw.trim().to_owned(), false);
+    };
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    let mut kept: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut removed = false;
+    // Only clean leading separators when the designator itself was removed
+    // from the start of the title (e.g. `S1 - Show` -> `Show`), never an
+    // original leading separator elsewhere (`- Show S1` keeps `- Show`).
+    let mut removed_leading_designator = false;
+    // Whether the final kept token still abuts a trailing designator that
+    // was removed, so only then should its dangling trailing punctuation be
+    // trimmed (e.g. `Show: S1` -> `Show`, but `Show S1 Part:` keeps `Part:`).
+    let mut trim_after_removal = false;
+    let mut index = 0usize;
+    while let Some(token) = tokens.get(index).copied() {
+        if let Some((prefix, suffix, end)) =
+            bracket_season_match(&tokens, index, target)
+        {
+            removed = true;
+            trim_after_removal = true;
+            if prefix.is_empty() && kept.is_empty() {
+                removed_leading_designator = true;
+            }
+            if !prefix.is_empty() {
+                kept.push(format!("{prefix}{suffix}"));
+            } else if !suffix.is_empty() {
+                // Drop any dangling separator immediately before the removed
+                // group so punctuation/closing brackets never glue onto it
+                // (`Show - (S1): Subtitle` -> `Show: Subtitle`,
+                // `Show (Part 1 - (S1))` -> `Show (Part 1)`).
+                while kept
+                    .last()
+                    .is_some_and(|tok| is_trakt_dangling_separator(tok))
+                {
+                    let _ = kept.pop();
+                }
+                if let Some(last) = kept.last_mut() {
+                    // Outer closing brackets / trailing punctuation that sat
+                    // immediately after the removed group belong to the
+                    // previous kept token, e.g. `Show (Sub (S1))` -> `Show (Sub)`
+                    // and `Show (S1): Subtitle` -> `Show: Subtitle`.
+                    last.push_str(&suffix);
+                }
+            }
+            index = end.saturating_add(1);
+            continue;
+        }
+        if canonical_trakt_season(token) == target {
+            removed = true;
+            trim_after_removal = true;
+            if kept.is_empty() {
+                removed_leading_designator = true;
+            }
+            index = index.saturating_add(1);
+            continue;
+        }
+        let normalized_token =
+            normalize_trakt_width(token).to_ascii_lowercase();
+        if (normalized_token == "season" || normalized_token == "s")
+            && let Some(next) = tokens.get(index.saturating_add(1)).copied()
+        {
+            let combined = format!("{token} {next}");
+            if canonical_trakt_season(&combined) == target {
+                removed = true;
+                trim_after_removal = true;
+                if kept.is_empty() {
+                    removed_leading_designator = true;
+                }
+                index = index.saturating_add(2);
+                continue;
+            }
+        }
+        if !is_trakt_dangling_separator(token) {
+            trim_after_removal = false;
+        }
+        kept.push(token.to_owned());
+        index = index.saturating_add(1);
+    }
+    if removed {
+        if removed_leading_designator {
+            let leading = kept
+                .iter()
+                .take_while(|tok| is_trakt_dangling_separator(tok))
+                .count();
+            kept.drain(..leading);
+        }
+        while kept
+            .last()
+            .is_some_and(|tok| is_trakt_dangling_separator(tok))
+        {
+            let _ = kept.pop();
+        }
+        if trim_after_removal && let Some(last) = kept.last_mut() {
+            let trimmed = trim_trakt_dangling_trailing_sep(last);
+            if trimmed.len() != last.len() {
+                *last = trimmed.to_owned();
+                if last.is_empty() {
+                    let _ = kept.pop();
+                }
+            }
+        }
+    }
+    (kept.join(" "), removed)
+}
+
+fn has_trakt_season_designator(raw: &str, season_label: &str) -> bool {
+    let target = canonical_trakt_season(season_label);
+    if target.is_empty() {
+        return false;
+    }
+    strip_trakt_season_designators(raw, Some(&target)).1
+}
+
+fn is_single_wrapped_bracket_group(s: &str) -> bool {
+    let mut chars = s.chars().map(normalize_trakt_char);
+    let Some(open) = chars.next() else {
+        return false;
+    };
+    let Some(close) = closing_trakt_bracket(open) else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut inner_non_empty = false;
+    while let Some(ch) = chars.next() {
+        if ch == open {
+            depth = depth.saturating_add(1);
+            inner_non_empty = true;
+        } else if ch == close {
+            if depth == 0 {
+                // True only when the matching closer is the very last char.
+                return inner_non_empty && chars.next().is_none();
+            }
+            depth = depth.saturating_sub(1);
+        } else {
+            inner_non_empty = true;
+        }
+    }
+    false
+}
+
+/// Normalize a Trakt target title for clean N3 rows, dropping a season token
+/// already embedded in the title because the season is appended separately.
+/// Falls back to the cleaned fallback title when the target was season-only
+/// (or stripped down to a standalone parenthesized qualifier like `(2024)`).
+fn clean_trakt_toast_target_title(
+    target_title: &str,
+    fallback_title: &str,
+    season_label: Option<&str>,
+) -> String {
+    let target = season_label
+        .map(str::trim)
+        .filter(|season| !season.is_empty())
+        .map(canonical_trakt_season)
+        .filter(|season| !season.is_empty());
+    let (cleaned, removed) =
+        strip_trakt_season_designators(target_title, target.as_deref());
+    let only_bracketed_qualifier =
+        removed && is_single_wrapped_bracket_group(&cleaned);
+    if !cleaned.is_empty() && !only_bracketed_qualifier {
+        return cleaned;
+    }
+    let (fallback, _) =
+        strip_trakt_season_designators(fallback_title, target.as_deref());
+    if !fallback.is_empty() {
+        fallback
+    } else {
+        cleaned
+    }
+}
+
+fn is_generic_movie_token(token: &str) -> bool {
+    matches!(token.trim(), "电影" | "Movie")
+}
+
+/// Format a non-merged Trakt toast entry returning `(plain_line, clean_value)`.
+///
+/// Builds `clean_value` directly from structured outcome fields rather than
+/// reverse-parsing `plain_line`, avoiding title/episode collisions (e.g.
+/// `Movie 43` or a show titled `E1`) and missing movie titles on empty or
+/// backfill-only summaries. Failure-like outcomes keep concise stripped
+/// reasons consistent with existing toast formatting.
+fn format_trakt_toast_entry(
     rec: &SyncRecord,
     outcome: &SyncOutcome,
     single_show: bool,
     chinese: bool,
-) -> Option<String> {
+) -> Option<(String, String)> {
     let scope_prefix = |target_title: &str| -> String {
         if !single_show {
-            return target_title.to_owned();
+            let title = target_title.trim();
+            if rec.is_movie || title.is_empty() {
+                return title.to_owned();
+            }
+            // Trakt target titles are clean series names; multi-show batches
+            // still need the season to distinguish records from one show.
+            if let Some(season) = rec.season_label.as_deref()
+                && !has_trakt_season_designator(title, season)
+            {
+                return format!("{title} {season}");
+            }
+            return title.to_owned();
         }
         if rec.is_movie {
             String::new()
@@ -1891,6 +3011,88 @@ fn format_trakt_toast_line(
             season.to_owned()
         } else {
             String::new()
+        }
+    };
+
+    let clean_non_failure = |target_title: &str,
+                             cur_or_eps: &str,
+                             backfill: Option<&str>,
+                             already_label: Option<&str>,
+                             fallback_line: &str|
+     -> String {
+        let show = clean_trakt_toast_target_title(
+            target_title,
+            rec.base_title(),
+            rec.season_label.as_deref(),
+        );
+        let show_ref = if show.is_empty() {
+            None
+        } else {
+            Some(show.as_str())
+        };
+        if rec.is_movie {
+            let Some(title) = show_ref else {
+                let stripped =
+                    strip_toast_prefix_and_symbols(fallback_line, "Trakt");
+                return if stripped.is_empty() {
+                    if chinese {
+                        "已同步".to_owned()
+                    } else {
+                        "Synced".to_owned()
+                    }
+                } else {
+                    stripped
+                };
+            };
+            let mut parts: Vec<&str> = vec![title];
+            if !cur_or_eps.is_empty() && !is_generic_movie_token(cur_or_eps) {
+                parts.push(cur_or_eps);
+            }
+            if let Some(bf) = backfill
+                && !bf.is_empty()
+            {
+                parts.push(bf);
+            }
+            let head = parts.join(" ");
+            return if let Some(already) = already_label {
+                format!("{head} · {already}")
+            } else {
+                head
+            };
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        if let Some(title) = show_ref {
+            parts.push(title);
+        }
+        if let Some(season) = rec
+            .season_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(season);
+        }
+        if !cur_or_eps.is_empty() {
+            parts.push(cur_or_eps);
+        }
+        if let Some(bf) = backfill
+            && !bf.is_empty()
+        {
+            parts.push(bf);
+        }
+        let head = parts.join(" ");
+        if head.is_empty() {
+            if let Some(already) = already_label {
+                already.to_owned()
+            } else if chinese {
+                "已同步".to_owned()
+            } else {
+                "Synced".to_owned()
+            }
+        } else if let Some(already) = already_label {
+            format!("{head} · {already}")
+        } else {
+            head
         }
     };
 
@@ -1911,24 +3113,38 @@ fn format_trakt_toast_line(
                 parts.push(prefix);
             }
             let cur = format_display_summary(current_summary, chinese);
-            if !cur.is_empty() {
-                parts.push(cur);
+            let cur_or_eps = if !cur.is_empty() {
+                cur
             } else if *backfill_count == 0 && !episodes_summary.is_empty() {
-                parts.push(format_display_summary(episodes_summary, chinese));
+                format_display_summary(episodes_summary, chinese)
+            } else {
+                String::new()
+            };
+            if !cur_or_eps.is_empty() {
+                parts.push(cur_or_eps.clone());
             }
-            if let Some(bf) = format_toast_backfill(
+            let bf = format_toast_backfill(
                 backfill_summary,
                 *backfill_count,
                 *backfill_single_segment,
                 chinese,
-            ) {
-                parts.push(bf);
+            );
+            if let Some(bf_str) = bf.as_deref() {
+                parts.push(bf_str.to_owned());
             }
-            if parts.is_empty() {
-                Some("Trakt ✓".to_owned())
+            let line = if parts.is_empty() {
+                "Trakt ✓".to_owned()
             } else {
-                Some(format!("Trakt ✓ {}", parts.join(" ")))
-            }
+                format!("Trakt ✓ {}", parts.join(" "))
+            };
+            let clean_value = clean_non_failure(
+                target_title,
+                &cur_or_eps,
+                bf.as_deref(),
+                None,
+                &line,
+            );
+            Some((line, clean_value))
         }
         SyncOutcome::AlreadyWatched {
             target_title,
@@ -1952,13 +3168,21 @@ fn format_trakt_toast_line(
                 parts.push(prefix);
             }
             if !cur.is_empty() {
-                parts.push(cur);
+                parts.push(cur.clone());
             }
-            if parts.is_empty() {
-                Some(format!("Trakt ✓ {already_label}"))
+            let line = if parts.is_empty() {
+                format!("Trakt ✓ {already_label}")
             } else {
-                Some(format!("Trakt ✓ {} · {already_label}", parts.join(" ")))
-            }
+                format!("Trakt ✓ {} · {already_label}", parts.join(" "))
+            };
+            let clean_value = clean_non_failure(
+                target_title,
+                &cur,
+                None,
+                Some(already_label),
+                &line,
+            );
+            Some((line, clean_value))
         }
         SyncOutcome::Partial {
             target_title,
@@ -1990,11 +3214,13 @@ fn format_trakt_toast_line(
             ) {
                 parts.push(bf);
             }
-            if parts.is_empty() {
-                Some(format!("Trakt ⚠ {reason}"))
+            let line = if parts.is_empty() {
+                format!("Trakt ⚠ {reason}")
             } else {
-                Some(format!("Trakt ⚠ {} · {reason}", parts.join(" ")))
-            }
+                format!("Trakt ⚠ {} · {reason}", parts.join(" "))
+            };
+            let clean_value = strip_toast_prefix_and_symbols(&line, "Trakt");
+            Some((line, clean_value))
         }
         SyncOutcome::Failed {
             target_title,
@@ -2002,17 +3228,35 @@ fn format_trakt_toast_line(
             ..
         } => {
             let reason = display_reason(reason, chinese);
-            if !single_show && !target_title.is_empty() {
-                Some(format!("Trakt ✗ {target_title} · {reason}"))
-            } else if let Some(season) =
-                rec.season_label.as_deref().filter(|_| !rec.is_movie)
-            {
-                Some(format!("Trakt ✗ {season} · {reason}"))
+            let prefix = if !single_show && target_title.trim().is_empty() {
+                rec.season_label
+                    .as_deref()
+                    .filter(|_| !rec.is_movie)
+                    .unwrap_or_default()
+                    .to_owned()
             } else {
-                Some(format!("Trakt ✗ {reason}"))
-            }
+                scope_prefix(target_title)
+            };
+            let line = if prefix.is_empty() {
+                format!("Trakt ✗ {reason}")
+            } else {
+                format!("Trakt ✗ {prefix} · {reason}")
+            };
+            let clean_value = strip_toast_prefix_and_symbols(&line, "Trakt");
+            Some((line, clean_value))
         }
     }
+}
+
+#[cfg(test)]
+fn format_trakt_toast_line(
+    rec: &SyncRecord,
+    outcome: &SyncOutcome,
+    single_show: bool,
+    chinese: bool,
+) -> Option<String> {
+    format_trakt_toast_entry(rec, outcome, single_show, chinese)
+        .map(|(line, _)| line)
 }
 
 /// Extract clean base media title without season suffix.
@@ -2163,6 +3407,7 @@ mod tests {
             items: vec![SyncRecord {
                 id: 1,
                 bangumi_diagnostic: None,
+                playback: None,
                 timestamp_ms: 1,
                 title: "药屋少女的呢喃 S1".to_owned(),
                 series_title: "药屋少女的呢喃".to_owned(),
@@ -2252,6 +3497,7 @@ mod tests {
         );
         let one_failed = vec![ToastLineEntry {
             line: "x".to_owned(),
+            clean_value: String::new(),
             priority: 0,
             is_failure: true,
             backfill_count: 0,
@@ -2266,6 +3512,7 @@ mod tests {
         );
         let one_backfilled = vec![ToastLineEntry {
             line: "x".to_owned(),
+            clean_value: String::new(),
             priority: 2,
             is_failure: false,
             backfill_count: 1,
@@ -2285,6 +3532,7 @@ mod tests {
             items: vec![SyncRecord {
                 id: 1,
                 bangumi_diagnostic: None,
+                playback: None,
                 timestamp_ms: 1,
                 title: String::new(),
                 series_title: String::new(),
@@ -2371,6 +3619,7 @@ mod tests {
             items: vec![SyncRecord {
                 id: 1,
                 bangumi_diagnostic: None,
+                playback: None,
                 timestamp_ms: 1,
                 title: "铁旅！邂逅铁道少女 S1".to_owned(),
                 series_title: "铁旅！邂逅铁道少女".to_owned(),
@@ -2404,12 +3653,11 @@ mod tests {
         };
         let n = format_notification(&normal, SyncNotifyMode::All, true);
         assert_eq!(
-            n,
-            Some(FormattedNotification {
-                title: "铁旅！邂逅铁道少女 · S1 E1".to_owned(),
-                body: "BGM ✓ 铁旅！meet with 铁道少女 E1\nTrakt ✓ S1 E1"
-                    .to_owned(),
-            })
+            n.map(|x| (x.title, x.body)),
+            Some((
+                "铁旅！邂逅铁道少女 · S1 E1".to_owned(),
+                "BGM ✓ 铁旅！meet with 铁道少女 E1\nTrakt ✓ S1 E1".to_owned(),
+            ))
         );
 
         // 2. Bangumi AlreadyWatched + Trakt Succeeded
@@ -2431,6 +3679,7 @@ mod tests {
             items: vec![SyncRecord {
                 id: 2,
                 bangumi_diagnostic: None,
+                playback: None,
                 timestamp_ms: 1,
                 title: "药屋少女的呢喃 S1".to_owned(),
                 series_title: "药屋少女的呢喃".to_owned(),
@@ -2452,12 +3701,12 @@ mod tests {
         };
         let n2 = format_notification(&mixed_already, SyncNotifyMode::All, true);
         assert_eq!(
-            n2,
-            Some(FormattedNotification {
-                title: "药屋少女的呢喃 · S1 E7–E8".to_owned(),
-                body: "BGM ✓ 药屋少女的呢喃 E7–E8 · 已看过\nTrakt ✓ S1 E7–E8"
+            n2.map(|x| (x.title, x.body)),
+            Some((
+                "药屋少女的呢喃 · S1 E7–E8".to_owned(),
+                "BGM ✓ 药屋少女的呢喃 E7–E8 · 已看过\nTrakt ✓ S1 E7–E8"
                     .to_owned(),
-            })
+            ))
         );
 
         // 3. AlreadyWatched-only batch stays silent in desktop notifications
@@ -2476,6 +3725,7 @@ mod tests {
             items: vec![SyncRecord {
                 id: 3,
                 bangumi_diagnostic: None,
+                playback: None,
                 timestamp_ms: 1,
                 title: "疯狂动物城2".to_owned(),
                 series_title: "疯狂动物城2".to_owned(),
@@ -2508,11 +3758,12 @@ mod tests {
             }],
         };
         assert_eq!(
-            format_notification(&movie_batch, SyncNotifyMode::All, true),
-            Some(FormattedNotification {
-                title: "疯狂动物城2 · 电影".to_owned(),
-                body: "BGM ✓ 疯狂动物城2\nTrakt ✓ 电影".to_owned(),
-            })
+            format_notification(&movie_batch, SyncNotifyMode::All, true)
+                .map(|x| (x.title, x.body)),
+            Some((
+                "疯狂动物城2 · 电影".to_owned(),
+                "BGM ✓ 疯狂动物城2\nTrakt ✓ 电影".to_owned(),
+            ))
         );
     }
 
@@ -2524,6 +3775,7 @@ mod tests {
                 SyncRecord {
                     id: 1,
                     bangumi_diagnostic: None,
+                    playback: None,
                     timestamp_ms: 1,
                     title: "进击的巨人 S1".to_owned(),
                     series_title: "进击的巨人".to_owned(),
@@ -2557,6 +3809,7 @@ mod tests {
                 SyncRecord {
                     id: 2,
                     bangumi_diagnostic: None,
+                    playback: None,
                     timestamp_ms: 1,
                     title: "进击的巨人 S2".to_owned(),
                     series_title: "进击的巨人".to_owned(),
@@ -2590,6 +3843,7 @@ mod tests {
                 SyncRecord {
                     id: 3,
                     bangumi_diagnostic: None,
+                    playback: None,
                     timestamp_ms: 1,
                     title: "进击的巨人 S3".to_owned(),
                     series_title: "进击的巨人".to_owned(),
@@ -2622,19 +3876,1199 @@ mod tests {
                 },
             ],
         };
-        let n = format_notification(&batch, SyncNotifyMode::All, true);
+        let n = format_notification(&batch, SyncNotifyMode::All, true)
+            .expect("expected notification");
+        assert_eq!(n.title, "进击的巨人 · S1 E25 / S2 E1 / S3 E2");
         assert_eq!(
-            n,
-            Some(FormattedNotification {
-                title: "进击的巨人 · S1 E25 / S2 E1 / S3 E2".to_owned(),
-                body: concat!(
-                    "BGM ✓ 进击的巨人 E25 +4集\n",
-                    "BGM ✓ 进击的巨人 第二季 E1\n",
-                    "BGM ✓ 进击的巨人 第三季 E2 +E1\n",
-                    "Trakt ✓ S1 E25 +4集 · S2 E1 · S3 E2 +E1"
-                )
-                .to_owned(),
-            })
+            n.body,
+            concat!(
+                "BGM ✓ 进击的巨人 E25 +4集\n",
+                "BGM ✓ 进击的巨人 第二季 E1\n",
+                "BGM ✓ 进击的巨人 第三季 E2 +E1\n",
+                "Trakt ✓ S1 E25 +4集 · S2 E1 · S3 E2 +E1"
+            )
+        );
+        assert_eq!(
+            n.rows.get(3).map(|row| row.value.as_str()),
+            Some("进击的巨人 S1 E25 +4集 · S2 E1 · S3 E2 +E1"),
+            "merged clean row keeps the Trakt show title once across seasons"
+        );
+    }
+
+    #[test]
+    fn trakt_clean_rows_show_target_title_and_season_episode() {
+        let batch = SyncBatchSummary {
+            timestamp_ms: 1,
+            items: vec![SyncRecord {
+                id: 7,
+                bangumi_diagnostic: None,
+                playback: None,
+                timestamp_ms: 1,
+                title: "冷淡的佐藤同学只对我撒娇 S1".to_owned(),
+                series_title: "冷淡的佐藤同学只对我撒娇".to_owned(),
+                season_label: Some("S1".to_owned()),
+                watched_summary: "E6".to_owned(),
+                backfill_count: 0,
+                is_movie: false,
+                results: vec![SyncPlatformResult {
+                    platform: SyncPlatform::Trakt,
+                    outcome: mk_succeeded(
+                        "冷淡的佐藤同学只对我撒娇",
+                        &[6],
+                        &[],
+                        false,
+                        None,
+                    ),
+                }],
+            }],
+        };
+        let zh = format_notification(&batch, SyncNotifyMode::All, true)
+            .expect("expected notification");
+        assert_eq!(zh.title, "冷淡的佐藤同学只对我撒娇 · S1 E6");
+        assert_eq!(zh.body, "Trakt ✓ S1 E6");
+        assert_eq!(zh.rows.len(), 1);
+        assert_eq!(
+            zh.rows.first().map(|row| row.label.as_str()),
+            Some("Trakt")
+        );
+        assert_eq!(
+            zh.rows.first().map(|row| row.value.as_str()),
+            Some("冷淡的佐藤同学只对我撒娇 S1 E6")
+        );
+        let en = format_notification(&batch, SyncNotifyMode::All, false)
+            .expect("expected notification");
+        assert_eq!(
+            en.rows.first().map(|row| row.value.as_str()),
+            Some("冷淡的佐藤同学只对我撒娇 S1 E6")
+        );
+
+        // A Trakt target_title that already embeds the season must not repeat it.
+        let embedded = SyncBatchSummary {
+            timestamp_ms: 2,
+            items: vec![SyncRecord {
+                id: 8,
+                bangumi_diagnostic: None,
+                playback: None,
+                timestamp_ms: 2,
+                title: "冷淡的佐藤同学只对我撒娇 S1".to_owned(),
+                series_title: "冷淡的佐藤同学只对我撒娇".to_owned(),
+                season_label: Some("S1".to_owned()),
+                watched_summary: "E6".to_owned(),
+                backfill_count: 0,
+                is_movie: false,
+                results: vec![SyncPlatformResult {
+                    platform: SyncPlatform::Trakt,
+                    outcome: mk_succeeded(
+                        "冷淡的佐藤同学只对我撒娇 S1",
+                        &[6],
+                        &[],
+                        false,
+                        None,
+                    ),
+                }],
+            }],
+        };
+        let embedded_notif =
+            format_notification(&embedded, SyncNotifyMode::All, true)
+                .expect("expected notification");
+        assert_eq!(
+            embedded_notif.rows.first().map(|row| row.value.as_str()),
+            Some("冷淡的佐藤同学只对我撒娇 S1 E6")
+        );
+    }
+
+    #[test]
+    fn clean_trakt_toast_target_title_normalizes_season_variants() {
+        assert_eq!(
+            clean_trakt_toast_target_title("Show s1", "Fallback", Some("S1")),
+            "Show"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title("Show Ｓ１", "Fallback", Some("S1")),
+            "Show"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title("Show S01", "Fallback", Some("S1")),
+            "Show"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "Show Season 1",
+                "Fallback",
+                Some("S1")
+            ),
+            "Show"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "Show Season1",
+                "Fallback",
+                Some("S1")
+            ),
+            "Show"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title("Show S 1", "Fallback", Some("S1")),
+            "Show"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "Show Ｓ０１",
+                "Fallback",
+                Some("S1")
+            ),
+            "Show"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title("S1", "Show", Some("S1")),
+            "Show"
+        );
+        assert_eq!(clean_trakt_toast_target_title("S1", "S1", Some("S1")), "");
+        assert_eq!(
+            clean_trakt_toast_target_title("", "Show S1", Some("S1")),
+            "Show"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title("   ", "   ", Some("S1")),
+            ""
+        );
+        assert_eq!(clean_trakt_toast_target_title("Show", "", None), "Show");
+        assert_eq!(
+            clean_trakt_toast_target_title("Show (S1)", "Fallback", Some("S1")),
+            "Show"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "Show（S1）",
+                "Fallback",
+                Some("S1")
+            ),
+            "Show"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title("Show(S1)", "Fallback", Some("S1")),
+            "Show"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title("Show [S1]", "Fallback", Some("S1")),
+            "Show"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "Show【S1】",
+                "Fallback",
+                Some("S1")
+            ),
+            "Show"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "Show (Season 1)",
+                "Fallback",
+                Some("S1")
+            ),
+            "Show"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "铁旅！邂逅铁道少女 S1",
+                "Fallback",
+                Some("S1")
+            ),
+            "铁旅！邂逅铁道少女"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "铁旅！邂逅铁道少女",
+                "Fallback",
+                Some("S1")
+            ),
+            "铁旅！邂逅铁道少女"
+        );
+        assert!(has_trakt_season_designator("Show (S1)", "S1"));
+        assert!(has_trakt_season_designator("Show（S1）", "S1"));
+        assert!(has_trakt_season_designator("Show(S1)", "S1"));
+        assert!(has_trakt_season_designator("Show [S1]", "S1"));
+        assert!(has_trakt_season_designator("Show【S1】", "S1"));
+        assert!(has_trakt_season_designator("Show(Season 1)", "S1"));
+        assert!(has_trakt_season_designator("Show（Season 1）", "S1"));
+        assert!(has_trakt_season_designator("Show( S1 )", "S1"));
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "Show(Season 1)",
+                "Fallback",
+                Some("S1")
+            ),
+            "Show"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "Show（Season 1）",
+                "Fallback",
+                Some("S1")
+            ),
+            "Show"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "Show( S1 )",
+                "Fallback",
+                Some("S1")
+            ),
+            "Show"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "Show: Season 1",
+                "Fallback",
+                Some("S1")
+            ),
+            "Show"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "Show - Season 1",
+                "Fallback",
+                Some("S1")
+            ),
+            "Show"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "Season 1 (2024)",
+                "My Show",
+                Some("S1")
+            ),
+            "My Show"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "Season 1 （2024）",
+                "My Show",
+                Some("S1")
+            ),
+            "My Show"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "(My Show) (2024) Season 1",
+                "Other Name",
+                Some("S1")
+            ),
+            "(My Show) (2024)"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "Show(Sub(S1))",
+                "Fallback",
+                Some("S1")
+            ),
+            "Show(Sub)"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "Show(S1): Subtitle",
+                "Fallback",
+                Some("S1")
+            ),
+            "Show: Subtitle"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title("Show(S1)!", "Fallback", Some("S1")),
+            "Show!"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "Show(S1)Extra",
+                "Fallback",
+                Some("S1")
+            ),
+            "Show(S1)Extra"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "Show (Sub (S1))",
+                "Fallback",
+                Some("S1")
+            ),
+            "Show (Sub)"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "Show (Director's Cut (S1))",
+                "Fallback",
+                Some("S1")
+            ),
+            "Show (Director's Cut)"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "Show (S1): Subtitle",
+                "Fallback",
+                Some("S1")
+            ),
+            "Show: Subtitle"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "Show（S1）－",
+                "Fallback",
+                Some("S1")
+            ),
+            "Show"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "S1 - Leading Season",
+                "Fallback",
+                Some("S1")
+            ),
+            "Leading Season"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title("- Show S1", "Fallback", Some("S1")),
+            "- Show"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "Show - (S1): Subtitle",
+                "Fallback",
+                Some("S1")
+            ),
+            "Show: Subtitle"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "Show (Part 1 - (S1))",
+                "Fallback",
+                Some("S1")
+            ),
+            "Show (Part 1)"
+        );
+        assert_eq!(
+            clean_trakt_toast_target_title(
+                "Show S1 Part:",
+                "Fallback",
+                Some("S1")
+            ),
+            "Show Part:"
+        );
+        assert!(has_trakt_season_designator("铁旅！邂逅铁道少女 S1", "S1"));
+    }
+
+    #[test]
+    fn trakt_non_merged_rows_restore_target_titles() {
+        let movie_batch = SyncBatchSummary {
+            timestamp_ms: 3,
+            items: vec![SyncRecord {
+                id: 9,
+                bangumi_diagnostic: None,
+                playback: None,
+                timestamp_ms: 3,
+                title: "疯狂动物城2".to_owned(),
+                series_title: "疯狂动物城2".to_owned(),
+                season_label: None,
+                watched_summary: "电影".to_owned(),
+                backfill_count: 0,
+                is_movie: true,
+                results: vec![SyncPlatformResult {
+                    platform: SyncPlatform::Trakt,
+                    outcome: mk_succeeded("疯狂动物城2", &[], &[], true, None),
+                }],
+            }],
+        };
+        let movie =
+            format_notification(&movie_batch, SyncNotifyMode::All, true)
+                .expect("expected movie notification");
+        assert_eq!(movie.body, "Trakt ✓ 电影");
+        assert_eq!(
+            movie.rows.first().map(|row| row.value.as_str()),
+            Some("疯狂动物城2")
+        );
+        let movie_en =
+            format_notification(&movie_batch, SyncNotifyMode::All, false)
+                .expect("expected English movie notification");
+        assert_eq!(movie_en.body, "Trakt ✓ Movie");
+        assert_eq!(
+            movie_en.rows.first().map(|row| row.value.as_str()),
+            Some("疯狂动物城2")
+        );
+
+        let mixed_batch = SyncBatchSummary {
+            timestamp_ms: 4,
+            items: vec![
+                SyncRecord {
+                    id: 10,
+                    bangumi_diagnostic: None,
+                    playback: None,
+                    timestamp_ms: 4,
+                    title: "Show S1".to_owned(),
+                    series_title: "Show".to_owned(),
+                    season_label: Some("S1".to_owned()),
+                    watched_summary: "E1".to_owned(),
+                    backfill_count: 0,
+                    is_movie: false,
+                    results: vec![SyncPlatformResult {
+                        platform: SyncPlatform::Trakt,
+                        outcome: mk_succeeded("Show", &[1], &[], false, None),
+                    }],
+                },
+                SyncRecord {
+                    id: 11,
+                    bangumi_diagnostic: None,
+                    playback: None,
+                    timestamp_ms: 4,
+                    title: "Show S2".to_owned(),
+                    series_title: "Show".to_owned(),
+                    season_label: Some("S2".to_owned()),
+                    watched_summary: String::new(),
+                    backfill_count: 0,
+                    is_movie: false,
+                    results: vec![SyncPlatformResult {
+                        platform: SyncPlatform::Trakt,
+                        outcome: SyncOutcome::Failed {
+                            target_title: "Show".to_owned(),
+                            reason: "请求超时".to_owned(),
+                            url: None,
+                            open_mapping: false,
+                            mapping_hint: None,
+                            search_url: None,
+                        },
+                    }],
+                },
+                SyncRecord {
+                    id: 12,
+                    bangumi_diagnostic: None,
+                    playback: None,
+                    timestamp_ms: 4,
+                    title: "Show S3".to_owned(),
+                    series_title: "Show".to_owned(),
+                    season_label: Some("S3".to_owned()),
+                    watched_summary: "E1".to_owned(),
+                    backfill_count: 0,
+                    is_movie: false,
+                    results: vec![SyncPlatformResult {
+                        platform: SyncPlatform::Trakt,
+                        outcome: SyncOutcome::AlreadyWatched {
+                            target_title: "Show".to_owned(),
+                            current_summary: "E1".to_owned(),
+                            episodes_summary: "E1".to_owned(),
+                            url: None,
+                        },
+                    }],
+                },
+            ],
+        };
+        let mixed =
+            format_notification(&mixed_batch, SyncNotifyMode::All, true)
+                .expect("expected mixed notification");
+        let values: Vec<&str> =
+            mixed.rows.iter().map(|row| row.value.as_str()).collect();
+        assert_eq!(
+            values,
+            vec!["S2 · 请求超时", "Show S1 E1", "Show S3 E1 · 已看过"]
+        );
+
+        let no_season_batch = SyncBatchSummary {
+            timestamp_ms: 5,
+            items: vec![SyncRecord {
+                id: 13,
+                bangumi_diagnostic: None,
+                playback: None,
+                timestamp_ms: 5,
+                title: "无季剧".to_owned(),
+                series_title: "无季剧".to_owned(),
+                season_label: None,
+                watched_summary: "E6".to_owned(),
+                backfill_count: 0,
+                is_movie: false,
+                results: vec![SyncPlatformResult {
+                    platform: SyncPlatform::Trakt,
+                    outcome: mk_succeeded("无季剧", &[6], &[], false, None),
+                }],
+            }],
+        };
+        let no_season =
+            format_notification(&no_season_batch, SyncNotifyMode::All, true)
+                .expect("expected no-season notification");
+        assert_eq!(no_season.body, "Trakt ✓ E6");
+        assert_eq!(
+            no_season.rows.first().map(|row| row.value.as_str()),
+            Some("无季剧 E6")
+        );
+
+        let fallback_batch = SyncBatchSummary {
+            timestamp_ms: 6,
+            items: vec![
+                SyncRecord {
+                    id: 14,
+                    bangumi_diagnostic: None,
+                    playback: None,
+                    timestamp_ms: 6,
+                    title: "ShowA S1".to_owned(),
+                    series_title: "ShowA".to_owned(),
+                    season_label: Some("S1".to_owned()),
+                    watched_summary: "E6".to_owned(),
+                    backfill_count: 0,
+                    is_movie: false,
+                    results: vec![SyncPlatformResult {
+                        platform: SyncPlatform::Trakt,
+                        outcome: mk_succeeded("", &[6], &[], false, None),
+                    }],
+                },
+                SyncRecord {
+                    id: 15,
+                    bangumi_diagnostic: None,
+                    playback: None,
+                    timestamp_ms: 6,
+                    title: "ShowB S2".to_owned(),
+                    series_title: "ShowB".to_owned(),
+                    season_label: Some("S2".to_owned()),
+                    watched_summary: "E7".to_owned(),
+                    backfill_count: 0,
+                    is_movie: false,
+                    results: vec![SyncPlatformResult {
+                        platform: SyncPlatform::Trakt,
+                        outcome: mk_succeeded("", &[7], &[], false, None),
+                    }],
+                },
+            ],
+        };
+        let fallback =
+            format_notification(&fallback_batch, SyncNotifyMode::All, true)
+                .expect("expected fallback notification");
+        let fallback_values: Vec<&str> =
+            fallback.rows.iter().map(|row| row.value.as_str()).collect();
+        assert_eq!(fallback_values, vec!["ShowA S1 E6", "ShowB S2 E7"]);
+    }
+
+    #[test]
+    fn trakt_clean_rows_preserve_fullwidth_punctuation_and_parenthesized_seasons()
+     {
+        let fullwidth_title = "铁旅！邂逅铁道少女";
+        let single_batch = SyncBatchSummary {
+            timestamp_ms: 7,
+            items: vec![SyncRecord {
+                id: 16,
+                bangumi_diagnostic: None,
+                playback: None,
+                timestamp_ms: 7,
+                title: "铁旅！邂逅铁道少女 S1".to_owned(),
+                series_title: fullwidth_title.to_owned(),
+                season_label: Some("S1".to_owned()),
+                watched_summary: "E1".to_owned(),
+                backfill_count: 0,
+                is_movie: false,
+                results: vec![SyncPlatformResult {
+                    platform: SyncPlatform::Trakt,
+                    outcome: mk_succeeded(
+                        "铁旅！邂逅铁道少女 S1",
+                        &[1],
+                        &[],
+                        false,
+                        None,
+                    ),
+                }],
+            }],
+        };
+        let single =
+            format_notification(&single_batch, SyncNotifyMode::All, true)
+                .expect("expected single notification");
+        assert_eq!(single.body, "Trakt ✓ S1 E1");
+        assert_eq!(
+            single.rows.first().map(|row| row.value.as_str()),
+            Some("铁旅！邂逅铁道少女 S1 E1")
+        );
+
+        let multi_batch = SyncBatchSummary {
+            timestamp_ms: 8,
+            items: vec![
+                SyncRecord {
+                    id: 17,
+                    bangumi_diagnostic: None,
+                    playback: None,
+                    timestamp_ms: 8,
+                    title: "铁旅！邂逅铁道少女 S1".to_owned(),
+                    series_title: fullwidth_title.to_owned(),
+                    season_label: Some("S1".to_owned()),
+                    watched_summary: "E1".to_owned(),
+                    backfill_count: 0,
+                    is_movie: false,
+                    results: vec![SyncPlatformResult {
+                        platform: SyncPlatform::Trakt,
+                        outcome: mk_succeeded(
+                            "铁旅！邂逅铁道少女 S1",
+                            &[1],
+                            &[],
+                            false,
+                            None,
+                        ),
+                    }],
+                },
+                SyncRecord {
+                    id: 18,
+                    bangumi_diagnostic: None,
+                    playback: None,
+                    timestamp_ms: 8,
+                    title: "Another S1".to_owned(),
+                    series_title: "Another".to_owned(),
+                    season_label: Some("S1".to_owned()),
+                    watched_summary: "E1".to_owned(),
+                    backfill_count: 0,
+                    is_movie: false,
+                    results: vec![SyncPlatformResult {
+                        platform: SyncPlatform::Trakt,
+                        outcome: mk_succeeded(
+                            "Another",
+                            &[1],
+                            &[],
+                            false,
+                            None,
+                        ),
+                    }],
+                },
+            ],
+        };
+        let multi =
+            format_notification(&multi_batch, SyncNotifyMode::All, true)
+                .expect("expected multi notification");
+        assert_eq!(
+            multi.body,
+            "Trakt ✓ 铁旅！邂逅铁道少女 S1 E1\nTrakt ✓ Another S1 E1"
+        );
+        let multi_values: Vec<&str> =
+            multi.rows.iter().map(|row| row.value.as_str()).collect();
+        assert_eq!(
+            multi_values,
+            vec!["铁旅！邂逅铁道少女 S1 E1", "Another S1 E1"]
+        );
+
+        for variant in [
+            "Show (S1)",
+            "Show（S1）",
+            "Show(S1)",
+            "Show [S1]",
+            "Show【S1】",
+            "Show (Season 1)",
+            "Show(Season 1)",
+            "Show（Season 1）",
+            "Show( S1 )",
+        ] {
+            let batch = SyncBatchSummary {
+                timestamp_ms: 9,
+                items: vec![
+                    SyncRecord {
+                        id: 19,
+                        bangumi_diagnostic: None,
+                        playback: None,
+                        timestamp_ms: 9,
+                        title: "Show S1".to_owned(),
+                        series_title: "Show".to_owned(),
+                        season_label: Some("S1".to_owned()),
+                        watched_summary: "E1".to_owned(),
+                        backfill_count: 0,
+                        is_movie: false,
+                        results: vec![SyncPlatformResult {
+                            platform: SyncPlatform::Trakt,
+                            outcome: mk_succeeded(
+                                variant,
+                                &[1],
+                                &[],
+                                false,
+                                None,
+                            ),
+                        }],
+                    },
+                    SyncRecord {
+                        id: 20,
+                        bangumi_diagnostic: None,
+                        playback: None,
+                        timestamp_ms: 9,
+                        title: "Other S1".to_owned(),
+                        series_title: "Other".to_owned(),
+                        season_label: Some("S1".to_owned()),
+                        watched_summary: "E1".to_owned(),
+                        backfill_count: 0,
+                        is_movie: false,
+                        results: vec![SyncPlatformResult {
+                            platform: SyncPlatform::Trakt,
+                            outcome: mk_succeeded(
+                                "Other",
+                                &[1],
+                                &[],
+                                false,
+                                None,
+                            ),
+                        }],
+                    },
+                ],
+            };
+            let notif = format_notification(&batch, SyncNotifyMode::All, true)
+                .expect("expected parenthesized-season notification");
+            assert_eq!(
+                notif.body,
+                format!("Trakt ✓ {variant} E1\nTrakt ✓ Other S1 E1"),
+                "body for variant {variant}"
+            );
+            let values: Vec<&str> =
+                notif.rows.iter().map(|row| row.value.as_str()).collect();
+            assert_eq!(
+                values,
+                vec!["Show S1 E1", "Other S1 E1"],
+                "clean rows for variant {variant}"
+            );
+        }
+    }
+
+    #[test]
+    fn trakt_single_show_episode_title_not_eaten() {
+        let succeeded_batch = SyncBatchSummary {
+            timestamp_ms: 15,
+            items: vec![SyncRecord {
+                id: 28,
+                bangumi_diagnostic: None,
+                playback: None,
+                timestamp_ms: 15,
+                title: "E1 S1".to_owned(),
+                series_title: "E1".to_owned(),
+                season_label: Some("S1".to_owned()),
+                watched_summary: "E1".to_owned(),
+                backfill_count: 0,
+                is_movie: false,
+                results: vec![
+                    SyncPlatformResult {
+                        platform: SyncPlatform::Trakt,
+                        outcome: mk_succeeded("E1", &[1], &[], false, None),
+                    },
+                    SyncPlatformResult {
+                        platform: SyncPlatform::Trakt,
+                        outcome: SyncOutcome::Failed {
+                            target_title: "E1".to_owned(),
+                            reason: "请求超时".to_owned(),
+                            url: None,
+                            open_mapping: false,
+                            mapping_hint: None,
+                            search_url: None,
+                        },
+                    },
+                ],
+            }],
+        };
+        let succeeded =
+            format_notification(&succeeded_batch, SyncNotifyMode::All, true)
+                .expect("expected mixed E1 notification");
+        assert!(succeeded.body.contains("Trakt ✓ S1 E1"));
+        let succeeded_values: Vec<&str> = succeeded
+            .rows
+            .iter()
+            .map(|row| row.value.as_str())
+            .collect();
+        assert_eq!(succeeded_values, vec!["S1 · 请求超时", "E1 S1 E1"]);
+
+        let already_batch = SyncBatchSummary {
+            timestamp_ms: 16,
+            items: vec![SyncRecord {
+                id: 29,
+                bangumi_diagnostic: None,
+                playback: None,
+                timestamp_ms: 16,
+                title: "E1 S1".to_owned(),
+                series_title: "E1".to_owned(),
+                season_label: Some("S1".to_owned()),
+                watched_summary: "E1".to_owned(),
+                backfill_count: 0,
+                is_movie: false,
+                results: vec![
+                    SyncPlatformResult {
+                        platform: SyncPlatform::Trakt,
+                        outcome: mk_succeeded("E1", &[1], &[], false, None),
+                    },
+                    SyncPlatformResult {
+                        platform: SyncPlatform::Trakt,
+                        outcome: SyncOutcome::AlreadyWatched {
+                            target_title: "E1".to_owned(),
+                            current_summary: "E1".to_owned(),
+                            episodes_summary: "E1".to_owned(),
+                            url: None,
+                        },
+                    },
+                ],
+            }],
+        };
+        let already =
+            format_notification(&already_batch, SyncNotifyMode::All, true)
+                .expect("expected E1 already-watched notification");
+        assert!(already.body.contains("Trakt ✓ S1 E1"));
+        assert!(already.body.contains("Trakt ✓ S1 E1 · 已看过"));
+        let already_values: Vec<&str> =
+            already.rows.iter().map(|row| row.value.as_str()).collect();
+        assert_eq!(already_values, vec!["E1 S1 E1", "E1 S1 E1 · 已看过"]);
+    }
+
+    #[test]
+    fn trakt_movie_titles_starting_with_movie_token_are_not_stripped() {
+        let movie_batch = SyncBatchSummary {
+            timestamp_ms: 10,
+            items: vec![SyncRecord {
+                id: 21,
+                bangumi_diagnostic: None,
+                playback: None,
+                timestamp_ms: 10,
+                title: "Movie 43".to_owned(),
+                series_title: "Movie 43".to_owned(),
+                season_label: None,
+                watched_summary: "电影".to_owned(),
+                backfill_count: 0,
+                is_movie: true,
+                results: vec![SyncPlatformResult {
+                    platform: SyncPlatform::Trakt,
+                    outcome: mk_succeeded("Movie 43", &[], &[], true, None),
+                }],
+            }],
+        };
+        let movie_en =
+            format_notification(&movie_batch, SyncNotifyMode::All, false)
+                .expect("expected movie notification");
+        assert_eq!(movie_en.body, "Trakt ✓ Movie");
+        assert_eq!(
+            movie_en.rows.first().map(|row| row.value.as_str()),
+            Some("Movie 43")
+        );
+        let movie_zh =
+            format_notification(&movie_batch, SyncNotifyMode::All, true)
+                .expect("expected Chinese movie notification");
+        assert_eq!(movie_zh.body, "Trakt ✓ 电影");
+        assert_eq!(
+            movie_zh.rows.first().map(|row| row.value.as_str()),
+            Some("Movie 43")
+        );
+
+        let chinese_title_batch = SyncBatchSummary {
+            timestamp_ms: 11,
+            items: vec![SyncRecord {
+                id: 22,
+                bangumi_diagnostic: None,
+                playback: None,
+                timestamp_ms: 11,
+                title: "电影 43".to_owned(),
+                series_title: "电影 43".to_owned(),
+                season_label: None,
+                watched_summary: "电影".to_owned(),
+                backfill_count: 0,
+                is_movie: true,
+                results: vec![SyncPlatformResult {
+                    platform: SyncPlatform::Trakt,
+                    outcome: mk_succeeded("电影 43", &[], &[], true, None),
+                }],
+            }],
+        };
+        let chinese_title_zh = format_notification(
+            &chinese_title_batch,
+            SyncNotifyMode::All,
+            true,
+        )
+        .expect("expected Chinese-title movie notification");
+        assert_eq!(chinese_title_zh.body, "Trakt ✓ 电影");
+        assert_eq!(
+            chinese_title_zh.rows.first().map(|row| row.value.as_str()),
+            Some("电影 43")
+        );
+
+        let mixed_en = SyncBatchSummary {
+            timestamp_ms: 12,
+            items: vec![
+                SyncRecord {
+                    id: 23,
+                    bangumi_diagnostic: None,
+                    playback: None,
+                    timestamp_ms: 12,
+                    title: "Movie 43".to_owned(),
+                    series_title: "Movie 43".to_owned(),
+                    season_label: None,
+                    watched_summary: "电影".to_owned(),
+                    backfill_count: 0,
+                    is_movie: true,
+                    results: vec![SyncPlatformResult {
+                        platform: SyncPlatform::Trakt,
+                        outcome: mk_succeeded("Movie 43", &[], &[], true, None),
+                    }],
+                },
+                SyncRecord {
+                    id: 24,
+                    bangumi_diagnostic: None,
+                    playback: None,
+                    timestamp_ms: 12,
+                    title: "Other S1".to_owned(),
+                    series_title: "Other".to_owned(),
+                    season_label: Some("S1".to_owned()),
+                    watched_summary: "E1".to_owned(),
+                    backfill_count: 0,
+                    is_movie: false,
+                    results: vec![SyncPlatformResult {
+                        platform: SyncPlatform::Trakt,
+                        outcome: mk_succeeded("Other", &[1], &[], false, None),
+                    }],
+                },
+            ],
+        };
+        let mixed_en_notif =
+            format_notification(&mixed_en, SyncNotifyMode::All, false)
+                .expect("expected mixed movie notification");
+        assert!(
+            mixed_en_notif.body.contains("Trakt ✓ Movie 43 Movie"),
+            "unexpected mixed English body: {}",
+            mixed_en_notif.body
+        );
+        let mixed_en_values: Vec<&str> = mixed_en_notif
+            .rows
+            .iter()
+            .map(|row| row.value.as_str())
+            .collect();
+        assert_eq!(mixed_en_values, vec!["Movie 43", "Other S1 E1"]);
+
+        let mixed_zh = SyncBatchSummary {
+            timestamp_ms: 13,
+            items: vec![
+                SyncRecord {
+                    id: 25,
+                    bangumi_diagnostic: None,
+                    playback: None,
+                    timestamp_ms: 13,
+                    title: "电影 43".to_owned(),
+                    series_title: "电影 43".to_owned(),
+                    season_label: None,
+                    watched_summary: "电影".to_owned(),
+                    backfill_count: 0,
+                    is_movie: true,
+                    results: vec![SyncPlatformResult {
+                        platform: SyncPlatform::Trakt,
+                        outcome: mk_succeeded("电影 43", &[], &[], true, None),
+                    }],
+                },
+                SyncRecord {
+                    id: 26,
+                    bangumi_diagnostic: None,
+                    playback: None,
+                    timestamp_ms: 13,
+                    title: "Other S1".to_owned(),
+                    series_title: "Other".to_owned(),
+                    season_label: Some("S1".to_owned()),
+                    watched_summary: "E1".to_owned(),
+                    backfill_count: 0,
+                    is_movie: false,
+                    results: vec![SyncPlatformResult {
+                        platform: SyncPlatform::Trakt,
+                        outcome: mk_succeeded("Other", &[1], &[], false, None),
+                    }],
+                },
+            ],
+        };
+        let mixed_zh_notif =
+            format_notification(&mixed_zh, SyncNotifyMode::All, true)
+                .expect("expected mixed Chinese movie notification");
+        assert!(
+            mixed_zh_notif.body.contains("Trakt ✓ 电影 43 电影"),
+            "unexpected mixed Chinese body: {}",
+            mixed_zh_notif.body
+        );
+        let mixed_zh_values: Vec<&str> = mixed_zh_notif
+            .rows
+            .iter()
+            .map(|row| row.value.as_str())
+            .collect();
+        assert_eq!(mixed_zh_values, vec!["电影 43", "Other S1 E1"]);
+
+        let already_movie_record = SyncRecord {
+            id: 27,
+            bangumi_diagnostic: None,
+            playback: None,
+            timestamp_ms: 14,
+            title: "疯狂动物城2".to_owned(),
+            series_title: "疯狂动物城2".to_owned(),
+            season_label: None,
+            watched_summary: String::new(),
+            backfill_count: 0,
+            is_movie: true,
+            results: Vec::new(),
+        };
+        let already_movie_outcome = SyncOutcome::AlreadyWatched {
+            target_title: "疯狂动物城2".to_owned(),
+            current_summary: String::new(),
+            episodes_summary: String::new(),
+            url: None,
+        };
+        assert_eq!(
+            format_trakt_toast_entry(
+                &already_movie_record,
+                &already_movie_outcome,
+                true,
+                true,
+            )
+            .map(|(_, clean)| clean)
+            .as_deref(),
+            Some("疯狂动物城2 · 已看过")
+        );
+        assert_eq!(
+            format_trakt_toast_entry(
+                &already_movie_record,
+                &already_movie_outcome,
+                true,
+                false,
+            )
+            .map(|(_, clean)| clean)
+            .as_deref(),
+            Some("疯狂动物城2 · Already watched")
+        );
+        let already_movie_generic = SyncOutcome::AlreadyWatched {
+            target_title: "疯狂动物城2".to_owned(),
+            current_summary: "电影".to_owned(),
+            episodes_summary: "电影".to_owned(),
+            url: None,
+        };
+        assert_eq!(
+            format_trakt_toast_entry(
+                &already_movie_record,
+                &already_movie_generic,
+                true,
+                true,
+            )
+            .map(|(_, clean)| clean)
+            .as_deref(),
+            Some("疯狂动物城2 · 已看过")
+        );
+
+        let empty_movie_batch = SyncBatchSummary {
+            timestamp_ms: 15,
+            items: vec![SyncRecord {
+                id: 25,
+                bangumi_diagnostic: None,
+                playback: None,
+                timestamp_ms: 15,
+                title: "Movie 43".to_owned(),
+                series_title: "Movie 43".to_owned(),
+                season_label: None,
+                watched_summary: String::new(),
+                backfill_count: 0,
+                is_movie: true,
+                results: vec![SyncPlatformResult {
+                    platform: SyncPlatform::Trakt,
+                    outcome: SyncOutcome::Succeeded {
+                        target_title: "Movie 43".to_owned(),
+                        current_summary: String::new(),
+                        backfill_summary: String::new(),
+                        backfill_count: 0,
+                        backfill_single_segment: false,
+                        episodes_summary: String::new(),
+                        url: None,
+                    },
+                }],
+            }],
+        };
+        let empty_movie_en =
+            format_notification(&empty_movie_batch, SyncNotifyMode::All, false)
+                .expect("expected empty-summary movie notification");
+        assert_eq!(
+            empty_movie_en.rows.first().map(|row| row.value.as_str()),
+            Some("Movie 43")
+        );
+
+        let bf_movie_batch = SyncBatchSummary {
+            timestamp_ms: 16,
+            items: vec![SyncRecord {
+                id: 26,
+                bangumi_diagnostic: None,
+                playback: None,
+                timestamp_ms: 16,
+                title: "Inception".to_owned(),
+                series_title: "Inception".to_owned(),
+                season_label: None,
+                watched_summary: String::new(),
+                backfill_count: 1,
+                is_movie: true,
+                results: vec![SyncPlatformResult {
+                    platform: SyncPlatform::Trakt,
+                    outcome: SyncOutcome::Succeeded {
+                        target_title: "Inception".to_owned(),
+                        current_summary: String::new(),
+                        backfill_summary: String::new(),
+                        backfill_count: 1,
+                        backfill_single_segment: false,
+                        episodes_summary: String::new(),
+                        url: None,
+                    },
+                }],
+            }],
+        };
+        let bf_movie_zh =
+            format_notification(&bf_movie_batch, SyncNotifyMode::All, true)
+                .expect("expected backfill-only movie notification");
+        assert_eq!(
+            bf_movie_zh.rows.first().map(|row| row.value.as_str()),
+            Some("Inception +1集")
+        );
+
+        let multi_already_movie = SyncBatchSummary {
+            timestamp_ms: 17,
+            items: vec![
+                SyncRecord {
+                    id: 27,
+                    bangumi_diagnostic: None,
+                    playback: None,
+                    timestamp_ms: 17,
+                    title: "Movie 43".to_owned(),
+                    series_title: "Movie 43".to_owned(),
+                    season_label: None,
+                    watched_summary: "电影".to_owned(),
+                    backfill_count: 0,
+                    is_movie: true,
+                    results: vec![SyncPlatformResult {
+                        platform: SyncPlatform::Trakt,
+                        outcome: SyncOutcome::AlreadyWatched {
+                            target_title: "Movie 43".to_owned(),
+                            current_summary: "电影".to_owned(),
+                            episodes_summary: "电影".to_owned(),
+                            url: None,
+                        },
+                    }],
+                },
+                SyncRecord {
+                    id: 28,
+                    bangumi_diagnostic: None,
+                    playback: None,
+                    timestamp_ms: 17,
+                    title: "Other Show".to_owned(),
+                    series_title: "Other Show".to_owned(),
+                    season_label: Some("S1".to_owned()),
+                    watched_summary: "E1".to_owned(),
+                    backfill_count: 0,
+                    is_movie: false,
+                    results: vec![SyncPlatformResult {
+                        platform: SyncPlatform::Trakt,
+                        outcome: mk_succeeded(
+                            "Other Show",
+                            &[1],
+                            &[],
+                            false,
+                            None,
+                        ),
+                    }],
+                },
+            ],
+        };
+        let multi_already_en = format_notification(
+            &multi_already_movie,
+            SyncNotifyMode::All,
+            false,
+        )
+        .expect("expected multi already-watched movie notification");
+        let multi_already_values: Vec<&str> = multi_already_en
+            .rows
+            .iter()
+            .map(|row| row.value.as_str())
+            .collect();
+        assert!(
+            multi_already_values.contains(&"Movie 43 · Already watched"),
+            "unexpected rows: {multi_already_values:?}"
         );
     }
 
@@ -2663,20 +5097,20 @@ mod tests {
         );
         let fo = format_notification(&mixed, SyncNotifyMode::FailureOnly, true);
         assert_eq!(
-            fo,
-            Some(FormattedNotification {
-                title: "同步异常 · 药屋少女的呢喃 S1 E5".to_owned(),
-                body: "Trakt ✗ S1 · 请求超时".to_owned(),
-            })
+            fo.map(|x| (x.title, x.body)),
+            Some((
+                "同步异常 · 药屋少女的呢喃 S1 E5".to_owned(),
+                "Trakt ✗ S1 · 请求超时".to_owned(),
+            ))
         );
         let all = format_notification(&mixed, SyncNotifyMode::All, true);
         assert_eq!(
-            all,
-            Some(FormattedNotification {
-                title: "同步异常 · 药屋少女的呢喃 S1 E5".to_owned(),
-                body: "BGM ✓ 药屋少女的呢喃 E5 +2集\nTrakt ✗ S1 · 请求超时"
+            all.map(|x| (x.title, x.body)),
+            Some((
+                "同步异常 · 药屋少女的呢喃 S1 E5".to_owned(),
+                "BGM ✓ 药屋少女的呢喃 E5 +2集\nTrakt ✗ S1 · 请求超时"
                     .to_owned(),
-            })
+            ))
         );
 
         let all_ok = sample_batch(ok, SyncOutcome::NoOp);
@@ -2738,6 +5172,7 @@ mod tests {
             items: vec![SyncRecord {
                 id: 1,
                 bangumi_diagnostic: None,
+                playback: None,
                 timestamp_ms: 0,
                 title: "凡人修仙传 S1".to_owned(),
                 series_title: "凡人修仙传".to_owned(),
@@ -2833,6 +5268,7 @@ mod tests {
             items: vec![SyncRecord {
                 id: 1,
                 bangumi_diagnostic: None,
+                playback: None,
                 timestamp_ms: 0,
                 title: "剧A".to_owned(),
                 series_title: "剧A".to_owned(),
@@ -2881,6 +5317,7 @@ mod tests {
                 SyncRecord {
                     id: u64::try_from(i).unwrap_or(0),
                     bangumi_diagnostic: None,
+                    playback: None,
                     timestamp_ms: 0,
                     title: format!("剧{i} S1"),
                     series_title: format!("剧{i}"),
@@ -2911,6 +5348,7 @@ mod tests {
                 SyncRecord {
                     id: 1,
                     bangumi_diagnostic: None,
+                    playback: None,
                     timestamp_ms: 0,
                     title: "旧剧 S1".to_owned(),
                     series_title: "旧剧".to_owned(),
@@ -2934,6 +5372,7 @@ mod tests {
                 SyncRecord {
                     id: 2,
                     bangumi_diagnostic: None,
+                    playback: None,
                     timestamp_ms: 0,
                     title: "新剧 S1".to_owned(),
                     series_title: "新剧".to_owned(),
@@ -2966,6 +5405,7 @@ mod tests {
             items: vec![SyncRecord {
                 id: 1,
                 bangumi_diagnostic: None,
+                playback: None,
                 timestamp_ms: 1,
                 title: "某电影".to_owned(),
                 series_title: "某电影".to_owned(),
@@ -2999,6 +5439,7 @@ mod tests {
             items: vec![SyncRecord {
                 id: 2,
                 bangumi_diagnostic: None,
+                playback: None,
                 timestamp_ms: 2,
                 title: "剧集 S1".to_owned(),
                 series_title: "剧集".to_owned(),
@@ -3151,12 +5592,47 @@ mod tests {
     }
 
     #[test]
+    fn trakt_clean_target_title_keeps_season_in_multi_show_toast() {
+        let rec = SyncRecord {
+            id: 1,
+            bangumi_diagnostic: None,
+            playback: None,
+            timestamp_ms: 1,
+            title: "Show S1".to_owned(),
+            series_title: "Show".to_owned(),
+            season_label: Some("S1".to_owned()),
+            watched_summary: "E1".to_owned(),
+            backfill_count: 0,
+            is_movie: false,
+            results: Vec::new(),
+        };
+        let ok = mk_succeeded("Show", &[1], &[], false, None);
+        assert_eq!(
+            format_trakt_toast_line(&rec, &ok, false, true).as_deref(),
+            Some("Trakt ✓ Show S1 E1")
+        );
+        let failed = SyncOutcome::Failed {
+            target_title: "Show".to_owned(),
+            reason: "请求超时".to_owned(),
+            url: None,
+            open_mapping: false,
+            mapping_hint: None,
+            search_url: None,
+        };
+        assert_eq!(
+            format_trakt_toast_line(&rec, &failed, false, true).as_deref(),
+            Some("Trakt ✗ Show S1 · 请求超时")
+        );
+    }
+
+    #[test]
     fn toast_failure_uses_middle_dot_and_preserves_multi_show_seasons() {
         let single_locked = SyncBatchSummary {
             timestamp_ms: 1,
             items: vec![SyncRecord {
                 id: 1,
                 bangumi_diagnostic: None,
+                playback: None,
                 timestamp_ms: 1,
                 title: "铁旅！邂逅铁道少女 S1".to_owned(),
                 series_title: "铁旅！邂逅铁道少女".to_owned(),
@@ -3191,6 +5667,7 @@ mod tests {
                 SyncRecord {
                     id: 1,
                     bangumi_diagnostic: None,
+                    playback: None,
                     timestamp_ms: 2,
                     title: "ShowA S1".to_owned(),
                     series_title: "ShowA".to_owned(),
@@ -3213,6 +5690,7 @@ mod tests {
                 SyncRecord {
                     id: 2,
                     bangumi_diagnostic: None,
+                    playback: None,
                     timestamp_ms: 2,
                     title: "ShowA S2".to_owned(),
                     series_title: "ShowA".to_owned(),
@@ -3235,6 +5713,7 @@ mod tests {
                 SyncRecord {
                     id: 3,
                     bangumi_diagnostic: None,
+                    playback: None,
                     timestamp_ms: 2,
                     title: "ShowB S1".to_owned(),
                     series_title: "ShowB".to_owned(),
@@ -3273,6 +5752,7 @@ mod tests {
                 SyncRecord {
                     id: 1,
                     bangumi_diagnostic: None,
+                    playback: None,
                     timestamp_ms: 3,
                     title: "ShowA S1".to_owned(),
                     series_title: "ShowA".to_owned(),
@@ -3295,6 +5775,7 @@ mod tests {
                 SyncRecord {
                     id: 2,
                     bangumi_diagnostic: None,
+                    playback: None,
                     timestamp_ms: 3,
                     title: "ShowA S2".to_owned(),
                     series_title: "ShowA".to_owned(),
@@ -3372,6 +5853,7 @@ mod tests {
         let mk_rec = |id: u64, title: &str, outcome: SyncOutcome| SyncRecord {
             id,
             bangumi_diagnostic: None,
+            playback: None,
             timestamp_ms: 1,
             title: title.to_owned(),
             series_title: title.to_owned(),
@@ -3427,6 +5909,7 @@ mod tests {
                 .map(|&id| SyncRecord {
                     id,
                     bangumi_diagnostic: None,
+                    playback: None,
                     timestamp_ms: id,
                     title: format!("Show {id}"),
                     series_title: format!("Show {id}"),
@@ -3606,6 +6089,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Non-regular-file closure: a FIFO history file must fail
+    /// the append fast (reported, never blocking the store
+    /// lock) and load as absent — while a regular rotated
+    /// sibling still loads. Thread + timeout so a regression
+    /// fails instead of hanging the suite.
+    #[cfg(unix)]
+    #[test]
+    fn sync_history_fifo_fails_fast_and_loads_as_absent() {
+        let dir = history_temp_dir("fifo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join(SYNC_HISTORY_FILE);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo {}", fifo.display());
+        // Regular rotated sibling with one batch.
+        let mut rotated = serde_json::to_vec(&history_batch(&[7])).unwrap();
+        rotated.push(b'\n');
+        std::fs::write(dir.join(SYNC_HISTORY_ROTATED_FILE), rotated).unwrap();
+
+        let store_dir = dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut store = SyncHistoryStore::new(store_dir);
+            let append = store.append_batch(&history_batch(&[1]));
+            let ids = loaded_ids(&mut store, 20);
+            let _ = tx.send((append, ids));
+        });
+        let (append, ids) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("history FIFO blocked (regression?)");
+        assert!(append.is_err(), "FIFO append must be reported");
+        assert_eq!(ids, vec![7], "rotated history still loads");
+        assert!(!fifo.is_file(), "FIFO history untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // ── seed_next_record_id ──────────────────────────────────────────────────
 
     #[test]
@@ -3655,6 +6176,7 @@ mod tests {
         super::SyncRecord {
             id: 7,
             bangumi_diagnostic: diag,
+            playback: None,
             timestamp_ms: 1_700_000_000_000,
             title: "药屋少女的呢喃 S1".to_owned(),
             series_title: "药屋少女的呢喃".to_owned(),
@@ -3797,6 +6319,7 @@ mod tests {
         let record = super::SyncRecord {
             id: 1,
             bangumi_diagnostic: None,
+            playback: None,
             timestamp_ms: 0,
             title: "Show S1".to_owned(),
             series_title: "Show".to_owned(),
@@ -3842,6 +6365,11 @@ mod tests {
             "body was: {}",
             en.body
         );
+        assert_eq!(
+            en.rows.first().map(|r| r.value.as_str()),
+            Some("No matching item"),
+            "clean English Toast row should drop the mapping hint suffix"
+        );
         assert!(
             en.body
                 .contains("Request timed out / Authentication expired"),
@@ -3869,5 +6397,562 @@ mod tests {
             .unwrap();
         assert!(zh.body.contains("未匹配到条目（可加 ID 映射）"));
         assert!(zh.body.contains("请求超时 / 认证已过期"));
+    }
+
+    #[test]
+    fn playback_web_url_and_host_label_strip_secrets_and_validate_scheme() {
+        assert_eq!(
+            super::sanitize_host_label("user:secret@emby.home:8096/extra?k=1"),
+            Some("emby.home:8096".to_owned())
+        );
+        assert_eq!(
+            super::sanitize_host_label("emby.home:8096/emby?user=a@evil.com"),
+            Some("emby.home:8096".to_owned())
+        );
+        assert_eq!(
+            super::sanitize_host_label("emby.home:8096/path@attacker.com"),
+            Some("emby.home:8096".to_owned())
+        );
+        assert_eq!(super::sanitize_host_label(r"emby.home\evil.com"), None);
+        assert_eq!(
+            super::build_playback_web_url(
+                "emby",
+                "https",
+                "user:pass@emby.home:8096",
+                "48219"
+            ),
+            Some(
+                "https://emby.home:8096/web/index.html#!/item?id=48219"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            super::build_playback_web_url(
+                "jellyfin",
+                "https",
+                "media.example.com/jellyfin",
+                "abc"
+            ),
+            Some(
+                "https://media.example.com/jellyfin/web/index.html#!/details?id=abc"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            super::build_playback_web_url(
+                "emby",
+                "https",
+                "user:pass@media.example.com:8096/emby/",
+                "48219"
+            ),
+            Some(
+                "https://media.example.com:8096/emby/web/index.html#!/item?id=48219"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            super::build_playback_web_url(
+                "jellyfin",
+                "https",
+                "media.example.com//jellyfin/",
+                "abc"
+            ),
+            Some(
+                "https://media.example.com/jellyfin/web/index.html#!/details?id=abc"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            super::build_playback_web_url(
+                "jellyfin",
+                "https",
+                "media.example.com/jellyfin%20base",
+                "abc"
+            ),
+            Some(
+                "https://media.example.com/jellyfin%20base/web/index.html#!/details?id=abc"
+                    .to_owned()
+            )
+        );
+        for bad in [
+            "media.example.com/jellyfin/../escape",
+            "media.example.com/jellyfin/%2e%2e/escape",
+            "media.example.com/jellyfin/.%2e/x",
+            "media.example.com/jellyfin/%2e./x",
+            "media.example.com/jellyfin/%2E%2E/x",
+            r"media.example.com\jellyfin",
+            "media.example.com/jelly fin",
+            "media.example.com/jellyfin?x=1",
+            "media.example.com/jellyfin#frag",
+        ] {
+            assert_eq!(
+                super::build_playback_web_url("jellyfin", "https", bad, "1"),
+                None,
+                "unsafe base path should be rejected: {bad}"
+            );
+        }
+        assert_eq!(
+            super::build_playback_web_url(
+                "jellyfin",
+                "http",
+                "jf.local:8096",
+                "abc/123"
+            ),
+            Some(
+                "http://jf.local:8096/web/index.html#!/details?id=abc%2F123"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            super::build_playback_web_url(
+                "plex",
+                "https",
+                "plex.home:32400",
+                "99"
+            ),
+            None
+        );
+        assert_eq!(
+            super::build_playback_web_url(
+                "emby",
+                "file",
+                "localhost",
+                "C:\\secret.mkv"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn local_only_record_is_actionable_but_never_emits_sync_toast() {
+        let rec = SyncRecord {
+            id: 901,
+            timestamp_ms: 1_700_000_000_000,
+            title: "葬送的芙莉莲 S1".to_owned(),
+            series_title: "葬送的芙莉莲".to_owned(),
+            season_label: Some("S1".to_owned()),
+            watched_summary: "E10".to_owned(),
+            backfill_count: 0,
+            is_movie: false,
+            results: vec![],
+            bangumi_diagnostic: None,
+            playback: Some(super::PlaybackMeta {
+                server: "emby".to_owned(),
+                item_id: Some("48219".to_owned()),
+                series_id: Some("100".to_owned()),
+                season_number: Some(1),
+                index: Some(10),
+                item_type: Some("Episode".to_owned()),
+                host_label: Some("emby.home:8096".to_owned()),
+                web_url: Some(
+                    "http://emby.home:8096/web/index.html#!/item?id=48219"
+                        .to_owned(),
+                ),
+                account_key: None,
+            }),
+        };
+        assert!(rec.is_actionable());
+        assert!(!rec.has_progress_or_failure());
+
+        let batch = SyncBatchSummary {
+            timestamp_ms: 1_700_000_000_000,
+            items: vec![rec],
+        };
+        let retained = batch.retain_actionable();
+        assert_eq!(retained.items.len(), 1);
+        assert!(
+            format_notification(&retained, SyncNotifyMode::All, true).is_none()
+        );
+    }
+
+    #[test]
+    fn toast_dedup_tag_includes_host_dimension()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        // Same server kind, same series/item ids, same title: only the
+        // host (or scheme / reverse-proxy base path) differs. Item ids
+        // are per-server, so these must not share a WinRT tag and
+        // overwrite each other's notifications.
+        let tag_for = |host_label: Option<&str>,
+                       web_url: Option<&str>,
+                       series_id: Option<&str>|
+         -> std::result::Result<
+            String,
+            Box<dyn std::error::Error>,
+        > {
+            let batch = SyncBatchSummary {
+                timestamp_ms: 1,
+                items: vec![SyncRecord {
+                    id: 1,
+                    timestamp_ms: 1,
+                    title: "葬送的芙莉莲 S1".to_owned(),
+                    series_title: "葬送的芙莉莲".to_owned(),
+                    season_label: Some("S1".to_owned()),
+                    watched_summary: "E10".to_owned(),
+                    backfill_count: 0,
+                    is_movie: false,
+                    results: vec![SyncPlatformResult {
+                        platform: SyncPlatform::Bangumi,
+                        outcome: mk_succeeded(
+                            "葬送的芙莉莲",
+                            &[10],
+                            &[],
+                            false,
+                            None,
+                        ),
+                    }],
+                    bangumi_diagnostic: None,
+                    playback: Some(super::PlaybackMeta {
+                        server: "emby".to_owned(),
+                        item_id: series_id.map(|_| "10010".to_owned()),
+                        series_id: series_id.map(str::to_owned),
+                        season_number: Some(1),
+                        index: Some(10),
+                        item_type: Some("Episode".to_owned()),
+                        host_label: host_label.map(str::to_owned),
+                        web_url: web_url.map(str::to_owned),
+                        account_key: None,
+                    }),
+                }],
+            };
+            let notif = format_notification(&batch, SyncNotifyMode::All, true)
+                .ok_or("expected notification")?;
+            assert!(notif.dedup_tag.len() <= 16);
+            Ok(notif.dedup_tag)
+        };
+
+        let home = tag_for(
+            Some("emby.home:8096"),
+            Some("https://emby.home:8096/web/index.html#!/item?id=10010"),
+            Some("500"),
+        )?;
+        // Repeat for the same server/show replaces in place, even if
+        // the host casing differs between settlements.
+        assert_eq!(
+            home,
+            tag_for(
+                Some("EMBY.HOME:8096"),
+                Some("https://EMBY.HOME:8096/web/index.html#!/item?id=10010"),
+                Some("500"),
+            )?
+        );
+        // Different host, same ids: no collision.
+        assert_ne!(
+            home,
+            tag_for(
+                Some("emby.other:8096"),
+                Some("https://emby.other:8096/web/index.html#!/item?id=10010"),
+                Some("500"),
+            )?
+        );
+        // Same host, different scheme / base path: distinct servers.
+        assert_ne!(
+            home,
+            tag_for(
+                Some("emby.home:8096"),
+                Some(
+                    "https://emby.home:8096/emby/web/index.html#!/item?id=10010"
+                ),
+                Some("500"),
+            )?
+        );
+        // No ids: title identity is still host-scoped (host_label
+        // fallback when no web URL was built).
+        assert_ne!(
+            tag_for(Some("emby.home:8096"), None, None)?,
+            tag_for(Some("emby.other:8096"), None, None)?
+        );
+        // An empty id is unknown, not an identity: it falls back to
+        // the (host-scoped) title instead of colliding every show on
+        // the server into one tag.
+        assert_eq!(
+            tag_for(Some("emby.home:8096"), None, Some(""))?,
+            tag_for(Some("emby.home:8096"), None, None)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn toast_dedup_tag_includes_account_type_and_unambiguous_boundaries() {
+        // Minimal record builder: same host/show unless a case
+        // varies exactly one identity dimension.
+        let record = |playback: Option<super::PlaybackMeta>,
+                      title: &str,
+                      season: Option<&str>,
+                      is_movie: bool| SyncRecord {
+            id: 1,
+            timestamp_ms: 1,
+            title: title.to_owned(),
+            series_title: title.to_owned(),
+            season_label: season.map(str::to_owned),
+            watched_summary: String::new(),
+            backfill_count: 0,
+            is_movie,
+            results: vec![],
+            bangumi_diagnostic: None,
+            playback,
+        };
+        let meta = |account: Option<&str>,
+                    item_type: &str,
+                    series_id: Option<&str>,
+                    item_id: Option<&str>,
+                    host: &str| super::PlaybackMeta {
+            server: "emby".to_owned(),
+            item_id: item_id.map(str::to_owned),
+            series_id: series_id.map(str::to_owned),
+            season_number: Some(1),
+            index: Some(1),
+            item_type: Some(item_type.to_owned()),
+            host_label: Some(host.to_owned()),
+            web_url: None,
+            account_key: account.and_then(super::toast_account_key),
+        };
+        let tag =
+            |rec: &SyncRecord| super::build_toast_dedup_tag(&[(rec, vec![])]);
+
+        // Account dimension: same host + show, different account
+        // must not replace; same account repeats replace; unknown
+        // account is its own dimension, not either account.
+        let alice = record(
+            Some(meta(
+                Some("user-alice-guid"),
+                "Episode",
+                Some("500"),
+                Some("10010"),
+                "emby.home:8096",
+            )),
+            "Show",
+            Some("S1"),
+            false,
+        );
+        let bob = record(
+            Some(meta(
+                Some("user-bob-guid"),
+                "Episode",
+                Some("500"),
+                Some("10010"),
+                "emby.home:8096",
+            )),
+            "Show",
+            Some("S1"),
+            false,
+        );
+        let unknown = record(
+            Some(meta(
+                None,
+                "Episode",
+                Some("500"),
+                Some("10010"),
+                "emby.home:8096",
+            )),
+            "Show",
+            Some("S1"),
+            false,
+        );
+        assert_eq!(tag(&alice), tag(&alice.clone()));
+        assert_ne!(tag(&alice), tag(&bob));
+        assert_ne!(tag(&alice), tag(&unknown));
+        assert!(tag(&alice).len() <= 16 && tag(&alice).is_ascii());
+
+        // The account key itself is opaque and blank means unknown.
+        let key =
+            super::toast_account_key("user-alice-guid").expect("account key");
+        assert!(!key.contains("alice"));
+        assert_eq!(key.len(), 32);
+        assert_eq!(super::toast_account_key(" user-alice-guid "), Some(key));
+        assert_eq!(super::toast_account_key("  "), None);
+
+        // Movie vs TV with the same numeric id in one id space.
+        let movie = record(
+            Some(meta(
+                Some("user-alice-guid"),
+                "Movie",
+                None,
+                Some("500"),
+                "emby.home:8096",
+            )),
+            "Show",
+            None,
+            true,
+        );
+        assert_ne!(tag(&alice), tag(&movie));
+
+        // Id-kind dimension: series id "500", item id "500", and
+        // a title spelled "500" are three identities.
+        let by_item = record(
+            Some(meta(
+                Some("user-alice-guid"),
+                "Episode",
+                None,
+                Some("500"),
+                "emby.home:8096",
+            )),
+            "Show",
+            Some("S1"),
+            false,
+        );
+        let by_title = record(
+            Some(meta(
+                Some("user-alice-guid"),
+                "Episode",
+                None,
+                None,
+                "emby.home:8096",
+            )),
+            "500",
+            Some("S1"),
+            false,
+        );
+        assert_ne!(tag(&alice), tag(&by_item));
+        assert_ne!(tag(&alice), tag(&by_title));
+        assert_ne!(tag(&by_item), tag(&by_title));
+
+        // Boundary forgery: with `:`-joined fields, host "x:y" +
+        // title "z" and host "x" + title "y:z" produced the same
+        // key string. Length-prefixed fields must differ.
+        let forged_a = record(
+            Some(meta(None, "Episode", None, None, "x:y")),
+            "z",
+            Some("S1"),
+            false,
+        );
+        let forged_b = record(
+            Some(meta(None, "Episode", None, None, "x")),
+            "y:z",
+            Some("S1"),
+            false,
+        );
+        assert_ne!(tag(&forged_a), tag(&forged_b));
+
+        // Same forgery in the title-only branch:
+        // ("a", "b:true", false) vs ("a:b", "true", false).
+        let title_a = record(None, "a", Some("b:true"), false);
+        let title_b = record(None, "a:b", Some("true"), false);
+        assert_ne!(tag(&title_a), tag(&title_b));
+
+        // A title-only record never collides with a playback
+        // record for the same title/season/type.
+        let playback_title = record(
+            Some(meta(None, "Episode", None, None, "")),
+            "a",
+            Some("S1"),
+            false,
+        );
+        let title_only = record(None, "a", Some("S1"), false);
+        assert_ne!(tag(&playback_title), tag(&title_only));
+    }
+
+    #[test]
+    fn n3_toast_rows_omit_rough_symbols_dedup_bgm_labels_and_cap_four_rows()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let batch = SyncBatchSummary {
+            timestamp_ms: 1_700_000_000_000,
+            items: vec![SyncRecord {
+                id: 902,
+                timestamp_ms: 1_700_000_000_000,
+                title: "葬送的芙莉莲 S1".to_owned(),
+                series_title: "葬送的芙莉莲".to_owned(),
+                season_label: Some("S1".to_owned()),
+                watched_summary: "E10".to_owned(),
+                backfill_count: 0,
+                is_movie: false,
+                results: vec![
+                    SyncPlatformResult {
+                        platform: SyncPlatform::Bangumi,
+                        outcome: mk_succeeded(
+                            "葬送的芙莉莲",
+                            &[10],
+                            &[],
+                            false,
+                            None,
+                        ),
+                    },
+                    SyncPlatformResult {
+                        platform: SyncPlatform::Bangumi,
+                        outcome: mk_succeeded(
+                            "葬送的芙莉莲 第二季",
+                            &[],
+                            &[1],
+                            false,
+                            None,
+                        ),
+                    },
+                    SyncPlatformResult {
+                        platform: SyncPlatform::Bangumi,
+                        outcome: mk_succeeded(
+                            "葬送的芙莉莲 特别篇",
+                            &[],
+                            &[1],
+                            false,
+                            None,
+                        ),
+                    },
+                    SyncPlatformResult {
+                        platform: SyncPlatform::Trakt,
+                        outcome: mk_succeeded(
+                            "Frieren",
+                            &[10],
+                            &[],
+                            false,
+                            None,
+                        ),
+                    },
+                ],
+                bangumi_diagnostic: None,
+                playback: None,
+            }],
+        };
+
+        let notif = format_notification(&batch, SyncNotifyMode::All, true)
+            .ok_or("expected notification")?;
+        let labels: Vec<&str> =
+            notif.rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, vec!["Bangumi", "", "", "Trakt"]);
+        assert_eq!(
+            notif.rows.get(3).map(|r| r.value.as_str()),
+            Some("Frieren S1 E10")
+        );
+        assert_eq!(notif.dedup_group, "kiseki-sync");
+        assert!(notif.dedup_tag.len() <= 16);
+        for row in &notif.rows {
+            for sym in ['✓', '✗', '✕', '⚠'] {
+                assert!(
+                    !row.value.contains(sym),
+                    "rough symbol {sym} leaked into N3 row: {}",
+                    row.value
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn n3_unmatched_failure_has_no_cross_symbol_or_mapping_suffix()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        // Real-world unmatched failure uses the record's own `series_title`
+        // (`药屋少女的呢喃` in `sample_batch`), so N3 renders only the clean
+        // reason without repeating the show title or adding `✕`/`✗`.
+        let batch = sample_batch(
+            SyncOutcome::Failed {
+                target_title: "药屋少女的呢喃".to_owned(),
+                reason: "未匹配到条目（可加 ID 映射）".to_owned(),
+                url: None,
+                open_mapping: true,
+                mapping_hint: None,
+                search_url: None,
+            },
+            mk_succeeded("药屋少女的呢喃", &[5], &[], false, None),
+        );
+        let notif = format_notification(&batch, SyncNotifyMode::All, true)
+            .ok_or("expected notification")?;
+        assert_eq!(notif.rows.len(), 2);
+        let first = notif.rows.first().ok_or("missing first row")?;
+        assert_eq!(first.label, "Bangumi");
+        assert_eq!(first.value, "未匹配到条目");
+        assert!(first.is_failure);
+        assert!(notif.attribution.contains("点击查看轨迹"));
+        for sym in ['✓', '✗', '✕', '⚠'] {
+            assert!(!first.value.contains(sym));
+        }
+        Ok(())
     }
 }

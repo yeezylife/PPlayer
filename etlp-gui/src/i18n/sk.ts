@@ -2,6 +2,8 @@ import { zhCN } from "./zh-CN";
 
 export const sk: typeof zhCN = {
     ...zhCN,
+    ov_addr_copy_failed: "Failed to copy local address",
+    vp_filter_checking: "Checking…",
     ov_recent_sync: "Posledná synchronizácia",
     ov_recent_sync_clear: "Vymazať",
     ov_recent_sync_clear_failed: "Failed to clear recent sync history",
@@ -21,6 +23,9 @@ export const sk: typeof zhCN = {
     sys_sync_notify_mode: "Notifikácie výsledkov synchronizácie",
     sys_sync_notify_mode_desc:
         "Určuje, či zobrazovať desktopové notifikácie pre výsledky synchronizácie Bangumi / Trakt (agregované na maximálne jedno vyskakovacie okno na reláciu)",
+    sys_local_playback_history: "Lokálna história prehrávania",
+    sys_local_playback_history_desc:
+        "Ukladať dokončené prehrávanie bez výsledkov synchronizácie do lokálnej histórie",
     sys_sync_notify_off: "Vypnuté",
     sys_sync_notify_failure_only: "Iba chyby",
     sys_sync_notify_all: "Všetky výsledky",
@@ -238,7 +243,7 @@ export const sk: typeof zhCN = {
     sys_trakt_secret_placeholder: "Voliteľné: Client Secret vlastnej aplikácie",
     sys_trakt_host: "Povoliť hostiteľa",
     sys_trakt_host_desc:
-        'Kľúčové slová hostiteľov oddelené čiarkami, nechajte prázdne na zakázanie；napr. emby.local, 192.168.1；zadajte "." pre povolenie všetkých',
+        "Kľúčové slová hostiteľov oddelené čiarkami, nechajte prázdne na zakázanie；napr. emby.local, 192.168.1",
     sys_trakt_host_placeholder: "napr. localhost, 192.168., emby.example.com",
     sys_trakt_dup: "Povoliť duplicitné označovanie",
     sys_trakt_dup_desc:
@@ -256,7 +261,7 @@ export const sk: typeof zhCN = {
         "Po vypnutí sa žiadne údaje o sledovaní nebudú synchronizovať do Bangumi",
     sys_bangumi_host: "Povoliť hostiteľa",
     sys_bangumi_host_desc:
-        'Kľúčové slová hostiteľov oddelené čiarkami, nechajte prázdne na zakázanie；napr. emby.local, 192.168.1；zadajte "." pre povolenie všetkých',
+        "Kľúčové slová hostiteľov oddelené čiarkami, nechajte prázdne na zakázanie；napr. emby.local, 192.168.1",
     sys_bangumi_host_placeholder: "napr. localhost, 192.168., emby.example.com",
     sys_bangumi_user: "Používateľské meno / UID",
     sys_bangumi_user_desc: "Používateľské meno bgm.tv alebo číslice v bgm.tv/user/123456",
@@ -296,6 +301,8 @@ export const sk: typeof zhCN = {
     map_import_url_placeholder: "https://example.com/bangumi_map.json",
     map_import_url_confirm: "Importovať",
     cfg_backup_busy: "Zálohovanie…",
+    cfg_write_in_progress:
+        "Iná zmena nastavení sa ešte ukladá — skúste to o chvíľu znova",
     cfg_importing: "Importovanie…",
     bgm_auto_mark_subject_watched: "Automaticky označiť ako videné",
     bgm_auto_mark_subject_watched_desc:
@@ -539,7 +546,7 @@ export const sk: typeof zhCN = {
     sys_tmdb_key_placeholder: "",
 
     // ── Brand refresh (v7) — English fallback ────────────────────────────────
-    nav_top_overview: "Trail",
+    nav_top_overview: "Domov",
     nav_top_play: "Play",
     nav_top_sync: "Sync",
     nav_top_logs: "Logs",
@@ -568,7 +575,7 @@ export const sk: typeof zhCN = {
     sys_motion_level: "Motion",
     sys_motion_level_desc:
         "Controls the logo orbit and view transitions; always follows the system reduced-motion setting",
-    sys_motion_level_flow10: "Standard (slow ambient orbit)",
+    sys_motion_level_flow10: "Standard (continuous orbit flow)",
     sys_motion_level_instant: "Only on start / stop",
     sys_motion_level_static: "Reduced (static)",
     sys_topbar_status: "Show port and uptime in the topbar",
@@ -592,6 +599,9 @@ export const sk: typeof zhCN = {
     ov_empty_waiting_title: "Waiting for your trail",
     ov_empty_waiting_sub:
         "Start playing on Emby or Jellyfin in your browser and sync records will quietly gather here.",
+    ov_home_facade_records_sub: "Po spadnutí opony tento okamih zostáva.",
+    ov_home_timeline_lift: "Zobraziť Timeline",
+    ov_home_curtain_pull: "Zobraziť ciferník",
     ov_empty_ready_title: "Local bridge ready",
     ov_empty_ready_sub:
         "No sync service is enabled, so Kiseki simply hands browser playback to your local player.",
@@ -644,4 +654,45 @@ export const sk: typeof zhCN = {
     bgm_group_advanced: "Advanced",
     trakt_not_connected_title: "Trakt account not connected",
     trakt_not_connected_desc: "Sign in to sync your viewing history automatically",
+
+    // Phase 10 visual polish & modernized settings
+    sys_accent_color: "Accent Color",
+    sys_accent_color_desc:
+        "Monochrome ink by default, or pick any tint from the palette for active controls",
+    accent_mono: "Monochrome (default)",
+    accent_lavender: "Lavender",
+    accent_rose: "Rose",
+    accent_cobalt: "Cobalt",
+    accent_amber: "Amber",
+    accent_teal: "Teal",
+    accent_coral: "Coral",
+    accent_custom: "Custom color",
+    sync_host_scope: "Active Servers",
+    sync_host_scope_desc:
+        "Applies to all Emby / Jellyfin servers by default, or restrict to specific domains",
+    sync_host_scope_all: "All servers",
+    sync_host_scope_custom: "Specific domains",
+    tag_add_duplicate: "Duplicitné položky sa preskakujú",
+    tag_add_invalid: "Zadajte platnú položku",
+    tag_add_failed: "Nepodarilo sa uložiť — vstup zostáva zachovaný; skúste znova",
+    sync_host_scope_wildcard:
+        "„.“ znamená všetky servery a nedá sa sem pridať — vyberte vyššie „Všetky servery“ alebo ju odstráňte",
+    trakt_queued: "Vo fronte: {action} — spustí sa po dokončení aktuálnej zmeny",
+    trakt_queued_cancel: "Zrušiť front",
+    trakt_queued_dropped: "Akcia vo fronte bola zrušená: {action}",
+    vp_filter_empty: "Not configured",
+    vp_filter_edit: "Edit rule",
+    unit_eps: "eps",
+    unit_items: "items",
+    unit_files: "files",
+    trakt_limit_hint:
+        "If Trakt says you hit the connected-apps limit, revoke an old app under Trakt Connected Apps and try again.",
+    ov_addr_copied: "Copied {addr}",
+    ov_copy_addr_tip: "Click to copy {addr}",
+    ov_dial_start_tip: "Click to start the local service",
+    ov_dial_stop_tip: "Click to stop the local service",
+    ov_node_open_tip: "Open in {server}",
+    ov_unmatched_short: "Unmatched",
+    ov_search_in_bgm: "Search “{title}” on Bangumi",
+    logs_latest: "↓ Latest",
 };

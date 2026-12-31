@@ -2,6 +2,8 @@ import { zhCN } from "./zh-CN";
 
 export const ru: typeof zhCN = {
     ...zhCN,
+    ov_addr_copy_failed: "Failed to copy local address",
+    vp_filter_checking: "Checking…",
     ov_recent_sync: "Последняя синхронизация",
     ov_recent_sync_clear: "Очистить",
     ov_recent_sync_clear_failed: "Failed to clear recent sync history",
@@ -22,6 +24,9 @@ export const ru: typeof zhCN = {
     sys_sync_notify_mode: "Уведомления о результатах синхронизации",
     sys_sync_notify_mode_desc:
         "Определяет, показывать ли системные уведомления о результатах синхронизации Bangumi / Trakt (не более одного всплывающего окна за сеанс)",
+    sys_local_playback_history: "Локальная история воспроизведения",
+    sys_local_playback_history_desc:
+        "Сохранять завершённое воспроизведение без результатов синхронизации в локальную историю",
     sys_sync_notify_off: "Выкл.",
     sys_sync_notify_failure_only: "Только ошибки",
     sys_sync_notify_all: "Все результаты",
@@ -237,7 +242,7 @@ export const ru: typeof zhCN = {
     sys_trakt_secret_placeholder: "Необязательно: Client Secret вашего приложения",
     sys_trakt_host: "Включить хост",
     sys_trakt_host_desc:
-        'Ключевые слова хостов через запятую, оставьте пустым для отключения；напр. emby.local, 192.168.1；введите "." чтобы включить все',
+        "Ключевые слова хостов через запятую, оставьте пустым для отключения；напр. emby.local, 192.168.1",
     sys_trakt_host_placeholder: "напр. localhost, 192.168., emby.example.com",
     sys_trakt_dup: "Разрешить повторную отметку",
     sys_trakt_dup_desc:
@@ -255,7 +260,7 @@ export const ru: typeof zhCN = {
         "Если выключено, данные просмотров не синхронизируются с Bangumi",
     sys_bangumi_host: "Включить хост",
     sys_bangumi_host_desc:
-        'Ключевые слова хостов через запятую, оставьте пустым для отключения；напр. emby.local, 192.168.1；введите "." чтобы включить все',
+        "Ключевые слова хостов через запятую, оставьте пустым для отключения；напр. emby.local, 192.168.1",
     sys_bangumi_host_placeholder: "напр. localhost, 192.168., emby.example.com",
     sys_bangumi_user: "Имя пользователя / UID",
     sys_bangumi_user_desc: "Имя пользователя bgm.tv или цифры в bgm.tv/user/123456",
@@ -295,6 +300,8 @@ export const ru: typeof zhCN = {
     map_import_url_placeholder: "https://example.com/bangumi_map.json",
     map_import_url_confirm: "Импортировать",
     cfg_backup_busy: "Резервное копирование…",
+    cfg_write_in_progress:
+        "Другое изменение настроек ещё сохраняется — попробуйте через мгновение",
     cfg_importing: "Импортирование…",
     bgm_auto_mark_subject_watched: "Автоотметка как просмотрено",
     bgm_auto_mark_subject_watched_desc:
@@ -540,7 +547,7 @@ export const ru: typeof zhCN = {
     sys_tmdb_key_placeholder: "",
 
     // ── Brand refresh (v7) — English fallback ────────────────────────────────
-    nav_top_overview: "Trail",
+    nav_top_overview: "Главная",
     nav_top_play: "Play",
     nav_top_sync: "Sync",
     nav_top_logs: "Logs",
@@ -569,7 +576,7 @@ export const ru: typeof zhCN = {
     sys_motion_level: "Motion",
     sys_motion_level_desc:
         "Controls the logo orbit and view transitions; always follows the system reduced-motion setting",
-    sys_motion_level_flow10: "Standard (slow ambient orbit)",
+    sys_motion_level_flow10: "Standard (continuous orbit flow)",
     sys_motion_level_instant: "Only on start / stop",
     sys_motion_level_static: "Reduced (static)",
     sys_topbar_status: "Show port and uptime in the topbar",
@@ -593,6 +600,9 @@ export const ru: typeof zhCN = {
     ov_empty_waiting_title: "Waiting for your trail",
     ov_empty_waiting_sub:
         "Start playing on Emby or Jellyfin in your browser and sync records will quietly gather here.",
+    ov_home_facade_records_sub: "После занавеса этот миг остаётся.",
+    ov_home_timeline_lift: "Открыть Timeline",
+    ov_home_curtain_pull: "Показать циферблат",
     ov_empty_ready_title: "Local bridge ready",
     ov_empty_ready_sub:
         "No sync service is enabled, so Kiseki simply hands browser playback to your local player.",
@@ -645,4 +655,45 @@ export const ru: typeof zhCN = {
     bgm_group_advanced: "Advanced",
     trakt_not_connected_title: "Trakt account not connected",
     trakt_not_connected_desc: "Sign in to sync your viewing history automatically",
+
+    // Phase 10 visual polish & modernized settings
+    sys_accent_color: "Accent Color",
+    sys_accent_color_desc:
+        "Monochrome ink by default, or pick any tint from the palette for active controls",
+    accent_mono: "Monochrome (default)",
+    accent_lavender: "Lavender",
+    accent_rose: "Rose",
+    accent_cobalt: "Cobalt",
+    accent_amber: "Amber",
+    accent_teal: "Teal",
+    accent_coral: "Coral",
+    accent_custom: "Custom color",
+    sync_host_scope: "Active Servers",
+    sync_host_scope_desc:
+        "Applies to all Emby / Jellyfin servers by default, or restrict to specific domains",
+    sync_host_scope_all: "All servers",
+    sync_host_scope_custom: "Specific domains",
+    tag_add_duplicate: "Дублирующиеся записи пропускаются",
+    tag_add_invalid: "Введите корректную запись",
+    tag_add_failed: "Не удалось сохранить — ввод сохранён; попробуйте ещё раз",
+    sync_host_scope_wildcard:
+        "«.» означает все серверы и не может быть добавлена здесь — выберите «Все серверы» выше или удалите её",
+    trakt_queued: "В очереди: {action} — выполнится после завершения текущего изменения",
+    trakt_queued_cancel: "Отменить очередь",
+    trakt_queued_dropped: "Действие в очереди отменено: {action}",
+    vp_filter_empty: "Not configured",
+    vp_filter_edit: "Edit rule",
+    unit_eps: "eps",
+    unit_items: "items",
+    unit_files: "files",
+    trakt_limit_hint:
+        "If Trakt says you hit the connected-apps limit, revoke an old app under Trakt Connected Apps and try again.",
+    ov_addr_copied: "Copied {addr}",
+    ov_copy_addr_tip: "Click to copy {addr}",
+    ov_dial_start_tip: "Click to start the local service",
+    ov_dial_stop_tip: "Click to stop the local service",
+    ov_node_open_tip: "Open in {server}",
+    ov_unmatched_short: "Unmatched",
+    ov_search_in_bgm: "Search “{title}” on Bangumi",
+    logs_latest: "↓ Latest",
 };

@@ -9,7 +9,7 @@
 //! bridge produces bursts of debug output around playback, so a byte budget
 //! bounds disk use far more predictably than a daily cadence.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -97,7 +97,7 @@ impl RotatingFile {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let file = etlp_core::open_regular_file_append(path)?;
         let written = file.metadata().map(|m| m.len()).unwrap_or(0);
         Ok(Self {
             path: path.to_path_buf(),
@@ -173,12 +173,13 @@ impl RotatingFile {
 
         // The base file was moved aside (or max_files == 1, which keeps only
         // the active file): create a fresh active file.
-        match OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&self.path)
-        {
+        match etlp_core::open_regular_file_with_options(
+            &self.path,
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true),
+        ) {
             Ok(file) => {
                 self.file = Some(file);
                 self.written = 0;
@@ -198,11 +199,7 @@ impl RotatingFile {
     /// Reopen the existing active file in append mode after a failed rotation.
     fn reopen_append(&mut self) -> io::Result<()> {
         self.retry_after = Some(Instant::now() + ROTATE_RETRY_BACKOFF);
-        match OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-        {
+        match etlp_core::open_regular_file_append(&self.path) {
             Ok(file) => {
                 self.written =
                     file.metadata().map(|m| m.len()).unwrap_or(self.written);
@@ -227,11 +224,13 @@ impl RotatingFile {
         // a handle opened with append(true) only carries FILE_APPEND_DATA, so
         // reopening with write(true).truncate(true) avoids ERROR_ACCESS_DENIED
         // from set_len(0).
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&self.path)?;
+        let file = etlp_core::open_regular_file_with_options(
+            &self.path,
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true),
+        )?;
         self.file = Some(file);
         self.written = 0;
         self.retry_after = None;
@@ -411,5 +410,30 @@ mod tests {
         assert_eq!(body, "fresh\n", "active file restarts at head");
         assert!(!rotated_path(&path, 1).exists(), ".1 removed");
         assert!(!rotated_path(&path, 2).exists(), ".2 removed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_fifo_log_path_fails_fast_instead_of_blocking() {
+        // A FIFO at the log path must not wedge startup (or,
+        // on reopen, every thread behind the log mutex): the
+        // append open rejects it without a reader.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("etlp.log");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(
+                RotatingFile::open(&path, LogRotation::default()).map(|_| ()),
+            );
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("open blocked on FIFO log path");
+        assert!(result.is_err(), "FIFO log path must error");
     }
 }

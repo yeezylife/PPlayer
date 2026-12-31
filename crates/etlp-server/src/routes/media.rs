@@ -8,7 +8,6 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use serde::Deserialize;
-use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
@@ -67,13 +66,44 @@ pub async fn send_media_file(
         return StatusCode::BAD_REQUEST.into_response();
     }
 
-    let meta = match tokio::fs::metadata(path).await {
-        Ok(m) => m,
-        Err(_) => {
+    // Open on the blocking pool: a media path on a hung
+    // SMB/NFS/FUSE mount can block open/stat for tens of
+    // seconds, and a synchronous open in the async handler
+    // would park a runtime worker per request until the
+    // local service stalls. The size comes from the opened
+    // handle, so Content-Length always describes the file
+    // actually being streamed (no stat/open swap window).
+    // A FIFO/device at a media path is not servable media:
+    // the regular-file open rejects it (local deviation:
+    // non-regular-file closure).
+    let owned_path = path.to_owned();
+    let opened = tokio::task::spawn_blocking(move || {
+        let file =
+            etlp_core::open_regular_file(std::path::Path::new(&owned_path))?;
+        let size = file.metadata()?.len();
+        Ok::<_, std::io::Error>((file, size))
+    })
+    .await;
+    let (file, file_size) = match opened {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e))
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+            ) =>
+        {
             return (StatusCode::NOT_FOUND, "File not found").into_response();
         }
+        Ok(Err(e)) => {
+            warn!("send_media_file: open failed: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        Err(e) => {
+            warn!("send_media_file: open task failed: {e}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
     };
-    let file_size = meta.len();
+    let file = tokio::fs::File::from_std(file);
 
     let range_header = headers
         .get(header::RANGE)
@@ -81,21 +111,14 @@ pub async fn send_media_file(
         .map(str::to_owned);
 
     match range_header {
-        Some(range) => serve_range(path, file_size, &range).await,
-        None => serve_full(path, file_size).await,
+        Some(range) => serve_range(file, file_size, &range).await,
+        None => serve_full(file, file_size),
     }
 }
 
 /// Serve the full file with a 200 response.
-async fn serve_full(path: &str, file_size: u64) -> Response {
-    info!("send_media_file: full {path:?} size={file_size}");
-    let file = match File::open(path).await {
-        Ok(f) => f,
-        Err(e) => {
-            warn!("send_media_file: open failed: {e}");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
+fn serve_full(file: tokio::fs::File, file_size: u64) -> Response {
+    info!("send_media_file: full size={file_size}");
     let stream = ReaderStream::new(file);
     Response::builder()
         .status(StatusCode::OK)
@@ -106,7 +129,11 @@ async fn serve_full(path: &str, file_size: u64) -> Response {
 }
 
 /// Parse a `Range: bytes=START-END` header and serve the slice.
-async fn serve_range(path: &str, file_size: u64, range: &str) -> Response {
+async fn serve_range(
+    mut file: tokio::fs::File,
+    file_size: u64,
+    range: &str,
+) -> Response {
     let (start, end) = parse_range(range, file_size);
 
     if start >= file_size || end >= file_size || start > end {
@@ -125,15 +152,8 @@ async fn serve_range(path: &str, file_size: u64, range: &str) -> Response {
     }
 
     let byte_count = end - start + 1;
-    info!("send_media_file: range {start}-{end}/{file_size} path={path:?}");
+    info!("send_media_file: range {start}-{end}/{file_size}");
 
-    let mut file = match File::open(path).await {
-        Ok(f) => f,
-        Err(e) => {
-            warn!("send_media_file: open failed: {e}");
-            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-        }
-    };
     if let Err(e) = file.seek(std::io::SeekFrom::Start(start)).await {
         warn!("send_media_file: seek failed: {e}");
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -313,6 +333,47 @@ mod tests {
             let res = app.clone().oneshot(req).await.unwrap();
             assert_eq!(res.status(), StatusCode::FORBIDDEN, "uri={uri}");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn send_media_file_fifo_path_returns_404_without_blocking() {
+        use axum::http::{Method, Request};
+        use tower::ServiceExt as _;
+
+        use crate::router::build_router;
+        use crate::state::test_helpers::test_state;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("movie.mkv");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success());
+
+        let (state, _dir) = test_state();
+        if let Ok(mut cfg) = state.config.write() {
+            cfg.dev.http_server_token = Some("secret".into());
+        }
+        let app = build_router(state);
+        let uri = format!(
+            "/send_media_file?token=secret&file_path={}",
+            fifo.display()
+        );
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            app.oneshot(req),
+        )
+        .await
+        .expect("FIFO media path must not block")
+        .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

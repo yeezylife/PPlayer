@@ -1,21 +1,348 @@
 import {
+    createContext,
+    useContext,
     useState,
     useEffect,
     useLayoutEffect,
     useCallback,
     useRef,
     useMemo,
+    useSyncExternalStore,
 } from "react";
 import type { ReactNode } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import type { LangMode, ThemeMode, DisplaySettings, UiStyle } from "../display";
+import {
+    ACCENT_PRESETS,
+    type LangMode,
+    type ThemeMode,
+    type DisplaySettings,
+    type UiStyle,
+} from "../display";
+import {
+    SelectMenu,
+    SegmentedControl,
+    type SelectOption,
+} from "../components/SelectMenu";
 import { useI18n } from "../i18n";
 import type { I18nKey } from "../i18n";
 import type { MappingJumpIntent, UpdateInstallState } from "../App";
 import { mapUpdateError } from "../updateHelpers";
+import {
+    clearSavedCustomHosts,
+    createSavedCustomHostStore,
+    evaluateHostAdd,
+    forgetSavedCustom,
+    parseHostList,
+    rememberSavedCustom,
+    resolveSavedCustom,
+    settleHostAdd,
+} from "./hostScope";
+import { isImeComposing } from "../keyboardLogic";
+import {
+    canStartMappingDrag,
+    finishMappingMutation,
+    fmtMappingEntry,
+    mappingEntryIndex,
+    parseMappingEntry,
+    isMappingDragPointer,
+    isMappingDragRelease,
+    mappingDragMoveAction,
+    tryStartMappingMutation,
+    type MappingMutationKind,
+} from "./subjectMapLogic";
+import {
+    createKeyedSerialQueue,
+    createLatestRequestGuard,
+    createSharedGate,
+    createWaitLatestLoad,
+    isSharedGateBlocked,
+    isSharedGateOccupied,
+    observeGateSettleReload,
+    releaseAllSharedGates,
+    releaseSharedGate,
+    releaseSharedGateIfGeneration,
+    releaseSharedHold,
+    sharedGateFor,
+    sharedGateSettleEpoch,
+    subscribeSharedGate,
+    subscribeSharedGateRegistry,
+    tryAcquireAllSharedGates,
+    tryAcquireGateIfRegistryIdle,
+    tryAcquireSharedGate,
+    tryAcquireSharedHold,
+    type SharedGate,
+} from "./sharedGateLogic";
+import {
+    canStartTagMutation,
+    scopedTagIndex,
+    type TagMutationKind,
+} from "./tagListLogic";
+import {
+    enqueueTraktAction,
+    settleTraktQueueAfterCredentialWrite,
+    type TraktPendingAction,
+} from "./traktPendingQueue";
+import { createTraktTerminalBuffer } from "./traktTerminalBuffer";
+import { createTraktUsernameCacheGuard } from "./traktUsernameCacheGuard";
+import { useModalFocusTrap } from "../hooks/useModalFocusTrap";
+import {
+    bangumiAuthGate,
+    configFileGate,
+    configGateRegistry,
+    subjectMapMutationGate,
+    traktAuthGate,
+    traktCredentialGate,
+    updateGate,
+} from "./configGates";
+
+// The config-write gate registry and its named gates live in
+// `configGates.ts`: the service start/stop toggle in `App` holds
+// one of them, so both sides share the same registry instance.
+
+/**
+ * Per-field serial chain for scalar `update()` writes (and the
+ * autostart toggle, the same controlled-checkbox shape outside
+ * the config file), module-level like the gates: a write started
+ * by a previous Settings mount is still in flight when the
+ * remounted section toggles the same field, and the two must
+ * land — backend and snapshot alike — in click order, not
+ * completion order. Different fields co-run as before.
+ */
+const scalarWriteQueue = createKeyedSerialQueue();
+
+/**
+ * The live Trakt auth holder, module-level like its gate: the
+ * section that started a device flow may unmount before it
+ * settles, and every release path — terminal event, cancel,
+ * credential-write supersede, status-read recovery — must
+ * release exactly this acquisition, never a later flow's.
+ * `generation` is the gate acquisition; `epoch` is the backend
+ * device-auth generation (known once the start invoke or a
+ * status read reports it), matched against terminal events so
+ * a superseded flow's late event cannot free or clear the live
+ * flow. `superseded` marks a flow the user cancelled or a
+ * credential write displaced while its start invoke was still
+ * in flight: the start settlement then cancels whatever the
+ * backend registered and releases, instead of the cancel
+ * releasing early and the late-registered flow running ungated.
+ * `settled` resolves when the gate is released, so a credential
+ * write that displaced a starting flow can wait it out.
+ */
+interface TraktAuthFlow {
+    generation: number;
+    phase: "starting" | "awaiting" | "testing";
+    epoch: number | null;
+    expiresAtMs: number | null;
+    superseded: boolean;
+    settled: Promise<void>;
+    resolveSettled: () => void;
+}
+let traktAuthFlow: TraktAuthFlow | null = null;
+
+/**
+ * Terminal events that arrived during a flow's `starting` phase,
+ * module-level like the flow tracker: the section that started
+ * the flow may unmount before its start invoke settles, and the
+ * settlement still has to replay the verdict (see
+ * `traktTerminalBuffer.ts` for the backend emit order that makes
+ * this reachable). Cleared when a flow begins, so a verdict
+ * buffered for a dead flow can never leak into the next one.
+ */
+const traktTerminalBuffer = createTraktTerminalBuffer<TraktDeviceAuthStatus>();
+
+function beginTraktAuthFlow(
+    generation: number,
+    phase: TraktAuthFlow["phase"],
+): TraktAuthFlow {
+    let resolveSettled: () => void = () => {};
+    const settled = new Promise<void>((resolve) => {
+        resolveSettled = resolve;
+    });
+    const flow: TraktAuthFlow = {
+        generation,
+        phase,
+        epoch: null,
+        expiresAtMs: null,
+        superseded: false,
+        settled,
+        resolveSettled,
+    };
+    traktAuthFlow = flow;
+    traktTerminalBuffer.clear();
+    return flow;
+}
+
+/**
+ * Settlement subscribers, module-level like the flow tracker.
+ * The section that started a flow may unmount during
+ * `starting` (the start invoke carries a device-code request,
+ * so the window is seconds wide): its settlement closure then
+ * promotes/replays/releases against a dead mount, and the
+ * remounted section — whose init read may have snapshotted
+ * the backend before pending registration, or before the
+ * terminal verdict — would show no waiting UI for a live flow
+ * (login clicks silently swallowed by the busy gate) or
+ * revive one for a dead flow. The live mount subscribes and
+ * re-reads account status on every settlement transition
+ * (promotion to awaiting, gate release), which also bumps
+ * its request counter past any pre-settlement read still in
+ * flight. Local IPC only; no Trakt network request.
+ */
+const traktAuthSettlementListeners = new Set<() => void>();
+
+function notifyTraktAuthSettlement(): void {
+    for (const listener of [...traktAuthSettlementListeners]) listener();
+}
+
+function subscribeTraktAuthSettlement(listener: () => void): () => void {
+    traktAuthSettlementListeners.add(listener);
+    return () => {
+        traktAuthSettlementListeners.delete(listener);
+    };
+}
+
+/** Release exactly `flow`'s gate acquisition, once. */
+function releaseTraktAuthFlow(flow: TraktAuthFlow, succeeded = true): void {
+    const wasTracked = traktAuthFlow === flow;
+    if (wasTracked) traktAuthFlow = null;
+    releaseSharedGateIfGeneration(traktAuthGate, flow.generation, succeeded);
+    flow.resolveSettled();
+    // Only the tracked flow's release is a settlement the live
+    // mount must re-read against; an idempotent twin release
+    // (module listener + section listener) notifies once.
+    if (wasTracked) notifyTraktAuthSettlement();
+}
+
+/**
+ * Terminal device-auth events release the Trakt auth gate even
+ * when the Trakt section is unmounted (the user approved in the
+ * browser after navigating away): the section's own listener
+ * dies with its mount, and a gate nobody releases would refuse
+ * every later restore/reset. Registered once at module load —
+ * Settings is statically imported by App, so this lives for the
+ * app's lifetime. Only the tracked flow's own event releases:
+ * an event whose epoch names another (superseded) flow leaves
+ * the gate alone, as does any event during a connection test
+ * (a test starts no device flow, so the event is an older
+ * flow's). During `starting` the event is buffered instead of
+ * dropped: the backend spawns the poll before returning from
+ * the start invoke and the poll requests a token immediately,
+ * so this flow's own terminal verdict can precede the start
+ * response — the first moment its epoch is known. The start
+ * settlement replays the buffered event for its epoch (and
+ * discards a superseded flow's). A `cancelled` event carrying
+ * an error is the one exception: it reports a token-cleanup
+ * failure for a flow already displaced, the section listener
+ * toasts and re-reads immediately, and replaying it at the
+ * settlement would toast it twice. The section listener still
+ * owns all UI/toast handling. If this registration itself
+ * fails, the section listener buffers the same event while
+ * mounted, and the status-read recovery in `refreshAccount`
+ * releases an awaiting flow whose pending entry is gone.
+ */
+void listen<TraktDeviceAuthStatus>("trakt-device-auth-status", (event) => {
+    const payload = event.payload;
+    const status = payload?.status;
+    if (
+        status !== "authorized" &&
+        status !== "expired" &&
+        status !== "denied" &&
+        status !== "error" &&
+        status !== "cancelled"
+    ) {
+        return;
+    }
+    const flow = traktAuthFlow;
+    if (!flow) return;
+    if (flow.phase === "starting") {
+        if (!(status === "cancelled" && payload.error)) {
+            traktTerminalBuffer.offer(payload);
+        }
+        return;
+    }
+    if (flow.phase !== "awaiting") return;
+    const epoch = payload.epoch;
+    if (epoch !== undefined && flow.epoch !== null && epoch !== flow.epoch) {
+        return;
+    }
+    releaseTraktAuthFlow(flow);
+}).catch(() => {});
+
+/**
+ * HostScope switch-back targets, module-level for the same
+ * reason as the gates: switching to "all servers" persists only
+ * ".", so the custom list lives nowhere in the config, and
+ * component memory lost it on navigation away and back.
+ * Cleared when a restore/reset settles (the file it was
+ * remembered against was replaced, possibly by an identical
+ * "." the raw-value check cannot tell apart).
+ */
+const savedCustomHostStore = createSavedCustomHostStore();
+
+/**
+ * Token identifying the current Settings mount, recorded as the
+ * owner of every gate acquisition it starts. The settle-reload
+ * observer compares against it: a write owned by a previous
+ * mount refreshed a snapshot that no longer exists, so its
+ * settlement must reload the live one before writers re-enable;
+ * this mount's own writes already refreshed it before releasing.
+ */
+const ConfigGateOwnerContext = createContext<object | null>(null);
+
+function useConfigGateOwner(): object | null {
+    return useContext(ConfigGateOwnerContext);
+}
+
+/**
+ * Rendered twin of a module-level shared gate: re-renders when
+ * the gate is acquired or released, including by a previous
+ * mount of the section — the write that holds the gate outlives
+ * navigation away and back, so the remounted section must
+ * observe its settlement instead of starting from a fresh, empty
+ * gate. True while held *and* while a previous mount's settled
+ * write is still reloading the snapshot it left stale
+ * (`reloadPending`): writers stay disabled through both.
+ */
+function useSharedGateBusy(gate: SharedGate): boolean {
+    const subscribe = useCallback(
+        (listener: () => void) => subscribeSharedGate(gate, listener),
+        [gate],
+    );
+    return useSyncExternalStore(subscribe, () => isSharedGateBlocked(gate));
+}
+
+/** Whether any registered config-write gate blocks writers. */
+function useAnyConfigGateBusy(): boolean {
+    const subscribe = useCallback((listener: () => void) => {
+        let active = true;
+        const unsubscribes = [...configGateRegistry.gates.values()].map((gate) =>
+            subscribeSharedGate(gate, listener),
+        );
+        // A gate created later (first mount of a tag row) joins
+        // the subscription; its creation alone re-renders so the
+        // snapshot re-reads with it included.
+        unsubscribes.push(
+            subscribeSharedGateRegistry(configGateRegistry, (gate) => {
+                if (!active) return;
+                unsubscribes.push(subscribeSharedGate(gate, listener));
+                listener();
+            }),
+        );
+        return () => {
+            active = false;
+            for (const unsubscribe of [...unsubscribes]) unsubscribe();
+        };
+    }, []);
+    // Occupied, not merely blocked: a scalar patch shared-holding
+    // the config-file gate must disable whole-file actions too —
+    // restore/reset/backup/delete/restart refuse while it flies.
+    return useSyncExternalStore(subscribe, () =>
+        [...configGateRegistry.gates.values()].some(isSharedGateOccupied),
+    );
+}
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -49,6 +376,7 @@ interface ConfigDto {
     check_update: boolean;
     update_channel: string;
     sync_notify_mode: string;
+    local_playback_history: boolean;
     disable_progress_report: boolean;
     completion_percent: number;
     resume_rewind_sec: number;
@@ -112,6 +440,8 @@ async function patch(section: string, key: string, value: unknown): Promise<void
     await invoke("update_config_field", { section, key, value });
 }
 
+type UpdateFn = (section: string, key: string, value: unknown) => Promise<boolean>;
+
 // ── Helpers ────────────────────────────────────────────────────────────────────
 
 /**
@@ -127,14 +457,6 @@ function mapBackendError(e: unknown, t: ReturnType<typeof useI18n>): string {
     if (msg.includes("SERVICE_NOT_RUNNING")) return t("sync_start_service_first");
     if (msg.includes("SERVICE_RUNNING")) return t("cache_stop_first");
     return msg;
-}
-
-/** Split a comma-separated host keyword string into trimmed, non-empty tags. */
-function parseHostList(raw: string): string[] {
-    return raw
-        .split(",")
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0);
 }
 
 /** Format a byte count as a human-readable string (B / KB / MB / GB). */
@@ -189,9 +511,20 @@ function ConfirmModal({
     onConfirm: () => void;
     onCancel: () => void;
 }) {
+    // Focus starts on Cancel (first control), Tab cycles inside, the
+    // page behind is inert, Escape cancels, focus returns on close.
+    const cardRef = useModalFocusTrap<HTMLDivElement>({ onEscape: onCancel });
     return (
         <div className="modal-overlay" onClick={onCancel}>
-            <div className="modal-card confirm-card" onClick={(e) => e.stopPropagation()}>
+            <div
+                ref={cardRef}
+                className="modal-card confirm-card"
+                role="dialog"
+                aria-modal="true"
+                aria-label={title}
+                tabIndex={-1}
+                onClick={(e) => e.stopPropagation()}
+            >
                 <div className="confirm-title">{title}</div>
                 <div className="confirm-message">{message}</div>
                 <div className="confirm-actions">
@@ -227,12 +560,29 @@ function RestoreProgressModal({
 }) {
     const t = useI18n();
     const failed = state.status === "failed";
+    // While running/waiting the card itself holds focus and Escape is
+    // swallowed: Tab+Enter must not reach reset/delete behind the
+    // overlay. On failure the acknowledgement button takes focus and
+    // Escape dismisses like clicking it.
+    const cardRef = useModalFocusTrap<HTMLDivElement>({
+        onEscape: failed ? onDismiss : undefined,
+        refocusKey: failed,
+    });
     return (
         <div className="modal-overlay restore-progress-overlay">
             <div
+                ref={cardRef}
                 className={`modal-card restore-progress-card${
                     failed ? " restore-progress-card-error" : ""
                 }`}
+                role="dialog"
+                aria-modal="true"
+                aria-label={
+                    failed
+                        ? t("cfg_restore_failed_title")
+                        : t("cfg_restore_progress_title")
+                }
+                tabIndex={-1}
                 onClick={(e) => e.stopPropagation()}
             >
                 <div className="confirm-title">
@@ -356,6 +706,7 @@ function InputRow({
     value,
     placeholder,
     mono,
+    disabled,
     onCommit,
 }: {
     label: string;
@@ -363,10 +714,17 @@ function InputRow({
     value: string;
     placeholder?: string;
     mono?: boolean;
+    disabled?: boolean;
     onCommit: (v: string) => void;
 }) {
     const [local, setLocal] = useState(value);
     const [prevStrValue, setPrevStrValue] = useState(value);
+    // Recorded residual (2026-12-31): an external value change
+    // landing mid-edit overwrites the typed text. Accepted —
+    // fixing it means a controlled/dirty-aware row redesign
+    // across every input row; DownloadSettings (where blur
+    // would commit the stale value back over a restore) got
+    // the dirty check, this generic row did not.
     if (prevStrValue !== value) {
         setPrevStrValue(value);
         setLocal(value);
@@ -382,11 +740,14 @@ function InputRow({
                     className={`input${mono ? " code" : ""}`}
                     value={local}
                     placeholder={placeholder ?? ""}
+                    disabled={disabled}
                     onChange={(e) => setLocal(e.target.value)}
                     onBlur={() => {
                         if (local !== value) onCommit(local);
                     }}
                     onKeyDown={(e) => {
+                        // IME composing: Enter/Escape belong to the IME.
+                        if (isImeComposing(e)) return;
                         if (e.key === "Enter") (e.target as HTMLInputElement).blur();
                     }}
                 />
@@ -411,6 +772,7 @@ function NumberRow({
     value,
     min,
     max,
+    unit,
     disabled,
     onCommit,
     onClamp,
@@ -420,6 +782,7 @@ function NumberRow({
     value: number;
     min?: number;
     max?: number;
+    unit?: string;
     disabled?: boolean;
     onCommit: (v: number) => void;
     /** Called when out-of-range input is corrected, so the caller can warn. */
@@ -438,39 +801,39 @@ function NumberRow({
                 {desc && <div className="row-desc">{desc}</div>}
             </div>
             <div className="row-control">
-                <input
-                    className="input narrow"
-                    type="number"
-                    value={local}
-                    min={min}
-                    max={max}
-                    disabled={disabled}
-                    onChange={(e) => setLocal(e.target.value)}
-                    onBlur={() => {
-                        let n = parseInt(local, 10);
-                        if (isNaN(n)) {
-                            setLocal(String(value));
-                            return;
-                        }
-                        // Clamp into [min, max] so out-of-range input (e.g. a
-                        // negative episode cap) is corrected instead of saved.
-                        // onClamp fires on every correction — even when the
-                        // clamped value equals the current one — so the warning
-                        // still shows if the user re-enters an out-of-range value.
-                        if (min !== undefined && n < min) {
-                            n = min;
-                            onClamp?.("min");
-                        } else if (max !== undefined && n > max) {
-                            n = max;
-                            onClamp?.("max");
-                        }
-                        setLocal(String(n));
-                        if (n !== value) onCommit(n);
-                    }}
-                    onKeyDown={(e) => {
-                        if (e.key === "Enter") (e.target as HTMLInputElement).blur();
-                    }}
-                />
+                <div className={`num-input-wrap${unit ? " has-unit" : ""}`}>
+                    <input
+                        className="input narrow num-input"
+                        type="number"
+                        value={local}
+                        min={min}
+                        max={max}
+                        disabled={disabled}
+                        onChange={(e) => setLocal(e.target.value)}
+                        onBlur={() => {
+                            let n = parseInt(local, 10);
+                            if (isNaN(n)) {
+                                setLocal(String(value));
+                                return;
+                            }
+                            if (min !== undefined && n < min) {
+                                n = min;
+                                onClamp?.("min");
+                            } else if (max !== undefined && n > max) {
+                                n = max;
+                                onClamp?.("max");
+                            }
+                            setLocal(String(n));
+                            if (n !== value) onCommit(n);
+                        }}
+                        onKeyDown={(e) => {
+                            // IME composing: Enter/Escape belong to the IME.
+                            if (isImeComposing(e)) return;
+                            if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+                        }}
+                    />
+                    {unit && <span className="num-unit">{unit}</span>}
+                </div>
             </div>
         </div>
     );
@@ -481,12 +844,14 @@ function SelectRow({
     desc,
     value,
     options,
+    minWidth,
     onChange,
 }: {
     label: string;
     desc?: string;
     value: string;
-    options: { value: string; label: string }[];
+    options: readonly SelectOption<string>[];
+    minWidth?: number;
     onChange: (v: string) => void;
 }) {
     return (
@@ -496,17 +861,13 @@ function SelectRow({
                 {desc && <div className="row-desc">{desc}</div>}
             </div>
             <div className="row-control">
-                <select
-                    className="select"
+                <SelectMenu
                     value={value}
-                    onChange={(e) => onChange(e.target.value)}
-                >
-                    {options.map((o) => (
-                        <option key={o.value} value={o.value}>
-                            {o.label}
-                        </option>
-                    ))}
-                </select>
+                    options={options}
+                    ariaLabel={label}
+                    minWidth={minWidth}
+                    onChange={onChange}
+                />
             </div>
         </div>
     );
@@ -517,12 +878,14 @@ function SegmentedRow({
     desc,
     value,
     options,
+    disabled = false,
     onChange,
 }: {
     label: string;
     desc?: string;
     value: string;
     options: { value: string; label: string }[];
+    disabled?: boolean;
     onChange: (v: string) => void;
 }) {
     return (
@@ -532,20 +895,287 @@ function SegmentedRow({
                 {desc && <div className="row-desc">{desc}</div>}
             </div>
             <div className="row-control">
-                <div className="segmented-tabs">
-                    {options.map((o) => (
-                        <button
-                            key={o.value}
-                            type="button"
-                            className={`segmented-tab ${value === o.value ? "active" : ""}`}
-                            onClick={() => onChange(o.value)}
-                        >
-                            {o.label}
-                        </button>
-                    ))}
-                </div>
+                <SegmentedControl
+                    value={value}
+                    options={options}
+                    ariaLabel={label}
+                    disabled={disabled}
+                    onChange={onChange}
+                />
             </div>
         </div>
+    );
+}
+
+/**
+ * Modern server-scope control replacing legacy `.` wildcard tag chips.
+ * Stores `"."` in `config.toml` for "All servers" and a comma-separated host
+ * list (or explicit `""`) for "Specific domains", 100% backwards-compatible.
+ */
+function HostScopeRow({
+    gateKey,
+    label,
+    desc,
+    customLabel,
+    customDesc,
+    rawHost,
+    placeholder,
+    onCommit,
+}: {
+    // Stable config-field identity for the shared mutation gate
+    // (e.g. "bangumi.enable_host"): the scope switch and the
+    // custom-domain TagListRow serialize on the same module-level
+    // gate, so a remount mid-save observes the write instead of
+    // starting from a fresh, empty component-local gate.
+    gateKey: string;
+    label: string;
+    desc?: string;
+    customLabel: string;
+    customDesc?: string;
+    rawHost: string;
+    placeholder?: string;
+    onCommit: (nextRaw: string) => Promise<boolean>;
+}) {
+    const t = useI18n();
+    const [pendingCustom, setPendingCustom] = useState(false);
+    const [optimisticRaw, setOptimisticRaw] = useState<string | null>(null);
+    const effectiveRaw = optimisticRaw ?? rawHost;
+    const parsed = parseHostList(effectiveRaw);
+    // A standalone "." token anywhere in the list means "all servers" on the
+    // backend; never render the wildcard as a domain tag or treat mixed lists
+    // as custom-only.
+    const isAllInConfig = parsed.includes(".");
+    const customHosts = parsed.filter((host) => host !== ".");
+    const showCustom = !isAllInConfig || pendingCustom;
+    // Switch-back target from the module-level store, so it
+    // survives navigation: resolving against the persisted raw
+    // value honours the remembered list only while the config
+    // still holds the value it was remembered for, and
+    // re-derives it after an external change instead of
+    // resurrecting a list the config no longer holds. Lazy
+    // initialisation: resolving on every render would clobber
+    // the entry mid-commit, while the persisted value has not
+    // caught up with the commit's remembered raw value yet.
+    const [savedCustomRef] = useState(() => ({
+        current: resolveSavedCustom(savedCustomHostStore, gateKey, rawHost),
+    }));
+    const commitInFlightRef = useRef(0);
+    const commitSeqRef = useRef(0);
+    const commitQueueRef = useRef<Promise<void>>(Promise.resolve());
+    // One shared gate for the scope switch and the custom-domain
+    // TagListRow, so neither can bypass the other: switching to
+    // "all" mid-save would unmount the row and supersede its
+    // commit, resurrecting a just-deleted host on switch-back
+    // (savedCustomRef never saw the delete) or dropping an add's
+    // retained input with the row. The gate object itself guards
+    // the change handler, before the disabled state has rendered,
+    // and survives navigation: a remount mid-save observes it
+    // busy (and, for a previous Settings mount's write, stays
+    // disabled through the settle reload). `configFileGate` joins
+    // the rendered twin for a restore/reset that started before
+    // this row's gate existed.
+    const gate = useMemo(
+        () => sharedGateFor(configGateRegistry, `tag:${gateKey}`),
+        [gateKey],
+    );
+    const gateOwner = useConfigGateOwner();
+    const ownGateBusy = useSharedGateBusy(gate);
+    const configFileBusy = useSharedGateBusy(configFileGate);
+    const tagMutationBusy = ownGateBusy || configFileBusy;
+
+    // External persisted change (hand edit + reload, another
+    // writer): re-resolve the switch-back target against it.
+    // Skipped while an own commit is in flight — the persisted
+    // value is mid-transition to the commit's remembered raw
+    // value, and resolving against the in-between value would
+    // re-derive (and lose) the target; the commit's own
+    // settlement syncs the ref. `tagMutationBusy` is a
+    // dependency so the effect also re-runs when a previous
+    // mount's commit settles after this mount resolved against
+    // its pending entry: a failed commit restores the prior
+    // entry without the persisted value ever changing, so no
+    // rawHost change would otherwise correct the ref this mount
+    // initialised from the pending target.
+    useEffect(() => {
+        if (commitInFlightRef.current > 0) return;
+        savedCustomRef.current = resolveSavedCustom(
+            savedCustomHostStore,
+            gateKey,
+            rawHost,
+        );
+    }, [gateKey, rawHost, savedCustomRef, tagMutationBusy]);
+
+    // Resolves to whether the submitted value was consumed: the write
+    // landed, or a newer user action superseded it and now owns the
+    // list state. Only a plain failure of the newest write resolves
+    // false, so an add caller can retain its typed input for a retry
+    // instead of losing it to the optimistic rollback.
+    const commit = useCallback(
+        async (nextRaw: string, keepCustomOnFailure = false): Promise<boolean> => {
+            const seq = ++commitSeqRef.current;
+            // Remember the switch-back target against the value
+            // being committed before the write starts, so a
+            // render/effect flush between the persisted value
+            // landing and this commit's settlement resolves
+            // against the matching raw value instead of
+            // re-deriving (and losing) the list. A failed commit
+            // restores the prior entry below, so the target
+            // survives the failure (and a remount after it)
+            // exactly as if the commit never started.
+            // A wildcard list means "all servers"; remember only
+            // its custom hosts (or, for a bare ".", the list
+            // being switched away from). Storing a mixed list
+            // such as "a.com, ." would keep `isAllInConfig` true
+            // forever and make "Specific domains" unreachable.
+            const parsedNext = parseHostList(nextRaw);
+            const customTarget = parsedNext.includes(".")
+                ? parsedNext.filter((host) => host !== ".").join(", ") ||
+                  savedCustomRef.current
+                : nextRaw;
+            const priorEntry = savedCustomHostStore.entries.get(gateKey);
+            // Pending until settlement confirms or restores it: a
+            // remount resolving against the not-yet-updated
+            // persisted value must not re-derive over this entry
+            // and lose the switch-back list (see hostScope.ts).
+            rememberSavedCustom(
+                savedCustomHostStore,
+                gateKey,
+                customTarget,
+                nextRaw,
+                true,
+            );
+            commitInFlightRef.current += 1;
+            setOptimisticRaw(nextRaw);
+            let consumed = true;
+            const run = async () => {
+                // Async wrapper: a synchronous throw from onCommit
+                // settles as a failed commit (restoring the prior
+                // entry) instead of wedging the pending entry.
+                const ok = await (async () => onCommit(nextRaw))().catch(() => false);
+                // Only the newest queued write may update the saved switch-back
+                // target or clear the optimistic state; an older commit's
+                // rawHost prop update must not flash over a newer selection.
+                if (seq !== commitSeqRef.current) return;
+                if (!ok) {
+                    consumed = false;
+                    if (priorEntry) {
+                        rememberSavedCustom(
+                            savedCustomHostStore,
+                            gateKey,
+                            priorEntry.custom,
+                            priorEntry.raw,
+                        );
+                    } else {
+                        forgetSavedCustom(savedCustomHostStore, gateKey);
+                    }
+                    setOptimisticRaw(null);
+                    if (keepCustomOnFailure) setPendingCustom(true);
+                    return;
+                }
+                // Confirm the pending entry: raw-value checking
+                // resumes against the value just persisted.
+                rememberSavedCustom(savedCustomHostStore, gateKey, customTarget, nextRaw);
+                savedCustomRef.current = customTarget;
+                setOptimisticRaw(null);
+            };
+            const queued = commitQueueRef.current.catch(() => {}).then(run);
+            commitQueueRef.current = queued.catch(() => {});
+            try {
+                await queued;
+            } finally {
+                commitInFlightRef.current -= 1;
+            }
+            return consumed;
+        },
+        [gateKey, onCommit, savedCustomRef],
+    );
+
+    return (
+        <>
+            <SegmentedRow
+                label={label}
+                desc={desc}
+                value={showCustom ? "custom" : "all"}
+                options={[
+                    { value: "all", label: t("sync_host_scope_all") },
+                    { value: "custom", label: t("sync_host_scope_custom") },
+                ]}
+                disabled={tagMutationBusy}
+                onChange={(mode) => {
+                    // Authority behind the disabled state: a tag
+                    // save, a restore/reset, or a previous mount's
+                    // settle reload in flight refuses the switch
+                    // outright (the segmented value re-derives from
+                    // the persisted scope, so nothing half-applies).
+                    if (isSharedGateBlocked(gate) || isSharedGateBlocked(configFileGate))
+                        return;
+                    const commitBehindGate = (nextRaw: string) => {
+                        if (!tryAcquireSharedGate(gate, { owner: gateOwner })) return;
+                        void commit(nextRaw).finally(() => releaseSharedGate(gate));
+                    };
+                    if (mode === "all") {
+                        setPendingCustom(false);
+                        if (!isAllInConfig) commitBehindGate(".");
+                    } else if (!isAllInConfig) {
+                        setPendingCustom(false);
+                    } else if (savedCustomRef.current.trim()) {
+                        commitBehindGate(savedCustomRef.current);
+                    } else {
+                        // Reveal the domain editor without immediately writing
+                        // `enable_host = ""` (which would silently disable sync
+                        // before the user adds their first domain).
+                        setPendingCustom(true);
+                    }
+                }}
+            />
+            {showCustom && (
+                <TagListRow
+                    gateKey={gateKey}
+                    label={customLabel}
+                    desc={customDesc}
+                    tags={customHosts}
+                    placeholder={placeholder}
+                    onAdd={async (tag) => {
+                        // Rejected input (standalone `.` wildcard, all
+                        // duplicates, no host tokens) keeps the typed text
+                        // and explains itself instead of vanishing silently.
+                        // A commit that fails to save settles the same way:
+                        // the input is only cleared once the write lands
+                        // (or a newer action supersedes it).
+                        const result = evaluateHostAdd(tag, customHosts);
+                        if (result.kind === "reject") {
+                            return {
+                                accepted: false,
+                                message:
+                                    result.reason === "wildcard"
+                                        ? t("sync_host_scope_wildcard")
+                                        : result.reason === "duplicate"
+                                          ? t("tag_add_duplicate")
+                                          : t("tag_add_invalid"),
+                            };
+                        }
+                        setPendingCustom(false);
+                        const consumed = await commit(result.hosts.join(", "), true);
+                        const settled = settleHostAdd(result, consumed);
+                        return settled.accepted
+                            ? {
+                                  accepted: true,
+                                  message: settled.skippedDuplicates
+                                      ? t("tag_add_duplicate")
+                                      : undefined,
+                              }
+                            : { accepted: false, message: t("tag_add_failed") };
+                    }}
+                    onRemove={(i) => {
+                        const next = customHosts.filter((_, j) => j !== i).join(", ");
+                        setPendingCustom(false);
+                        // Returned so TagListRow's mutation gate stays
+                        // closed until the queued commit settles.
+                        return commit(next);
+                    }}
+                />
+            )}
+        </>
     );
 }
 
@@ -618,19 +1248,20 @@ function ProxyRow({
             </div>
             <div className="row-control">
                 <div className="proxy-input">
-                    <select
-                        className="select"
-                        style={{ width: 96, flexShrink: 0 }}
+                    <SelectMenu
                         value={scheme}
-                        onChange={(e) => {
-                            const s = e.target.value as ProxyScheme;
+                        options={[
+                            { value: "http", label: "http://" },
+                            { value: "https", label: "https://" },
+                        ]}
+                        minWidth={96}
+                        className="proxy-scheme-select"
+                        onChange={(v) => {
+                            const s = v as ProxyScheme;
                             setScheme(s);
                             if (hostPort.trim()) commit(hostPort, s);
                         }}
-                    >
-                        <option value="http">http://</option>
-                        <option value="https">https://</option>
-                    </select>
+                    />
                     <input
                         className="input code"
                         value={hostPort}
@@ -646,6 +1277,8 @@ function ProxyRow({
                             if (next !== (value ?? "")) commit(hostPort, scheme);
                         }}
                         onKeyDown={(e) => {
+                            // IME composing: Enter/Escape belong to the IME.
+                            if (isImeComposing(e)) return;
                             if (e.key === "Enter") (e.target as HTMLInputElement).blur();
                         }}
                     />
@@ -663,18 +1296,41 @@ function reorder<T>(list: T[], from: number, to: number): T[] {
     return next;
 }
 
-/** Index of the tag under a screen point, or null. The dragged tag carries
- *  `pointer-events: none`, so this hit-tests through to the tag beneath it. */
-function tagIndexAtPoint(x: number, y: number): number | null {
+/**
+ * Index of the tag under a screen point within `ownList`, or
+ * null. The dragged tag carries `pointer-events: none`, so this
+ * hit-tests through to the tag beneath it. Scoped to the owning
+ * list: every reorderable row stamps `data-tag-index`, and
+ * dragging over an adjacent row must not reorder by that row's
+ * index.
+ */
+function tagIndexAtPoint(
+    x: number,
+    y: number,
+    ownList: HTMLElement | null,
+): number | null {
     const el = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-tag-index]");
-    const idx = el ? Number(el.dataset.tagIndex) : NaN;
-    return Number.isInteger(idx) ? idx : null;
+    return scopedTagIndex(
+        el ? { index: el.dataset.tagIndex, owned: ownList?.contains(el) ?? false } : null,
+    );
 }
 
 /** Chips rendered inline on the row before a long list collapses to a drawer. */
 const TAG_ROW_PREVIEW = 4;
 
+/**
+ * Outcome of a tag add: rejected input is retained with feedback.
+ * Async outcomes keep the typed input (disabled) until they settle, so
+ * a save failure retains it exactly like a synchronous rejection; the
+ * input is cleared only on an accepted outcome.
+ */
+type TagAddOutcome =
+    | { accepted: boolean; message?: string }
+    | void
+    | Promise<{ accepted: boolean; message?: string } | void>;
+
 function TagListRow({
+    gateKey,
     label,
     desc,
     tags,
@@ -683,16 +1339,93 @@ function TagListRow({
     onRemove,
     onReorder,
 }: {
+    // Stable config-field identity for the shared mutation gate
+    // (e.g. "dev.version_prefer"): the gate is module-level, so a
+    // row remounted mid-save observes the in-flight write — and,
+    // for a previous Settings mount's write, stays disabled
+    // through the settle reload — instead of racing it with a
+    // fresh component-local gate. HostScopeRow passes its own
+    // gateKey so its scope switch shares this row's gate.
+    gateKey: string;
     label: string;
     desc?: string;
     tags: string[];
     placeholder?: string;
-    onAdd: (tag: string) => void;
-    onRemove: (index: number) => void;
-    onReorder?: (from: number, to: number) => void;
+    onAdd: (tag: string) => TagAddOutcome;
+    // Remove/reorder return their save promise so the mutation gate
+    // below stays closed until the write settles; callers build the
+    // whole next list from their rendered config snapshot, so a
+    // second mutation starting mid-save would race it
+    // last-writer-wins and swallow or resurrect a tag.
+    onRemove: (index: number) => void | Promise<unknown>;
+    onReorder?: (from: number, to: number) => void | Promise<unknown>;
 }) {
     const t = useI18n();
     const [input, setInput] = useState("");
+    const [addFeedback, setAddFeedback] = useState<string | null>(null);
+    const gate = useMemo(
+        () => sharedGateFor(configGateRegistry, `tag:${gateKey}`),
+        [gateKey],
+    );
+    const gateOwner = useConfigGateOwner();
+    const ownGateBusy = useSharedGateBusy(gate);
+    const configFileBusy = useSharedGateBusy(configFileGate);
+    const mutationBusy = ownGateBusy || configFileBusy;
+    const inputRef = useRef<HTMLInputElement>(null);
+    const listRef = useRef<HTMLDivElement>(null);
+    const prevRects = useRef<Map<string, DOMRect>>(new Map());
+    // Live state of an in-flight drag, read by the window listeners.
+    // pointerId is the drag's owner: only that pointer may steer or
+    // end it (a second touch, or a pen/mouse pair — isPrimary is per
+    // pointer type, so it alone cannot exclude those).
+    const dragRef = useRef<{
+        key: string;
+        pointerId: number;
+        startX: number;
+        startY: number;
+        el: HTMLElement;
+    } | null>(null);
+
+    // The gate object is the synchronous authority (a same-tick
+    // second mutation must not start before the disabled state
+    // renders); `mutationBusy` above is only its rendered twin.
+    // `configFileGate` counts too: a restore/reset that started
+    // before this row's gate existed holds it, and this row must
+    // not write the file back from its pre-restore snapshot.
+    const mutationGate = useCallback(
+        (kind: TagMutationKind) =>
+            canStartTagMutation(kind, {
+                mutationBusy:
+                    isSharedGateBlocked(gate) || isSharedGateBlocked(configFileGate),
+                dragging: dragRef.current !== null,
+            }),
+        [gate],
+    );
+    const tryAcquireMutation = useCallback(
+        (kind: TagMutationKind) =>
+            mutationGate(kind) && tryAcquireSharedGate(gate, { owner: gateOwner }),
+        [gate, gateOwner, mutationGate],
+    );
+
+    // Run a remove/reorder behind the shared gate. Failure feedback
+    // is the caller's job (toast / optimistic rollback); the gate
+    // only guarantees the next mutation bases itself on the settled
+    // snapshot, so a throw still releases it.
+    const runListMutation = useCallback(
+        (kind: TagMutationKind, mutate: () => void | Promise<unknown>) => {
+            if (!tryAcquireMutation(kind)) return;
+            void (async () => {
+                try {
+                    await mutate();
+                } catch {
+                    /* caller reports; gate release is in finally */
+                } finally {
+                    releaseSharedGate(gate);
+                }
+            })();
+        },
+        [gate, tryAcquireMutation],
+    );
     // Long lists show a handful of preview chips on the row and unfold the full
     // drag-to-reorder list in a drawer; short lists just swap "+" for an input.
     const [expanded, setExpanded] = useState(false);
@@ -711,30 +1444,69 @@ function TagListRow({
     // A list that grew past the preview threshold while the inline field was
     // open switches to the drawer mode, so drop the stale inline-add state.
     if (collapsible && adding) setAdding(false);
-    const handleAdd = () => {
+    const handleAdd = async () => {
+        // Busy (another mutation saving) or mid-drag: retain the
+        // input untouched instead of racing that mutation's snapshot.
+        if (!mutationGate("add")) return;
         const tag = input.trim();
-        if (tag && !tags.includes(tag)) {
-            onAdd(tag);
+        if (!tag) return;
+        if (tags.includes(tag)) {
+            // Retain the input and say why nothing happened.
+            setAddFeedback(t("tag_add_duplicate"));
+            return;
+        }
+        // Failure returns the list to its pre-add shape, so restore the
+        // editor the user submitted from (inline vs drawer), even if the
+        // optimistic tag briefly crossed the collapse threshold or the
+        // drawer was collapsed while the save was in flight.
+        const submittedFromDrawer = drawerOpen;
+        const retainInput = (message: string) => {
+            setInput(tag);
+            setAddFeedback(message);
+            if (submittedFromDrawer) setExpanded(true);
+            else setAdding(true);
+            requestAnimationFrame(() => {
+                const el = inputRef.current;
+                if (!el) return;
+                // Refocus for an immediate retry, but never steal focus
+                // from another field the user moved to during the save.
+                const active = document.activeElement;
+                if (active && active !== document.body && active !== el) return;
+                el.focus();
+                el.setSelectionRange(el.value.length, el.value.length);
+            });
+        };
+        if (!tryAcquireMutation("add")) return;
+        try {
+            const outcome = await onAdd(tag);
+            if (outcome && !outcome.accepted) {
+                retainInput(outcome.message ?? t("tag_add_invalid"));
+                return;
+            }
             setInput("");
+            setAddFeedback(outcome?.message ?? null);
+        } catch {
+            // onAdd should report failure as an outcome; a throw gets the
+            // same retention instead of silently eating the input.
+            retainInput(t("tag_add_failed"));
+        } finally {
+            releaseSharedGate(gate);
         }
     };
-
-    const listRef = useRef<HTMLDivElement>(null);
-    const prevRects = useRef<Map<string, DOMRect>>(new Map());
-    // Live state of an in-flight drag, read by the window listeners.
-    const dragRef = useRef<{
-        key: string;
-        startX: number;
-        startY: number;
-        el: HTMLElement;
-    } | null>(null);
 
     const startDrag = (e: React.PointerEvent, i: number) => {
         // Let the remove button keep its click.
         if ((e.target as HTMLElement).closest(".tag-remove")) return;
+        // Primary button of a primary pointer only, as with the
+        // curtain drag: a right-click or a non-primary touch must
+        // not start a reorder. (A second pointer while a drag is
+        // live is already refused by the mutation gate.)
+        if (!e.isPrimary || e.button !== 0) return;
+        if (!mutationGate("reorder-start")) return;
         e.preventDefault();
         dragRef.current = {
             key: tags[i],
+            pointerId: e.pointerId,
             startX: e.clientX,
             startY: e.clientY,
             el: e.currentTarget as HTMLElement,
@@ -748,35 +1520,73 @@ function TagListRow({
     // working past the tag's bounds and in both directions.
     useEffect(() => {
         if (dragIndex === null) return;
-        const onMove = (e: PointerEvent) => {
-            const d = dragRef.current;
-            if (!d) return;
-            setDragDelta({ x: e.clientX - d.startX, y: e.clientY - d.startY });
-            setOverIndex(tagIndexAtPoint(e.clientX, e.clientY));
-        };
-        const onUp = (e: PointerEvent) => {
-            const d = dragRef.current;
-            const target = tagIndexAtPoint(e.clientX, e.clientY);
-            // Seed the FLIP with the release position so the tag settles from
-            // where it was dropped instead of snapping back to its old slot.
-            if (d) prevRects.current.set(d.key, d.el.getBoundingClientRect());
-            if (target !== null && target !== dragIndex) {
-                onReorder?.(dragIndex, target);
-            }
+        // Abandon the drag without committing: the mutation gate
+        // trusts `dragging`, so a zombie drag (button released
+        // outside the window or during Alt-Tab, pointerup never
+        // delivered — this drag takes no pointer capture) must not
+        // block add/remove/collapse forever or steer on hover.
+        const cancelDrag = () => {
             dragRef.current = null;
             setDragIndex(null);
             setOverIndex(null);
             setDragDelta({ x: 0, y: 0 });
         };
+        const onMove = (e: PointerEvent) => {
+            const d = dragRef.current;
+            // Only the owning pointer steers — or, with its primary
+            // button already released, cancels — the drag. Another
+            // pointer's move must do neither.
+            if (!d || e.pointerId !== d.pointerId) return;
+            if ((e.buttons & 1) === 0) {
+                cancelDrag();
+                return;
+            }
+            setDragDelta({ x: e.clientX - d.startX, y: e.clientY - d.startY });
+            setOverIndex(tagIndexAtPoint(e.clientX, e.clientY, listRef.current));
+        };
+        const onUp = (e: PointerEvent) => {
+            const d = dragRef.current;
+            // Owner's primary-button release only: a mouse shares one
+            // pointerId across buttons, so releasing a secondary
+            // button mid-drag must not drop the tag.
+            if (!d || e.pointerId !== d.pointerId || e.button !== 0) return;
+            const target = tagIndexAtPoint(e.clientX, e.clientY, listRef.current);
+            // Seed the FLIP with the release position so the tag settles from
+            // where it was dropped instead of snapping back to its old slot.
+            prevRects.current.set(d.key, d.el.getBoundingClientRect());
+            // Resolve the source by tag identity, not the
+            // drag-start index: the list can change mid-drag
+            // (external reload/restore), and the stale index
+            // would reorder a different tag. Gone tag abandons.
+            const from = tags.indexOf(d.key);
+            dragRef.current = null;
+            setDragIndex(null);
+            setOverIndex(null);
+            setDragDelta({ x: 0, y: 0 });
+            if (target !== null && from >= 0 && target !== from) {
+                // Gated like every mutation: if a save somehow started
+                // mid-drag, the drop snaps back instead of persisting
+                // an order built from the pre-save snapshot.
+                runListMutation("reorder-commit", () => onReorder?.(from, target));
+            }
+        };
+        // pointercancel (browser claimed the gesture, pen left
+        // range, …) abandons the drag like blur — it is not a drop,
+        // so it must never commit the hovered order.
+        const onCancel = (e: PointerEvent) => {
+            if (dragRef.current?.pointerId === e.pointerId) cancelDrag();
+        };
         window.addEventListener("pointermove", onMove);
         window.addEventListener("pointerup", onUp);
-        window.addEventListener("pointercancel", onUp);
+        window.addEventListener("pointercancel", onCancel);
+        window.addEventListener("blur", cancelDrag);
         return () => {
             window.removeEventListener("pointermove", onMove);
             window.removeEventListener("pointerup", onUp);
-            window.removeEventListener("pointercancel", onUp);
+            window.removeEventListener("pointercancel", onCancel);
+            window.removeEventListener("blur", cancelDrag);
         };
-    }, [dragIndex, onReorder]);
+    }, [dragIndex, tags, onReorder, runListMutation]);
 
     // FLIP animation: when the order changes, slide each tag from its previous
     // position to its new one so a dropped tag visibly pushes the others aside
@@ -841,7 +1651,8 @@ function TagListRow({
                     className="tag-remove"
                     title={t("map_remove")}
                     aria-label={`${t("map_remove")} ${tag}`}
-                    onClick={() => onRemove(i)}
+                    disabled={mutationBusy}
+                    onClick={() => runListMutation("remove", () => onRemove(i))}
                 >
                     ×
                 </button>
@@ -850,8 +1661,13 @@ function TagListRow({
     };
 
     const collapse = () => {
+        // Collapse clears the input, so it must not run while an add
+        // is saving (its retained input would vanish) or mid-drag
+        // (the dragged chip would unmount under the pointer).
+        if (!mutationGate("toggle-drawer")) return;
         setExpanded(false);
         setInput("");
+        setAddFeedback(null);
     };
 
     return (
@@ -869,16 +1685,20 @@ function TagListRow({
                 >
                     {collapsible ? (
                         <>
-                            {tags
-                                .slice(0, TAG_ROW_PREVIEW)
-                                .map((tag, i) => renderChip(tag, i, false))}
+                            {!drawerOpen &&
+                                tags
+                                    .slice(0, TAG_ROW_PREVIEW)
+                                    .map((tag, i) => renderChip(tag, i, false))}
                             <button
                                 type="button"
                                 className="tag-toggle"
                                 aria-expanded={drawerOpen}
-                                onClick={() =>
-                                    drawerOpen ? collapse() : setExpanded(true)
-                                }
+                                disabled={mutationBusy}
+                                onClick={() => {
+                                    if (drawerOpen) collapse();
+                                    else if (mutationGate("toggle-drawer"))
+                                        setExpanded(true);
+                                }}
                             >
                                 {drawerOpen
                                     ? t("tag_collapse")
@@ -892,11 +1712,16 @@ function TagListRow({
                             {tags.map((tag, i) => renderChip(tag, i, reorderable))}
                             {adding ? (
                                 <input
+                                    ref={inputRef}
                                     className="tag-inline-input"
                                     value={input}
+                                    disabled={mutationBusy}
                                     placeholder={placeholder ?? t("add_placeholder")}
                                     autoFocus
-                                    onChange={(e) => setInput(e.target.value)}
+                                    onChange={(e) => {
+                                        setInput(e.target.value);
+                                        setAddFeedback(null);
+                                    }}
                                     onBlur={() => {
                                         if (!input.trim()) {
                                             setInput("");
@@ -904,9 +1729,12 @@ function TagListRow({
                                         }
                                     }}
                                     onKeyDown={(e) => {
-                                        if (e.key === "Enter") handleAdd();
+                                        // IME composing: Enter/Escape belong to the IME.
+                                        if (isImeComposing(e)) return;
+                                        if (e.key === "Enter") void handleAdd();
                                         else if (e.key === "Escape") {
                                             setInput("");
+                                            setAddFeedback(null);
                                             setAdding(false);
                                         }
                                     }}
@@ -917,6 +1745,7 @@ function TagListRow({
                                     className="tag-add-btn"
                                     title={t("add")}
                                     aria-label={t("add")}
+                                    disabled={mutationBusy}
                                     onClick={() => setAdding(true)}
                                 >
                                     +
@@ -926,6 +1755,11 @@ function TagListRow({
                     )}
                 </div>
             </div>
+            {addFeedback && (
+                <div className="tag-add-feedback" role="alert">
+                    {addFeedback}
+                </div>
+            )}
             {drawerOpen && (
                 <div className="tag-drawer">
                     <div
@@ -937,22 +1771,31 @@ function TagListRow({
                     <div className="tag-drawer-footer">
                         <div className="tag-add-row">
                             <input
+                                ref={inputRef}
                                 className="tag-input"
                                 value={input}
+                                disabled={mutationBusy}
                                 placeholder={placeholder ?? t("add_placeholder")}
-                                onChange={(e) => setInput(e.target.value)}
+                                onChange={(e) => {
+                                    setInput(e.target.value);
+                                    setAddFeedback(null);
+                                }}
                                 onKeyDown={(e) => {
-                                    if (e.key === "Enter") handleAdd();
+                                    // IME composing: Enter/Escape belong to the IME.
+                                    if (isImeComposing(e)) return;
+                                    if (e.key === "Enter") void handleAdd();
                                     else if (e.key === "Escape") collapse();
                                 }}
                             />
-                            <button type="button" className="btn" onClick={handleAdd}>
+                            <button
+                                type="button"
+                                className="btn"
+                                disabled={mutationBusy}
+                                onClick={() => void handleAdd()}
+                            >
                                 {t("add")}
                             </button>
                         </div>
-                        <button type="button" className="btn-text" onClick={collapse}>
-                            {t("tag_collapse")}
-                        </button>
                     </div>
                 </div>
             )}
@@ -970,6 +1813,7 @@ function TextareaRow({
     desc,
     value,
     placeholder,
+    collapsible = false,
     onCommit,
     validate,
 }: {
@@ -977,13 +1821,16 @@ function TextareaRow({
     desc?: string;
     value: string;
     placeholder?: string;
+    collapsible?: boolean;
     onCommit: (v: string) => void;
     /** Optional async validator; returns a status to show, or null to clear. */
     validate?: (v: string) => Promise<FieldStatus | null>;
 }) {
+    const t = useI18n();
     const [local, setLocal] = useState(value);
     const [prevTextValue, setPrevTextValue] = useState(value);
     const [status, setStatus] = useState<FieldStatus | null>(null);
+    const [open, setOpen] = useState(!collapsible);
     if (prevTextValue !== value) {
         setPrevTextValue(value);
         setLocal(value);
@@ -1004,6 +1851,62 @@ function TextareaRow({
         };
     }, [local, validate]);
 
+    if (collapsible) {
+        const hasPattern = local.trim().length > 0;
+        const dotClass = !hasPattern
+            ? "empty"
+            : status === null
+              ? "empty"
+              : status.ok
+                ? "ok"
+                : "err";
+        const summaryText = !hasPattern
+            ? t("vp_filter_empty")
+            : status
+              ? status.text
+              : t("vp_filter_checking");
+        return (
+            <div className="regex-collapse-row">
+                <div className="row">
+                    <div className="row-label">
+                        <div>{label}</div>
+                        {desc && <div className="row-desc">{desc}</div>}
+                    </div>
+                    <div className="row-control">
+                        <span
+                            className={`regex-status-pill ${dotClass}`}
+                            title={summaryText}
+                        >
+                            <span className="regex-status-dot" aria-hidden="true" />
+                            <span>{summaryText}</span>
+                        </span>
+                        <button
+                            type="button"
+                            className="btn"
+                            aria-expanded={open}
+                            onClick={() => setOpen((v) => !v)}
+                        >
+                            {open ? t("tag_collapse") : t("vp_filter_edit")}
+                        </button>
+                    </div>
+                </div>
+                {open && (
+                    <div className="regex-editor-drawer">
+                        <textarea
+                            className="regex-textarea"
+                            value={local}
+                            placeholder={placeholder}
+                            onChange={(e) => setLocal(e.target.value)}
+                            onBlur={() => {
+                                if (local !== value) onCommit(local);
+                            }}
+                        />
+                    </div>
+                )}
+            </div>
+        );
+    }
+
     return (
         <div
             className="row"
@@ -1014,20 +1917,7 @@ function TextareaRow({
                 {desc && <div className="row-desc">{desc}</div>}
             </div>
             <textarea
-                style={{
-                    width: "100%",
-                    minHeight: 80,
-                    background: "var(--surface-alt)",
-                    border: "1.5px solid var(--border)",
-                    borderRadius: 8,
-                    padding: "7px 10px",
-                    fontFamily: '"SF Mono", "Cascadia Code", monospace',
-                    fontSize: 12,
-                    color: "var(--text)",
-                    resize: "vertical",
-                    outline: "none",
-                    lineHeight: 1.6,
-                }}
+                className="regex-textarea"
                 value={local}
                 placeholder={placeholder}
                 onChange={(e) => setLocal(e.target.value)}
@@ -1055,8 +1945,18 @@ function PlayerPathRow({
 }) {
     const t = useI18n();
     const [local, setLocal] = useState(value);
-    const [pathValid, setPathValid] = useState<boolean | null>(null);
+    // The check result is keyed by the text it checked: a
+    // result for older text — typed over, picked over, or
+    // replaced by an external value change (restore/reset)
+    // while its path_exists read was in flight — never marks
+    // the current text, whatever order reads resolve in.
+    const [pathCheck, setPathCheck] = useState<{
+        path: string;
+        valid: boolean;
+    } | null>(null);
+    const pathValid = pathCheck?.path === local ? pathCheck.valid : null;
     const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const validateSeqRef = useRef(createLatestRequestGuard());
     const [prevPathValue, setPrevPathValue] = useState(value);
     if (prevPathValue !== value) {
         setPrevPathValue(value);
@@ -1064,16 +1964,26 @@ function PlayerPathRow({
     }
 
     const validatePath = useCallback(async (p: string) => {
+        const seq = validateSeqRef.current.next();
         if (!p.trim()) {
-            setPathValid(null);
+            setPathCheck(null);
             return;
         }
-        const exists = await invoke<boolean>("path_exists", { path: p });
-        setPathValid(exists);
+        try {
+            const exists = await invoke<boolean>("path_exists", { path: p });
+            if (validateSeqRef.current.isCurrent(seq)) {
+                setPathCheck({ path: p, valid: exists });
+            }
+        } catch {
+            // A failed probe says nothing about the path; clear
+            // the mark instead of leaving an unhandled rejection.
+            if (validateSeqRef.current.isCurrent(seq)) setPathCheck(null);
+        }
     }, []);
 
     const handleChange = (p: string) => {
         setLocal(p);
+        validateSeqRef.current.invalidate();
         if (debounceRef.current) clearTimeout(debounceRef.current);
         debounceRef.current = setTimeout(() => void validatePath(p), 400);
     };
@@ -1081,8 +1991,9 @@ function PlayerPathRow({
     const handlePick = async () => {
         const picked = await invoke<string | null>("pick_player_path");
         if (picked) {
+            validateSeqRef.current.invalidate();
             setLocal(picked);
-            setPathValid(true);
+            setPathCheck({ path: picked, valid: true });
             onCommit(picked);
         }
     };
@@ -1113,6 +2024,8 @@ function PlayerPathRow({
                             if (local !== value) onCommit(local);
                         }}
                         onKeyDown={(e) => {
+                            // IME composing: Enter/Escape belong to the IME.
+                            if (isImeComposing(e)) return;
                             if (e.key === "Enter") (e.target as HTMLInputElement).blur();
                         }}
                     />
@@ -1137,6 +2050,25 @@ function PlayerPathRow({
     );
 }
 
+/**
+ * Pick/reset exclusion for the custom icon, module-level like
+ * the config gates: the file dialog can stay open across
+ * navigation away and back, and the remounted row must not
+ * start a reset (or second pick) racing the first pick's
+ * write — the two invokes would land in completion order, not
+ * click order, and the loser's `onChange` would leave the
+ * topbar showing an icon the file no longer holds (or the
+ * reverse). Not a registered config gate: the icon file is
+ * outside the config/backup surface, so a restore/reset owes
+ * it no exclusion and its settlement no snapshot reload.
+ */
+const customIconGate = createSharedGate();
+
+/**
+ * Custom app icon picker. The backend owns the portable
+ * `data/custom-app-icon.png` (topbar brand icon); picking or
+ * resetting here is the only GUI surface for it, so it must stay wired.
+ */
 function CustomIconRow({
     iconUrl,
     onChange,
@@ -1147,7 +2079,9 @@ function CustomIconRow({
     addToast: (msg: string, err?: boolean) => void;
 }) {
     const t = useI18n();
-    const [busy, setBusy] = useState(false);
+    // Rendered twin of the module gate: busy while a pick/reset
+    // from this or a previous mount is still in flight.
+    const busy = useSharedGateBusy(customIconGate);
 
     const mapIconError = (e: unknown) => {
         const msg = String(e);
@@ -1160,8 +2094,12 @@ function CustomIconRow({
     };
 
     const chooseIcon = async () => {
-        if (busy) return;
-        setBusy(true);
+        // Synchronous acquisition is the authority; the disabled
+        // twin alone would let a same-tick double click (or a
+        // remount that has not rendered busy yet) start two.
+        if (!tryAcquireSharedGate(customIconGate, { reloadOnSettle: false })) {
+            return;
+        }
         try {
             const info = await invoke<CustomIconInfo | null>("pick_custom_app_icon");
             if (!info) return;
@@ -1170,13 +2108,17 @@ function CustomIconRow({
         } catch (e) {
             addToast(mapIconError(e), true);
         } finally {
-            setBusy(false);
+            // Always release as success: no queue reads this
+            // gate's failed generation.
+            releaseSharedGate(customIconGate);
         }
     };
 
     const resetIcon = async () => {
-        if (busy || !iconUrl) return;
-        setBusy(true);
+        if (!iconUrl) return;
+        if (!tryAcquireSharedGate(customIconGate, { reloadOnSettle: false })) {
+            return;
+        }
         try {
             await invoke("reset_custom_app_icon");
             onChange(null);
@@ -1184,7 +2126,7 @@ function CustomIconRow({
         } catch (e) {
             addToast(mapBackendError(e, t), true);
         } finally {
-            setBusy(false);
+            releaseSharedGate(customIconGate);
         }
     };
 
@@ -1200,10 +2142,16 @@ function CustomIconRow({
                     src={iconUrl ?? "/app-icon.png"}
                     alt=""
                 />
-                <button className="btn" disabled={busy} onClick={() => void chooseIcon()}>
+                <button
+                    type="button"
+                    className="btn"
+                    disabled={busy}
+                    onClick={() => void chooseIcon()}
+                >
                     {t("sys_app_icon_choose")}
                 </button>
                 <button
+                    type="button"
                     className="btn"
                     disabled={busy || !iconUrl}
                     onClick={() => void resetIcon()}
@@ -1215,12 +2163,36 @@ function CustomIconRow({
     );
 }
 
-// ── Font picker row (pure <select> dropdown) ────────────────────────────────────
+// ── Font picker row (custom popover dropdown) ──────────────────────────────────
 
 // Module-level cache: the backend already memoizes the scan, but caching the
 // resolved list here also skips the IPC round-trip and the empty-list flash when
 // the System tab is reopened (the row remounts on every visit).
 let cachedFonts: string[] | null = null;
+// The in-flight scan, shared across mounts: two overlapping
+// fetches (StrictMode double-mount, a quick tab roundtrip) must
+// not resolve out of order and let a failure's fallback list
+// overwrite the real one. Cleared once settled — a failure is
+// not cached, so the next mount retries the scan.
+let pendingFonts: Promise<string[]> | null = null;
+
+function loadSystemFonts(): Promise<string[]> {
+    if (cachedFonts) return Promise.resolve(cachedFonts);
+    if (!pendingFonts) {
+        const promise = invoke<string[]>("list_system_fonts").then(
+            (list) => {
+                cachedFonts = list;
+                return list;
+            },
+            () => ["SF Pro Text", "Helvetica Neue", "Arial", "Roboto"],
+        );
+        pendingFonts = promise;
+        void promise.then(() => {
+            if (pendingFonts === promise) pendingFonts = null;
+        });
+    }
+    return pendingFonts;
+}
 
 function FontPickerRow({
     value,
@@ -1234,19 +2206,29 @@ function FontPickerRow({
 
     useEffect(() => {
         if (cachedFonts) return;
-        invoke<string[]>("list_system_fonts")
-            .then((list) => {
-                cachedFonts = list;
-                setFonts(list);
-            })
-            .catch(() => setFonts(["SF Pro Text", "Helvetica Neue", "Arial", "Roboto"]));
+        let cancelled = false;
+        void loadSystemFonts().then((list) => {
+            if (!cancelled) setFonts(list);
+        });
+        return () => {
+            cancelled = true;
+        };
     }, []);
 
-    // Build deduplicated option list: default sentinel + system fonts
-    const options = [
-        { value: "", label: t("sys_font_default") },
-        ...fonts.filter((f) => f.trim()).map((f) => ({ value: f, label: f })),
-    ];
+    // Build deduplicated option list: default sentinel + system fonts. Keep
+    // the saved value selectable before the font list loads so the trigger
+    // never misreports a saved custom font as "Default".
+    // The backend scan can report a family once per face/style;
+    // dedupe (first occurrence wins) so SelectMenu keys stay
+    // unique and the list has no repeated rows.
+    const fontOptions = [...new Set(fonts.filter((f) => f.trim()))].map((f) => ({
+        value: f,
+        label: f,
+    }));
+    const options = [{ value: "", label: t("sys_font_default") }, ...fontOptions];
+    if (value.trim() && !fontOptions.some((o) => o.value === value)) {
+        options.splice(1, 0, { value, label: value });
+    }
 
     return (
         <div className="row">
@@ -1255,18 +2237,68 @@ function FontPickerRow({
                 <div className="row-desc">{t("sys_font_desc")}</div>
             </div>
             <div className="row-control">
-                <select
-                    className="select"
+                <SelectMenu
                     value={value}
-                    onChange={(e) => onChange(e.target.value)}
-                    style={{ minWidth: 180 }}
+                    options={options}
+                    ariaLabel={t("sys_font")}
+                    minWidth={190}
+                    onChange={onChange}
+                />
+            </div>
+        </div>
+    );
+}
+
+/** Curated accent swatch dots + custom color-wheel picker (default = mono). */
+function AccentColorRow({
+    value,
+    onChange,
+}: {
+    value: string;
+    onChange: (hex: string) => void;
+}) {
+    const t = useI18n();
+    const normalized = value.trim().toLowerCase();
+    const isCustom =
+        normalized !== "" && !ACCENT_PRESETS.some((p) => p.hex === normalized);
+
+    return (
+        <div className="row">
+            <div className="row-label">
+                <div>{t("sys_accent_color")}</div>
+                <div className="row-desc">{t("sys_accent_color_desc")}</div>
+            </div>
+            <div className="row-control accent-picker-row">
+                {ACCENT_PRESETS.map((preset) => {
+                    const active = normalized === preset.hex;
+                    const label = t(preset.labelKey as I18nKey);
+                    return (
+                        <button
+                            key={preset.id}
+                            type="button"
+                            className={`accent-dot${preset.hex === "" ? " is-mono" : ""}${active ? " active" : ""}`}
+                            title={label}
+                            aria-label={label}
+                            aria-pressed={active}
+                            style={
+                                preset.hex ? { backgroundColor: preset.hex } : undefined
+                            }
+                            onClick={() => onChange(preset.hex)}
+                        />
+                    );
+                })}
+                <label
+                    className={`accent-dot accent-wheel${isCustom ? " active" : ""}`}
+                    title={t("accent_custom")}
+                    style={isCustom ? { background: normalized } : undefined}
                 >
-                    {options.map((o) => (
-                        <option key={o.value} value={o.value}>
-                            {o.label}
-                        </option>
-                    ))}
-                </select>
+                    <input
+                        type="color"
+                        value={normalized || "#9880d6"}
+                        aria-label={t("accent_custom")}
+                        onChange={(e) => onChange(e.target.value.toLowerCase())}
+                    />
+                </label>
             </div>
         </div>
     );
@@ -1283,7 +2315,7 @@ function ConfigErrorState({
     onRetry,
 }: {
     message: string;
-    onRetry: () => Promise<void>;
+    onRetry: () => Promise<boolean | void>;
 }) {
     const t = useI18n();
     return (
@@ -1319,42 +2351,143 @@ export default function Settings({
     // user can reach ConfigSection (edit/backup/reset) and fix it.
     const [cfgError, setCfgError] = useState<string | null>(null);
     const [autostart, setAutostart] = useState(false);
-    const loadSeq = useRef(0);
+    // Loads wait out supersession (see createWaitLatestLoad):
+    // every `await loadConfig()` — update failure, restore/reset,
+    // Trakt resync, the settle observer — resolves only once a
+    // load at least as new has applied, so a gate released right
+    // after the await never re-enables writers against a snapshot
+    // the superseding load has not refreshed yet.
+    const [configLoader] = useState(createWaitLatestLoad);
+    // This mount's gate-ownership token, plus the gates already
+    // busy at first render (a previous mount's writes still in
+    // flight). The snapshot is taken during render, not in the
+    // observer effect below, so a write settling in the
+    // render→effect gap is still caught as foreign.
+    const [gateOwner] = useState<object>(() => ({}));
+    const [initialBusyGates] = useState(
+        () =>
+            new Map(
+                [...configGateRegistry.gates.values()]
+                    .filter((gate) => gate.busy)
+                    .map((gate) => [gate, gate.generation] as const),
+            ),
+    );
+    const initialBusyConsumedRef = useRef(false);
+    // Same render-time snapshot for scalar patches shared-holding
+    // the config-file gate (all a previous mount's — this mount
+    // has taken none yet), so one settling in the render→effect
+    // gap still reloads the snapshot its setCfg never reached.
+    const [initialSharedHolds] = useState(
+        () =>
+            new Map(
+                [...configGateRegistry.gates.values()]
+                    .filter((gate) => gate.sharedHolders > 0)
+                    .map(
+                        (gate) =>
+                            [
+                                gate,
+                                {
+                                    holders: gate.sharedHolders,
+                                    generation: gate.sharedGeneration,
+                                },
+                            ] as const,
+                    ),
+            ),
+    );
 
-    const loadConfig = useCallback(async () => {
-        const seq = ++loadSeq.current;
-        // Local deviation: get_config and get_autostart are decoupled
-        // (allSettled, not Promise.all) so one failure cannot drop the
-        // other's result — an invalid config must not lose autostart,
-        // and an autostart query failure must not blank Settings.
-        const [cfgResult, autostartResult] = await Promise.allSettled([
-            invoke<ConfigDto>("get_config"),
-            invoke<boolean>("get_autostart"),
-        ]);
-        // A newer load (retry/restore/reset) supersedes this one; its
-        // result must not be overwritten by this older completion.
-        if (seq !== loadSeq.current) return;
-        if (cfgResult.status === "fulfilled") {
-            setCfg(cfgResult.value);
-            setCfgError(null);
-        } else {
-            setCfg(null);
-            setCfgError(mapBackendError(cfgResult.reason, t));
-        }
-        if (autostartResult.status === "fulfilled") {
-            setAutostart(autostartResult.value);
-        } else {
-            addToast(mapBackendError(autostartResult.reason, t), true);
-        }
-    }, [addToast, t]);
+    const loadConfig = useCallback(
+        () =>
+            configLoader.load(async (isCurrent) => {
+                for (;;) {
+                    const settleEpoch = sharedGateSettleEpoch();
+                    // Local deviation: get_config and get_autostart are decoupled
+                    // (allSettled, not Promise.all) so one failure cannot drop the
+                    // other's result — an invalid config must not lose autostart,
+                    // and an autostart query failure must not blank Settings.
+                    const [cfgResult, autostartResult] = await Promise.allSettled([
+                        invoke<ConfigDto>("get_config"),
+                        invoke<boolean>("get_autostart"),
+                    ]);
+                    // A newer load (section/language change, retry,
+                    // restore/reset) supersedes this one; its result
+                    // must not be overwritten by this older completion.
+                    // Resolving `false` hands the wait to that newer
+                    // load (createWaitLatestLoad): this caller still
+                    // resolves only after an applied snapshot lands,
+                    // so no gate releases into the gap.
+                    if (!isCurrent()) return false;
+                    // A gated write settled while this load was reading: the
+                    // snapshot may predate it, and applying it now would
+                    // clobber the write's own setCfg (same mount) or resurrect
+                    // the pre-write table (previous mount, whose settle reload
+                    // this may be racing). Re-read instead of applying; the
+                    // loop only repeats while writes keep settling.
+                    if (settleEpoch !== sharedGateSettleEpoch()) continue;
+                    if (cfgResult.status === "fulfilled") {
+                        setCfg(cfgResult.value);
+                        setCfgError(null);
+                    } else {
+                        setCfg(null);
+                        setCfgError(mapBackendError(cfgResult.reason, t));
+                    }
+                    if (autostartResult.status === "fulfilled") {
+                        setAutostart(autostartResult.value);
+                    } else {
+                        addToast(mapBackendError(autostartResult.reason, t), true);
+                    }
+                    return true;
+                }
+            }),
+        [addToast, t, configLoader],
+    );
 
     useEffect(() => {
         const init = setTimeout(loadConfig, 0);
         return () => clearTimeout(init);
     }, [loadConfig, section]);
 
-    const update = useCallback(
-        async (sec: string, key: string, value: unknown) => {
+    // A previous Settings mount's gated write (subject-map import,
+    // Trakt credential save, tag save, restore/reset) settles
+    // against a snapshot this mount loaded before it landed: its
+    // own setCfg went to the unmounted mount. Reload before
+    // writers re-enable — the observer holds each settled gate's
+    // reloadPending until the reload lands, so no writer can
+    // build a whole-table write on the stale snapshot and swallow
+    // the landed one. This mount's own writes refreshed cfg
+    // before releasing and trigger nothing. Registered here, not
+    // in the sections, so it also covers a write settling while
+    // the initial load is still in flight and no section has
+    // mounted yet. Latest loadConfig rides a ref so a language
+    // change does not re-register (and re-consume the initial
+    // busy snapshot).
+    const loadConfigRef = useRef(loadConfig);
+    useEffect(() => {
+        loadConfigRef.current = loadConfig;
+    }, [loadConfig]);
+    useEffect(() => {
+        const initialBusyGenerations = initialBusyConsumedRef.current
+            ? undefined
+            : initialBusyGates;
+        initialBusyConsumedRef.current = true;
+        const observer = observeGateSettleReload(configGateRegistry, {
+            owner: gateOwner,
+            reload: () => loadConfigRef.current(),
+            initialBusyGenerations,
+            initialSharedHolds: initialBusyGenerations ? initialSharedHolds : undefined,
+        });
+        return () => observer.dispose();
+    }, [gateOwner, initialBusyGates, initialSharedHolds]);
+
+    // One scalar write, executed through the per-field chain in
+    // `update` below. The config-file shared hold is taken by
+    // `update` when the write is queued and released in the
+    // `finally` here, after the snapshot update (or failure
+    // reload): its settlement advances the settle epoch, so a
+    // loadConfig that read before the patch landed re-reads
+    // instead of overwriting the patch's snapshot update with
+    // its pre-patch snapshot.
+    const writeScalarField = useCallback(
+        async (sec: string, key: string, value: unknown): Promise<boolean> => {
             try {
                 await patch(sec, key, value);
                 // The ConfigDto flattens some sections with a `${section}_`
@@ -1376,23 +2509,124 @@ export default function Settings({
                           } as ConfigDto)
                         : prev,
                 );
+                return true;
             } catch (e) {
                 addToast(mapBackendError(e, t), true);
+                // A save can fail after the backend already persisted the
+                // field (e.g. Trakt token cleanup failed). Reload the
+                // authoritative config so the UI never keeps stale
+                // state — awaited, not fired and forgotten: a gated
+                // caller releases its gate when this resolves, and
+                // releasing before the reload lands would let the
+                // next whole-table write build on the pre-failure
+                // snapshot and swallow whatever did persist. (The
+                // settle observer cannot cover this: the write is
+                // this mount's own, so it triggers no reload.)
+                await loadConfig();
+                return false;
+            } finally {
+                releaseSharedHold(configFileGate, { owner: gateOwner });
             }
         },
-        [addToast, t],
+        [addToast, t, loadConfig, gateOwner],
     );
 
-    const handleAutostart = useCallback(
-        async (enabled: boolean) => {
-            try {
-                await invoke("set_autostart", { enabled });
-                setAutostart(enabled);
-                addToast(enabled ? t("autostart_on") : t("autostart_off"));
-            } catch (e) {
-                addToast(mapBackendError(e, t), true);
+    // Same-field writes serialize on the module-level chain: a
+    // rapid double toggle issues two opposite values before the
+    // first patch lands (the checkbox DOM state flips ahead of
+    // the snapshot), and concurrent invokes completing out of
+    // order would leave the file and `cfg` showing the earlier
+    // click. Queued behind its predecessor, the second write
+    // patches after the first settles — snapshot update or
+    // failure reload included — so both end at the latest
+    // click. Different fields co-run. A gated writer awaiting
+    // its write simply waits out a plain write to the same
+    // field queued ahead of it; the plain write waits on no
+    // gate, so the chain cannot deadlock against the field gate
+    // the writer holds.
+    const update = useCallback(
+        (sec: string, key: string, value: unknown): Promise<boolean> => {
+            // Scalar writers take no field gate, so they shared-
+            // hold the config-file gate from the moment the
+            // write is queued until its patch settles: a
+            // whole-file restore/reset (the exclusive side, via
+            // acquire-all) refuses while any patch is
+            // in flight instead of letting it land after — and
+            // overwrite fields of — the restored file, and a
+            // patch starting during a restore (or its settle
+            // reload) refuses instead of patching the file being
+            // replaced. Shared holds never exclude each other,
+            // so patches to different fields co-run (same-field
+            // writes are serialized by the chain in `update`),
+            // and a gated writer — already excluding restore
+            // through its field gate — patches through here
+            // without self-rejecting. Refusing returns `false` without
+            // the optimistic setCfg, so the control keeps
+            // showing the authoritative value. Taking the hold
+            // at queue time, not when the chain reaches the
+            // write, is load-bearing: a predecessor settling
+            // (a previous mount's write to this field) triggers
+            // the settle reload, and a queued write that only
+            // then tried to acquire would refuse against that
+            // `reloadPending` and drop the user's latest click.
+            // Already holding, it patches after its predecessor
+            // and the reload's epoch check re-reads past it.
+            //
+            // One exception to the settle-reload refusal: a patch
+            // issued by a gated writer for this very field (this
+            // mount holds its field gate — a subject-map import
+            // still fetching, a tag save, a credential save)
+            // proceeds through `reloadPending`. That pending
+            // reload can only be a previous mount's scalar patch
+            // settling (a restore/reset could not have run while
+            // the field gate was held), it refreshes a field the
+            // writer's whole-table value does not build on, and
+            // the epoch makes it re-read past this patch — so
+            // refusing would fail a safe write for a reload that
+            // was never about its field. A plain scalar patch
+            // still refuses: its value may derive from the stale
+            // snapshot the reload is replacing.
+            const field = `${sec}.${key}`;
+            const gatedWriterPatch = [...configGateRegistry.gates.entries()].some(
+                ([gateKey, gate]) =>
+                    gate.busy &&
+                    gate.owner === gateOwner &&
+                    (gateKey === `tag:${field}` ||
+                        (gateKey === "subject-map" && field === "bangumi.subject_map") ||
+                        (gateKey === "trakt-credentials" &&
+                            (field === "trakt.client_id" ||
+                                field === "trakt.client_secret"))),
+            );
+            if (
+                !tryAcquireSharedHold(configFileGate, {
+                    owner: gateOwner,
+                    allowReloadPending: gatedWriterPatch,
+                })
+            ) {
+                addToast(t("cfg_write_in_progress"), true);
+                return Promise.resolve(false);
             }
+            return scalarWriteQueue.run(field, () => writeScalarField(sec, key, value));
         },
+        [addToast, t, gateOwner, writeScalarField],
+    );
+
+    // Same controlled-checkbox double-toggle shape as a scalar
+    // field, outside the config file: serialize on the same
+    // chain (a dotless key cannot collide with a `sec.key`
+    // field) so the OS registration and the snapshot end at the
+    // latest click, not the last invoke to complete.
+    const handleAutostart = useCallback(
+        (enabled: boolean) =>
+            scalarWriteQueue.run("autostart", async () => {
+                try {
+                    await invoke("set_autostart", { enabled });
+                    setAutostart(enabled);
+                    addToast(enabled ? t("autostart_on") : t("autostart_off"));
+                } catch (e) {
+                    addToast(mapBackendError(e, t), true);
+                }
+            }),
         [addToast, t],
     );
 
@@ -1400,34 +2634,32 @@ export default function Settings({
     // act on the file directly), so it renders even while loading or
     // when the config is invalid — it is the recovery path. The error
     // banner stays visible above it until a reload succeeds.
+    let content: ReactNode;
     if (section === "config")
-        return (
+        content = (
             <>
                 {cfgError && <ConfigErrorState message={cfgError} onRetry={loadConfig} />}
                 <ConfigSection addToast={addToast} onConfigRestored={loadConfig} />
             </>
         );
-
-    if (!cfg) {
+    else if (!cfg) {
         // Local deviation: sections that need cfg show the load error
         // (with retry) instead of loading forever when get_config failed.
-        if (cfgError) {
-            return <ConfigErrorState message={cfgError} onRetry={loadConfig} />;
-        }
-        return (
+        content = cfgError ? (
+            <ConfigErrorState message={cfgError} onRetry={loadConfig} />
+        ) : (
             <div style={{ color: "var(--text-3)", padding: 40, textAlign: "center" }}>
                 {t("loading")}
             </div>
         );
-    }
-
-    if (section === "player")
-        return <PlayerSection cfg={cfg} update={update} addToast={addToast} />;
-    if (section === "version-prefer")
-        return <VersionPreferSection cfg={cfg} update={update} />;
-    if (section === "network") return <NetworkSection cfg={cfg} update={update} />;
-    if (section === "bangumi")
-        return (
+    } else if (section === "player")
+        content = <PlayerSection cfg={cfg} update={update} addToast={addToast} />;
+    else if (section === "version-prefer")
+        content = <VersionPreferSection cfg={cfg} update={update} />;
+    else if (section === "network")
+        content = <NetworkSection cfg={cfg} update={update} />;
+    else if (section === "bangumi")
+        content = (
             <BangumiSection
                 cfg={cfg}
                 update={update}
@@ -1436,8 +2668,8 @@ export default function Settings({
                 onConsumeMappingJump={onConsumeMappingJump}
             />
         );
-    if (section === "trakt")
-        return (
+    else if (section === "trakt")
+        content = (
             <TraktSection
                 cfg={cfg}
                 update={update}
@@ -1445,9 +2677,10 @@ export default function Settings({
                 reloadConfig={loadConfig}
             />
         );
-    if (section === "download") return <DownloadSection cfg={cfg} update={update} />;
-    if (section === "system")
-        return (
+    else if (section === "download")
+        content = <DownloadSection cfg={cfg} update={update} />;
+    else if (section === "system")
+        content = (
             <SystemSection
                 cfg={cfg}
                 update={update}
@@ -1462,7 +2695,12 @@ export default function Settings({
                 updateInstall={updateInstall}
             />
         );
-    return null;
+    else content = null;
+    return (
+        <ConfigGateOwnerContext.Provider value={gateOwner}>
+            {content}
+        </ConfigGateOwnerContext.Provider>
+    );
 }
 
 // ── Player ─────────────────────────────────────────────────────────────────────
@@ -1538,6 +2776,7 @@ function PlayerSection({
                     value={cfg.completion_percent ?? 90}
                     min={1}
                     max={100}
+                    unit="%"
                     onCommit={(v) => update("dev", "completion_percent", v)}
                     onClamp={() => addToast(t("pl_completion_percent_invalid"), true)}
                 />
@@ -1547,10 +2786,11 @@ function PlayerSection({
                     value={cfg.resume_rewind_sec ?? 2}
                     min={0}
                     max={60}
+                    unit="s"
                     onCommit={(v) => update("dev", "resume_rewind_sec", v)}
                     onClamp={() => addToast(t("pl_resume_rewind_sec_invalid"), true)}
                 />
-                <SelectRow
+                <SegmentedRow
                     label={t("pl_chapters_priority")}
                     desc={t("pl_chapters_priority_desc")}
                     value={cfg.chapters_priority || "fallback"}
@@ -1568,13 +2808,7 @@ function PlayerSection({
 
 // ── Version prefer ─────────────────────────────────────────────────────────────
 
-function VersionPreferSection({
-    cfg,
-    update,
-}: {
-    cfg: ConfigDto;
-    update: (s: string, k: string, v: unknown) => void;
-}) {
+function VersionPreferSection({ cfg, update }: { cfg: ConfigDto; update: UpdateFn }) {
     const t = useI18n();
     return (
         <>
@@ -1583,13 +2817,20 @@ function VersionPreferSection({
             </div>
             <div className="settings-group">
                 <TagListRow
+                    gateKey="dev.version_prefer"
                     label={t("vp_keywords")}
                     desc={t("vp_keywords_desc")}
                     tags={cfg.version_prefer}
                     placeholder={t("vp_keywords_placeholder")}
-                    onAdd={(tag) =>
-                        update("dev", "version_prefer", [...cfg.version_prefer, tag])
-                    }
+                    onAdd={async (tag) => {
+                        const ok = await update("dev", "version_prefer", [
+                            ...cfg.version_prefer,
+                            tag,
+                        ]);
+                        return ok
+                            ? { accepted: true }
+                            : { accepted: false, message: t("tag_add_failed") };
+                    }}
                     onRemove={(i) =>
                         update(
                             "dev",
@@ -1615,16 +2856,20 @@ function VersionPreferSection({
             <div className="settings-group-title">{t("vp_subtitle")}</div>
             <div className="settings-group">
                 <TagListRow
+                    gateKey="dev.subtitle_priority"
                     label={t("vp_sub_priority")}
                     desc={t("vp_sub_priority_desc")}
                     tags={cfg.subtitle_priority}
                     placeholder={t("vp_sub_priority_placeholder")}
-                    onAdd={(tag) =>
-                        update("dev", "subtitle_priority", [
+                    onAdd={async (tag) => {
+                        const ok = await update("dev", "subtitle_priority", [
                             ...cfg.subtitle_priority,
                             tag,
-                        ])
-                    }
+                        ]);
+                        return ok
+                            ? { accepted: true }
+                            : { accepted: false, message: t("tag_add_failed") };
+                    }}
                     onRemove={(i) =>
                         update(
                             "dev",
@@ -1641,16 +2886,20 @@ function VersionPreferSection({
                     }
                 />
                 <TagListRow
+                    gateKey="dev.sub_extract_priority"
                     label={t("vp_sub_extract")}
                     desc={t("vp_sub_extract_desc")}
                     tags={cfg.sub_extract_priority}
                     placeholder={t("vp_sub_extract_placeholder")}
-                    onAdd={(tag) =>
-                        update("dev", "sub_extract_priority", [
+                    onAdd={async (tag) => {
+                        const ok = await update("dev", "sub_extract_priority", [
                             ...cfg.sub_extract_priority,
                             tag,
-                        ])
-                    }
+                        ]);
+                        return ok
+                            ? { accepted: true }
+                            : { accepted: false, message: t("tag_add_failed") };
+                    }}
                     onRemove={(i) =>
                         update(
                             "dev",
@@ -1674,6 +2923,7 @@ function VersionPreferSection({
                     desc={t("vp_max_eps_desc")}
                     value={cfg.item_limit}
                     min={0}
+                    unit={t("unit_eps")}
                     onCommit={(v) => update("playlist", "item_limit", v)}
                 />
                 <TextareaRow
@@ -1681,6 +2931,7 @@ function VersionPreferSection({
                     desc={t("vp_filter_desc")}
                     value={cfg.version_filter}
                     placeholder={t("vp_filter_placeholder")}
+                    collapsible
                     onCommit={(v) => update("playlist", "version_filter", v)}
                     validate={async (v) => {
                         if (!v.trim()) return null;
@@ -1705,13 +2956,7 @@ function VersionPreferSection({
 
 // ── Network ────────────────────────────────────────────────────────────────────
 
-function NetworkSection({
-    cfg,
-    update,
-}: {
-    cfg: ConfigDto;
-    update: (s: string, k: string, v: unknown) => void;
-}) {
+function NetworkSection({ cfg, update }: { cfg: ConfigDto; update: UpdateFn }) {
     const t = useI18n();
     return (
         <>
@@ -1749,16 +2994,20 @@ function NetworkSection({
             <div className="settings-group-title">{t("net_redirect")}</div>
             <div className="settings-group">
                 <TagListRow
+                    gateKey="dev.redirect_check_host"
                     label={t("net_redirect_hosts")}
                     desc={t("net_redirect_hosts_desc")}
                     tags={cfg.redirect_check_host}
                     placeholder="cdn.example.com"
-                    onAdd={(h) =>
-                        update("dev", "redirect_check_host", [
+                    onAdd={async (h) => {
+                        const ok = await update("dev", "redirect_check_host", [
                             ...cfg.redirect_check_host,
                             h,
-                        ])
-                    }
+                        ]);
+                        return ok
+                            ? { accepted: true }
+                            : { accepted: false, message: t("tag_add_failed") };
+                    }}
                     onRemove={(i) =>
                         update(
                             "dev",
@@ -1810,10 +3059,40 @@ function ConfigSection({
     onConfigRestored,
 }: {
     addToast: (msg: string, err?: boolean) => void;
-    onConfigRestored: () => Promise<void>;
+    onConfigRestored: () => Promise<boolean | void>;
 }) {
     const t = useI18n();
     const [busy, setBusy] = useState(false);
+    // Restore/reset replace the whole config file, so they must
+    // exclude every gated writer (subject-map, Trakt credentials,
+    // tag lists) and vice versa: they acquire the entire gate
+    // registry, which disables those writers for the duration,
+    // and refuse while any of them — or a scalar patch shared-
+    // holding the config-file gate — is in flight instead of
+    // racing it last-writer-wins. Restart acquires the registry
+    // the same way (it reloads the file into the server and
+    // refreshes the snapshot), which also excludes the service
+    // start/stop toggle holding its registered gate from `App`.
+    // Backup/delete — and launching
+    // the config editor, which seeds a missing file — take only
+    // the config-file gate exclusively, but only while the whole
+    // registry is idle (`tryAcquireGateIfRegistryIdle`): a gated
+    // writer in its pre-patch phase (an import still fetching, a
+    // queued HostScope commit, a Trakt switch) holds its field
+    // gate, so either action refuses instead of inserting itself
+    // ahead of the writer's patch — which would then fail
+    // against the held config-file gate, or let a backup capture
+    // the switch's intermediate state. Writers starting after
+    // the acquisition check the config-file gate first, so
+    // holding it alone excludes them; acquiring their field
+    // gates too would clear a recorded credential failure a
+    // queued Trakt action must still be invalidated by.
+    // `configWriteBlocked` is the rendered twin (buttons
+    // disabled, including for a previous mount's write this
+    // section never saw start); the gate acquisitions in the
+    // handlers are the authority.
+    const gateOwner = useConfigGateOwner();
+    const configWriteBlocked = useAnyConfigGateBusy();
     const [backups, setBackups] = useState<BackupEntry[]>([]);
     const [expanded, setExpanded] = useState(false);
     const [restoreProgress, setRestoreProgress] = useState<RestoreProgressState | null>(
@@ -1825,12 +3104,18 @@ function ConfigSection({
     const [deleteTarget, setDeleteTarget] = useState<BackupEntry | null>(null);
     const [confirmReset, setConfirmReset] = useState(false);
 
+    // Latest refresh wins: the mount read and a post-backup/
+    // restore/delete re-read can overlap, and the older list
+    // landing last must not resurrect a deleted backup (or hide
+    // a fresh one).
+    const backupsSeqRef = useRef(createLatestRequestGuard());
     const refreshBackups = useCallback(async () => {
+        const seq = backupsSeqRef.current.next();
         try {
             const list = await invoke<BackupEntry[]>("list_config_backups");
-            setBackups(list);
+            if (backupsSeqRef.current.isCurrent(seq)) setBackups(list);
         } catch {
-            setBackups([]);
+            if (backupsSeqRef.current.isCurrent(seq)) setBackups([]);
         }
     }, []);
 
@@ -1850,14 +3135,49 @@ function ConfigSection({
     };
 
     const handleEditConfig = async () => {
+        // Registry-idle config-file hold, like backup/delete:
+        // `edit_config` seeds the file when it is missing, so
+        // launching it must refuse while any writer — scalar
+        // patch, gated writer in its pre-patch phase,
+        // restore/reset — is in flight, and block writers for
+        // the launch. The hold covers only the invoke (the
+        // backend spawns the editor and returns); the user's
+        // later hand-edit in that editor is outside any gate,
+        // as it always was. Settlement reloads like a writer's:
+        // a seeded file is a config change a remounted snapshot
+        // must not miss.
+        if (
+            !tryAcquireGateIfRegistryIdle(configGateRegistry, configFileGate, {
+                owner: gateOwner,
+            })
+        ) {
+            addToast(t("cfg_write_in_progress"), true);
+            return;
+        }
         try {
             await invoke("edit_config");
         } catch (e) {
             addToast(mapBackendError(e, t), true);
+        } finally {
+            releaseSharedGate(configFileGate);
         }
     };
 
     const handleRestart = async () => {
+        // Gated like restore/reset: restarting while a patch or
+        // gated write is in flight would load the pre-write file
+        // into the server and refresh the snapshot under the
+        // writer; a writer starting mid-restart would patch the
+        // file the restart is loading. The registry includes the
+        // service gate, so a start/stop toggle from the top bar
+        // or Overview dial excludes — and is excluded by — this.
+        const heldGates = tryAcquireAllSharedGates(configGateRegistry.gates.values(), {
+            owner: gateOwner,
+        });
+        if (!heldGates) {
+            addToast(t("cfg_write_in_progress"), true);
+            return;
+        }
         setBusy(true);
         try {
             const port = await invoke<number>("restart_server");
@@ -1867,10 +3187,26 @@ function ConfigSection({
             addToast(mapBackendError(e, t), true);
         } finally {
             setBusy(false);
+            releaseAllSharedGates(heldGates);
         }
     };
 
     const handleBackup = async () => {
+        // Registry-idle config-file hold (see the section
+        // comment): refuses while any writer — scalar patch,
+        // gated writer in its pre-patch phase, restore/reset —
+        // is in flight, and blocks all of them for the capture.
+        // Read-only against the config, so its settlement owes
+        // no reload.
+        if (
+            !tryAcquireGateIfRegistryIdle(configGateRegistry, configFileGate, {
+                owner: gateOwner,
+                reloadOnSettle: false,
+            })
+        ) {
+            addToast(t("cfg_write_in_progress"), true);
+            return;
+        }
         setBusy(true);
         try {
             await invoke<BackupEntry>("backup_config");
@@ -1881,6 +3217,7 @@ function ConfigSection({
             addToast(mapBackendError(e, t), true);
         } finally {
             setBusy(false);
+            releaseSharedGate(configFileGate);
         }
     };
 
@@ -1902,6 +3239,11 @@ function ConfigSection({
         }
     };
 
+    // Recorded residual (2026-12-31): this progress is
+    // simulated, and doRestore holds every gate until it
+    // finishes even if the restore itself landed sooner; a
+    // failure notice also dies with an unmount. Accepted as a
+    // display-only cost — the gates are the correctness part.
     const runRestoreProgress = async (isCancelled: () => boolean) => {
         let progress = 0;
         setRestoreProgress({ status: "running", progress });
@@ -1918,6 +3260,20 @@ function ConfigSection({
     };
 
     const doRestore = async (path: string) => {
+        // Whole-file write: exclude every gated writer, or refuse
+        // with feedback while one is in flight (its write would
+        // otherwise land on — or be overwritten by — the restored
+        // file, and its snapshot would swallow the restore). The
+        // gates stay held through the reload, so writers re-enable
+        // only against the restored snapshot; a Trakt action
+        // queued behind the held credential gate drains after.
+        const heldGates = tryAcquireAllSharedGates(configGateRegistry.gates.values(), {
+            owner: gateOwner,
+        });
+        if (!heldGates) {
+            addToast(t("cfg_write_in_progress"), true);
+            return;
+        }
         setBusy(true);
         setRestoreProgress({ status: "running", progress: 0 });
         let progressCancelled = false;
@@ -1939,17 +3295,48 @@ function ConfigSection({
                 error: mapRestoreError(e, t),
             });
             void progressTask;
+            // A restore can fail after the file was already
+            // replaced; reload before the gates release (finally)
+            // so writers never re-enable against the pre-restore
+            // snapshot. This mount's own settlement triggers no
+            // observer reload.
+            await onConfigRestored();
         } finally {
             setBusy(false);
+            // The file may have been replaced even on failure
+            // (write landed, apply failed): remembered HostScope
+            // switch-back targets were keyed to the old file and
+            // must not resurrect over the restored one.
+            clearSavedCustomHosts(savedCustomHostStore);
+            releaseAllSharedGates(heldGates);
         }
     };
 
     const doDelete = async (path: string) => {
+        // Registry-idle config-file hold, like backup: deleting
+        // the archive a restore is reading (or while any writer
+        // is in flight, pre-patch phase included) must refuse
+        // instead of racing it. The confirm modal outlives the
+        // rendered disabled state, so this handler check — not
+        // the button — is the authority.
+        if (
+            !tryAcquireGateIfRegistryIdle(configGateRegistry, configFileGate, {
+                owner: gateOwner,
+                reloadOnSettle: false,
+            })
+        ) {
+            addToast(t("cfg_write_in_progress"), true);
+            return;
+        }
+        setBusy(true);
         try {
             await invoke("delete_config_backup", { path });
             await refreshBackups();
         } catch (e) {
             addToast(mapBackendError(e, t), true);
+        } finally {
+            setBusy(false);
+            releaseSharedGate(configFileGate);
         }
     };
 
@@ -1963,6 +3350,14 @@ function ConfigSection({
 
     const doReset = async () => {
         setConfirmReset(false);
+        // Whole-file write, gated exactly like doRestore above.
+        const heldGates = tryAcquireAllSharedGates(configGateRegistry.gates.values(), {
+            owner: gateOwner,
+        });
+        if (!heldGates) {
+            addToast(t("cfg_write_in_progress"), true);
+            return;
+        }
         setBusy(true);
         try {
             await invoke("reset_config");
@@ -1973,8 +3368,13 @@ function ConfigSection({
             addToast(t("cfg_reset_done"));
         } catch (e) {
             addToast(mapBackendError(e, t), true);
+            // Same as doRestore: a reset that failed after writing
+            // must refresh the snapshot before the gates release.
+            await onConfigRestored();
         } finally {
             setBusy(false);
+            clearSavedCustomHosts(savedCustomHostStore);
+            releaseAllSharedGates(heldGates);
         }
     };
 
@@ -1994,7 +3394,11 @@ function ConfigSection({
                         <button className="btn" onClick={() => void handleOpenFolder()}>
                             {t("open_dir")}
                         </button>
-                        <button className="btn" onClick={() => void handleEditConfig()}>
+                        <button
+                            className="btn"
+                            disabled={busy || configWriteBlocked}
+                            onClick={() => void handleEditConfig()}
+                        >
                             {t("ov_edit_config")}
                         </button>
                     </div>
@@ -2003,6 +3407,7 @@ function ConfigSection({
                     label={t("ov_restart")}
                     desc={t("ov_restart_desc")}
                     button={t("ov_restart")}
+                    disabled={busy || configWriteBlocked}
                     onClick={() => void handleRestart()}
                 />
             </div>
@@ -2014,7 +3419,7 @@ function ConfigSection({
                     label={t("cfg_backup_now")}
                     desc={t("cfg_backup_now_desc")}
                     button={busy ? t("cfg_backup_busy") : t("cfg_backup_now")}
-                    disabled={busy}
+                    disabled={busy || configWriteBlocked}
                     onClick={() => void handleBackup()}
                 />
                 <div
@@ -2023,6 +3428,9 @@ function ConfigSection({
                 >
                     <div
                         className="row-label"
+                        role="button"
+                        tabIndex={0}
+                        aria-expanded={expanded}
                         style={{
                             display: "flex",
                             flexDirection: "row",
@@ -2032,6 +3440,13 @@ function ConfigSection({
                             width: "100%",
                         }}
                         onClick={() => setExpanded((v) => !v)}
+                        onKeyDown={(e) => {
+                            if (isImeComposing(e)) return;
+                            if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                setExpanded((v) => !v);
+                            }
+                        }}
                     >
                         <div>
                             <div>{t("cfg_backup_list")}</div>
@@ -2039,43 +3454,19 @@ function ConfigSection({
                                 {t("cfg_backup_list_desc", { count: backups.length })}
                             </div>
                         </div>
-                        <span className="cache-size">{expanded ? "▾" : "▸"}</span>
+                        <span className="backup-chevron">
+                            <ChevronIcon open={expanded} />
+                        </span>
                     </div>
                     {expanded && (
-                        <div
-                            style={{
-                                marginTop: 10,
-                                display: "flex",
-                                flexDirection: "column",
-                                gap: 8,
-                            }}
-                        >
+                        <div className="backup-list">
                             {backups.length === 0 && (
                                 <div className="row-desc">{t("cfg_backup_empty")}</div>
                             )}
                             {backups.map((b) => (
-                                <div
-                                    key={b.path}
-                                    style={{
-                                        display: "flex",
-                                        justifyContent: "space-between",
-                                        alignItems: "center",
-                                        gap: 12,
-                                        padding: "8px 12px",
-                                        background: "var(--bg)",
-                                        borderRadius: 8,
-                                    }}
-                                >
+                                <div key={b.path} className="backup-item">
                                     <div style={{ minWidth: 0 }}>
-                                        <div
-                                            className="code"
-                                            style={{
-                                                fontSize: 12,
-                                                overflow: "hidden",
-                                                textOverflow: "ellipsis",
-                                                whiteSpace: "nowrap",
-                                            }}
-                                        >
+                                        <div className="code backup-item-name">
                                             {b.name}
                                         </div>
                                         <div className="row-desc">
@@ -2095,13 +3486,14 @@ function ConfigSection({
                                         </button>
                                         <button
                                             className="btn"
-                                            disabled={busy}
+                                            disabled={busy || configWriteBlocked}
                                             onClick={() => setRestoreTarget(b)}
                                         >
                                             {t("cfg_restore")}
                                         </button>
                                         <button
                                             className="btn btn-danger"
+                                            disabled={busy || configWriteBlocked}
                                             onClick={() => setDeleteTarget(b)}
                                         >
                                             {t("cfg_delete")}
@@ -2116,7 +3508,7 @@ function ConfigSection({
                     label={t("cfg_import")}
                     desc={t("cfg_import_desc")}
                     button={busy ? t("cfg_importing") : t("cfg_import")}
-                    disabled={busy}
+                    disabled={busy || configWriteBlocked}
                     onClick={() => void handleImport()}
                 />
             </div>
@@ -2129,6 +3521,7 @@ function ConfigSection({
                     desc={t("cfg_reset_desc")}
                     button={t("cfg_reset")}
                     danger
+                    disabled={busy || configWriteBlocked}
                     onClick={() => setConfirmReset(true)}
                 />
             </div>
@@ -2217,27 +3610,59 @@ function DownloadSettings({
 }) {
     const t = useI18n();
     const [local, setLocal] = useState(cfg.download_dir);
-    const [pathValid, setPathValid] = useState<boolean | null>(
-        cfg.download_dir ? true : null,
-    );
+    // Keyed by the checked text, like PlayerPathRow: an
+    // in-flight result for text an external change replaced
+    // never marks the current directory.
+    const [pathCheck, setPathCheck] = useState<{
+        path: string;
+        valid: boolean;
+    } | null>(cfg.download_dir ? { path: cfg.download_dir, valid: true } : null);
+    const pathValid = pathCheck?.path === local ? pathCheck.valid : null;
     const [defaultDir, setDefaultDir] = useState("");
     const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const validateSeqRef = useRef(createLatestRequestGuard());
+    // Follow external changes (restore/reset, another writer):
+    // without this the row kept showing — and on blur committed
+    // back — the pre-restore directory, silently undoing the
+    // restore. Only when the field is not dirty: text the user
+    // typed but has not committed is theirs to keep (the
+    // recorded input-row residual), so a prop change landing
+    // mid-edit does not overwrite it.
+    const [prevDownloadDir, setPrevDownloadDir] = useState(cfg.download_dir);
+    if (prevDownloadDir !== cfg.download_dir) {
+        const wasDirty = local !== prevDownloadDir;
+        setPrevDownloadDir(cfg.download_dir);
+        if (!wasDirty) {
+            setLocal(cfg.download_dir);
+            setPathCheck(
+                cfg.download_dir ? { path: cfg.download_dir, valid: true } : null,
+            );
+        }
+    }
 
     useEffect(() => {
         void invoke<string>("default_download_dir").then(setDefaultDir);
     }, []);
 
     const validatePath = useCallback(async (p: string) => {
+        const seq = validateSeqRef.current.next();
         if (!p.trim()) {
-            setPathValid(null);
+            setPathCheck(null);
             return;
         }
-        const exists = await invoke<boolean>("path_exists", { path: p });
-        setPathValid(exists);
+        try {
+            const exists = await invoke<boolean>("path_exists", { path: p });
+            if (validateSeqRef.current.isCurrent(seq)) {
+                setPathCheck({ path: p, valid: exists });
+            }
+        } catch {
+            if (validateSeqRef.current.isCurrent(seq)) setPathCheck(null);
+        }
     }, []);
 
     const handleChange = (p: string) => {
         setLocal(p);
+        validateSeqRef.current.invalidate();
         if (debounceRef.current) clearTimeout(debounceRef.current);
         debounceRef.current = setTimeout(() => void validatePath(p), 400);
     };
@@ -2249,8 +3674,9 @@ function DownloadSettings({
     const handlePick = async () => {
         const picked = await invoke<string | null>("pick_folder");
         if (picked) {
+            validateSeqRef.current.invalidate();
             setLocal(picked);
-            setPathValid(true);
+            setPathCheck({ path: picked, valid: true });
             commit(picked);
         }
     };
@@ -2295,6 +3721,8 @@ function DownloadSettings({
                                     if (local !== cfg.download_dir) commit(local);
                                 }}
                                 onKeyDown={(e) => {
+                                    // IME composing: Enter/Escape belong to the IME.
+                                    if (isImeComposing(e)) return;
                                     if (e.key === "Enter")
                                         (e.target as HTMLInputElement).blur();
                                 }}
@@ -2322,6 +3750,7 @@ function DownloadSettings({
                     desc={t("sys_speed_limit_desc")}
                     value={cfg.speed_limit_mb}
                     min={0}
+                    unit="MB/s"
                     onCommit={(v) => update("gui", "speed_limit_mb", v)}
                 />
                 <div className="settings-note">{t("sys_download_note")}</div>
@@ -2375,12 +3804,15 @@ function SystemSection({
     const [cacheSize, setCacheSize] = useState<number | null>(null);
     const [confirmClear, setConfirmClear] = useState(false);
 
+    // Latest refresh wins (mount read vs. post-clear re-read).
+    const cacheSizeSeqRef = useRef(createLatestRequestGuard());
     const refreshCacheSize = useCallback(async () => {
+        const seq = cacheSizeSeqRef.current.next();
         try {
             const size = await invoke<number>("get_cache_size");
-            setCacheSize(size);
+            if (cacheSizeSeqRef.current.isCurrent(seq)) setCacheSize(size);
         } catch {
-            setCacheSize(null);
+            if (cacheSizeSeqRef.current.isCurrent(seq)) setCacheSize(null);
         }
     }, []);
 
@@ -2394,6 +3826,12 @@ function SystemSection({
     const doClearCache = async () => {
         setConfirmClear(false);
         try {
+            // Recorded residual (2026-12-31): the stopped check
+            // and the clear are two invokes (TOCTOU — the service
+            // can start between them; the backend re-checks and
+            // refuses), and busy state here is component-local,
+            // so a remount can re-enter. Consequence is a refused
+            // or repeated clear, not corruption. Accepted.
             // Guard: clearing is only safe while the service is stopped.
             const status = await invoke<{ running: boolean }>("get_server_status");
             if (status.running) {
@@ -2416,8 +3854,20 @@ function SystemSection({
         progress: updateProgress,
         startInstall: startInstallUpdate,
     } = updateInstall;
+    // Rendered twin of the registered update-install gate: the
+    // install button disables while a whole-registry holder
+    // (restart/restore/reset) excludes an install. App's
+    // synchronous acquisition stays the authority — a refusal
+    // there toasts instead of installing.
+    const updateGateBusy = useSharedGateBusy(updateGate);
 
+    // Latest check wins: the button disables while checking,
+    // but two clicks in one tick (or a channel switch mid-check,
+    // which invalidates below) can still overlap invokes, and
+    // the older verdict must not land over the newer state.
+    const checkUpdateSeqRef = useRef(createLatestRequestGuard());
     const doCheckUpdate = async () => {
+        const seq = checkUpdateSeqRef.current.next();
         setChecking(true);
         setUpdateResult(null);
         try {
@@ -2425,11 +3875,13 @@ function SystemSection({
             // (startup check + persisted stamp); a manual check here
             // is a plain invoke.
             const info = await invoke<UpdateInfo>("check_update");
-            setUpdateResult(info);
+            if (checkUpdateSeqRef.current.isCurrent(seq)) setUpdateResult(info);
         } catch (e) {
-            addToast(mapUpdateError(e, t) ?? t("cfg_update_check_failed"), true);
+            if (checkUpdateSeqRef.current.isCurrent(seq)) {
+                addToast(mapUpdateError(e, t) ?? t("cfg_update_check_failed"), true);
+            }
         } finally {
-            setChecking(false);
+            if (checkUpdateSeqRef.current.isCurrent(seq)) setChecking(false);
         }
     };
 
@@ -2496,7 +3948,7 @@ function SystemSection({
                 {t("sys_appearance")}
             </div>
             <div className="settings-group">
-                <SelectRow
+                <SegmentedRow
                     label={t("sys_theme")}
                     desc={t("sys_theme_desc")}
                     value={display.theme}
@@ -2511,24 +3963,81 @@ function SystemSection({
                     label={t("sys_ui_style")}
                     desc={t("sys_ui_style_desc")}
                     value={display.uiStyle ?? "kiseki"}
+                    minWidth={195}
                     options={[
-                        { value: "kiseki", label: t("sys_ui_style_kiseki") },
-                        { value: "classic", label: t("sys_ui_style_classic") },
-                        { value: "charcoal", label: t("sys_ui_style_charcoal") },
-                        { value: "slate", label: t("sys_ui_style_slate") },
-                        { value: "vesper", label: "Vesper" },
-                        { value: "github-dark", label: "GitHub Dark" },
-                        { value: "vscode", label: "VS Code Dark+" },
-                        { value: "one-dark", label: "One Dark Pro" },
-                        { value: "tokyo-night", label: "Tokyo Night" },
-                        { value: "catppuccin", label: "Catppuccin Mocha" },
-                        { value: "dracula", label: "Dracula" },
-                        { value: "everforest", label: "Everforest" },
-                        { value: "nord", label: "Nord" },
+                        {
+                            value: "kiseki",
+                            label: t("sys_ui_style_kiseki"),
+                            swatch: ["#10100f", "#f7f6f1"],
+                        },
+                        {
+                            value: "classic",
+                            label: t("sys_ui_style_classic"),
+                            swatch: ["#0d0d0f", "#f8f8f8"],
+                        },
+                        {
+                            value: "charcoal",
+                            label: t("sys_ui_style_charcoal"),
+                            swatch: ["#18181b", "#f4f4f3"],
+                        },
+                        {
+                            value: "slate",
+                            label: t("sys_ui_style_slate"),
+                            swatch: ["#191d26", "#f3f5f8"],
+                        },
+                        {
+                            value: "vesper",
+                            label: "Vesper",
+                            swatch: ["#101010", "#f8f6f2"],
+                        },
+                        {
+                            value: "github-dark",
+                            label: "GitHub",
+                            swatch: ["#0d1117", "#ffffff"],
+                        },
+                        {
+                            value: "vscode",
+                            label: "VS Code",
+                            swatch: ["#1e1e1e", "#f8f8f8"],
+                        },
+                        {
+                            value: "one-dark",
+                            label: "One Dark Pro",
+                            swatch: ["#282c34", "#f8f9fb"],
+                        },
+                        {
+                            value: "tokyo-night",
+                            label: "Tokyo Night",
+                            swatch: ["#1a1b26", "#f3f4f8"],
+                        },
+                        {
+                            value: "catppuccin",
+                            label: "Catppuccin",
+                            swatch: ["#1e1e2e", "#eff1f5"],
+                        },
+                        {
+                            value: "dracula",
+                            label: "Dracula",
+                            swatch: ["#282a36", "#f8f7fb"],
+                        },
+                        {
+                            value: "everforest",
+                            label: "Everforest",
+                            swatch: ["#2d353b", "#f7f4e8"],
+                        },
+                        {
+                            value: "nord",
+                            label: "Nord",
+                            swatch: ["#2e3440", "#eceff4"],
+                        },
                     ]}
                     onChange={(v) => onDisplayChange({ uiStyle: v as UiStyle })}
                 />
-                <SelectRow
+                <AccentColorRow
+                    value={display.accentColor ?? ""}
+                    onChange={(hex) => onDisplayChange({ accentColor: hex })}
+                />
+                <SegmentedRow
                     label={t("sys_nav_style")}
                     desc={t("sys_nav_style_desc")}
                     value={display.navStyle ?? "boxed"}
@@ -2540,7 +4049,7 @@ function SystemSection({
                         onDisplayChange({ navStyle: v as DisplaySettings["navStyle"] })
                     }
                 />
-                <SelectRow
+                <SegmentedRow
                     label={t("sys_bg_atmos")}
                     desc={t("sys_bg_atmos_desc")}
                     value={display.bgAtmos ?? "none"}
@@ -2553,7 +4062,7 @@ function SystemSection({
                         onDisplayChange({ bgAtmos: v as DisplaySettings["bgAtmos"] })
                     }
                 />
-                <SelectRow
+                <SegmentedRow
                     label={t("sys_motion_level")}
                     desc={t("sys_motion_level_desc")}
                     value={display.motionLevel ?? "flow10"}
@@ -2658,6 +4167,12 @@ function SystemSection({
                     ]}
                     onChange={(v) => void update("gui", "sync_notify_mode", v)}
                 />
+                <ToggleRow
+                    label={t("sys_local_playback_history")}
+                    desc={t("sys_local_playback_history_desc")}
+                    checked={cfg.local_playback_history}
+                    onChange={(v) => update("gui", "local_playback_history", v)}
+                />
             </div>
 
             {/* Local service */}
@@ -2692,6 +4207,13 @@ function SystemSection({
                         { value: "nightly", label: t("cfg_update_channel_nightly") },
                     ]}
                     onChange={(v) => {
+                        // A check in flight describes the old
+                        // channel; its verdict must not land as
+                        // the new channel's. Invalidating also
+                        // strands its `finally`, so clear the
+                        // checking state here.
+                        checkUpdateSeqRef.current.invalidate();
+                        setChecking(false);
                         setUpdateResult(null);
                         void update("gui", "update_channel", v);
                     }}
@@ -2773,6 +4295,7 @@ function SystemSection({
                             {updateResult.has_update && (
                                 <button
                                     className="update-result-install"
+                                    disabled={updateGateBusy}
                                     onClick={() => void doInstallUpdate()}
                                 >
                                     {t("cfg_update_install")}
@@ -2805,6 +4328,7 @@ function SystemSection({
                     value={cfg.log_max_size_mb}
                     min={LOG_MAX_SIZE_MIN}
                     max={LOG_MAX_SIZE_MAX}
+                    unit="MB"
                     onCommit={(v) => update("dev", "log_max_size_mb", v)}
                     onClamp={(bound) =>
                         addToast(
@@ -2820,6 +4344,7 @@ function SystemSection({
                     value={cfg.log_max_files}
                     min={1}
                     max={LOG_MAX_FILES_MAX}
+                    unit={t("unit_files")}
                     onCommit={(v) => update("dev", "log_max_files", v)}
                     onClamp={(bound) => {
                         if (bound === "max") addToast(t("sys_log_max_files_capped"));
@@ -2924,10 +4449,35 @@ function useSyncAuth(
     addToast: (msg: string, err?: boolean) => void,
     t: ReturnType<typeof useI18n>,
     isComplete: boolean,
+    gate: SharedGate,
 ) {
-    const [busy, setBusy] = useState(false);
-    const [testing, setTesting] = useState(false);
+    const [busyLocal, setBusy] = useState(false);
+    const [testingLocal, setTesting] = useState(false);
     const [confirmRefresh, setConfirmRefresh] = useState(false);
+    const gateOwner = useConfigGateOwner();
+    // Rendered twin of the module-level auth gate: a flow started
+    // by a previous mount (navigation roundtrip) still disables
+    // this mount's buttons, and restore/reset refuse behind it
+    // via acquire-all.
+    const gateBusy = useSharedGateBusy(gate);
+    const busy = busyLocal || gateBusy;
+    const testing = testingLocal || gateBusy;
+    // Acquire synchronously before the invoke; refuses while a
+    // restore/reset holds the config file (the auth write would
+    // land on the file being replaced), while any scalar patch
+    // is still shared-holding it (the probe reads the stored
+    // token/username, so a credential commit still in flight —
+    // including a previous mount's, whose pending promise this
+    // mount cannot await — would make the verdict describe the
+    // pre-commit values), or another flow holds this gate.
+    // Returns the gate generation acquired, or null on refusal:
+    // releases are generation-checked so a late finally cannot
+    // free a later flow's hold on the same gate.
+    const tryAcquireAuthGate = (): number | null =>
+        !isSharedGateOccupied(configFileGate) &&
+        tryAcquireSharedGate(gate, { owner: gateOwner })
+            ? gate.generation
+            : null;
 
     const onRefreshClick = async () => {
         try {
@@ -2944,8 +4494,17 @@ function useSyncAuth(
 
     const doRefresh = async () => {
         setConfirmRefresh(false);
+        const generation = tryAcquireAuthGate();
+        if (generation === null) {
+            addToast(t("cfg_write_in_progress"), true);
+            return;
+        }
         setBusy(true);
         try {
+            // Verify/open only — no token lands after this
+            // invoke returns (see the gate registry comment), so
+            // releasing here does not reopen a restore race: the
+            // pasted token commits through scalar update().
             const result = await invoke<string>(refreshCmd);
             addToast(
                 result === "AUTH_OPENED"
@@ -2955,15 +4514,28 @@ function useSyncAuth(
         } catch (e) {
             addToast(mapBackendError(e, t), true);
         } finally {
+            releaseSharedGateIfGeneration(gate, generation);
             setBusy(false);
         }
     };
 
-    const doTest = async () => {
+    const doTest = async (completeOverride?: boolean) => {
         // Incomplete config: point the user at the missing fields before any
-        // network round-trip.
-        if (!isComplete) {
+        // network round-trip. The override carries completeness
+        // recomputed after awaiting credential commits that were
+        // still in flight at click time (see BangumiSection):
+        // this closure's `isComplete` predates their landing.
+        if (!(completeOverride ?? isComplete)) {
             addToast(t("sync_incomplete"), true);
+            return;
+        }
+        // The probe reads the stored token, so it takes the
+        // same gate as the refresh flow: a token edit or restore
+        // mid-probe would make its verdict describe a token that
+        // is no longer stored.
+        const generation = tryAcquireAuthGate();
+        if (generation === null) {
+            addToast(t("cfg_write_in_progress"), true);
             return;
         }
         setTesting(true);
@@ -2980,6 +4552,7 @@ function useSyncAuth(
                 addToast(mapBackendError(e, t), true);
             }
         } finally {
+            releaseSharedGateIfGeneration(gate, generation);
             setTesting(false);
         }
     };
@@ -3062,6 +4635,7 @@ function BangumiTokenRow({
                     <input
                         className="input code token-input"
                         type={reveal ? "text" : "password"}
+                        disabled={busy || testing}
                         value={local}
                         placeholder={placeholder ?? ""}
                         autoComplete="off"
@@ -3071,12 +4645,15 @@ function BangumiTokenRow({
                             if (local !== value) onCommit(local);
                         }}
                         onKeyDown={(e) => {
+                            // IME composing: Enter/Escape belong to the IME.
+                            if (isImeComposing(e)) return;
                             if (e.key === "Enter") (e.target as HTMLInputElement).blur();
                         }}
                     />
                     <button
                         type="button"
                         className="token-reveal"
+                        disabled={busy || testing}
                         title={t("field_reveal")}
                         aria-label={t("field_reveal")}
                         aria-pressed={reveal}
@@ -3113,6 +4690,14 @@ interface GroupEntry {
 interface MapDragItem {
     group: string;
     idx: number;
+    // Entry text identity: the source index is re-resolved from
+    // this at drop time, so a list change mid-drag cannot make
+    // the drop move whatever now sits at the stale index.
+    entry: string;
+    // The drag's owner: only this pointer may steer or end it (a
+    // second touch, or a pen/mouse pair — isPrimary is per pointer
+    // type, so it alone cannot exclude those).
+    pointerId: number;
     startX: number;
     startY: number;
     el: HTMLElement;
@@ -3135,18 +4720,8 @@ function mapTargetAtPoint(x: number, y: number): { group: string; idx: number } 
     return null;
 }
 
-/** Parse `@GroupName@<dsl>` → {group, mapping}. Default group is `#`. */
-function parseMappingEntry(raw: string): { group: string; mapping: string } {
-    const m = /^@([^@]*)@(.+)$/.exec(raw);
-    if (m) return { group: m[1] || "#", mapping: m[2] };
-    return { group: "#", mapping: raw };
-}
-
-/** Encode back to storage format. Group `#` → bare mapping, others → `@Group@mapping`. */
-function fmtMappingEntry(group: string, mapping: string): string {
-    if (!group || group === "#") return mapping;
-    return `@${group}@${mapping}`;
-}
+// parseMappingEntry / fmtMappingEntry live in subjectMapLogic.ts
+// (percent-escaped group names, unit-tested there).
 
 /** Build ordered `GroupEntry[]` from the flat stored array. `#` is always first. */
 function parseGroups(items: string[]): GroupEntry[] {
@@ -3168,22 +4743,39 @@ function parseGroups(items: string[]): GroupEntry[] {
     return result;
 }
 
-/** Per-group add-row — owns its own input/error/checking state. */
+/**
+ * Per-group add-row — owns its own input/error state. The mutation
+ * gate itself is module-level (see `subjectMapMutationGate`),
+ * shared by every group's row and every other whole-table writer
+ * (drag commit, delete, import), because each persists a whole
+ * list built from the rendered snapshot: concurrent writers race
+ * last-writer-wins and the later write swallows the earlier edit.
+ */
 function GroupAddRow({
     allExisting,
     onAdd,
+    checkDisabled,
+    tryStartAdd,
+    finishAdd,
     pendingJump,
     onConsumeJump,
 }: {
     allExisting: string[];
-    onAdd: (canonical: string) => void;
+    // Returns the write's settlement so the gate stays closed until
+    // it lands; `false` means the write failed (already toasted by
+    // the caller) and the input is retained for a retry.
+    onAdd: (canonical: string) => void | boolean | Promise<void | boolean>;
+    // A mutation is in flight (or a drag is live): the check button
+    // is disabled, while typing the next entry stays possible.
+    checkDisabled: boolean;
+    tryStartAdd: () => boolean;
+    finishAdd: () => void;
     pendingJump?: MappingJumpIntent | null;
     onConsumeJump?: (seq: number) => void;
 }) {
     const t = useI18n();
     const [input, setInput] = useState(() => pendingJump?.prefill ?? "");
     const [error, setError] = useState<string | null>(null);
-    const [checking, setChecking] = useState(false);
     const [lastJumpSeq, setLastJumpSeq] = useState<number | null>(
         () => pendingJump?.seq ?? null,
     );
@@ -3213,25 +4805,47 @@ function GroupAddRow({
     }, [pendingJump, onConsumeJump]);
 
     const handleAdd = async () => {
-        const line = input.trim();
+        const submitted = input;
+        const line = submitted.trim();
         if (!line) {
             setError(t("map_err_empty"));
             return;
         }
-        setChecking(true);
+        // Acquired synchronously, before any await, so a same-tick
+        // second Enter (or Enter + click, another group's row, or
+        // an add racing a delete/import/drag commit) cannot start a
+        // concurrent validation/write pair. The refused submit
+        // retains its input untouched; it can be retried once the
+        // in-flight mutation settles, by which time it validates
+        // and writes against the fresh snapshot.
+        if (!tryStartAdd()) return;
         setError(null);
         try {
             const canonical = await invoke<string>("validate_bangumi_mapping", {
                 line,
                 existing: allExisting,
             });
-            onAdd(canonical);
-            setInput("");
+            // Held through the write, like TagListRow's gate: the
+            // config snapshot only refreshes once the write settles,
+            // so releasing after validation would still let the next
+            // mutation build (and persist) a list without this
+            // mapping.
+            const written = await onAdd(canonical);
+            if (written !== false) {
+                // Clear only what was submitted: text typed (or a
+                // jump prefill landed) while this add was in flight
+                // is the next entry, not this one's to erase.
+                setInput((prev) => (prev === submitted ? "" : prev));
+            }
         } catch (code) {
             const key = (typeof code === "string" ? code : "map_err_format") as I18nKey;
             setError(t(key));
         } finally {
-            setChecking(false);
+            // Runs even if this row unmounted mid-add (group
+            // collapsed, section navigated away): the gate is
+            // module-level, so it must not stay closed for whoever
+            // renders the map next.
+            finishAdd();
         }
     };
 
@@ -3248,12 +4862,14 @@ function GroupAddRow({
                         if (error) setError(null);
                     }}
                     onKeyDown={(e) => {
+                        // IME composing: Enter/Escape belong to the IME.
+                        if (isImeComposing(e)) return;
                         if (e.key === "Enter") void handleAdd();
                     }}
                 />
                 <button
                     className="btn btn-primary map-check"
-                    disabled={checking}
+                    disabled={checkDisabled}
                     onClick={() => void handleAdd()}
                 >
                     {t("map_check")}
@@ -3264,7 +4880,15 @@ function GroupAddRow({
     );
 }
 
-/** Grouped, reorderable list of provider→Bangumi subject mappings. */
+/**
+ * Grouped, reorderable list of provider→Bangumi subject mappings.
+ * Writers serialize on the module-level `subjectMapMutationGate`
+ * (see the registry at the top of this file): an add
+ * validation/write or seconds-long URL import outlives navigation
+ * away and back, and the remounted map keeps every writer
+ * disabled until the earlier write — and, if it belonged to a
+ * previous Settings mount, the snapshot reload — settles.
+ */
 function GroupedSubjectMap({
     label,
     desc,
@@ -3277,7 +4901,9 @@ function GroupedSubjectMap({
     label: string;
     desc?: string;
     items: string[];
-    onUpdate: (newItems: string[]) => void;
+    // Returns the write's settlement (`false` on failure) so the
+    // mutation gate can stay closed until the snapshot includes it.
+    onUpdate: (newItems: string[]) => void | boolean | Promise<void | boolean>;
     addToast: (msg: string, err?: boolean) => void;
     pendingMappingJump?: MappingJumpIntent | null;
     onConsumeMappingJump?: (seq: number) => void;
@@ -3291,7 +4917,6 @@ function GroupedSubjectMap({
     const [showNewGroup, setShowNewGroup] = useState(false);
     const [newGroupInput, setNewGroupInput] = useState("");
     const [preferImported, setPreferImported] = useState(false);
-    const [exportBusy, setExportBusy] = useState(false);
     const [importBusy, setImportBusy] = useState(false);
     const [showUrlInput, setShowUrlInput] = useState(false);
     const [urlInput, setUrlInput] = useState("");
@@ -3322,7 +4947,10 @@ function GroupedSubjectMap({
     const [deleteGroupTarget, setDeleteGroupTarget] = useState<string | null>(null);
     const [deleteItemTarget, setDeleteItemTarget] = useState<{
         groupName: string;
-        idx: number;
+        // Entry identity, not index: the list can change under
+        // the open confirm modal, and confirming must delete the
+        // entry the modal named, not its new neighbour.
+        entry: string;
     } | null>(null);
 
     // Briefly tracks which item was just copied (key = "group-idx").
@@ -3335,6 +4963,54 @@ function GroupedSubjectMap({
     );
     const [dragDelta, setDragDelta] = useState({ x: 0, y: 0 });
     const mapDragRef = useRef<MapDragItem | null>(null);
+
+    // Shared mutation gate for every whole-table writer — add,
+    // drag commit, delete, file/URL import — and for export, with
+    // `mutationBusy` as its rendered twin (disables every
+    // writer's affordance; export included, so a remount mid-
+    // export cannot start a mutation that mixes two table states
+    // into the exported file). The gate object is the synchronous
+    // authority: a same-tick second attempt must not start before
+    // the disabled state renders, and a writer started by a
+    // previous mount (before a navigation roundtrip) still blocks
+    // this mount's writers, through its settle reload. Writers
+    // and drags also exclude each other, since both persist a
+    // whole list built from the rendered snapshot. A restore/
+    // reset holds this gate too; `configFileGate` is checked as
+    // well so the refusal is explicit even if that ever changes.
+    const gateOwner = useConfigGateOwner();
+    const mutationBusy = useSharedGateBusy(subjectMapMutationGate);
+    const tryStartMutation = useCallback(
+        (kind: MappingMutationKind) =>
+            !isSharedGateBlocked(configFileGate) &&
+            tryStartMappingMutation(
+                subjectMapMutationGate,
+                kind,
+                mapDragRef.current !== null,
+                { owner: gateOwner },
+            ),
+        [gateOwner],
+    );
+    const finishMutation = useCallback(() => {
+        finishMappingMutation(subjectMapMutationGate);
+    }, []);
+    // Hold an already-acquired gate until a write settles; a
+    // synchronous write releases it in the same tick.
+    const holdMutationUntilSettled = useCallback(
+        (written: void | boolean | Promise<void | boolean>) => {
+            if (written instanceof Promise) {
+                void written.then(finishMutation, finishMutation);
+            } else {
+                finishMutation();
+            }
+        },
+        [finishMutation],
+    );
+    // Every writer affordance is disabled while a mutation is in
+    // flight or a drag is live; the gate remains the authority for
+    // same-tick / keyboard / second-pointer attempts that a
+    // disabled state cannot reach.
+    const writersDisabled = mutationBusy || dragItem !== null;
 
     // All group names to render — `#` always first.
     const allGroupNames = useMemo(() => {
@@ -3357,13 +5033,13 @@ function GroupedSubjectMap({
             const flat = newGroups.flatMap(({ name, mappings }) =>
                 mappings.map((m) => fmtMappingEntry(name, m)),
             );
-            onUpdate(flat);
+            return onUpdate(flat);
         },
         [onUpdate],
     );
 
-    const handleRemove = (groupName: string, idx: number) => {
-        setDeleteItemTarget({ groupName, idx });
+    const handleRemove = (groupName: string, entry: string) => {
+        setDeleteItemTarget({ groupName, entry });
     };
 
     const handleCopy = (text: string, key: string) => {
@@ -3375,14 +5051,29 @@ function GroupedSubjectMap({
 
     const doRemoveItem = () => {
         if (!deleteItemTarget) return;
-        const { groupName, idx } = deleteItemTarget;
-        setDeleteItemTarget(null);
+        // Whole-table writer like the rest: if an add/import/drag
+        // commit is in flight, this delete's snapshot predates it
+        // and landing last would swallow that edit (or be
+        // resurrected by it). Refusing keeps the confirmation open
+        // as the feedback — it can be confirmed again once the
+        // in-flight mutation settles, against the fresh snapshot
+        // (the message re-derives the entry from current groups).
+        const { groupName, entry } = deleteItemTarget;
         const cur = getGroupMappings(groupName);
+        const idx = mappingEntryIndex(cur, entry);
+        if (idx < 0) {
+            // Already gone (list changed under the modal): close
+            // without touching whatever replaced it.
+            setDeleteItemTarget(null);
+            return;
+        }
+        if (!tryStartMutation("delete")) return;
+        setDeleteItemTarget(null);
         const next = cur.filter((_, i) => i !== idx);
         const newGroups = groups
             .map((g) => (g.name === groupName ? { ...g, mappings: next } : g))
             .filter((g) => g.mappings.length > 0);
-        save(newGroups);
+        holdMutationUntilSettled(save(newGroups));
         if (groupName !== "#" && next.length === 0) {
             setExtraGroups((prev) =>
                 prev.includes(groupName) ? prev : [...prev, groupName],
@@ -3390,17 +5081,46 @@ function GroupedSubjectMap({
         }
     };
 
-    // Drag start: record source group + index.
-    const startMapDrag = (e: React.PointerEvent, group: string, idx: number) => {
+    // Drag start: record source group + index. Primary button of a
+    // primary pointer only, as with the tag/curtain drags: a
+    // right-click or a non-primary touch must not start a reorder,
+    // a second pointer must not steal a live drag, and no drag may
+    // start while a mutation write is in flight (its commit would
+    // be built from the pre-mutation snapshot). A fresh primary press
+    // reusing the live drag's pointerId proves that drag is a
+    // zombie whose pointerup was missed, so it is replaced rather
+    // than blocking this press. `.map-item` carries
+    // `touch-action: none`, so touch/pen drags are not claimed as
+    // scrolling (which would fire pointercancel mid-drag).
+    const startMapDrag = (
+        e: React.PointerEvent,
+        group: string,
+        idx: number,
+        entry: string,
+    ) => {
         if (
             (e.target as HTMLElement).closest(".map-item-remove") ||
             (e.target as HTMLElement).closest(".map-item-copy")
+        )
+            return;
+        if (
+            !canStartMappingDrag({
+                activePointerId: mapDragRef.current?.pointerId ?? null,
+                pointerId: e.pointerId,
+                isPrimary: e.isPrimary,
+                button: e.button,
+                mutationBusy:
+                    isSharedGateBlocked(subjectMapMutationGate) ||
+                    isSharedGateBlocked(configFileGate),
+            })
         )
             return;
         e.preventDefault();
         const item: MapDragItem = {
             group,
             idx,
+            entry,
+            pointerId: e.pointerId,
             startX: e.clientX,
             startY: e.clientY,
             el: e.currentTarget as HTMLElement,
@@ -3414,40 +5134,84 @@ function GroupedSubjectMap({
     // Window-level pointer listeners: active only while dragging.
     useEffect(() => {
         if (!dragItem) return;
+        // Abandon the drag without committing: pointercancel, window
+        // blur (Alt-Tab release never delivers pointerup), or a move
+        // proving the button was released outside the window. This
+        // drag takes no pointer capture, so a zombie left behind
+        // would steer on hover and block adds.
+        const cancelDrag = () => {
+            mapDragRef.current = null;
+            setDragItem(null);
+            setOverTarget(null);
+            setDragDelta({ x: 0, y: 0 });
+        };
         const onMove = (e: PointerEvent) => {
             const d = mapDragRef.current;
-            if (!d) return;
+            // Only the owning pointer steers — or, with its primary
+            // button already released, cancels — the drag. Another
+            // pointer's move must do neither.
+            const action = mappingDragMoveAction({
+                activePointerId: d?.pointerId,
+                pointerId: e.pointerId,
+                buttons: e.buttons,
+            });
+            if (action === "cancel") {
+                cancelDrag();
+                return;
+            }
+            if (action !== "track" || !d) return;
             setDragDelta({ x: e.clientX - d.startX, y: e.clientY - d.startY });
             setOverTarget(mapTargetAtPoint(e.clientX, e.clientY));
         };
         const onUp = (e: PointerEvent) => {
             const d = mapDragRef.current;
             if (!d) {
-                setDragItem(null);
-                setOverTarget(null);
-                setDragDelta({ x: 0, y: 0 });
+                cancelDrag();
                 return;
             }
+            // Owner's primary-button release only: another pointer's
+            // up, or a secondary button's release on the same mouse
+            // pointerId, must not drop the mapping.
+            if (
+                !isMappingDragRelease({
+                    activePointerId: d.pointerId,
+                    pointerId: e.pointerId,
+                    button: e.button,
+                })
+            )
+                return;
             const target = mapTargetAtPoint(e.clientX, e.clientY);
+            // Compute the drop's whole table first; nothing is
+            // written (or rendered as moved) until the mutation
+            // gate is held below.
+            let nextGroups: GroupEntry[] | null = null;
+            let applyExtraGroups: (() => void) | null = null;
             if (target) {
                 const srcMappings =
                     groups.find((g) => g.name === d.group)?.mappings ?? [];
-                if (target.group === d.group && target.idx !== d.idx) {
+                // Re-resolve the source by entry identity: the
+                // list may have changed mid-drag, and the stale
+                // index would move a different mapping. Gone
+                // entry abandons the drop.
+                const srcIdx = mappingEntryIndex(srcMappings, d.entry);
+                if (srcIdx < 0) {
+                    cancelDrag();
+                    return;
+                }
+                if (target.group === d.group && target.idx !== srcIdx) {
                     // Reorder within the same group.
                     const next = [...srcMappings];
-                    const [moved] = next.splice(d.idx, 1);
+                    const [moved] = next.splice(srcIdx, 1);
                     next.splice(target.idx, 0, moved);
-                    save(
-                        groups.map((g) =>
-                            g.name === d.group ? { ...g, mappings: next } : g,
-                        ),
+                    nextGroups = groups.map((g) =>
+                        g.name === d.group ? { ...g, mappings: next } : g,
                     );
                 } else if (target.group !== d.group) {
                     // Cross-group move.
                     const dstMappings =
                         groups.find((g) => g.name === target.group)?.mappings ?? [];
-                    const movedItem = srcMappings[d.idx];
-                    const newSrc = srcMappings.filter((_, i) => i !== d.idx);
+                    const movedItem = srcMappings[srcIdx];
+                    const newSrc = srcMappings.filter((_, i) => i !== srcIdx);
                     const newDst = [...dstMappings];
                     newDst.splice(Math.min(target.idx, newDst.length), 0, movedItem);
 
@@ -3471,29 +5235,58 @@ function GroupedSubjectMap({
                         ];
                     }
 
-                    if (d.group !== "#" && newSrc.length === 0) {
-                        setExtraGroups((prev) =>
-                            prev.includes(d.group) ? prev : [...prev, d.group],
-                        );
-                    }
-                    setExtraGroups((prev) => prev.filter((n) => n !== target.group));
-                    save(newGroups);
+                    const emptiedGroup =
+                        d.group !== "#" && newSrc.length === 0 ? d.group : null;
+                    const filledGroup = target.group;
+                    applyExtraGroups = () => {
+                        if (emptiedGroup) {
+                            setExtraGroups((prev) =>
+                                prev.includes(emptiedGroup)
+                                    ? prev
+                                    : [...prev, emptiedGroup],
+                            );
+                        }
+                        setExtraGroups((prev) => prev.filter((n) => n !== filledGroup));
+                    };
+                    nextGroups = newGroups;
                 }
             }
-            mapDragRef.current = null;
-            setDragItem(null);
-            setOverTarget(null);
-            setDragDelta({ x: 0, y: 0 });
+            cancelDrag();
+            // Acquire before saving, like TagListRow's
+            // reorder-commit, and hold until the drop's write
+            // settles: the snapshot only includes the new order
+            // once it lands, so an add, delete, import (or another
+            // drag) starting in between would persist a list built
+            // without it. Saving first and acquiring after would
+            // leave the write ungated whenever the gate turned out
+            // busy at drop time (e.g. a restore started by keyboard
+            // mid-drag), landing the stale table on the restored
+            // file; a refused acquire here abandons the drop
+            // unwritten instead.
+            if (nextGroups !== null && tryStartMutation("drag-commit")) {
+                applyExtraGroups?.();
+                holdMutationUntilSettled(save(nextGroups));
+            }
+        };
+        // pointercancel (browser claimed the gesture, pen left
+        // range, …) abandons the drag like blur — it is not a drop,
+        // so it must never commit the hovered order.
+        const onCancel = (e: PointerEvent) => {
+            if (isMappingDragPointer(mapDragRef.current?.pointerId, e.pointerId)) {
+                cancelDrag();
+            }
         };
         window.addEventListener("pointermove", onMove);
         window.addEventListener("pointerup", onUp);
-        window.addEventListener("pointercancel", onUp);
+        window.addEventListener("pointercancel", onCancel);
+        window.addEventListener("blur", cancelDrag);
         return () => {
             window.removeEventListener("pointermove", onMove);
             window.removeEventListener("pointerup", onUp);
-            window.removeEventListener("pointercancel", onUp);
+            window.removeEventListener("pointercancel", onCancel);
+            window.removeEventListener("blur", cancelDrag);
         };
-    }, [dragItem, groups, save]);
+    }, [dragItem, groups, save, tryStartMutation, holdMutationUntilSettled]);
 
     const handleAddToGroup = (groupName: string, canonical: string) => {
         const existingGroup = groups.find((g) => g.name === groupName);
@@ -3507,7 +5300,7 @@ function GroupedSubjectMap({
             newGroups = [...groups, { name: groupName, mappings: [canonical] }];
             setExtraGroups((prev) => prev.filter((n) => n !== groupName));
         }
-        save(newGroups);
+        return save(newGroups);
     };
 
     const handleDeleteGroup = (groupName: string) => {
@@ -3521,9 +5314,13 @@ function GroupedSubjectMap({
 
     const doDeleteGroup = () => {
         const name = deleteGroupTarget;
-        setDeleteGroupTarget(null);
         if (!name) return;
-        save(groups.filter((g) => g.name !== name));
+        // Gated like doRemoveItem: a refused delete keeps its
+        // confirmation open for a retry after the in-flight
+        // mutation settles, instead of swallowing that edit.
+        if (!tryStartMutation("delete")) return;
+        setDeleteGroupTarget(null);
+        holdMutationUntilSettled(save(groups.filter((g) => g.name !== name)));
     };
 
     const handleCreateGroup = () => {
@@ -3536,18 +5333,36 @@ function GroupedSubjectMap({
     };
 
     const handleExport = async () => {
-        setExportBusy(true);
+        // Export reads the table as it stands, so it takes the
+        // same module-level gate as every writer: starting one
+        // while a mutation is in flight would silently export the
+        // pre-write table, and a mutation starting mid-export —
+        // from a remount that never saw the export begin, when the
+        // busy state was component-local — would mix two table
+        // states into the file. The button is disabled while the
+        // gate is held; this is the authority for attempts a
+        // disabled state cannot reach.
+        if (!tryStartMutation("export")) return;
         try {
             const ok = await invoke<boolean>("export_bangumi_map");
             if (ok) addToast(t("map_export_done"));
         } catch (e) {
             addToast(String(e), true);
         } finally {
-            setExportBusy(false);
+            finishMutation();
         }
     };
 
+    // Imports are whole-table writers: the backend merges into the
+    // table as it stands when the import starts, so the mutation
+    // gate is taken before the file dialog / network fetch and
+    // held until the merged table's write settles. Without it, an
+    // edit made during a seconds-long URL import (or a second,
+    // overlapping import) was silently overwritten by whichever
+    // import landed last. A refused import retains its input and
+    // can be retried once the in-flight mutation settles.
     const handleImport = async () => {
+        if (!tryStartMutation("import")) return;
         setImportBusy(true);
         try {
             const result = await invoke<{
@@ -3556,24 +5371,35 @@ function GroupedSubjectMap({
                 replaced: number;
             } | null>("import_bangumi_map", { preferImported });
             if (result) {
-                onUpdate(result.subject_map);
-                addToast(
-                    t("map_import_done", {
-                        added: result.added,
-                        replaced: result.replaced,
-                    }),
-                );
+                // Await the write before claiming success: on
+                // failure `update` already toasted the error, and
+                // the gate must stay closed until it settles.
+                const written = await onUpdate(result.subject_map);
+                if (written !== false) {
+                    addToast(
+                        t("map_import_done", {
+                            added: result.added,
+                            replaced: result.replaced,
+                        }),
+                    );
+                }
             }
         } catch (e) {
             addToast(String(e), true);
         } finally {
             setImportBusy(false);
+            finishMutation();
         }
     };
 
     const handleImportUrl = async () => {
-        const trimmed = urlInput.trim();
+        const submitted = urlInput;
+        const trimmed = submitted.trim();
         if (!trimmed) return;
+        // Enter in the URL input reaches here even while an export
+        // is running (only the confirm button is disabled then);
+        // the gate refuses it like any other writer.
+        if (!tryStartMutation("import")) return;
         setUrlBusy(true);
         try {
             const result = await invoke<{
@@ -3581,19 +5407,28 @@ function GroupedSubjectMap({
                 added: number;
                 replaced: number;
             }>("import_bangumi_map_url", { url: trimmed, preferImported });
-            onUpdate(result.subject_map);
-            addToast(
-                t("map_import_done", {
-                    added: result.added,
-                    replaced: result.replaced,
-                }),
-            );
-            setShowUrlInput(false);
-            setUrlInput("");
+            const written = await onUpdate(result.subject_map);
+            if (written !== false) {
+                addToast(
+                    t("map_import_done", {
+                        added: result.added,
+                        replaced: result.replaced,
+                    }),
+                );
+                setShowUrlInput(false);
+                // Clear only what was submitted, like the add-row:
+                // text typed while the import ran is the next URL,
+                // not this one's to erase. (The input is disabled
+                // while busy; this also covers a remount's input.)
+                setUrlInput((prev) => (prev === submitted ? "" : prev));
+            }
+            // On write failure the URL row stays open with its
+            // input intact for a retry; `update` toasted the error.
         } catch (e) {
             addToast(String(e), true);
         } finally {
             setUrlBusy(false);
+            finishMutation();
         }
     };
 
@@ -3608,14 +5443,14 @@ function GroupedSubjectMap({
                 <div className="map-toolbar">
                     <button
                         className="btn"
-                        disabled={exportBusy}
+                        disabled={writersDisabled}
                         onClick={() => void handleExport()}
                     >
                         {t("map_export")}
                     </button>
                     <button
                         className="btn"
-                        disabled={importBusy}
+                        disabled={importBusy || writersDisabled}
                         onClick={() => void handleImport()}
                     >
                         {importBusy ? t("cfg_importing") : t("map_import")}
@@ -3632,6 +5467,7 @@ function GroupedSubjectMap({
                             <input
                                 type="checkbox"
                                 checked={preferImported}
+                                disabled={writersDisabled}
                                 onChange={(e) => setPreferImported(e.target.checked)}
                             />
                             <span className="toggle-track">
@@ -3652,8 +5488,11 @@ function GroupedSubjectMap({
                             type="url"
                             placeholder={t("map_import_url_placeholder")}
                             value={urlInput}
+                            disabled={urlBusy}
                             onChange={(e) => setUrlInput(e.target.value)}
                             onKeyDown={(e) => {
+                                // IME composing: Enter/Escape belong to the IME.
+                                if (isImeComposing(e)) return;
                                 if (e.key === "Enter") void handleImportUrl();
                                 if (e.key === "Escape") {
                                     setShowUrlInput(false);
@@ -3664,7 +5503,7 @@ function GroupedSubjectMap({
                         />
                         <button
                             className="btn btn-primary"
-                            disabled={urlBusy || !urlInput.trim()}
+                            disabled={urlBusy || writersDisabled || !urlInput.trim()}
                             onClick={() => void handleImportUrl()}
                         >
                             {urlBusy ? t("cfg_importing") : t("map_import_url_confirm")}
@@ -3698,7 +5537,21 @@ function GroupedSubjectMap({
                             >
                                 <div
                                     className="map-group-header map-group-header-clickable"
+                                    role="button"
+                                    tabIndex={0}
+                                    aria-expanded={!isCollapsed}
                                     onClick={toggleCollapse}
+                                    onKeyDown={(e) => {
+                                        // The delete button inside is its
+                                        // own keyboard target; only keys
+                                        // on the header itself toggle.
+                                        if (e.target !== e.currentTarget) return;
+                                        if (isImeComposing(e)) return;
+                                        if (e.key === "Enter" || e.key === " ") {
+                                            e.preventDefault();
+                                            toggleCollapse();
+                                        }
+                                    }}
                                 >
                                     <span className="map-group-chevron">
                                         {isCollapsed ? "▶" : "▼"}
@@ -3717,6 +5570,7 @@ function GroupedSubjectMap({
                                         <button
                                             className="map-group-delete"
                                             title={t("map_group_delete")}
+                                            disabled={writersDisabled}
                                             onClick={(e) => {
                                                 e.stopPropagation();
                                                 handleDeleteGroup(groupName);
@@ -3754,7 +5608,7 @@ function GroupedSubjectMap({
                                                             : undefined
                                                     }
                                                     onPointerDown={(e) =>
-                                                        startMapDrag(e, groupName, idx)
+                                                        startMapDrag(e, groupName, idx, m)
                                                     }
                                                 >
                                                     <span className="map-drag-handle">
@@ -3807,8 +5661,9 @@ function GroupedSubjectMap({
                                                     <button
                                                         className="map-item-remove"
                                                         title={t("map_remove")}
+                                                        disabled={writersDisabled}
                                                         onClick={() =>
-                                                            handleRemove(groupName, idx)
+                                                            handleRemove(groupName, m)
                                                         }
                                                     >
                                                         ×
@@ -3825,6 +5680,9 @@ function GroupedSubjectMap({
                                         onAdd={(canonical) =>
                                             handleAddToGroup(groupName, canonical)
                                         }
+                                        checkDisabled={writersDisabled}
+                                        tryStartAdd={() => tryStartMutation("add")}
+                                        finishAdd={finishMutation}
                                         pendingJump={
                                             isDefault ? pendingMappingJump : null
                                         }
@@ -3848,6 +5706,8 @@ function GroupedSubjectMap({
                             autoFocus
                             onChange={(e) => setNewGroupInput(e.target.value)}
                             onKeyDown={(e) => {
+                                // IME composing: Enter/Escape belong to the IME.
+                                if (isImeComposing(e)) return;
                                 if (e.key === "Enter") handleCreateGroup();
                                 if (e.key === "Escape") {
                                     setNewGroupInput("");
@@ -3897,10 +5757,7 @@ function GroupedSubjectMap({
                 <ConfirmModal
                     title={t("map_item_delete_title")}
                     message={t("map_item_delete_confirm", {
-                        entry:
-                            getGroupMappings(deleteItemTarget.groupName)[
-                                deleteItemTarget.idx
-                            ] ?? "",
+                        entry: deleteItemTarget.entry,
                     })}
                     confirmLabel={t("cfg_delete")}
                     cancelLabel={t("cache_confirm_cancel")}
@@ -3926,7 +5783,7 @@ function BangumiSection({
     onConsumeMappingJump,
 }: {
     cfg: ConfigDto;
-    update: (s: string, k: string, v: unknown) => void;
+    update: UpdateFn;
     addToast: (msg: string, err?: boolean) => void;
     pendingMappingJump?: MappingJumpIntent | null;
     onConsumeMappingJump?: (seq: number) => void;
@@ -3942,7 +5799,54 @@ function BangumiSection({
         addToast,
         t,
         complete,
+        bangumiAuthGate,
     );
+    // Credential commits (username / token / enable_host) still
+    // in flight, by their update() promise. The natural
+    // paste-then-test sequence blurs the field first, starting
+    // the scalar patch, then clicks test while it is still
+    // landing: probing then would read the pre-commit token
+    // and fail a correct new one, and the completeness check
+    // would still see the empty username. Test/refresh await
+    // these first; a previous mount's commit cannot be awaited
+    // here, so the auth gate acquisition additionally refuses
+    // behind any shared hold on the config-file gate.
+    const pendingCredentialCommitsRef = useRef(
+        new Map<Promise<boolean>, { key: string; value: string }>(),
+    );
+    const commitCredential = (key: string, value: string): Promise<boolean> => {
+        const promise = update("bangumi", key, value);
+        pendingCredentialCommitsRef.current.set(promise, { key, value });
+        const forget = () => pendingCredentialCommitsRef.current.delete(promise);
+        void promise.then(forget, forget);
+        return promise;
+    };
+    // Wait out every tracked commit (including any started
+    // while waiting) and report completeness as it stands once
+    // they have landed, merging successful commits over this
+    // render's cfg — the setCfg from a landing patch may not
+    // have re-rendered yet when the await resumes.
+    const afterCredentialCommits = async (): Promise<boolean> => {
+        const committed: Record<string, string> = {
+            username: cfg.bangumi_username,
+            access_token: cfg.bangumi_access_token,
+            enable_host: cfg.bangumi_enable_host,
+        };
+        while (pendingCredentialCommitsRef.current.size > 0) {
+            const entries = [...pendingCredentialCommitsRef.current.entries()];
+            const results = await Promise.all(
+                entries.map(([promise]) => promise.catch(() => false)),
+            );
+            entries.forEach(([, meta], i) => {
+                if (results[i]) committed[meta.key] = meta.value;
+            });
+        }
+        return (
+            committed.access_token.trim() !== "" &&
+            committed.username.trim() !== "" &&
+            committed.enable_host.trim() !== ""
+        );
+    };
     // The token description carries the bgm.tv generator link; render it as a
     // real anchor so it opens in the system browser instead of the WebView.
     const tokenDesc = (() => {
@@ -3975,6 +5879,15 @@ function BangumiSection({
                     checked={cfg.bangumi_enabled}
                     onChange={(v) => update("bangumi", "enabled", v)}
                 />
+                <InputRow
+                    label={t("sys_bangumi_user")}
+                    desc={t("sys_bangumi_user_desc")}
+                    value={cfg.bangumi_username}
+                    placeholder={t("sys_bangumi_user_placeholder")}
+                    mono
+                    disabled={auth.busy || auth.testing}
+                    onCommit={(v) => commitCredential("username", v)}
+                />
                 <BangumiTokenRow
                     label={t("sys_bangumi_token")}
                     desc={tokenDesc}
@@ -3982,44 +5895,28 @@ function BangumiSection({
                     placeholder={t("sys_bangumi_token_placeholder")}
                     testing={auth.testing}
                     busy={auth.busy}
-                    onCommit={(v) => update("bangumi", "access_token", v)}
-                    onTest={() => void auth.doTest()}
+                    onCommit={(v) => commitCredential("access_token", v)}
+                    onTest={() =>
+                        void afterCredentialCommits().then((completeNow) =>
+                            auth.doTest(completeNow),
+                        )
+                    }
                     onRefresh={() => void auth.onRefreshClick()}
                 />
-                <TagListRow
-                    label={t("sys_bangumi_host")}
-                    desc={t("sys_bangumi_host_desc")}
-                    tags={parseHostList(cfg.bangumi_enable_host)}
+                <HostScopeRow
+                    gateKey="bangumi.enable_host"
+                    label={t("sync_host_scope")}
+                    desc={t("sync_host_scope_desc")}
+                    customLabel={t("sys_bangumi_host")}
+                    customDesc={t("sys_bangumi_host_desc")}
+                    rawHost={cfg.bangumi_enable_host}
                     placeholder={t("sys_bangumi_host_placeholder")}
-                    onAdd={(tag) =>
-                        update(
-                            "bangumi",
-                            "enable_host",
-                            [...parseHostList(cfg.bangumi_enable_host), tag].join(", "),
-                        )
-                    }
-                    onRemove={(i) =>
-                        update(
-                            "bangumi",
-                            "enable_host",
-                            parseHostList(cfg.bangumi_enable_host)
-                                .filter((_, j) => j !== i)
-                                .join(", "),
-                        )
-                    }
+                    onCommit={(next) => commitCredential("enable_host", next)}
                 />
             </div>
 
             <div className="sec-k">{t("bgm_group_sync")}</div>
             <div className="settings-group">
-                <InputRow
-                    label={t("sys_bangumi_user")}
-                    desc={t("sys_bangumi_user_desc")}
-                    value={cfg.bangumi_username}
-                    placeholder={t("sys_bangumi_user_placeholder")}
-                    mono
-                    onCommit={(v) => update("bangumi", "username", v)}
-                />
                 <ToggleRow
                     label={t("sys_bangumi_private")}
                     desc={t("sys_bangumi_private_desc")}
@@ -4068,16 +5965,20 @@ function BangumiSection({
                     checked={cfg.bangumi_allow_duplicate}
                     onChange={(v) => update("bangumi", "allow_duplicate", v)}
                 />
-                <NumberRow
-                    label={t("sys_bangumi_dup_throttle")}
-                    desc={t("sys_bangumi_dup_throttle_desc")}
-                    value={cfg.bangumi_duplicate_throttle_secs}
-                    min={DUP_THROTTLE_MIN}
-                    max={DUP_THROTTLE_MAX}
-                    disabled={!cfg.bangumi_allow_duplicate}
-                    onCommit={(v) => update("bangumi", "duplicate_throttle_secs", v)}
-                    onClamp={() => addToast(t("sys_bangumi_dup_throttle_invalid"), true)}
-                />
+                {cfg.bangumi_allow_duplicate && (
+                    <NumberRow
+                        label={t("sys_bangumi_dup_throttle")}
+                        desc={t("sys_bangumi_dup_throttle_desc")}
+                        value={cfg.bangumi_duplicate_throttle_secs}
+                        min={DUP_THROTTLE_MIN}
+                        max={DUP_THROTTLE_MAX}
+                        unit="s"
+                        onCommit={(v) => update("bangumi", "duplicate_throttle_secs", v)}
+                        onClamp={() =>
+                            addToast(t("sys_bangumi_dup_throttle_invalid"), true)
+                        }
+                    />
+                )}
             </div>
 
             <div className="sec-k">{t("bgm_group_mapping")}</div>
@@ -4124,7 +6025,13 @@ function BangumiSection({
                     message={t("sync_refresh_confirm_message")}
                     confirmLabel={t("sync_refresh_confirm_ok")}
                     cancelLabel={t("cache_confirm_cancel")}
-                    onConfirm={() => void auth.doRefresh()}
+                    onConfirm={() => {
+                        // Same wait as test: the verify must read
+                        // the token the user just pasted, not the
+                        // one its blur commit is replacing.
+                        auth.setConfirmRefresh(false);
+                        void afterCredentialCommits().then(() => auth.doRefresh());
+                    }}
                     onCancel={() => auth.setConfirmRefresh(false)}
                 />
             )}
@@ -4141,6 +6048,14 @@ const TMDB_EXAMPLE_KEY = "C2ZNPRRG8GPQXMKB9MUOHO2NWIPPLJSJ";
 
 // ── Trakt ──────────────────────────────────────────────────────────────────────
 
+interface TraktPendingAuth {
+    epoch: number;
+    user_code: string;
+    verification_url: string;
+    activation_url: string;
+    expires_at_ms: number;
+}
+
 /** Account/credential status reported by `get_trakt_account_status`. */
 interface TraktAccountStatus {
     has_builtin_client_id: boolean;
@@ -4148,10 +6063,12 @@ interface TraktAccountStatus {
     has_effective_client_id: boolean;
     authorized: boolean;
     username: string | null;
+    pending_auth?: TraktPendingAuth | null;
 }
 
 /** Payload returned by `start_trakt_device_auth`. */
 interface TraktDeviceAuthStart {
+    epoch: number;
     user_code: string;
     verification_url: string;
     activation_url: string;
@@ -4161,6 +6078,7 @@ interface TraktDeviceAuthStart {
 
 /** Payload of the `trakt-device-auth-status` Tauri event. */
 interface TraktDeviceAuthStatus {
+    epoch?: number;
     status: "authorized" | "expired" | "denied" | "cancelled" | "error";
     username?: string | null;
     error?: string | null;
@@ -4182,13 +6100,26 @@ function readCachedTraktUsername(): string | null {
     }
 }
 
-function writeCachedTraktUsername(username: string | null): void {
-    try {
-        if (username) localStorage.setItem(TRAKT_USERNAME_CACHE_KEY, username);
-        else localStorage.removeItem(TRAKT_USERNAME_CACHE_KEY);
-    } catch {
-        /* ignore storage failures */
-    }
+// Module-level sequence ordering every cache writer across
+// mounts (see traktUsernameCacheGuard.ts): a refresh captures it
+// on entry and writes only while it is unmoved; terminal
+// verdicts write unconditionally and credential settlements
+// invalidate, so a stale refresh from a previous mount can
+// never resurrect the previous account's name.
+const traktUsernameCacheGuard = createTraktUsernameCacheGuard();
+
+function writeCachedTraktUsername(
+    username: string | null,
+    capturedSeq?: number,
+): boolean {
+    return traktUsernameCacheGuard.tryWrite(capturedSeq, () => {
+        try {
+            if (username) localStorage.setItem(TRAKT_USERNAME_CACHE_KEY, username);
+            else localStorage.removeItem(TRAKT_USERNAME_CACHE_KEY);
+        } catch {
+            /* ignore storage failures */
+        }
+    });
 }
 
 function ChevronIcon({ open }: { open: boolean }) {
@@ -4214,6 +6145,15 @@ function ChevronIcon({ open }: { open: boolean }) {
     );
 }
 
+/**
+ * Trakt settings. Credential writes serialize on the module-level
+ * `traktCredentialGate` (see the registry at the top of this
+ * file): a Client ID/Secret save or built-in switch outlives
+ * navigation away and back, and the remounted section keeps
+ * credential inputs disabled while login/switch queue behind the
+ * earlier write and drain (or drop, if it failed) once it — and,
+ * for a previous mount's write, the snapshot reload — settles.
+ */
 function TraktSection({
     cfg,
     update,
@@ -4221,9 +6161,9 @@ function TraktSection({
     reloadConfig,
 }: {
     cfg: ConfigDto;
-    update: (s: string, k: string, v: unknown) => void;
+    update: UpdateFn;
     addToast: (msg: string, err?: boolean) => void;
-    reloadConfig: () => Promise<void>;
+    reloadConfig: () => Promise<boolean | void>;
 }) {
     const t = useI18n();
     const [acct, setAcct] = useState<TraktAccountStatus | null>(null);
@@ -4236,8 +6176,168 @@ function TraktSection({
     const [advancedOpen, setAdvancedOpen] = useState(false);
     const [testing, setTesting] = useState(false);
     const [switching, setSwitching] = useState(false);
+    const [savingClientId, setSavingClientId] = useState(false);
+    // UI/drain twin of the credential gate for a client_secret save;
+    // the gate itself is the module-level traktCredentialGate,
+    // shared with the Client ID save and the built-in switch below
+    // and surviving navigation away and back mid-write.
+    // `credentialBusy` is its rendered twin for this mount.
+    const [savingClientSecret, setSavingClientSecret] = useState(false);
+    const gateOwner = useConfigGateOwner();
+    const credentialBusy = useSharedGateBusy(traktCredentialGate);
+    // Rendered twin of the config-file gate: login/switch also
+    // queue while it alone is held (backup/delete), so the drain
+    // below must wait it out too — see the drain effect.
+    const configFileBusy = useSharedGateBusy(configFileGate);
+    // Rendered twin of the auth gate: the queue drain waits it
+    // out too — a login popped into a busy auth gate (a flow a
+    // previous mount started, whose awaiting state this mount
+    // has not restored yet) would be silently swallowed by
+    // startLogin's duplicate guard.
+    const authBusy = useSharedGateBusy(traktAuthGate);
+    // Acquire the credential gate for a write this mount starts.
+    // Refuses while a previous mount's settled write is still
+    // reloading the snapshot (the write would be based on stale
+    // credentials) and while a restore/reset holds the file;
+    // callers queue (switch/login) or retain their input (saves)
+    // exactly as when the gate itself is held.
+    const tryAcquireCredentialGate = useCallback(
+        () =>
+            !isSharedGateBlocked(configFileGate) &&
+            !traktCredentialGate.reloadPending &&
+            tryAcquireSharedGate(traktCredentialGate, { owner: gateOwner }),
+        [gateOwner],
+    );
     const [invalidClient, setInvalidClient] = useState(false);
     const authGenRef = useRef(0);
+    const accountReqRef = useRef(0);
+    // Actions clicked while a credential write is in flight, in click
+    // order and visible in the UI; a second action never overwrites the
+    // first silently.
+    const [pendingQueue, setPendingQueue] = useState<TraktPendingAction[]>([]);
+    // Synchronous mirror of the drain's local guards. The drain
+    // timer rechecks the two gates, but a manual login/switch
+    // starting after the effect ran (before its cleanup/render)
+    // sets `starting`/`switching` only as state — the timer
+    // could pop the head and hand it to a handler whose guard
+    // then silently swallows it. Handlers set this ref
+    // synchronously; render re-mirrors it from state.
+    const drainGuardRef = useRef({
+        starting: false,
+        awaiting: false,
+        switching: false,
+        saving: false,
+    });
+    useEffect(() => {
+        drainGuardRef.current = {
+            starting,
+            awaiting,
+            switching,
+            saving: savingClientId || savingClientSecret,
+        };
+    });
+    // Synchronous mirror of the queue: failure settlement and the
+    // unmount notice below must see actions queued in the same tick,
+    // before React has rendered them. Every mutation goes through
+    // replacePendingQueue so the mirror can never lag the state.
+    const pendingQueueRef = useRef<TraktPendingAction[]>([]);
+    const queuedActionLabel = useCallback(
+        (action: TraktPendingAction) =>
+            action === "login" ? t("trakt_login") : t("trakt_switch_builtin"),
+        [t],
+    );
+    // Gate generation the current queue is waiting behind. The
+    // mount that started that write drops only its own queue when
+    // it fails; a queue formed by a later mount (navigation
+    // roundtrip mid-write) is invalidated by the drain effect
+    // comparing this against the gate's failed generation.
+    const queuedDuringGenerationRef = useRef<number | null>(null);
+    const replacePendingQueue = useCallback((next: TraktPendingAction[]) => {
+        pendingQueueRef.current = next;
+        if (next.length === 0) queuedDuringGenerationRef.current = null;
+        setPendingQueue(next);
+    }, []);
+    const enqueuePendingAction = useCallback(
+        (action: TraktPendingAction) => {
+            if (isSharedGateBlocked(traktCredentialGate)) {
+                queuedDuringGenerationRef.current = traktCredentialGate.generation;
+            }
+            replacePendingQueue(enqueueTraktAction(pendingQueueRef.current, action));
+        },
+        [replacePendingQueue],
+    );
+    // Invalidate every queued action with a visible notice. Used when
+    // the credential write they waited behind failed (they were clicked
+    // for the credential state that write was meant to produce, and
+    // must not run against the one still on disk) and for the explicit
+    // cancel button.
+    // False after unmount: the unmount notice below already reported
+    // the dropped queue, so a credential write settling afterwards
+    // must not toast the same drop a second time.
+    const traktMountedRef = useRef(true);
+    const dropPendingQueue = useCallback(
+        (error: boolean) => {
+            const { queue, dropped } = settleTraktQueueAfterCredentialWrite(
+                pendingQueueRef.current,
+                false,
+            );
+            if (dropped.length === 0) return;
+            replacePendingQueue(queue);
+            if (!traktMountedRef.current) return;
+            addToast(
+                t("trakt_queued_dropped", {
+                    action: dropped.map(queuedActionLabel).join(" → "),
+                }),
+                error,
+            );
+        },
+        [addToast, queuedActionLabel, replacePendingQueue, t],
+    );
+    const queuedDropTimerRef = useRef<number | null>(null);
+    const queuedNoticeRef = useRef({ addToast, queuedActionLabel, t });
+    useEffect(() => {
+        queuedNoticeRef.current = { addToast, queuedActionLabel, t };
+    }, [addToast, queuedActionLabel, t]);
+    useEffect(() => {
+        traktMountedRef.current = true;
+        // StrictMode remounts immediately; cancelling the pending
+        // notice here keeps the dev double-mount from false-firing.
+        if (queuedDropTimerRef.current !== null) {
+            window.clearTimeout(queuedDropTimerRef.current);
+            queuedDropTimerRef.current = null;
+        }
+        return () => {
+            traktMountedRef.current = false;
+            const dropped = pendingQueueRef.current;
+            if (dropped.length === 0) return;
+            queuedDropTimerRef.current = window.setTimeout(() => {
+                const notice = queuedNoticeRef.current;
+                notice.addToast(
+                    notice.t("trakt_queued_dropped", {
+                        action: dropped.map(notice.queuedActionLabel).join(" → "),
+                    }),
+                    true,
+                );
+            }, 0);
+        };
+        // Mount/unmount only; latest values ride the refs above.
+    }, []);
+    const cancelPendingQueue = useCallback(() => {
+        dropPendingQueue(false);
+    }, [dropPendingQueue]);
+    // Settles when an in-flight cancel reaches the backend; account
+    // refreshes wait for it so they cannot revive the waiting UI from a
+    // pre-cancel pending_auth snapshot.
+    const cancelBarrierRef = useRef<Promise<void> | null>(null);
+    const lastClientIdRef = useRef(cfg.trakt_client_id);
+
+    // A previous client_id error cannot survive an authoritative config change
+    // (including a change persisted before a cleanup error was returned).
+    useEffect(() => {
+        if (lastClientIdRef.current === cfg.trakt_client_id) return;
+        lastClientIdRef.current = cfg.trakt_client_id;
+        setInvalidClient(false);
+    }, [cfg.trakt_client_id]);
 
     // Latest `has_builtin_client_id`, readable from async handlers without
     // re-subscribing the device-auth event listener every time the account
@@ -4246,6 +6346,14 @@ function TraktSection({
     useEffect(() => {
         hasBuiltinRef.current = acct?.has_builtin_client_id !== false;
     }, [acct]);
+
+    // Latest configured Client ID, readable from the device-auth event
+    // listener without re-subscribing (which would briefly drop events) every
+    // time the config refreshes.
+    const traktClientIdRef = useRef(cfg.trakt_client_id);
+    useEffect(() => {
+        traktClientIdRef.current = cfg.trakt_client_id;
+    }, [cfg.trakt_client_id]);
 
     /**
      * Wording for a rejected Client ID. Only promise the one-click switch to
@@ -4265,22 +6373,125 @@ function TraktSection({
     // validates the token and re-fetches the username; offline, the backend
     // still reports the stored connection instead of "disconnected".
     const refreshAccount = useCallback(async (refresh = false) => {
+        const req = ++accountReqRef.current;
+        // Cache-write ticket for this read (module-level, so it
+        // orders against other mounts' writers too).
+        const cacheSeq = traktUsernameCacheGuard.capture();
+        const gen = authGenRef.current;
+        // The flow this read can speak for: only a flow already
+        // awaiting when the read started. A read that began
+        // during the start invoke may snapshot the backend
+        // before pending registration and must not conclude the
+        // flow is gone.
+        const flowAtRead = traktAuthFlow;
+        const awaitingAtRead = flowAtRead?.phase === "awaiting";
         try {
+            // A refresh racing a cancel must read post-cancel state, not
+            // restore pending_auth the user just cancelled.
+            if (cancelBarrierRef.current) await cancelBarrierRef.current;
             const status = await invoke<TraktAccountStatus>("get_trakt_account_status", {
                 refresh,
             });
+            if (req !== accountReqRef.current) return;
+            // A credential switch / cancel / new login bumped the
+            // generation while this read was in flight: the whole
+            // snapshot (authorized, username, pending) predates
+            // it and must not be applied over the newer state.
+            if (gen !== authGenRef.current) return;
             setAcct(status);
             if (status.authorized) {
-                if (status.username) {
-                    writeCachedTraktUsername(status.username);
+                if (
+                    status.username &&
+                    writeCachedTraktUsername(status.username, cacheSeq)
+                ) {
                     setCachedUsername(status.username);
                 }
-            } else {
-                writeCachedTraktUsername(null);
+            } else if (writeCachedTraktUsername(null, cacheSeq)) {
                 setCachedUsername(null);
+            }
+            // Re-authorizing an already connected account keeps `authorized: true`
+            // while a new device flow is active, so pending_auth restoration must
+            // stay independent of `status.authorized`. But a snapshot taken
+            // before a cancel / credential switch (generation changed while
+            // in flight) must not revive or clear the waiting UI.
+            {
+                // A pending snapshot only speaks for the tracked
+                // flow if it names that flow: a read that started
+                // while a new flow's start invoke was in flight
+                // can snapshot the superseded flow's pending
+                // entry and land after the new flow entered
+                // awaiting with its own epoch. Adopting then
+                // would overwrite the live epoch/expires/code
+                // with the dead flow's, and the live flow's
+                // terminal event would be ignored as an epoch
+                // mismatch, wedging the gate. An unknown epoch
+                // (tracker not yet told, e.g. after a remount)
+                // still adopts — that is how it learns.
+                const pending = status.pending_auth;
+                const pendingIsLiveFlow =
+                    !flowAtRead ||
+                    flowAtRead.epoch === null ||
+                    pending?.epoch === flowAtRead.epoch;
+                // The flow must also still be the tracked one
+                // when this read lands: a read that started
+                // during `starting` can snapshot pending_auth
+                // and land after the start settlement replayed
+                // a buffered terminal verdict and released the
+                // gate (in a previous mount's closure, whose
+                // generation bump cannot invalidate this mount's
+                // read). Adopting then would revive the waiting
+                // UI of a dead flow. A pending entry with no
+                // tracked flow at all (WebView reload) is not
+                // adopted either: no gate is held for it, and
+                // starting a fresh login replaces it.
+                const flowStillLive =
+                    flowAtRead !== null &&
+                    traktAuthFlow === flowAtRead &&
+                    flowAtRead.phase !== "testing";
+                if (pending && pendingIsLiveFlow && flowStillLive) {
+                    // Adopt the backend identity of the live flow
+                    // (a remount's tracker may not know it yet).
+                    flowAtRead.epoch = pending.epoch ?? flowAtRead.epoch;
+                    flowAtRead.expiresAtMs = pending.expires_at_ms;
+                    // Phase stays "starting" until the start
+                    // settlement: promoting here would let a
+                    // cancel release the gate while the start
+                    // invoke is still in flight.
+                    setAwaiting(true);
+                    setDeviceCode(pending.user_code);
+                } else if (!pending) {
+                    // Status-read recovery: the tracked flow was
+                    // awaiting when this read started and the
+                    // backend no longer holds a pending entry —
+                    // its terminal event was lost (listener
+                    // registration failed, emit failed) or the
+                    // backend ended it silently. Release its gate
+                    // instead of wedging restore/reset/backup
+                    // behind a flow that no longer exists. The
+                    // expiry window is excluded: pending entries
+                    // also disappear lazily at expiry while the
+                    // poll may still be saving a token, so inside
+                    // [expiry, expiry + 60s] the terminal event
+                    // (or a later read) decides.
+                    if (
+                        flowAtRead &&
+                        awaitingAtRead &&
+                        traktAuthFlow === flowAtRead &&
+                        flowAtRead.expiresAtMs !== null &&
+                        (Date.now() < flowAtRead.expiresAtMs ||
+                            Date.now() > flowAtRead.expiresAtMs + 60_000)
+                    ) {
+                        releaseTraktAuthFlow(flowAtRead);
+                    }
+                    setAwaiting(false);
+                    setDeviceCode(null);
+                }
             }
             // No compile-time built-in Client ID: surface the manual fields.
             if (!status.has_builtin_client_id) setAdvancedOpen(true);
+            // Local deviation: no fetch_trakt_username here — mounting
+            // Settings must issue zero Trakt network requests. The cached
+            // username shows until an explicit refresh (connection test).
         } catch {
             /* ignore: older backend without the command */
         }
@@ -4291,15 +6502,31 @@ function TraktSection({
         return () => clearTimeout(init);
     }, [refreshAccount]);
 
+    // A flow a previous mount started settles in that mount's
+    // closure: promotion to awaiting and gate release notify
+    // here so this mount re-reads the backend truth (waiting
+    // UI + device code for a live flow, cleared state and
+    // fresh account status for a settled one) instead of
+    // keeping whatever its init read happened to snapshot.
+    useEffect(
+        () => subscribeTraktAuthSettlement(() => void refreshAccount()),
+        [refreshAccount],
+    );
+
     // Device-code flow result arrives on a Tauri event from the backend poll.
     // Leaving this page does not cancel the backend poll: the user may finish
     // browser approval after switching tabs, and returning later reflects the
     // saved account status via get_trakt_account_status.
-    useEffect(() => {
-        let cancelled = false;
-        let unlisten: (() => void) | undefined;
-        listen<TraktDeviceAuthStatus>("trakt-device-auth-status", (event) => {
-            const payload = event.payload;
+    //
+    // Applying a terminal event is factored out of the listener
+    // because the start settlement replays through here too: a
+    // verdict emitted during `starting` (the backend spawns the
+    // poll before the start invoke returns) is buffered by both
+    // listeners, and the settlement — the first moment the
+    // flow's epoch is known — takes its own epoch's event and
+    // applies it exactly as if it had arrived while awaiting.
+    const applyTraktTerminal = useCallback(
+        (payload: TraktDeviceAuthStatus) => {
             if (payload.status === "cancelled" && payload.error) {
                 // The cancelled session's token could not be removed from
                 // disk (backend already retried once): toast and re-read
@@ -4315,19 +6542,67 @@ function TraktSection({
                 void refreshAccount();
                 return;
             }
+            // A superseded flow's late terminal event must not
+            // clear the live flow's waiting UI or invalidate its
+            // account reads. (The cancelled-with-error branch
+            // above only toasts and re-reads, so it stays.)
+            const flow = traktAuthFlow;
+            if (
+                flow &&
+                (flow.phase !== "awaiting" ||
+                    (payload.epoch !== undefined &&
+                        flow.epoch !== null &&
+                        payload.epoch !== flow.epoch))
+            ) {
+                // A test in flight owns no device flow, and a
+                // starting flow's verdict reaches here only via
+                // the settlement replay (which promotes it to
+                // awaiting first) — a direct event in either
+                // phase belongs to an older flow.
+                return;
+            }
+            // Every terminal state invalidates account reads
+            // started before it: a status snapshot carrying the
+            // dead flow's pending_auth, landing after this event
+            // cleared the waiting UI, would revive it. The
+            // authorized branch below already did this; expired/
+            // denied/error/cancelled now do too.
+            accountReqRef.current += 1;
+            authGenRef.current += 1;
             setStarting(false);
             setAwaiting(false);
             setDeviceCode(null);
+            // Release the tracked flow here as well as in the
+            // module listener (idempotent, generation-checked):
+            // on the settlement-replay path the module listener
+            // already consumed this event into the buffer and
+            // will not see it again, so this is the only
+            // release; on the direct path it is a no-op twin.
+            if (flow) releaseTraktAuthFlow(flow);
             if (payload.status === "cancelled") {
-                authGenRef.current += 1;
                 return;
             }
             if (payload.status === "authorized") {
+                // Optimistically mark the account connected before the status
+                // refresh so the login button never flashes back while local
+                // account data is reloaded.
                 setInvalidClient(false);
-                if (payload.username) {
-                    writeCachedTraktUsername(payload.username);
-                    setCachedUsername(payload.username);
-                }
+                // Authorization may belong to a different account; clear any
+                // cached name when this event could not fetch the new one.
+                writeCachedTraktUsername(payload.username ?? null);
+                setCachedUsername(payload.username ?? null);
+                const optimisticUsername = payload.username ?? null;
+                setAcct((prev) => ({
+                    has_builtin_client_id:
+                        prev?.has_builtin_client_id ?? hasBuiltinRef.current,
+                    using_custom_client_id:
+                        prev?.using_custom_client_id ??
+                        traktClientIdRef.current.trim() !== "",
+                    has_effective_client_id: prev?.has_effective_client_id ?? true,
+                    authorized: true,
+                    username: optimisticUsername,
+                    pending_auth: null,
+                }));
                 addToast(
                     payload.username
                         ? t("trakt_connected_user", { username: payload.username })
@@ -4347,6 +6622,31 @@ function TraktSection({
                     addToast(payload.error || t("trakt_status_error"), true);
                 }
             }
+        },
+        [addToast, t, refreshAccount, invalidClientToast],
+    );
+
+    useEffect(() => {
+        let cancelled = false;
+        let unlisten: (() => void) | undefined;
+        listen<TraktDeviceAuthStatus>("trakt-device-auth-status", (event) => {
+            const payload = event.payload;
+            // During `starting` the flow's epoch is not yet
+            // known, so this event cannot be told apart from a
+            // superseded flow's: buffer it for the start
+            // settlement to replay by epoch (the module listener
+            // buffers the same event for the unmounted case).
+            // The cancelled-with-error report is exempt, exactly
+            // as there: it applies immediately and must not be
+            // replayed into a second toast.
+            if (
+                traktAuthFlow?.phase === "starting" &&
+                !(payload.status === "cancelled" && payload.error)
+            ) {
+                traktTerminalBuffer.offer(payload);
+                return;
+            }
+            applyTraktTerminal(payload);
         })
             .then((fn) => {
                 if (cancelled) fn();
@@ -4357,46 +6657,201 @@ function TraktSection({
             cancelled = true;
             unlisten?.();
         };
-    }, [addToast, t, refreshAccount, invalidClientToast]);
+    }, [applyTraktTerminal]);
 
-    const startLogin = useCallback(async () => {
-        if (awaiting || starting) return;
-        const gen = ++authGenRef.current;
-        setStarting(true);
-        setInvalidClient(false);
-        try {
-            const start = await invoke<TraktDeviceAuthStart>("start_trakt_device_auth");
-            if (gen !== authGenRef.current) return;
-            setDeviceCode(start.user_code);
-            setAwaiting(true);
-            addToast(t("trakt_login_opened"));
-        } catch (e) {
-            if (gen !== authGenRef.current) return;
-            const msg = String(e);
-            if (msg.includes("trakt_auth_cancelled")) return;
-            if (msg.includes("invalid_client")) {
-                setInvalidClient(true);
-                setAdvancedOpen(true);
-                addToast(invalidClientToast(), true);
-            } else {
-                addToast(`${t("trakt_login_failed")}: ${msg}`, true);
+    // A manual action executing now supersedes the opposite
+    // action still queued behind an earlier credential write:
+    // switch queued, then manual login completes, then the
+    // drain running the stale switch would clear the token the
+    // login just obtained (and symmetrically login queued
+    // behind a manual switch would re-login under credentials
+    // the switch replaced). Drained actions pass `fromQueue`
+    // and keep the queue's click order intact.
+    const dropQueuedOpposite = useCallback(
+        (action: TraktPendingAction) => {
+            const opposite: TraktPendingAction = action === "login" ? "switch" : "login";
+            if (!pendingQueueRef.current.includes(opposite)) return;
+            replacePendingQueue(pendingQueueRef.current.filter((a) => a !== opposite));
+            addToast(
+                t("trakt_queued_dropped", {
+                    action: queuedActionLabel(opposite),
+                }),
+                true,
+            );
+        },
+        [addToast, queuedActionLabel, replacePendingQueue, t],
+    );
+
+    const startLogin = useCallback(
+        async (fromQueue = false) => {
+            if (awaiting || starting) return;
+            if (
+                switching ||
+                savingClientId ||
+                isSharedGateBlocked(traktCredentialGate) ||
+                isSharedGateBlocked(configFileGate)
+            ) {
+                enqueuePendingAction("login");
+                return;
             }
-        } finally {
-            if (gen === authGenRef.current) setStarting(false);
-        }
-    }, [awaiting, starting, addToast, t, invalidClientToast]);
+            // Hold the auth gate for the whole device flow (see the
+            // registry comment): restore/reset refuse behind it, and
+            // a remount mid-flow cannot start a second flow. A busy
+            // gate here means a flow is already running (its waiting
+            // UI is about to render from pending_auth), so this
+            // click is a duplicate, not a queue candidate. Released
+            // by the terminal device-auth event / cancel / status
+            // recovery, not here, on success; released here only
+            // when the start itself fails, or when the flow was
+            // superseded mid-start (below).
+            if (!tryAcquireSharedGate(traktAuthGate, { owner: gateOwner })) return;
+            const flow = beginTraktAuthFlow(traktAuthGate.generation, "starting");
+            if (!fromQueue) dropQueuedOpposite("login");
+            const gen = ++authGenRef.current;
+            drainGuardRef.current.starting = true;
+            setStarting(true);
+            setDeviceCode(null);
+            setInvalidClient(false);
+            let flowStarted = false;
+            try {
+                const start = await invoke<TraktDeviceAuthStart>(
+                    "start_trakt_device_auth",
+                );
+                flowStarted = true;
+                flow.epoch = start.epoch ?? null;
+                flow.expiresAtMs = Date.now() + start.expires_in * 1000;
+                if (flow.superseded || gen !== authGenRef.current) {
+                    // Cancelled/displaced while the start invoke was
+                    // in flight: the backend may have registered the
+                    // flow after the cancel landed, so cancel again
+                    // now that it exists, then release. The gate was
+                    // held throughout — no newer flow could have
+                    // started, so this cancel cannot hit one. Any
+                    // terminal verdict buffered during `starting`
+                    // is discarded with the flow: the cancel owns
+                    // the UI now, and the next status read shows
+                    // whatever the backend actually persisted.
+                    traktTerminalBuffer.clear();
+                    try {
+                        await invoke("cancel_trakt_device_auth");
+                    } catch {
+                        /* ignore: status recovery releases the gate */
+                    }
+                    releaseTraktAuthFlow(flow, false);
+                    return;
+                }
+                // The backend spawned the poll before returning,
+                // so this flow's terminal verdict may already
+                // have been emitted and buffered during
+                // `starting`. Replay it now that the epoch is
+                // known — promoted to awaiting first, so the
+                // shared terminal path applies it (gate release
+                // included) exactly as a direct event — instead
+                // of entering a waiting state nothing will ever
+                // settle. A buffered event for another epoch is
+                // a superseded flow's and is discarded by `take`.
+                const bufferedTerminal = traktTerminalBuffer.take(flow.epoch);
+                flow.phase = "awaiting";
+                if (bufferedTerminal) {
+                    applyTraktTerminal(bufferedTerminal);
+                    return;
+                }
+                setDeviceCode(start.user_code);
+                setAwaiting(true);
+                // If this mount is already gone, the live mount
+                // learns the flow entered awaiting from here.
+                notifyTraktAuthSettlement();
+                addToast(t("trakt_login_opened"));
+            } catch (e) {
+                if (flow.superseded || gen !== authGenRef.current) return;
+                const msg = String(e);
+                if (msg.includes("trakt_auth_cancelled")) return;
+                if (msg.includes("invalid_client")) {
+                    setInvalidClient(true);
+                    setAdvancedOpen(true);
+                    addToast(invalidClientToast(), true);
+                } else {
+                    addToast(`${t("trakt_login_failed")}: ${msg}`, true);
+                }
+            } finally {
+                if (!flowStarted) {
+                    // The start never registered a poll, so
+                    // anything buffered during `starting` belongs
+                    // to a dead flow; drop it with the release.
+                    traktTerminalBuffer.clear();
+                    releaseTraktAuthFlow(flow, false);
+                }
+                if (gen === authGenRef.current) setStarting(false);
+            }
+        },
+        [
+            awaiting,
+            starting,
+            switching,
+            savingClientId,
+            enqueuePendingAction,
+            dropQueuedOpposite,
+            applyTraktTerminal,
+            addToast,
+            t,
+            invalidClientToast,
+            gateOwner,
+        ],
+    );
 
     const cancelLogin = useCallback(async () => {
         authGenRef.current += 1;
         setStarting(false);
         setAwaiting(false);
         setDeviceCode(null);
+        const flow = traktAuthFlow;
+        if (flow && flow.phase !== "testing") flow.superseded = true;
+        const barrier = (async () => {
+            try {
+                await invoke("cancel_trakt_device_auth");
+            } catch {
+                /* ignore: a later refresh shows the backend truth */
+            }
+        })();
+        cancelBarrierRef.current = barrier;
         try {
-            await invoke("cancel_trakt_device_auth");
-        } catch {
-            /* ignore */
+            await barrier;
+            // Release only an awaiting flow here. A starting
+            // flow's start invoke may still register it after
+            // this cancel landed; its settlement cancels again
+            // and releases (see startLogin), so the gate never
+            // frees while a live flow exists. A testing holder
+            // is not a device flow and is left alone.
+            if (flow && flow.phase === "awaiting") {
+                releaseTraktAuthFlow(flow);
+            }
+        } finally {
+            if (cancelBarrierRef.current === barrier) {
+                cancelBarrierRef.current = null;
+            }
         }
     }, []);
+
+    // Credential writes and the auth gate exclude each other in
+    // both directions (testAuth already refuses behind the
+    // credential gate). Called with the credential gate held:
+    // a live device flow is cancelled and waited out — the
+    // semantics a Client ID change always had via backend
+    // reconciliation, now ordered before the write instead of
+    // racing it — while a connection test (ensure_auth may
+    // rotate/write the token) is never displaced: the writer
+    // refuses/queues and the user retries. Returns whether the
+    // write may proceed.
+    const settleAuthFlowForCredentialWrite = useCallback(async (): Promise<boolean> => {
+        const flow = traktAuthFlow;
+        if (!flow) return !isSharedGateBlocked(traktAuthGate);
+        if (flow.phase === "testing") return false;
+        await cancelLogin();
+        // A starting flow releases only at its start settlement;
+        // wait for exactly that acquisition to settle.
+        await flow.settled;
+        return true;
+    }, [cancelLogin]);
 
     const copyCode = useCallback(async () => {
         if (!deviceCode) return;
@@ -4408,43 +6863,332 @@ function TraktSection({
         }
     }, [deviceCode, addToast, t]);
 
-    const switchToBuiltin = useCallback(async () => {
-        if (switching || awaiting || starting) return;
-        // The custom credentials are about to be replaced: invalidate any
-        // in-flight device-code poll and drop the waiting UI first so a stale
-        // result can neither land on the new credentials nor leave the panel
-        // stuck in the "waiting for browser" state.
-        authGenRef.current += 1;
-        setStarting(false);
-        setAwaiting(false);
-        setDeviceCode(null);
-        setInvalidClient(false);
-        setSwitching(true);
-        try {
-            await invoke("switch_trakt_to_builtin");
-            // The backend already cleared the custom credentials and reloaded
-            // the config; re-read it instead of issuing redundant writes.
-            await reloadConfig();
-            setInvalidClient(false);
-            addToast(t("trakt_switched_builtin"));
-            await refreshAccount();
-        } catch (e) {
-            addToast(mapBackendError(e, t), true);
-        } finally {
-            setSwitching(false);
+    const switchToBuiltin = useCallback(
+        async (fromQueue = false) => {
+            if (switching || awaiting || starting) return;
+            // A connection test holding the auth gate is never
+            // displaced: queue behind it (the drain waits the auth
+            // gate). Checked synchronously with the credential
+            // acquisition below, so no test can start in between —
+            // testAuth refuses behind a held credential gate.
+            if (traktAuthFlow?.phase === "testing") {
+                enqueuePendingAction("switch");
+                return;
+            }
+            // Acquire synchronously: a credential write started by a
+            // previous mount (navigation roundtrip) still holds the
+            // gate, so this switch queues behind it instead of racing.
+            if (savingClientId || !tryAcquireCredentialGate()) {
+                enqueuePendingAction("switch");
+                return;
+            }
+            const credentialGeneration = traktCredentialGate.generation;
+            drainGuardRef.current.switching = true;
+            setSwitching(true);
+            // Supersede a login queued before this manual switch
+            // began, synchronously with the acquisition — the
+            // same point startLogin drops a queued switch.
+            // Dropping after the settle await below would also
+            // drop a login clicked *during* the switch, which
+            // was queued for the built-in credentials and must
+            // drain after it.
+            if (!fromQueue) dropQueuedOpposite("switch");
+            let succeeded = false;
+            try {
+                // A device flow a previous mount started (this
+                // mount's awaiting state not yet restored) is
+                // cancelled and waited out before the switch.
+                await settleAuthFlowForCredentialWrite();
+                await invoke("switch_trakt_to_builtin");
+                succeeded = true;
+                addToast(t("trakt_switched_builtin"));
+            } catch (e) {
+                addToast(mapBackendError(e, t), true);
+            } finally {
+                authGenRef.current += 1;
+                accountReqRef.current += 1;
+                // The switch may have cleared the token: refreshes
+                // captured before it must not write the old name
+                // back over the resync below.
+                traktUsernameCacheGuard.invalidate();
+                setStarting(false);
+                if (succeeded) {
+                    setAwaiting(false);
+                    setDeviceCode(null);
+                    setInvalidClient(false);
+                }
+                // The backend may have cleared the fields/cancelled the poll even
+                // when token cleanup returned an error; resync both views.
+                try {
+                    await Promise.all([reloadConfig(), refreshAccount()]);
+                } finally {
+                    // A login queued behind this switch was clicked for the
+                    // built-in Client ID; if the switch failed it must not
+                    // run under the old custom ID. Drop it (with the dropped
+                    // notice) after the resync — so actions queued during
+                    // the resync are invalidated too — but before releasing
+                    // the busy gate, so the drain effect cannot run it.
+                    // Symmetric with the Client ID save failure below.
+                    if (!succeeded) dropPendingQueue(true);
+                    releaseSharedGateIfGeneration(
+                        traktCredentialGate,
+                        credentialGeneration,
+                        succeeded,
+                    );
+                    setSwitching(false);
+                }
+            }
+        },
+        [
+            switching,
+            awaiting,
+            starting,
+            savingClientId,
+            enqueuePendingAction,
+            dropPendingQueue,
+            dropQueuedOpposite,
+            settleAuthFlowForCredentialWrite,
+            reloadConfig,
+            addToast,
+            t,
+            refreshAccount,
+            tryAcquireCredentialGate,
+        ],
+    );
+
+    const commitClientId = useCallback(
+        async (v: string) => {
+            // Never displace a connection test rotating the
+            // token; the input is retained for a retry. (Same
+            // synchronous check/acquire pairing as the switch.)
+            if (traktAuthFlow?.phase === "testing") {
+                addToast(t("cfg_write_in_progress"), true);
+                return;
+            }
+            if (savingClientId || switching || !tryAcquireCredentialGate()) {
+                return;
+            }
+            const credentialGeneration = traktCredentialGate.generation;
+            setSavingClientId(true);
+            let saved = false;
+            try {
+                // Cancel/wait out a live device flow first: its
+                // poll must not save a token minted under the
+                // old Client ID after this write lands.
+                await settleAuthFlowForCredentialWrite();
+                saved = await update("trakt", "client_id", v);
+                authGenRef.current += 1;
+                accountReqRef.current += 1;
+                // Same identity change as the built-in switch:
+                // pre-change refreshes lose their cache ticket.
+                traktUsernameCacheGuard.invalidate();
+                setStarting(false);
+                if (saved) {
+                    setAwaiting(false);
+                    setDeviceCode(null);
+                    setInvalidClient(false);
+                }
+                // Re-read both views: backend may have cleared client_secret and
+                // removed the token (success), or applied config then reported a
+                // cleanup failure.
+                await Promise.all([reloadConfig(), refreshAccount()]);
+            } finally {
+                if (!saved) {
+                    // Save failed (disk still holds the old Client ID): drop any
+                    // Login/Switch queued while the save was in flight instead
+                    // of running it against the stale ID, with the dropped
+                    // notice as feedback alongside the save error toast.
+                    dropPendingQueue(true);
+                }
+                releaseSharedGateIfGeneration(
+                    traktCredentialGate,
+                    credentialGeneration,
+                    saved,
+                );
+                setSavingClientId(false);
+            }
+        },
+        [
+            savingClientId,
+            switching,
+            update,
+            reloadConfig,
+            refreshAccount,
+            dropPendingQueue,
+            settleAuthFlowForCredentialWrite,
+            addToast,
+            t,
+            tryAcquireCredentialGate,
+        ],
+    );
+
+    // The client_secret is a credential write like the Client ID, so
+    // it takes the same gate: without it, a slow secret save could
+    // land after a switch to the built-in ID (or a Client ID change)
+    // cleared the secret, resurrecting the custom secret under
+    // credentials it does not belong to. Login/Switch clicked while
+    // it saves queue behind it via the credential gate and run — or,
+    // on failure, drop with the notice — exactly as behind a Client
+    // ID save. Unlike a Client ID change it does not invalidate the
+    // device flow or the stored token, so no generation bump here.
+    const commitClientSecret = useCallback(
+        async (v: string) => {
+            if (traktAuthFlow?.phase === "testing") {
+                addToast(t("cfg_write_in_progress"), true);
+                return;
+            }
+            if (
+                savingClientSecret ||
+                savingClientId ||
+                switching ||
+                !tryAcquireCredentialGate()
+            ) {
+                return;
+            }
+            const credentialGeneration = traktCredentialGate.generation;
+            setSavingClientSecret(true);
+            let saved = false;
+            try {
+                // No settleAuthFlowForCredentialWrite here: a
+                // secret change does not change the device
+                // flow's identity, so a live flow keeps running
+                // (only a connection test, checked above, must
+                // not race the save's token effects).
+                saved = await update("trakt", "client_secret", v);
+                // Re-read the authoritative config before releasing
+                // the gate: a queued switch/login must observe the
+                // settled secret, and a failed save may still have
+                // persisted before reporting its error.
+                await reloadConfig();
+            } finally {
+                if (!saved) {
+                    dropPendingQueue(true);
+                }
+                releaseSharedGateIfGeneration(
+                    traktCredentialGate,
+                    credentialGeneration,
+                    saved,
+                );
+                setSavingClientSecret(false);
+            }
+        },
+        [
+            savingClientSecret,
+            savingClientId,
+            switching,
+            update,
+            reloadConfig,
+            dropPendingQueue,
+            addToast,
+            t,
+            tryAcquireCredentialGate,
+        ],
+    );
+
+    // Actions clicked while a client_id/client_secret save or built-in
+    // switch was in flight run in click order once the write settles.
+    // A queued action also waits out an active device flow and the
+    // config-file gate instead of being dropped by startLogin /
+    // switchToBuiltin guards. The auth-gate wait covers a flow a
+    // previous mount started whose awaiting state this mount has
+    // not restored (or whose status read failed): popping a login
+    // into the busy auth gate would swallow it silently. The
+    // config-file wait is load-bearing:
+    // backup/delete hold only that gate, and startLogin /
+    // switchToBuiltin re-enqueue while it is blocked, so a drain
+    // that ignored it would pop and requeue the head every
+    // macrotask, churning renders until the gate released. It sits
+    // after the failed-generation invalidation below (that check
+    // only depends on the credential gate) so a doomed queue still
+    // drops immediately instead of waiting out an unrelated hold.
+    useEffect(() => {
+        if (savingClientId || savingClientSecret || switching || credentialBusy) {
+            return;
         }
+        // A queue formed behind a write started by a previous mount
+        // (navigation roundtrip mid-write) is invalidated when that
+        // write failed, exactly as the starting mount drops its own
+        // queue: the actions were clicked for the credential state
+        // the write was meant to produce. (Same-mount queues are
+        // already dropped before the gate releases, so this only
+        // fires for the cross-mount case.)
+        if (
+            pendingQueue.length > 0 &&
+            queuedDuringGenerationRef.current !== null &&
+            traktCredentialGate.failedGeneration === queuedDuringGenerationRef.current
+        ) {
+            dropPendingQueue(true);
+            return;
+        }
+        const [head] = pendingQueue;
+        if (!head) return;
+        if (awaiting || starting || configFileBusy || authBusy) return;
+        // Defer to a macrotask: any state change before it fires re-runs
+        // this effect and clears the timer, so the head is only popped
+        // against fresh conditions.
+        const id = window.setTimeout(() => {
+            // A new credential write or config-file hold may have
+            // taken its gate since this effect ran; leave the queue
+            // intact — releasing that gate re-runs this effect
+            // through `credentialBusy` / `configFileBusy`.
+            if (
+                isSharedGateBlocked(traktCredentialGate) ||
+                isSharedGateBlocked(configFileGate) ||
+                isSharedGateBlocked(traktAuthGate)
+            ) {
+                return;
+            }
+            // A manual login/switch/save may have started after
+            // this effect ran, before its cleanup rendered: the
+            // synchronous guard mirror sees it, and the head
+            // stays queued instead of being popped into a handler
+            // guard that would silently swallow it. The state
+            // change re-runs this effect, which reschedules the
+            // drain for when the guard clears.
+            const guard = drainGuardRef.current;
+            if (guard.starting || guard.awaiting || guard.switching || guard.saving) {
+                return;
+            }
+            // Pop from the synchronous mirror: an action enqueued after
+            // this effect ran (before its render) is preserved in the
+            // rest, and a queue that was dropped meanwhile never runs.
+            const [currentHead, ...currentRest] = pendingQueueRef.current;
+            if (currentHead !== head) return;
+            replacePendingQueue(currentRest);
+            if (head === "login") void startLogin(true);
+            else void switchToBuiltin(true);
+        }, 0);
+        return () => window.clearTimeout(id);
     }, [
+        pendingQueue,
+        savingClientId,
+        savingClientSecret,
         switching,
+        credentialBusy,
+        configFileBusy,
+        authBusy,
         awaiting,
         starting,
-        reloadConfig,
-        addToast,
-        t,
-        refreshAccount,
+        replacePendingQueue,
+        dropPendingQueue,
+        startLogin,
+        switchToBuiltin,
     ]);
 
     const testAuth = useCallback(async () => {
         if (testing) return;
+        // ensure_auth can rotate/write the token: same auth gate
+        // as the device flow, so it cannot race a restore/reset
+        // (or a live login) either.
+        if (
+            isSharedGateBlocked(configFileGate) ||
+            isSharedGateBlocked(traktCredentialGate) ||
+            !tryAcquireSharedGate(traktAuthGate, { owner: gateOwner })
+        ) {
+            addToast(t("cfg_write_in_progress"), true);
+            return;
+        }
+        const flow = beginTraktAuthFlow(traktAuthGate.generation, "testing");
         setTesting(true);
         try {
             const ok = await invoke<boolean>("test_trakt_auth");
@@ -4460,30 +7204,41 @@ function TraktSection({
                 addToast(mapBackendError(e, t), true);
             }
         } finally {
+            releaseTraktAuthFlow(flow);
             setTesting(false);
         }
-    }, [testing, addToast, t, refreshAccount]);
+    }, [testing, addToast, t, refreshAccount, gateOwner]);
 
     // Until the local account status lands, trust the local token file
     // reported by `get_config` (plus the cached username) so an
     // already-connected user never sees the "登录 Trakt" button flash.
+    // A cached username alone is not proof of connection: the
+    // token may have been deleted since it was cached, and if
+    // the status read then fails the UI would claim connected
+    // forever. Only the stored-token flag (or the status read)
+    // counts; the cache only supplies the name to display.
     const authorized =
-        acct === null
-            ? cfg.trakt_token_present === true || cachedUsername !== null
-            : acct.authorized === true;
-    const displayUsername =
-        authorized && acct?.authorized !== false
-            ? (acct?.username ?? cachedUsername)
-            : null;
+        acct === null ? cfg.trakt_token_present === true : acct.authorized === true;
+    const displayUsername = authorized ? (acct?.username ?? cachedUsername) : null;
     const connectedLabel = displayUsername
         ? t("trakt_connected_user", { username: displayUsername })
         : t("trakt_connected");
+    // Derive the custom-credential row from local config immediately so it
+    // never waits on the account-status command.
+    const usingCustomClientId = cfg.trakt_client_id.trim() !== "";
+    const waiting = starting || awaiting;
 
     return (
         <>
             <div className="settings-group">
+                <ToggleRow
+                    label={t("sys_trakt_enabled")}
+                    desc={t("sys_trakt_enabled_desc")}
+                    checked={cfg.trakt_enabled}
+                    onChange={(v) => update("trakt", "enabled", v)}
+                />
                 {/* One-click Trakt connection */}
-                <div className="row">
+                <div className="row trakt-login-row">
                     <div className="row-label">
                         <div>{t("sys_trakt_connection")}</div>
                         <div className="row-desc">
@@ -4491,7 +7246,7 @@ function TraktSection({
                         </div>
                     </div>
                     <div className="row-control">
-                        {awaiting ? (
+                        {waiting ? (
                             <>
                                 <button type="button" className="btn" disabled>
                                     {t("trakt_login_waiting")}
@@ -4499,6 +7254,7 @@ function TraktSection({
                                 <button
                                     type="button"
                                     className="btn-text"
+                                    disabled={switching || savingClientId}
                                     onClick={() => void cancelLogin()}
                                 >
                                     {t("trakt_login_cancel")}
@@ -4509,7 +7265,7 @@ function TraktSection({
                                 <button
                                     type="button"
                                     className="btn-text"
-                                    disabled={starting}
+                                    disabled={starting || pendingQueue.includes("login")}
                                     onClick={() => void startLogin()}
                                 >
                                     {t("trakt_reauth")}
@@ -4528,7 +7284,7 @@ function TraktSection({
                                 type="button"
                                 className="btn btn-ink"
                                 title={t("trakt_not_connected_desc")}
-                                disabled={starting}
+                                disabled={starting || pendingQueue.includes("login")}
                                 onClick={() => void startLogin()}
                             >
                                 {t("trakt_login")}
@@ -4537,46 +7293,50 @@ function TraktSection({
                     </div>
                 </div>
 
-                <ToggleRow
-                    label={t("sys_trakt_enabled")}
-                    desc={t("sys_trakt_enabled_desc")}
-                    checked={cfg.trakt_enabled}
-                    onChange={(v) => update("trakt", "enabled", v)}
-                />
-                <TagListRow
-                    label={t("sys_trakt_host")}
-                    desc={t("sys_trakt_host_desc")}
-                    tags={parseHostList(cfg.trakt_enable_host)}
+                {pendingQueue.length > 0 && (
+                    <div className="settings-note trakt-queued-note" role="status">
+                        <span>
+                            {t("trakt_queued", {
+                                action: pendingQueue.map(queuedActionLabel).join(" → "),
+                            })}
+                        </span>
+                        <button
+                            type="button"
+                            className="btn-text"
+                            onClick={cancelPendingQueue}
+                        >
+                            {t("trakt_queued_cancel")}
+                        </button>
+                    </div>
+                )}
+
+                <HostScopeRow
+                    gateKey="trakt.enable_host"
+                    label={t("sync_host_scope")}
+                    desc={t("sync_host_scope_desc")}
+                    customLabel={t("sys_trakt_host")}
+                    customDesc={t("sys_trakt_host_desc")}
+                    rawHost={cfg.trakt_enable_host}
                     placeholder={t("sys_trakt_host_placeholder")}
-                    onAdd={(tag) =>
-                        update(
-                            "trakt",
-                            "enable_host",
-                            [...parseHostList(cfg.trakt_enable_host), tag].join(", "),
-                        )
-                    }
-                    onRemove={(i) =>
-                        update(
-                            "trakt",
-                            "enable_host",
-                            parseHostList(cfg.trakt_enable_host)
-                                .filter((_, j) => j !== i)
-                                .join(", "),
-                        )
-                    }
+                    onCommit={(next) => update("trakt", "enable_host", next)}
                 />
 
                 {awaiting && deviceCode && (
-                    <button
-                        type="button"
-                        className="btn-text dim trakt-code-hint"
-                        onClick={() => void copyCode()}
-                    >
-                        {t("trakt_login_code_hint", { code: deviceCode })}
-                    </button>
+                    <div className="trakt-await-meta">
+                        <button
+                            type="button"
+                            className="btn-text dim trakt-code-hint"
+                            onClick={() => void copyCode()}
+                        >
+                            {t("trakt_login_code_hint", { code: deviceCode })}
+                        </button>
+                        <div className="settings-note trakt-limit-note">
+                            {t("trakt_limit_hint")}
+                        </div>
+                    </div>
                 )}
 
-                {acct?.using_custom_client_id && (
+                {usingCustomClientId && (
                     <div className="row">
                         <div className="row-label">
                             <div>
@@ -4589,12 +7349,17 @@ function TraktSection({
                                 {t("sys_trakt_custom_client_desc")}
                             </div>
                         </div>
-                        {acct.has_builtin_client_id && (
+                        {acct?.has_builtin_client_id && (
                             <div className="row-control">
                                 <button
                                     type="button"
                                     className="btn-text"
-                                    disabled={switching || awaiting || starting}
+                                    disabled={
+                                        switching ||
+                                        awaiting ||
+                                        starting ||
+                                        pendingQueue.includes("switch")
+                                    }
                                     onClick={() => void switchToBuiltin()}
                                 >
                                     {t("trakt_switch_builtin")}
@@ -4620,24 +7385,38 @@ function TraktSection({
                     checked={cfg.trakt_allow_duplicate}
                     onChange={(v) => update("trakt", "allow_duplicate", v)}
                 />
-                <NumberRow
-                    label={t("sys_trakt_dup_throttle")}
-                    desc={t("sys_trakt_dup_throttle_desc")}
-                    value={cfg.trakt_duplicate_throttle_secs}
-                    min={DUP_THROTTLE_MIN}
-                    max={DUP_THROTTLE_MAX}
-                    disabled={!cfg.trakt_allow_duplicate}
-                    onCommit={(v) => update("trakt", "duplicate_throttle_secs", v)}
-                    onClamp={() => addToast(t("sys_trakt_dup_throttle_invalid"), true)}
-                />
+                {cfg.trakt_allow_duplicate && (
+                    <NumberRow
+                        label={t("sys_trakt_dup_throttle")}
+                        desc={t("sys_trakt_dup_throttle_desc")}
+                        value={cfg.trakt_duplicate_throttle_secs}
+                        min={DUP_THROTTLE_MIN}
+                        max={DUP_THROTTLE_MAX}
+                        unit="s"
+                        onCommit={(v) => update("trakt", "duplicate_throttle_secs", v)}
+                        onClamp={() =>
+                            addToast(t("sys_trakt_dup_throttle_invalid"), true)
+                        }
+                    />
+                )}
             </div>
 
             {/* Advanced: custom Trakt API application */}
             <div className="settings-group">
                 <div
                     className="row"
+                    role="button"
+                    tabIndex={0}
+                    aria-expanded={advancedOpen}
                     style={{ cursor: "pointer" }}
                     onClick={() => setAdvancedOpen((v) => !v)}
+                    onKeyDown={(e) => {
+                        if (isImeComposing(e)) return;
+                        if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            setAdvancedOpen((v) => !v);
+                        }
+                    }}
                 >
                     <div className="row-label">
                         <div>{t("trakt_advanced_title")}</div>
@@ -4655,20 +7434,13 @@ function TraktSection({
                             value={cfg.trakt_client_id}
                             placeholder={t("sys_trakt_id_placeholder")}
                             mono
-                            onCommit={(v) => {
-                                // Changing the Client ID invalidates the token
-                                // and aborts any device-auth poll backend-side.
-                                authGenRef.current += 1;
-                                setStarting(false);
-                                setAwaiting(false);
-                                setDeviceCode(null);
-                                setInvalidClient(false);
-                                Promise.resolve(update("trakt", "client_id", v)).finally(
-                                    () => {
-                                        void refreshAccount();
-                                    },
-                                );
-                            }}
+                            disabled={
+                                savingClientId ||
+                                savingClientSecret ||
+                                switching ||
+                                credentialBusy
+                            }
+                            onCommit={(v) => void commitClientId(v)}
                         />
                         <InputRow
                             label={t("sys_trakt_secret")}
@@ -4676,7 +7448,13 @@ function TraktSection({
                             value={cfg.trakt_client_secret}
                             placeholder={t("sys_trakt_secret_placeholder")}
                             mono
-                            onCommit={(v) => update("trakt", "client_secret", v)}
+                            disabled={
+                                savingClientId ||
+                                savingClientSecret ||
+                                switching ||
+                                credentialBusy
+                            }
+                            onCommit={(v) => void commitClientSecret(v)}
                         />
                     </>
                 )}

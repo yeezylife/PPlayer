@@ -31,6 +31,9 @@ uuid.workspace          = true
 dirs.workspace          = true
 url.workspace           = true
 sha2 = "0.10"
+# Unpredictable O_EXCL temp playlists (predictable session-id
+# names could be pre-placed symlinks; playlists carry stream URLs).
+tempfile.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
@@ -42,7 +45,6 @@ windows = { version = "0.62", features = [
 [dev-dependencies]
 tower.workspace    = true
 http.workspace     = true
-tempfile.workspace = true
 reqwest.workspace  = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 wiremock = "0.6"

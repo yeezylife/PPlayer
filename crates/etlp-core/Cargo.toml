@@ -13,5 +13,12 @@ workspace = true
 serde.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# `O_NONBLOCK` for the regular-file primitives in `fs`: opening a FIFO
+# otherwise blocks until a peer appears, deadlocking callers that hold
+# the config / token / history locks.
+libc = "0.2"
+
 [dev-dependencies]
 serde_json.workspace = true
+tempfile.workspace = true

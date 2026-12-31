@@ -147,7 +147,15 @@ pub(crate) fn tray_icon_asset() -> (&'static [u8], bool) {
     }
 }
 
-/// Decode the bundled tray PNG into `(rgba_bytes, width, height)`.
+/// Ceiling on a decoded icon's pixel buffer (4096×4096 RGBA).
+/// Icons render at tray/header size; anything larger is a
+/// decompression bomb — a tiny PNG whose header claims enormous
+/// dimensions — not artwork, and must be rejected from the
+/// header before the buffer is allocated.
+const MAX_ICON_DECODED_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Decode a PNG icon (bundled tray asset or user-picked custom
+/// icon) into `(rgba_bytes, width, height)`.
 ///
 /// Returns an error instead of panicking so a corrupt/unsupported asset only
 /// costs the custom tray icon rather than the whole process.
@@ -158,7 +166,15 @@ pub fn decode_png_icon(
     let cursor = std::io::Cursor::new(bytes);
     let decoder = image::codecs::png::PngDecoder::new(cursor)?;
     let (w, h) = decoder.dimensions();
-    let mut buf = vec![0u8; usize::try_from(decoder.total_bytes())?];
+    let total = decoder.total_bytes();
+    if total > MAX_ICON_DECODED_BYTES {
+        return Err(format!(
+            "icon {w}x{h} decodes to {total} bytes, over the \
+             {MAX_ICON_DECODED_BYTES}-byte limit"
+        )
+        .into());
+    }
+    let mut buf = vec![0u8; usize::try_from(total)?];
     decoder.read_image(&mut buf)?;
     Ok((buf, w, h))
 }
@@ -189,33 +205,96 @@ fn build_tray_menu(
         .build()
 }
 
-/// Materialize the embedded Kiseki app icon under a content-hashed filename.
+#[cfg(any(target_os = "windows", test))]
+const EMBEDDED_APP_ICON_PNG: &[u8] =
+    include_bytes!("../../public/app-icon.png");
+
+/// Width of the low-alpha white rim added to the dedicated notification icon.
+#[cfg(any(target_os = "windows", test))]
+const TOAST_ICON_BORDER_PX: u32 = 8;
+
+#[cfg(any(target_os = "windows", test))]
+fn toast_icon_border_px(width: u32, height: u32) -> u32 {
+    TOAST_ICON_BORDER_PX.min(width / 8).min(height / 8)
+}
+
+/// Build the dedicated notification icon from the bundled app icon.
+///
+/// Windows 11 inspects border-pixel brightness (without accounting for alpha)
+/// and auto-inverts dark toast attribution icons. Painting a near-invisible
+/// alpha-1 white rim prevents that heuristic without adding a visible frame,
+/// while keeping `app-icon.png` untouched for the app/taskbar icons.
+#[cfg(any(target_os = "windows", test))]
+fn build_notification_icon_png() -> Result<Vec<u8>, Box<dyn std::error::Error>>
+{
+    use image::ImageEncoder as _;
+
+    const BORDER_RGBA: [u8; 4] = [255, 255, 255, 1];
+    let mut icon = image::load_from_memory_with_format(
+        EMBEDDED_APP_ICON_PNG,
+        image::ImageFormat::Png,
+    )?
+    .to_rgba8();
+    let (width, height) = icon.dimensions();
+    let border = toast_icon_border_px(width, height);
+    if border > 0 {
+        let right_start = width.saturating_sub(border);
+        let bottom_start = height.saturating_sub(border);
+        for y in 0..height {
+            for x in 0..width {
+                if x < border
+                    || y < border
+                    || x >= right_start
+                    || y >= bottom_start
+                {
+                    icon.put_pixel(x, y, image::Rgba(BORDER_RGBA));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut out);
+    encoder.write_image(
+        icon.as_raw(),
+        width,
+        height,
+        image::ExtendedColorType::Rgba8,
+    )?;
+    Ok(out)
+}
+
+/// Materialize the low-alpha-rim Kiseki toast icon under a content-hashed name.
 ///
 /// A versioned name is required on Windows: the notification platform caches
-/// the AUMID icon, so overwriting the same `app_icon.png` path left upgrading
-/// users with the old pre-brand light icon in their toasts/notification center.
-/// Changing `IconUri` whenever the embedded bytes change forces a refresh.
-#[cfg(target_os = "windows")]
-fn materialize_portable_notification_icon(
+/// the AUMID icon by `IconUri`, so hashing the generated toast icon bytes
+/// forces a fresh path whenever the artwork or rim changes.
+#[cfg(any(target_os = "windows", test))]
+fn materialize_notification_icon(
     dir: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
     use sha2::{Digest, Sha256};
 
-    const EMBEDDED_APP_ICON: &[u8] =
-        include_bytes!("../../public/app-icon.png");
-    let digest = Sha256::digest(EMBEDDED_APP_ICON);
+    let icon_bytes = match build_notification_icon_png() {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::warn!("failed to build notification icon: {e}");
+            return None;
+        }
+    };
+    let digest = Sha256::digest(&icon_bytes);
     let mut suffix = String::with_capacity(16);
     for byte in digest.iter().take(8) {
         use std::fmt::Write as _;
         let _ = write!(suffix, "{byte:02x}");
     }
-    let path = dir.join(format!("app_icon_{suffix}.png"));
+    let file_name = format!("toast_icon_{suffix}.png");
+    let path = dir.join(&file_name);
     if !path.exists()
         && let Err(e) = std::fs::create_dir_all(dir)
-            .and_then(|()| std::fs::write(&path, EMBEDDED_APP_ICON))
+            .and_then(|()| etlp_core::write_regular_file(&path, &icon_bytes))
     {
         tracing::warn!(
-            "failed to materialize portable notification icon at {}: {e}",
+            "failed to materialize notification icon at {}: {e}",
             path.display()
         );
         return None;
@@ -223,32 +302,72 @@ fn materialize_portable_notification_icon(
     Some(path)
 }
 
-/// On Windows portable builds, lazily ensure `HKCU\Software\Classes\AppUserModelId\{identifier}`
+/// Best-effort removal of content-hashed toast icons other than `keep_file_name`.
+///
+/// Runs only after `register_hkcu_aumid` succeeds so the previous AUMID
+/// `IconUri` target stays valid when registry registration fails.
+#[cfg(any(target_os = "windows", test))]
+fn cleanup_stale_notification_icons(
+    dir: &std::path::Path,
+    keep_file_name: &str,
+) {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str != keep_file_name
+                && name_str.starts_with("toast_icon_")
+                && name_str.ends_with(".png")
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// On Windows, lazily ensure `HKCU\Software\Classes\AppUserModelId\{identifier}`
 /// exists with `DisplayName` and optional `IconUri` once per process before the
-/// first desktop notification is sent. Local deviation from upstream: this
-/// runs whenever a notification is actually shown — `sync_notify_mode=off`
-/// only suppresses sync notifications upstream (`format_notification`
-/// returns `None`), while generic notifications (service failure, autostart
-/// migration) still display in `off` mode and would silently drop on a
-/// portable build if the AUMID were never registered. Registration failure
+/// first desktop notification is sent. This applies to both portable and
+/// installed builds so the dedicated low-alpha-rim toast icon is used
+/// regardless of how the app was packaged. Local deviation from
+/// upstream: this runs whenever a notification is actually shown —
+/// `sync_notify_mode=off` only suppresses sync notifications
+/// (`format_notification` returns `None`), while generic
+/// notifications (service failure, autostart migration) still
+/// display in `off` mode and would silently drop on a portable
+/// build if the AUMID were never registered. Registration failure
 /// is logged and never blocks startup or the notification itself.
 #[cfg(target_os = "windows")]
-fn ensure_portable_aumid(app: &tauri::AppHandle) {
+fn ensure_windows_aumid(app: &tauri::AppHandle) {
     static INIT: std::sync::Once = std::sync::Once::new();
-    if !etlp_server::platform::is_portable() {
-        return;
-    }
     INIT.call_once(|| {
         let cfg = app.config();
         let identifier = cfg.identifier.as_str();
         let display_name = cfg.product_name.as_deref().unwrap_or("Kiseki");
-        let icon_uri = etlp_server::platform::data_dir()
-            .and_then(|dir| materialize_portable_notification_icon(&dir))
+        let data_dir = etlp_server::platform::data_dir();
+        let icon_path =
+            data_dir.as_deref().and_then(materialize_notification_icon);
+        let icon_uri = icon_path
+            .as_ref()
             .map(|path| path.to_string_lossy().into_owned());
-        if let Err(e) =
-            register_hkcu_aumid(identifier, display_name, icon_uri.as_deref())
+        match register_hkcu_aumid(identifier, display_name, icon_uri.as_deref())
         {
-            tracing::warn!("portable AUMID registration failed: {e}");
+            Ok(()) => {
+                if let (Some(dir), Some(file_name)) = (
+                    data_dir.as_deref(),
+                    icon_path
+                        .as_deref()
+                        .and_then(|path| path.file_name())
+                        .and_then(|name| name.to_str()),
+                ) {
+                    cleanup_stale_notification_icons(dir, file_name);
+                }
+            }
+            Err(e) => {
+                tracing::warn!("windows AUMID registration failed: {e}");
+            }
         }
     });
 }
@@ -396,7 +515,7 @@ fn register_hkcu_aumid(
 }
 
 #[cfg(not(target_os = "windows"))]
-fn ensure_portable_aumid(_app: &tauri::AppHandle) {}
+fn ensure_windows_aumid(_app: &tauri::AppHandle) {}
 
 /// Read the active sync notification mode from the running server config,
 /// falling back to the config file on disk or the default (`failure_only`).
@@ -544,7 +663,7 @@ fn remove_active_toast(
     removed
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 fn escape_toast_xml(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -554,8 +673,13 @@ fn escape_toast_xml(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            // Strip XML 1.0 illegal control characters while preserving tabs/newlines.
-            c if c < '\u{20}' && c != '\t' && c != '\n' && c != '\r' => {}
+            // Strip XML 1.0 illegal characters (controls other
+            // than tab/newline/CR, plus the U+FFFE/U+FFFF
+            // noncharacters) so one bad title cannot make
+            // LoadXml reject the whole toast.
+            c if (c < '\u{20}' && c != '\t' && c != '\n' && c != '\r')
+                || c == '\u{fffe}'
+                || c == '\u{ffff}' => {}
             c => out.push(c),
         }
     }
@@ -593,6 +717,87 @@ enum ToastClick {
 // new-episode toast, whose click-to-play therefore only
 // works while the app runs. Building a COM activator to
 // fix that is explicitly out of scope.
+
+/// Build the native Windows WinRT `ToastGeneric` XML for a formatted
+/// notification.
+///
+/// Uses the clean N3 two-column `<group><subgroup>` layout (no duplicate
+/// `appLogoOverride` app icon, no redundant action buttons, and a muted
+/// `attribution` footer) when structured rows are present, or falls back to
+/// plain `<text>` lines for ad-hoc notifications.
+#[cfg(any(target_os = "windows", test))]
+fn build_windows_toast_xml(
+    title: &str,
+    body: &str,
+    rows: &[etlp_server::ToastRow],
+    attribution: Option<&str>,
+    silent: bool,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut xml = String::with_capacity(256);
+    xml.push_str("<toast><visual><binding template=\"ToastGeneric\">");
+    let _ = write!(xml, "<text>{}</text>", escape_toast_xml(title));
+    if rows.is_empty() {
+        let _ = write!(xml, "<text>{}</text>", escape_toast_xml(body));
+    } else {
+        for row in rows {
+            let label = if row.label.trim().is_empty() {
+                " ".to_owned()
+            } else {
+                escape_toast_xml(&row.label)
+            };
+            let value = escape_toast_xml(&row.value);
+            let _ = write!(
+                xml,
+                "<group>\
+                 <subgroup hint-weight=\"26\"><text hint-style=\"captionSubtle\" hint-maxLines=\"1\">{label}</text></subgroup>\
+                 <subgroup hint-weight=\"74\"><text hint-style=\"caption\" hint-maxLines=\"1\">{value}</text></subgroup>\
+                 </group>",
+            );
+        }
+    }
+    if let Some(attr) = attribution.filter(|s| !s.trim().is_empty()) {
+        let _ = write!(
+            xml,
+            "<text placement=\"attribution\">{}</text>",
+            escape_toast_xml(attr),
+        );
+    }
+    xml.push_str("</binding></visual>");
+    // Silent toasts (new-episode notice mid-playback) carry an
+    // explicit silent audio element; no sound at all.
+    if silent {
+        xml.push_str("<audio silent=\"true\"/>");
+    }
+    xml.push_str("</toast>");
+    xml
+}
+
+/// Decide whether the WinRT dedup group may be applied.
+///
+/// WinRT replacement is keyed by `(tag, group)`: a group applied
+/// *without* a distinguishing tag makes every toast in that group
+/// replace the previous one, whatever show it was about. So when
+/// a tag was intended but `SetTag` failed, the group must be
+/// dropped too — the toast then simply does not de-duplicate.
+/// A group supplied with no tag at all keeps the caller's
+/// group-only semantics, and blank strings count as absent.
+#[cfg(any(target_os = "windows", test))]
+fn dedup_group_to_apply<'a>(
+    dedup_group: Option<&'a str>,
+    dedup_tag: Option<&str>,
+    tag_applied: bool,
+) -> Option<&'a str> {
+    let group = dedup_group.filter(|g| !g.trim().is_empty())?;
+    let tag_intended = dedup_tag.is_some_and(|t| !t.trim().is_empty());
+    if tag_intended && !tag_applied {
+        None
+    } else {
+        Some(group)
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn send_windows_clickable_toast(
     app: &tauri::AppHandle,
@@ -600,6 +805,10 @@ fn send_windows_clickable_toast(
     body: &str,
     click: ToastClick,
     silent: bool,
+    rows: &[etlp_server::ToastRow],
+    attribution: Option<&str>,
+    dedup_group: Option<&str>,
+    dedup_tag: Option<&str>,
 ) -> ToastSendOutcome {
     let show_attempted = std::cell::Cell::new(false);
     match send_windows_clickable_toast_inner(
@@ -608,16 +817,29 @@ fn send_windows_clickable_toast(
         body,
         click,
         silent,
+        rows,
+        attribution,
+        dedup_group,
+        dedup_tag,
         &show_attempted,
     ) {
         Ok(()) => ToastSendOutcome::Sent,
-        Err(e) if show_attempted.get() => {
+        Err((step, err)) if show_attempted.get() => {
             tracing::warn!(
-                "WinRT toast Show failed ({e}); not falling back, the toast may already be enqueued"
+                step,
+                error = %err,
+                "WinRT toast Show failed; not falling back, the toast may already be enqueued"
             );
             ToastSendOutcome::ShowFailed
         }
-        Err(_) => ToastSendOutcome::FailedBeforeShow,
+        Err((step, err)) => {
+            tracing::warn!(
+                step,
+                error = %err,
+                "windows clickable toast failed; falling back to tauri_plugin_notification"
+            );
+            ToastSendOutcome::FailedBeforeShow
+        }
     }
 }
 
@@ -628,8 +850,12 @@ fn send_windows_clickable_toast_inner(
     body: &str,
     click: ToastClick,
     silent: bool,
+    rows: &[etlp_server::ToastRow],
+    attribution: Option<&str>,
+    dedup_group: Option<&str>,
+    dedup_tag: Option<&str>,
     show_attempted: &std::cell::Cell<bool>,
-) -> windows::core::Result<()> {
+) -> Result<(), (&'static str, windows::core::Error)> {
     use windows::Data::Xml::Dom::XmlDocument;
     use windows::Foundation::TypedEventHandler;
     use windows::UI::Notifications::{
@@ -639,24 +865,52 @@ fn send_windows_clickable_toast_inner(
     use windows::core::{HSTRING, IInspectable};
 
     ensure_mta_alive();
-    let _ro_guard = RoInitGuard::init_mta()?;
+    let _ro_guard = RoInitGuard::init_mta().map_err(|e| ("ro_init_mta", e))?;
 
-    // Silent toasts (new-episode notice mid-playback) carry
-    // an explicit silent audio element; no sound at all.
-    let audio = if silent {
-        "<audio silent=\"true\"/>"
-    } else {
-        ""
-    };
-    let xml = format!(
-        "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual>{audio}</toast>",
-        escape_toast_xml(title),
-        escape_toast_xml(body),
-    );
-    let doc = XmlDocument::new()?;
-    doc.LoadXml(&HSTRING::from(xml))?;
+    let xml = build_windows_toast_xml(title, body, rows, attribution, silent);
+    let doc = XmlDocument::new().map_err(|e| ("xml_document_new", e))?;
+    doc.LoadXml(&HSTRING::from(xml))
+        .map_err(|e| ("xml_load", e))?;
 
-    let toast = ToastNotification::CreateToastNotification(&doc)?;
+    let toast = ToastNotification::CreateToastNotification(&doc)
+        .map_err(|e| ("create_toast", e))?;
+    // Tag first, group second: the group is only safe once a
+    // distinguishing tag is in place. Applying the group and then
+    // failing SetTag would leave every sync toast in one group
+    // with an empty tag, each replacing the last regardless of
+    // show/account. On SetTag failure both are dropped (see
+    // `dedup_group_to_apply`) and the toast just does not dedup.
+    let mut applied_tag: Option<&str> = None;
+    if let Some(tag) = dedup_tag.filter(|s| !s.trim().is_empty()) {
+        match toast.SetTag(&HSTRING::from(tag)) {
+            Ok(()) => applied_tag = Some(tag),
+            Err(err) => {
+                tracing::warn!(
+                    step = "set_tag",
+                    tag,
+                    error = %err,
+                    "windows toast SetTag failed; continuing without dedup"
+                );
+            }
+        }
+    }
+    let mut applied_group: Option<&str> = None;
+    if let Some(group) =
+        dedup_group_to_apply(dedup_group, dedup_tag, applied_tag.is_some())
+    {
+        match toast.SetGroup(&HSTRING::from(group)) {
+            Ok(()) => applied_group = Some(group),
+            Err(err) => {
+                tracing::warn!(
+                    step = "set_group",
+                    group,
+                    error = %err,
+                    "windows toast SetGroup failed; continuing without group dedup"
+                );
+            }
+        }
+    }
+
     let toast_id = next_toast_id();
 
     let app_for_activate = app.clone();
@@ -698,7 +952,9 @@ fn send_windows_clickable_toast_inner(
                 Ok(())
             },
         );
-    toast.Activated(&activate_handler)?;
+    toast
+        .Activated(&activate_handler)
+        .map_err(|e| ("bind_activated", e))?;
 
     let dismiss_handler = TypedEventHandler::<
         ToastNotification,
@@ -714,27 +970,48 @@ fn send_windows_clickable_toast_inner(
         let _keep = should_remove.then(|| remove_active_toast(toast_id));
         Ok(())
     });
-    toast.Dismissed(&dismiss_handler)?;
+    toast
+        .Dismissed(&dismiss_handler)
+        .map_err(|e| ("bind_dismissed", e))?;
 
     let fail_handler = TypedEventHandler::<
         ToastNotification,
         ToastFailedEventArgs,
-    >::new(move |_, _| {
+    >::new(move |_, args| {
+        let code = args
+            .as_ref()
+            .and_then(|a| a.ErrorCode().ok())
+            .map(|hr| hr.0);
+        tracing::warn!(
+            toast_id,
+            hresult = ?code,
+            "windows toast Failed callback fired"
+        );
         let _keep = remove_active_toast(toast_id);
         Ok(())
     });
-    toast.Failed(&fail_handler)?;
+    toast
+        .Failed(&fail_handler)
+        .map_err(|e| ("bind_failed", e))?;
 
     let aumid = HSTRING::from(app.config().identifier.as_str());
-    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&aumid)?;
+    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&aumid)
+        .map_err(|e| ("create_notifier", e))?;
 
     // Store before `Show` so immediate callbacks can cleanly find/remove it.
     store_active_toast(toast_id, toast.clone());
     show_attempted.set(true);
     if let Err(err) = notifier.Show(&toast) {
         drop(remove_active_toast(toast_id));
-        return Err(err);
+        return Err(("show_toast", err));
     }
+    tracing::debug!(
+        toast_id,
+        rows = rows.len(),
+        group = applied_group.unwrap_or(""),
+        tag = applied_tag.unwrap_or(""),
+        "windows toast dispatched"
+    );
     Ok(())
 }
 
@@ -812,9 +1089,66 @@ fn show_notification(
     click: ToastClick,
     silent: bool,
 ) {
-    ensure_portable_aumid(app);
+    show_notification_inner(
+        app,
+        title,
+        body,
+        click,
+        silent,
+        &[],
+        None,
+        None,
+        None,
+    );
+}
+
+/// Show a formatted sync-result notification: structured two-column rows,
+/// attribution footer and WinRT group/tag dedup from upstream, with the
+/// local click behaviour (opens Overview). The mode snapshot that produced
+/// `formatted` already gated display (`format_notification` returns `None`
+/// when `off`), so no second mode check is needed here.
+fn show_formatted_notification(
+    app: &tauri::AppHandle,
+    formatted: &etlp_server::FormattedNotification,
+) {
+    show_notification_inner(
+        app,
+        &formatted.title,
+        &formatted.body,
+        ToastClick::Overview,
+        false,
+        &formatted.rows,
+        Some(formatted.attribution.as_str()),
+        Some(formatted.dedup_group.as_str()),
+        Some(formatted.dedup_tag.as_str()),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_notification_inner(
+    app: &tauri::AppHandle,
+    title: &str,
+    body: &str,
+    click: ToastClick,
+    silent: bool,
+    rows: &[etlp_server::ToastRow],
+    attribution: Option<&str>,
+    dedup_group: Option<&str>,
+    dedup_tag: Option<&str>,
+) {
+    ensure_windows_aumid(app);
     #[cfg(target_os = "windows")]
-    match send_windows_clickable_toast(app, title, body, click, silent) {
+    match send_windows_clickable_toast(
+        app,
+        title,
+        body,
+        click,
+        silent,
+        rows,
+        attribution,
+        dedup_group,
+        dedup_tag,
+    ) {
         // ShowFailed: the toast may already be enqueued; a plugin
         // fallback would show a duplicate, so stop here.
         ToastSendOutcome::Sent | ToastSendOutcome::ShowFailed => return,
@@ -824,15 +1158,21 @@ fn show_notification(
     // path): the plugin fallback has no click callback,
     // and its silent() may not silence desktop toasts
     // outside iOS, so a fallback new-episode toast can
-    // be audible and non-actionable there.
+    // be audible and non-actionable there. It also has
+    // no structured rows / dedup, so it shows title+body.
     #[cfg(not(target_os = "windows"))]
-    let _ = click;
+    let _ = (click, rows, attribution, dedup_group, dedup_tag);
     use tauri_plugin_notification::NotificationExt as _;
     let mut builder = app.notification().builder().title(title).body(body);
     if silent {
         builder = builder.silent();
     }
-    let _ = builder.show();
+    if let Err(err) = builder.show() {
+        tracing::warn!(
+            error = %err,
+            "fallback desktop notification failed"
+        );
+    }
 }
 
 /// Show a best-effort generic system notification (service failure,
@@ -1063,7 +1403,8 @@ fn migrate_autostart(app: &tauri::AppHandle, legacy_pref: bool) -> bool {
     // 4. Record completion so the migration runs only once — only on
     // full success, so a transient failure retries next launch
     // instead of leaving autostart unmigrated forever.
-    if migration_ok && let Err(e) = std::fs::write(&marker, b"1") {
+    if migration_ok && let Err(e) = etlp_core::write_regular_file(&marker, b"1")
+    {
         eprintln!("[kiseki] autostart migration marker write failed: {e}");
         migration_ok = false;
     }
@@ -1275,7 +1616,9 @@ fn migrate_kiseki_autostart_in_dir<FDetect, FEnable, FRemove>(
         }
     }
 
-    if migration_complete && let Err(e) = std::fs::write(&marker, b"1") {
+    if migration_complete
+        && let Err(e) = etlp_core::write_regular_file(&marker, b"1")
+    {
         eprintln!("[kiseki] autostart migration marker write failed: {e}");
     }
 }
@@ -1499,7 +1842,7 @@ fn has_legacy_kiseki_autostart() -> LegacyAutostart {
     // Any still-enabled entry counts as enabled; only when every legacy
     // entry is user-disabled do we treat the registration as disabled.
     let any_enabled = files.iter().any(|f| {
-        std::fs::read_to_string(f)
+        etlp_core::read_regular_file_to_string(f)
             .map(|content| !desktop_autostart_disabled(&content))
             .unwrap_or(true)
     });
@@ -1567,12 +1910,9 @@ fn set_dock_visible(_app: &tauri::AppHandle, _visible: bool) {}
 /// (single-instance) recreates both window and tray.
 const LIGHTWEIGHT_AFTER: std::time::Duration =
     std::time::Duration::from_secs(180);
-static HIDE_GENERATION: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
 
 fn schedule_lightweight(app: &tauri::AppHandle) {
-    use std::sync::atomic::Ordering;
-    let generation = HIDE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let generation = app.state::<GuiState>().bump_window_hide_epoch();
     spawn_lightweight_timer(app, generation, LIGHTWEIGHT_AFTER);
 }
 
@@ -1585,12 +1925,12 @@ fn spawn_lightweight_timer(
     generation: u64,
     delay: std::time::Duration,
 ) {
-    use std::sync::atomic::Ordering;
     let app = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(delay);
         loop {
-            if HIDE_GENERATION.load(Ordering::SeqCst) != generation {
+            if app.state::<GuiState>().current_window_hide_epoch() != generation
+            {
                 return; // reopened meanwhile
             }
             if app.state::<GuiState>().is_update_in_progress() {
@@ -1603,7 +1943,9 @@ fn spawn_lightweight_timer(
         if let Err(e) = app.run_on_main_thread(move || {
             // Serialize the final checks with `show_main_window` on the
             // main thread so a freshly reopened window is never destroyed.
-            if HIDE_GENERATION.load(Ordering::SeqCst) != generation {
+            if app2.state::<GuiState>().current_window_hide_epoch()
+                != generation
+            {
                 return;
             }
             if app2.state::<GuiState>().is_update_in_progress() {
@@ -1654,8 +1996,8 @@ fn emit_window_visibility(app: &tauri::AppHandle, visible: bool) {
 static WINDOW_MINIMIZED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-fn cancel_lightweight() {
-    HIDE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+fn cancel_lightweight(app: &tauri::AppHandle) {
+    let _ = app.state::<GuiState>().bump_window_hide_epoch();
 }
 
 /// Create the main window on demand — at first show, or after lightweight
@@ -1707,7 +2049,10 @@ fn prepare_main_window(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
         let icon = tauri::image::Image::new_owned(icon_buf, icon_w, icon_h);
         let _ = window.set_icon(icon);
     }
-    apply_window_material(window, "classic");
+
+    // Default to the opaque classic dark shell on startup; the frontend syncs
+    // the user's saved `uiStyle` via `set_window_visual_style` once mounted.
+    apply_window_material(window, "classic", None);
 }
 
 /// Build the tray icon with its menu and handlers. Used at startup and
@@ -1769,7 +2114,7 @@ fn create_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
 /// Reveal the main window, creating it (and the tray, after lightweight
 /// destroy) on demand. Returns whether a window exists to show.
 fn show_main_window(app: &tauri::AppHandle) -> bool {
-    cancel_lightweight();
+    cancel_lightweight(app);
     set_dock_visible(app, true);
     if app.tray_by_id(TRAY_ICON_ID).is_none()
         && let Err(e) = create_tray(app)
@@ -1868,7 +2213,7 @@ fn window_state_path(_app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
 
 fn read_window_state(app: &tauri::AppHandle) -> Option<WindowState> {
     let path = window_state_path(app)?;
-    let body = std::fs::read_to_string(&path).ok()?;
+    let body = etlp_core::read_regular_file_to_string(&path).ok()?;
     serde_json::from_str(&body)
         .map_err(|e| eprintln!("[kiseki] read window state: {e}"))
         .ok()
@@ -1887,7 +2232,7 @@ fn write_window_state(app: &tauri::AppHandle, state: &WindowState) {
     let Ok(body) = serde_json::to_string_pretty(state) else {
         return;
     };
-    if let Err(e) = std::fs::write(path, body) {
+    if let Err(e) = etlp_core::write_regular_file(path, body.as_bytes()) {
         eprintln!("[kiseki] write window state: {e}");
     }
 }
@@ -1901,7 +2246,7 @@ pub(crate) fn read_server_state(app: &tauri::AppHandle) -> bool {
     let Some(path) = server_state_path(app) else {
         return true;
     };
-    let Ok(body) = std::fs::read_to_string(&path) else {
+    let Ok(body) = etlp_core::read_regular_file_to_string(&path) else {
         return true;
     };
     serde_json::from_str::<ServerState>(&body)
@@ -1921,7 +2266,7 @@ pub(crate) fn write_server_state(app: &tauri::AppHandle, running: bool) {
     }
     let state = ServerState { running };
     if let Ok(body) = serde_json::to_string_pretty(&state)
-        && let Err(e) = std::fs::write(path, body)
+        && let Err(e) = etlp_core::write_regular_file(path, body.as_bytes())
     {
         eprintln!("[kiseki] write server state: {e}");
     }
@@ -2272,25 +2617,53 @@ fn persist_window_state(window: &tauri::Window) {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn apply_window_material(window: &tauri::WebviewWindow, style: &str) {
+fn window_material_color(style: &str, light: bool) -> tauri::window::Color {
+    if light {
+        match style {
+            "kiseki" => tauri::window::Color(247, 246, 241, 255),
+            "classic" => tauri::window::Color(248, 248, 248, 255),
+            "charcoal" => tauri::window::Color(244, 244, 243, 255),
+            "slate" => tauri::window::Color(243, 245, 248, 255),
+            "vesper" => tauri::window::Color(248, 246, 242, 255),
+            "github-dark" => tauri::window::Color(255, 255, 255, 255),
+            "vscode" => tauri::window::Color(248, 248, 248, 255),
+            "one-dark" => tauri::window::Color(248, 249, 251, 255),
+            "tokyo-night" => tauri::window::Color(243, 244, 248, 255),
+            "catppuccin" => tauri::window::Color(239, 241, 245, 255),
+            "dracula" => tauri::window::Color(248, 247, 251, 255),
+            "everforest" => tauri::window::Color(247, 244, 232, 255),
+            "nord" => tauri::window::Color(236, 239, 244, 255),
+            _ => tauri::window::Color(248, 248, 248, 255),
+        }
+    } else {
+        match style {
+            "kiseki" => tauri::window::Color(16, 16, 15, 255),
+            "charcoal" => tauri::window::Color(24, 24, 27, 255),
+            "slate" => tauri::window::Color(25, 29, 38, 255),
+            "vesper" => tauri::window::Color(16, 16, 16, 255),
+            "github-dark" => tauri::window::Color(13, 17, 23, 255),
+            "vscode" => tauri::window::Color(30, 30, 30, 255),
+            "one-dark" => tauri::window::Color(40, 44, 52, 255),
+            "tokyo-night" => tauri::window::Color(26, 27, 38, 255),
+            "catppuccin" => tauri::window::Color(30, 30, 46, 255),
+            "dracula" => tauri::window::Color(40, 42, 54, 255),
+            "everforest" => tauri::window::Color(45, 53, 59, 255),
+            "nord" => tauri::window::Color(46, 52, 64, 255),
+            _ => tauri::window::Color(13, 13, 15, 255),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn apply_window_material(
+    window: &tauri::WebviewWindow,
+    style: &str,
+    mode: Option<&str>,
+) {
     // Keep the native window opaque (alpha = 255) on all styles so WebView2
     // stays on its opaque compositing fast path; sync the base color to match
     // the active flat theme.
-    let color = match style {
-        "kiseki" => tauri::window::Color(16, 16, 15, 255),
-        "charcoal" => tauri::window::Color(24, 24, 27, 255),
-        "slate" => tauri::window::Color(25, 29, 38, 255),
-        "vesper" => tauri::window::Color(16, 16, 16, 255),
-        "github-dark" => tauri::window::Color(13, 17, 23, 255),
-        "vscode" => tauri::window::Color(30, 30, 30, 255),
-        "one-dark" => tauri::window::Color(40, 44, 52, 255),
-        "tokyo-night" => tauri::window::Color(26, 27, 38, 255),
-        "catppuccin" => tauri::window::Color(30, 30, 46, 255),
-        "dracula" => tauri::window::Color(40, 42, 54, 255),
-        "everforest" => tauri::window::Color(45, 53, 59, 255),
-        "nord" => tauri::window::Color(46, 52, 64, 255),
-        _ => tauri::window::Color(13, 13, 15, 255),
-    };
+    let color = window_material_color(style, mode == Some("light"));
     if let Err(e) = window.set_background_color(Some(color)) {
         eprintln!("[kiseki] opaque background: {e}");
     }
@@ -2307,11 +2680,22 @@ fn apply_window_frame(window: &tauri::WebviewWindow) {
 fn apply_window_frame(_window: &tauri::WebviewWindow) {}
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn apply_window_material(_window: &tauri::WebviewWindow, _style: &str) {}
+fn apply_window_material(
+    _window: &tauri::WebviewWindow,
+    _style: &str,
+    _mode: Option<&str>,
+) {
+}
 
 #[tauri::command]
-fn set_window_visual_style(window: tauri::WebviewWindow, style: String) {
-    apply_window_material(&window, &style);
+fn set_window_visual_style(
+    app: tauri::AppHandle,
+    style: String,
+    mode: Option<String>,
+) {
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        apply_window_material(&window, &style, mode.as_deref());
+    }
 }
 
 // ── Windows UAC elevation ─────────────────────────────────────────────────────
@@ -2556,18 +2940,37 @@ pub fn run() {
             >();
             let sync_history_store = {
                 let state = app.state::<GuiState>();
-                if let Ok(mut slot) = state.sync_notify_tx.lock() {
-                    *slot = Some(sync_tx);
+                let store = state.sync_history_store.clone();
+                // Bind the channel to the store's clear epoch once,
+                // here where both are created (Local deviation):
+                // every batch is then stamped at emit time, so a
+                // clear landing while it sits in the channel drops
+                // it instead of resurrecting cleared history.
+                // Cloning the epoch handle is safe even under a
+                // poisoned store lock — it only clones the shared
+                // counter; appends/clears still fail on the poison.
+                let history_epoch = store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .epoch_handle();
+                if let Ok(mut slot) = state.sync_notify_sink.lock() {
+                    *slot = Some(etlp_server::SyncNotifySink::new(
+                        sync_tx,
+                        history_epoch,
+                    ));
                 }
-                state.sync_history_store.clone()
+                store
             };
             let notify_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 while let Some(event) = sync_rx.recv().await {
                     // Playback launch failures are generic toasts,
                     // not sync-mode gated and never persisted.
-                    let batch = match event {
-                        etlp_server::HostEvent::SyncBatch(batch) => batch,
+                    let (batch, epoch) = match event {
+                        etlp_server::HostEvent::SyncBatch {
+                            batch,
+                            history_epoch,
+                        } => (batch, history_epoch),
                         etlp_server::HostEvent::PlaybackLaunchFailed {
                             media_title,
                             outcome,
@@ -2623,17 +3026,13 @@ pub fn run() {
                             continue;
                         }
                     };
-                    // Capture the clear epoch at receive time (Local
-                    // deviation): if the user clears history while this
-                    // batch is in flight, the append+push below drops
-                    // it from both file and memory instead of
-                    // resurrecting cleared records. The toast still
-                    // fires — clearing history does not mute sync
-                    // notifications.
-                    let epoch = sync_history_store
-                        .lock()
-                        .map(|store| store.epoch())
-                        .unwrap_or(u64::MAX);
+                    // `epoch` was stamped at emit time (Local
+                    // deviation): if the user cleared history while
+                    // this batch sat in the channel, the append+push
+                    // below drops it from both file and memory
+                    // instead of resurrecting cleared records. The
+                    // toast still fires — clearing history does not
+                    // mute sync notifications.
                     let actionable = batch.retain_actionable();
                     if actionable.is_empty() {
                         continue;
@@ -2672,13 +3071,11 @@ pub fn run() {
                     {
                         let app_handle = notify_app.clone();
                         drop(tauri::async_runtime::spawn_blocking(move || {
-                            // Sync-result toast: click opens Overview.
-                            show_notification(
+                            // Sync-result toast: structured rows +
+                            // dedup, click opens Overview.
+                            show_formatted_notification(
                                 &app_handle,
-                                &formatted.title,
-                                &formatted.body,
-                                ToastClick::Overview,
-                                false,
+                                &formatted,
                             );
                         }));
                     }
@@ -2792,6 +3189,7 @@ pub fn run() {
             commands::start_trakt_device_auth,
             commands::cancel_trakt_device_auth,
             commands::get_trakt_account_status,
+            commands::fetch_trakt_username,
             commands::switch_trakt_to_builtin,
             commands::build_sync_diagnostic_markdown,
             set_window_visual_style,
@@ -2863,6 +3261,38 @@ pub fn run() {
     if let Err(e) = result {
         eprintln!("[kiseki] fatal: failed to run application: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod toast_dedup_tests {
+    use super::dedup_group_to_apply;
+
+    #[test]
+    fn group_applies_only_with_its_tag() {
+        // Success path: tag applied, group dedups as before.
+        assert_eq!(
+            dedup_group_to_apply(Some("kiseki-sync"), Some("s-abc"), true),
+            Some("kiseki-sync")
+        );
+        // SetTag failed: retaining the group would collapse every
+        // sync toast into one replacement slot.
+        assert_eq!(
+            dedup_group_to_apply(Some("kiseki-sync"), Some("s-abc"), false),
+            None
+        );
+        // Group-only caller (no tag intended): unchanged.
+        assert_eq!(
+            dedup_group_to_apply(Some("kiseki-sync"), None, false),
+            Some("kiseki-sync")
+        );
+        // Blank tag counts as no tag; blank/absent group is absent.
+        assert_eq!(
+            dedup_group_to_apply(Some("kiseki-sync"), Some("  "), false),
+            Some("kiseki-sync")
+        );
+        assert_eq!(dedup_group_to_apply(Some(" "), Some("s-abc"), true), None);
+        assert_eq!(dedup_group_to_apply(None, Some("s-abc"), true), None);
     }
 }
 
@@ -3453,33 +3883,191 @@ mod autostart_migration_tests {
         ));
     }
 
-    #[cfg(target_os = "windows")]
     #[test]
-    fn portable_notification_icon_uses_content_hash_name() {
+    fn decode_png_icon_rejects_huge_dimensions_from_header() {
+        // A tiny PNG claiming 100000x100000 RGBA: the
+        // decoded-size cap must reject it before any pixel
+        // buffer is allocated (or read_image is attempted).
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &byte in bytes {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            !crc
+        }
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&100_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&100_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(&ihdr);
+        png.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+        // Minimal IDAT (empty zlib stream) + IEND: the decoder
+        // scans to IDAT during construction, so a header-only
+        // file would fail EOF before the cap is consulted.
+        let mut idat = b"IDAT".to_vec();
+        idat.extend_from_slice(&[
+            0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01,
+        ]);
+        png.extend_from_slice(&8u32.to_be_bytes());
+        png.extend_from_slice(&idat);
+        png.extend_from_slice(&crc32(&idat).to_be_bytes());
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&crc32(b"IEND").to_be_bytes());
+
+        let err = super::decode_png_icon(&png)
+            .expect_err("huge icon must be rejected");
+        assert!(
+            err.to_string().contains("over the"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn notification_icon_uses_low_alpha_rim_and_content_hash_name() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let first = super::materialize_portable_notification_icon(dir.path())
+        let stale = dir.path().join("toast_icon_0000000000000000.png");
+        let unrelated = dir.path().join("other.png");
+        std::fs::write(&stale, b"stale").expect("write stale icon");
+        std::fs::write(&unrelated, b"keep").expect("write unrelated file");
+        let first = super::materialize_notification_icon(dir.path())
             .expect("icon should materialize in tempdir");
+        assert!(
+            stale.exists(),
+            "stale icons must stay valid until AUMID registration succeeds"
+        );
         let name = first
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .to_owned();
+        super::cleanup_stale_notification_icons(dir.path(), &name);
+        assert!(!stale.exists(), "stale toast_icon_*.png must be cleaned up");
+        assert!(unrelated.exists(), "unrelated files must be preserved");
         assert!(
-            name.starts_with("app_icon_") && name.ends_with(".png"),
+            name.starts_with("toast_icon_") && name.ends_with(".png"),
             "unexpected icon file name: {name}"
         );
         assert_ne!(
-            name, "app_icon.png",
+            name.as_str(),
+            "app_icon.png",
             "notification icon must use a versioned path so Windows refreshes cached AUMID icons"
         );
         let bytes = std::fs::read(&first).expect("read icon");
-        assert_eq!(
-            bytes,
-            include_bytes!("../../public/app-icon.png").as_slice()
+        let app_icon = include_bytes!("../../public/app-icon.png").as_slice();
+        assert_ne!(
+            bytes.as_slice(),
+            app_icon,
+            "toast icon must be a dedicated bright-rimmed variant"
         );
+        let (rgba, width, height) =
+            super::decode_png_icon(&bytes).expect("decode toast icon");
+        let (app_rgba, app_width, app_height) =
+            super::decode_png_icon(app_icon).expect("decode app icon");
+        assert_eq!((width, height), (app_width, app_height));
+        let border = super::toast_icon_border_px(width, height);
+        assert_eq!(border, super::TOAST_ICON_BORDER_PX);
+        let mut border_pixels = 0usize;
+        for (idx, (toast_pixel, app_pixel)) in rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(app_rgba.as_chunks::<4>().0.iter())
+            .enumerate()
+        {
+            let x = (idx as u32) % width;
+            let y = (idx as u32) / width;
+            let is_border = x < border
+                || y < border
+                || x >= width - border
+                || y >= height - border;
+            if is_border {
+                assert_eq!(
+                    *toast_pixel,
+                    [255u8, 255, 255, 1],
+                    "border pixel ({x}, {y}) must be low-alpha white"
+                );
+                border_pixels += 1;
+            } else {
+                assert_eq!(
+                    toast_pixel, app_pixel,
+                    "interior artwork must stay unchanged at ({x}, {y})"
+                );
+            }
+        }
+        assert!(border_pixels > 0);
         assert_eq!(
-            super::materialize_portable_notification_icon(dir.path()),
+            super::materialize_notification_icon(dir.path()),
             Some(first),
             "content-hashed path must stay stable across calls"
         );
+    }
+
+    #[test]
+    fn escape_toast_xml_strips_xml_illegal_characters() {
+        assert_eq!(
+            super::escape_toast_xml("a\u{0}b\u{1f}c\u{fffe}d\u{ffff}e"),
+            "abcde"
+        );
+        // Legal whitespace and markup escaping are preserved.
+        assert_eq!(
+            super::escape_toast_xml("a\tb\nc & <d>"),
+            "a\tb\nc &amp; &lt;d&gt;"
+        );
+        let xml = super::build_windows_toast_xml(
+            "title\u{fffe}",
+            "body\u{ffff}\u{7}",
+            &[],
+            None,
+            false,
+        );
+        assert!(!xml.contains('\u{fffe}'));
+        assert!(!xml.contains('\u{ffff}'));
+        assert!(!xml.contains('\u{7}'));
+    }
+
+    #[test]
+    fn windows_toast_xml_renders_clean_n3_two_column_without_duplicate_icon() {
+        let rows = vec![
+            etlp_server::ToastRow {
+                label: "Bangumi".to_owned(),
+                value: "青之箱 第二季 E37".to_owned(),
+                is_failure: false,
+            },
+            etlp_server::ToastRow {
+                label: String::new(),
+                value: "未匹配到条目".to_owned(),
+                is_failure: true,
+            },
+            etlp_server::ToastRow {
+                label: "Trakt".to_owned(),
+                value: "已同步".to_owned(),
+                is_failure: false,
+            },
+        ];
+        let xml = super::build_windows_toast_xml(
+            "青之箱 · S1 E37",
+            "fallback",
+            &rows,
+            Some("同步完成"),
+            false,
+        );
+        assert!(xml.contains("<group>"));
+        assert!(xml.contains("hint-weight=\"26\""));
+        assert!(xml.contains("hint-weight=\"74\""));
+        assert!(xml.contains("hint-maxLines=\"1\""));
+        assert!(xml.contains("placement=\"attribution\">同步完成</text>"));
+        assert!(!xml.contains("appLogoOverride"));
+        assert!(!xml.contains("<actions>"));
+        for sym in ['✓', '✗', '✕', '⚠'] {
+            assert!(!xml.contains(sym));
+        }
     }
 }

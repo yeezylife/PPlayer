@@ -13,6 +13,7 @@ name = "updater"
 path = "src/main.rs"
 
 [dependencies]
+etlp-core = { path = "../etlp-core" }
 clap = { workspace = true }
 sysinfo = { workspace = true }
 

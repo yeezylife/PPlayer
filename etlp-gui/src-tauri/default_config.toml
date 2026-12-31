@@ -157,6 +157,10 @@ silent_start = false
 # Periodically check GitHub for a newer release and show an update hint.
 check_update = false
 
+# Record completed playback without sync results in local history.
+# Set false to opt out; sync records are still kept.
+local_playback_history = true
+
 # Release channel for updates: "stable" (upstream official releases) or
 # "nightly" (development builds with upstream stable fallback).
 # Omit to follow the running build's channel automatically.

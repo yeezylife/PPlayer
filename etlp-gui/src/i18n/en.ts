@@ -174,6 +174,9 @@ export const en: typeof zhCN = {
     sys_sync_notify_mode: "Sync Result Notifications",
     sys_sync_notify_mode_desc:
         "Control whether desktop notifications are shown for Bangumi / Trakt sync outcomes (aggregated to at most one popup per session)",
+    sys_local_playback_history: "Local Playback History",
+    sys_local_playback_history_desc:
+        "Save completed playback without sync results to local history",
     sys_sync_notify_off: "Off",
     sys_sync_notify_failure_only: "Failures Only",
     sys_sync_notify_all: "All Results",
@@ -233,7 +236,7 @@ export const en: typeof zhCN = {
     sys_trakt_secret_placeholder: "Optional: Client Secret of your own Trakt app",
     sys_trakt_host: "Enable Host",
     sys_trakt_host_desc:
-        'Comma-separated host keywords; leave empty to disable. e.g. emby.local, 192.168.1 — enter "." to enable all',
+        "Comma-separated host keywords; sync is enabled when any keyword matches. Leave empty to match no server.",
     sys_trakt_host_placeholder: "e.g. localhost, 192.168., emby.example.com",
     sys_trakt_dup: "Allow Duplicate Marking",
     sys_trakt_dup_desc:
@@ -250,7 +253,7 @@ export const en: typeof zhCN = {
     sys_bangumi_enabled_desc: "When off, no viewing data is synced to Bangumi",
     sys_bangumi_host: "Enable Host",
     sys_bangumi_host_desc:
-        'Comma-separated host keywords; sync is enabled when any keyword matches. Leave empty to disable sync for all servers. To enable for every server, type "." in the input box and click Add.',
+        "Comma-separated host keywords; sync is enabled when any keyword matches. Leave empty to match no server.",
     sys_bangumi_host_placeholder: "e.g. localhost, 192.168., emby.example.com",
     sys_bangumi_user: "Username / UID",
     sys_bangumi_user_desc: "bgm.tv username or the digits in bgm.tv/user/123456",
@@ -289,6 +292,8 @@ export const en: typeof zhCN = {
     map_import_url_placeholder: "https://example.com/bangumi_map.json",
     map_import_url_confirm: "Import",
     cfg_backup_busy: "Backing up…",
+    cfg_write_in_progress:
+        "Another settings change is still saving — try again in a moment",
     cfg_importing: "Importing…",
     bgm_auto_mark_subject_watched: "Auto Mark Watched",
     bgm_auto_mark_subject_watched_desc:
@@ -528,7 +533,7 @@ export const en: typeof zhCN = {
     sys_tmdb_key_placeholder: "",
 
     // ── Brand refresh (v7) ────────────────────────────────────────────────────
-    nav_top_overview: "Trail",
+    nav_top_overview: "Home",
     nav_top_play: "Play",
     nav_top_sync: "Sync",
     nav_top_logs: "Logs",
@@ -557,7 +562,7 @@ export const en: typeof zhCN = {
     sys_motion_level: "Motion",
     sys_motion_level_desc:
         "Controls the logo orbit and view transitions; always follows the system reduced-motion setting",
-    sys_motion_level_flow10: "Standard (slow ambient orbit)",
+    sys_motion_level_flow10: "Standard (continuous orbit flow)",
     sys_motion_level_instant: "Only on start / stop",
     sys_motion_level_static: "Reduced (static)",
     sys_topbar_status: "Show port and uptime in the topbar",
@@ -575,15 +580,18 @@ export const en: typeof zhCN = {
     ov_diag_copy_tip: "Copy a sanitized diagnostic snapshot for bug reports",
     ov_diag_copied: "Diagnostic copied",
     ov_diag_copy_failed: "Failed to copy diagnostic",
-    ov_empty_stopped_title: "Local service stopped",
+    ov_empty_stopped_title: "Local service paused",
     ov_empty_stopped_sub:
         "Click the Kiseki icon in the top-left corner to start the local service again.",
     ov_empty_waiting_title: "Waiting for your trail",
     ov_empty_waiting_sub:
-        "Start playing on Emby or Jellyfin in your browser and sync records will quietly gather here.",
-    ov_empty_ready_title: "Local bridge ready",
+        "Start playing on Emby or Jellyfin in your browser and sync entries will appear here.",
+    ov_home_facade_records_sub: "After the curtain falls, this moment stays.",
+    ov_home_timeline_lift: "View Timeline",
+    ov_home_curtain_pull: "Show dial",
+    ov_empty_ready_title: "Ready locally",
     ov_empty_ready_sub:
-        "No sync service is enabled, so Kiseki simply hands browser playback to your local player.",
+        "Press play in your browser to hand off directly to your local player.",
     ov_empty_ready_cta: "Enable Bangumi / Trakt sync →",
     logs_diag_copy: "Copy recent failure diagnostic",
     logs_diag_copy_tip:
@@ -633,4 +641,47 @@ export const en: typeof zhCN = {
     bgm_group_advanced: "Advanced",
     trakt_not_connected_title: "Trakt account not connected",
     trakt_not_connected_desc: "Sign in to sync your viewing history automatically",
+
+    // Phase 10 visual polish & modernized settings
+    sys_accent_color: "Accent Color",
+    sys_accent_color_desc:
+        "Monochrome ink by default, or pick any tint from the palette for active controls",
+    accent_mono: "Monochrome (default)",
+    accent_lavender: "Lavender",
+    accent_rose: "Rose",
+    accent_cobalt: "Cobalt",
+    accent_amber: "Amber",
+    accent_teal: "Teal",
+    accent_coral: "Coral",
+    accent_custom: "Custom color",
+    sync_host_scope: "Active Servers",
+    sync_host_scope_desc:
+        "Applies to all Emby / Jellyfin servers by default, or restrict to specific domains",
+    sync_host_scope_all: "All servers",
+    sync_host_scope_custom: "Specific domains",
+    tag_add_duplicate: "Duplicate entries are skipped",
+    tag_add_invalid: "Enter a valid entry",
+    tag_add_failed: "Couldn't save — your entry is kept here; try again",
+    sync_host_scope_wildcard:
+        "“.” means all servers and can't be added here — choose “All servers” above or remove it",
+    trakt_queued: "Queued: {action} — runs when the current change finishes",
+    trakt_queued_cancel: "Cancel queued",
+    trakt_queued_dropped: "Queued Trakt action cancelled: {action}",
+    vp_filter_empty: "Not configured",
+    vp_filter_edit: "Edit rule",
+    unit_eps: "eps",
+    unit_items: "items",
+    unit_files: "files",
+    trakt_limit_hint:
+        "If Trakt says you hit the connected-apps limit, revoke an old app under Trakt Connected Apps and try again.",
+    ov_addr_copied: "Copied {addr}",
+    ov_addr_copy_failed: "Failed to copy local address",
+    ov_copy_addr_tip: "Click to copy {addr}",
+    ov_dial_start_tip: "Click to start the local service",
+    ov_dial_stop_tip: "Click to stop the local service",
+    ov_node_open_tip: "Open in {server}",
+    ov_unmatched_short: "Unmatched",
+    ov_search_in_bgm: "Search “{title}” on Bangumi",
+    logs_latest: "↓ Latest",
+    vp_filter_checking: "Checking…",
 };

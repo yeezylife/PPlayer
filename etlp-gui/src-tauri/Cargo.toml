@@ -5,7 +5,7 @@ resolver = "3"
 
 [package]
 name = "etlp-gui"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.89"
 license = "GPL-3.0-or-later"
@@ -52,6 +52,9 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "g
 window-vibrancy = "0.6"
 sys-locale = "0.3"
 zip = { version = "8", default-features = false, features = ["deflate"] }
+# Unpredictable O_EXCL staging files for elevated copies (a guessed
+# temp path could be a pre-placed symlink redirecting the write).
+tempfile = "3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 etlp-core    = { path = "../../crates/etlp-core" }
@@ -77,8 +80,6 @@ windows = { version = "0.61", features = [
     "Win32_UI_Shell",
 ] }
 
-[dev-dependencies]
-tempfile = "3"
 
 [profile.dev]
 incremental = true

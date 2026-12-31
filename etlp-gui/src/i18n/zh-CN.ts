@@ -166,6 +166,8 @@ export const zhCN = {
     sys_sync_notify_mode: "同步结果通知",
     sys_sync_notify_mode_desc:
         "控制 Bangumi / Trakt 同步结束后是否发送系统桌面通知（同一结算批次聚合为最多 1 条）",
+    sys_local_playback_history: "本地播放记录",
+    sys_local_playback_history_desc: "将无同步结果的已完成播放保存到本地记录",
     sys_sync_notify_off: "关闭",
     sys_sync_notify_failure_only: "仅失败时",
     sys_sync_notify_all: "全部结果",
@@ -222,7 +224,7 @@ export const zhCN = {
     sys_trakt_secret_placeholder: "可选：自建应用的 Client Secret",
     sys_trakt_host: "启用域名",
     sys_trakt_host_desc:
-        '逗号分隔的域名关键词，留空禁用；如 emby.local, 192.168.1；填 "." 启用全部',
+        "逗号分隔的域名关键词，匹配任意一项则启用同步；留空则不匹配任何服务器。",
     sys_trakt_host_placeholder: "例如：localhost, 192.168., emby.example.com",
     sys_trakt_dup: "允许重复标记",
     sys_trakt_dup_desc:
@@ -239,7 +241,7 @@ export const zhCN = {
     sys_bangumi_enabled_desc: "关闭后不再同步任何观看数据到 Bangumi",
     sys_bangumi_host: "启用域名",
     sys_bangumi_host_desc:
-        '逗号分隔的域名关键词，匹配任意一项则启用同步；留空则不同步任何服务器。若要对所有服务器启用，在输入框中填入英文句点 "." 并点击添加即可。',
+        "逗号分隔的域名关键词，匹配任意一项则启用同步；留空则不匹配任何服务器。",
     sys_bangumi_host_placeholder: "例如：localhost, 192.168., emby.example.com",
     sys_bangumi_user: "用户名 / UID",
     sys_bangumi_user_desc: "bgm.tv 用户名，或 bgm.tv/user/123456 中的数字",
@@ -276,6 +278,7 @@ export const zhCN = {
     map_import_url_placeholder: "https://example.com/bangumi_map.json",
     map_import_url_confirm: "导入",
     cfg_backup_busy: "备份中…",
+    cfg_write_in_progress: "另一项设置仍在保存中，请稍后再试",
     cfg_importing: "导入中…",
     bgm_auto_mark_subject_watched: "自动完结",
     bgm_auto_mark_subject_watched_desc:
@@ -499,7 +502,7 @@ export const zhCN = {
 
     // ── Brand refresh (v7) ────────────────────────────────────────────────────
     // Topbar navigation
-    nav_top_overview: "轨迹",
+    nav_top_overview: "首页",
     nav_top_play: "播放",
     nav_top_sync: "同步",
     nav_top_logs: "日志",
@@ -529,7 +532,7 @@ export const zhCN = {
     sys_bg_atmos_mist: "顶部模糊微雾",
     sys_motion_level: "动态效果",
     sys_motion_level_desc: "控制 Logo 柔和轨道与转场动效，自动遵循系统减弱动态设置",
-    sys_motion_level_flow10: "标准（含极慢轨道）",
+    sys_motion_level_flow10: "标准（含整轨旋流）",
     sys_motion_level_instant: "仅启停瞬间",
     sys_motion_level_static: "减弱动效（静态）",
     sys_topbar_status: "顶栏显示端口与运行时长",
@@ -551,15 +554,16 @@ export const zhCN = {
     ov_diag_copy_tip: "复制脱敏诊断信息（便于问题反馈）",
     ov_diag_copied: "已复制诊断信息",
     ov_diag_copy_failed: "复制诊断信息失败",
-    ov_empty_stopped_title: "本地服务已停止",
+    ov_empty_stopped_title: "本地服务已暂停",
     ov_empty_stopped_sub: "点按左上角 Kiseki 图标即可随时重新启动本地服务。",
     ov_empty_waiting_title: "等待观影轨迹",
-    ov_empty_waiting_sub:
-        "在 Emby 或 Jellyfin 网页端开始播放，同步记录会静默汇聚在这里。",
-    ov_empty_ready_title: "本地桥接已就绪",
-    ov_empty_ready_sub:
-        "当前未开启任何同步服务，Kiseki 只安静地把网页播放交给你本机的播放器。",
-    ov_empty_ready_cta: "按需开启 Bangumi / Trakt 同步 →",
+    ov_empty_waiting_sub: "在 Emby 或 Jellyfin 网页端开始播放，同步轨迹会汇聚在这里。",
+    ov_home_facade_records_sub: "落幕之后，此刻停留。",
+    ov_home_timeline_lift: "查看 Timeline",
+    ov_home_curtain_pull: "展开仪盘",
+    ov_empty_ready_title: "本地已就绪",
+    ov_empty_ready_sub: "在浏览器中点播，将直接唤起本地播放器。",
+    ov_empty_ready_cta: "开启 Bangumi / Trakt 自动同步 →",
 
     // Logs diagnostics
     logs_diag_copy: "复制最近异常诊断",
@@ -607,4 +611,45 @@ export const zhCN = {
     bgm_group_advanced: "高级",
     trakt_not_connected_title: "尚未连接 Trakt 账号",
     trakt_not_connected_desc: "登录后将自动同步观看记录",
+
+    // Phase 10 visual polish & modernized settings
+    sys_accent_color: "主题强调色",
+    sys_accent_color_desc: "默认保持纯单色墨色，也可从色板自由点选点缀控件",
+    accent_mono: "纯单色（默认）",
+    accent_lavender: "薰衣草紫",
+    accent_rose: "樱粉",
+    accent_cobalt: "钴蓝",
+    accent_amber: "暖琥珀",
+    accent_teal: "青绿",
+    accent_coral: "暖陶红",
+    accent_custom: "自定义取色",
+    sync_host_scope: "生效服务器",
+    sync_host_scope_desc: "默认对全部 Emby / Jellyfin 服务器生效，或限定为指定域名",
+    sync_host_scope_all: "全部服务器",
+    sync_host_scope_custom: "指定域名",
+    tag_add_duplicate: "重复条目会被跳过",
+    tag_add_invalid: "请输入有效条目",
+    tag_add_failed: "保存失败 — 输入已保留，请重试",
+    sync_host_scope_wildcard:
+        "“.”表示全部服务器，不能在此添加——请在上方选择“全部服务器”或将其移除",
+    trakt_queued: "已排队：{action}——当前修改完成后自动执行",
+    trakt_queued_cancel: "取消排队",
+    trakt_queued_dropped: "已取消排队：{action}",
+    vp_filter_empty: "未配置规则",
+    vp_filter_edit: "展开编辑",
+    unit_eps: "集",
+    unit_items: "条",
+    unit_files: "份",
+    trakt_limit_hint:
+        "若浏览器提示授权应用已达上限，请前往 Trakt「Connected Apps」清理旧授权后重新登录。",
+    ov_addr_copied: "已复制 {addr}",
+    ov_addr_copy_failed: "复制本地地址失败",
+    ov_copy_addr_tip: "点击复制 {addr}",
+    ov_dial_start_tip: "点击启动本地服务",
+    ov_dial_stop_tip: "点击停止本地服务",
+    ov_node_open_tip: "点击前往 {server}",
+    ov_unmatched_short: "未匹配",
+    ov_search_in_bgm: "在 Bangumi 搜索「{title}」",
+    logs_latest: "↓ 最新",
+    vp_filter_checking: "正在校验…",
 };

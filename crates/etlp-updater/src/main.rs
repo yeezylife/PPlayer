@@ -7,7 +7,7 @@
 /// Invoked by the main application before it calls `app.exit(0)`:
 ///   updater-runner.exe --pid <PID> --update-dir <dir> --install-dir <dir> --exe <path>
 use std::{
-    fs::{self, OpenOptions},
+    fs,
     io::Write as _,
     path::{Path, PathBuf},
     process::Command,
@@ -151,12 +151,32 @@ fn copy_dir(src: &Path, dest: &Path, root: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Copy `src` over `dest` through the regular-file
+/// primitives: a FIFO or device swapped in at either path
+/// (the update directory is predictable) fails fast instead
+/// of blocking the updater, and the destination keeps the
+/// source permissions like `fs::copy`.
+fn copy_regular_file(src: &Path, dest: &Path) -> std::io::Result<u64> {
+    let mut source = etlp_core::open_regular_file(src)?;
+    let permissions = source.metadata()?.permissions();
+    let mut target = etlp_core::open_regular_file_with_options(
+        dest,
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true),
+    )?;
+    let copied = std::io::copy(&mut source, &mut target)?;
+    target.set_permissions(permissions)?;
+    Ok(copied)
+}
+
 /// Copy a single file with short retries to tolerate transient Windows file
 /// handle locks right after the main process exits.
 fn copy_file_with_retry(src: &Path, dest: &Path) -> Result<(), String> {
     let mut last_err = None;
     for attempt in 0..COPY_RETRY_LIMIT {
-        match fs::copy(src, dest) {
+        match copy_regular_file(src, dest) {
             Ok(_) => return Ok(()),
             Err(e) => {
                 let is_retryable =
@@ -360,9 +380,7 @@ fn log_error(install_dir: &Path, message: &str) {
     } else {
         install_dir.join("updater.log")
     };
-    if let Ok(mut file) =
-        OpenOptions::new().create(true).append(true).open(&log_path)
-    {
+    if let Ok(mut file) = etlp_core::open_regular_file_append(&log_path) {
         let _ = file.write_all(line.as_bytes());
     }
 }
@@ -570,6 +588,29 @@ mod tests {
         assert!(old_exe.is_file());
 
         let _ = fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_regular_file_rejects_fifo_without_blocking()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = unique_test_dir("fifo_copy")?;
+        let src = dir.join("src.bin");
+        fs::write(&src, b"payload")?;
+        let dest = dir.join("dest.bin");
+        let status =
+            std::process::Command::new("mkfifo").arg(&dest).status()?;
+        assert!(status.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(copy_regular_file(&src, &dest));
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("copy blocked on FIFO dest");
+        assert!(result.is_err(), "FIFO dest must error");
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

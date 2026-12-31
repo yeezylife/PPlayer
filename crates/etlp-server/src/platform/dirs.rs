@@ -122,7 +122,7 @@ fn portable_root() -> Option<PathBuf> {
 #[cfg(target_os = "windows")]
 fn is_dir_writable(dir: &std::path::Path) -> bool {
     let probe = dir.join(".kiseki_write_probe");
-    match std::fs::File::create(&probe) {
+    match etlp_core::write_regular_file(&probe, b"") {
         Ok(_) => {
             let _ = std::fs::remove_file(&probe);
             true
@@ -312,7 +312,7 @@ fn migrate_legacy_dir_pair(
         return;
     }
     let all_ok = copy_missing_tree(old_dir, new_dir);
-    if all_ok && let Err(e) = std::fs::write(&marker, b"1") {
+    if all_ok && let Err(e) = etlp_core::write_regular_file(&marker, b"1") {
         eprintln!(
             "[kiseki] legacy migration marker write failed: path={} error={e}",
             marker.display()
@@ -321,8 +321,13 @@ fn migrate_legacy_dir_pair(
 }
 
 /// Recursively copy regular files and directories from `src` to `dst` without
-/// overwriting any existing entries in `dst` or following symlinks.
-/// Returns `true` when every entry was copied (or already existed) cleanly.
+/// overwriting any existing entries in `dst`. A symlink to a regular file
+/// is copied through (dotfiles setups link `config.toml` into a synced
+/// repo; skipping it would seal the marker over a fresh default config
+/// and silently lose the user's settings), while a symlink to a
+/// directory or a non-regular file — like a direct non-regular entry —
+/// is not migrated and keeps the marker unwritten. Returns `true` when
+/// every entry was copied (or already existed) cleanly.
 fn copy_missing_tree(src: &std::path::Path, dst: &std::path::Path) -> bool {
     let Ok(entries) = std::fs::read_dir(src) else {
         return false;
@@ -341,9 +346,6 @@ fn copy_missing_tree(src: &std::path::Path, dst: &std::path::Path) -> bool {
             all_ok = false;
             continue;
         };
-        if ft.is_symlink() {
-            continue;
-        }
         let from = entry.path();
         let to = dst.join(&name);
         if ft.is_dir() {
@@ -358,11 +360,23 @@ fn copy_missing_tree(src: &std::path::Path, dst: &std::path::Path) -> bool {
             if !copy_missing_tree(&from, &to) {
                 all_ok = false;
             }
-        } else if ft.is_file() {
-            if to.exists() {
-                continue;
-            }
-            if let Err(e) = std::fs::copy(&from, &to) {
+        } else if ft.is_file() || ft.is_symlink() {
+            // Not `fs::copy`: the entry was a regular file (or a
+            // symlink, copied through to its regular-file
+            // target) at enumeration, but the path can be
+            // swapped for a FIFO (or a symlink to one) before
+            // the copy opens it, and a bare open would block
+            // startup — this migration runs before any config
+            // load or log file exists, so the hang would be
+            // silent and repeat on every launch (the marker is
+            // never written). A symlink to a directory or a
+            // non-regular file errors in the same helper, so
+            // `all_ok` stays false and the marker never seals
+            // over an unmigrated entry; an already-migrated
+            // regular destination still counts as done without
+            // opening the source (see
+            // `classify_existing_destination`).
+            if let Err(e) = copy_regular_file_missing(&from, &to) {
                 eprintln!(
                     "[kiseki] legacy migration copy failed: from={} to={} error={e}",
                     from.display(),
@@ -370,6 +384,15 @@ fn copy_missing_tree(src: &std::path::Path, dst: &std::path::Path) -> bool {
                 );
                 all_ok = false;
             }
+        } else {
+            // Direct non-regular entry (FIFO, socket, device):
+            // not migrated, so the marker must not seal over it
+            // either — same closure as the symlink shapes above.
+            eprintln!(
+                "[kiseki] legacy migration skips non-regular entry: {}",
+                from.display()
+            );
+            all_ok = false;
         }
     }
     all_ok
@@ -408,9 +431,132 @@ fn relocate(from: &std::path::Path, to: &std::path::Path) {
         return;
     }
     // Cross-device rename fails with EXDEV; fall back to copy then delete.
-    if std::fs::copy(from, to).is_ok() {
+    // Same non-regular-file closure as the legacy tree copy: a
+    // path swapped for a FIFO after the `is_file` check must
+    // error, not block startup on open. Only a copy this call
+    // actually made (`Ok(true)`) earns deleting the source; a
+    // destination that appeared meanwhile is preserved as-is.
+    if matches!(copy_regular_file_missing(from, to), Ok(true)) {
         let _ = std::fs::remove_file(from);
     }
+}
+
+/// Classify an already-present destination before the source
+/// is opened: `Ok(None)` when `to` is absent and the copy may
+/// proceed, `Ok(Some(false))` when a regular file already
+/// occupies `to` (directly or through a symlink), and `Err`
+/// for anything else. The distinction decides whether the
+/// migration marker may seal the state: an existing regular
+/// file counts as migrated even when the legacy source has
+/// since become unreadable or vanished, while a directory,
+/// FIFO or dangling symlink at `to` must keep the marker
+/// unwritten so a later launch can retry once it is removed.
+fn classify_existing_destination(
+    to: &std::path::Path,
+) -> std::io::Result<Option<bool>> {
+    let metadata = match std::fs::symlink_metadata(to) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let file_type = metadata.file_type();
+    if file_type.is_file() {
+        return Ok(Some(false));
+    }
+    if file_type.is_symlink() {
+        // `metadata` follows the link without opening it, so a
+        // FIFO target cannot block; a dangling or looping link
+        // errors here and likewise blocks the marker.
+        if std::fs::metadata(to)?.is_file() {
+            return Ok(Some(false));
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "migration destination exists and is not a regular file: {}",
+            to.display()
+        ),
+    ))
+}
+
+/// Remove a partial destination after a failed copy. Source
+/// permissions are applied before any bytes land, so a
+/// read-only source leaves a read-only partial file — and on
+/// Windows `DeleteFile` refuses read-only files, which would
+/// strand the partial copy for the next launch to mistake
+/// for a completed migration. Clear the read-only flag
+/// through the still-open handle first, then delete.
+fn remove_partial_destination(
+    dest: std::fs::File,
+    to: &std::path::Path,
+    permissions: &std::fs::Permissions,
+) {
+    // Windows only: on Unix deletion depends on the parent
+    // directory, and `set_readonly(false)` there would widen
+    // the partial file's mode instead of just clearing a flag.
+    #[cfg(windows)]
+    {
+        let mut writable = permissions.clone();
+        writable.set_readonly(false);
+        let _ = dest.set_permissions(writable);
+    }
+    #[cfg(not(windows))]
+    let _ = permissions;
+    drop(dest);
+    let _ = std::fs::remove_file(to);
+}
+
+/// Copy `from` to `to` only when `to` does not already exist,
+/// reading through [`etlp_core::open_regular_file`] so a
+/// non-regular source (FIFO, device, symlink to either) is
+/// rejected promptly instead of blocking on open — the
+/// enumeration/`is_file` checks at the call sites cannot bind
+/// the path against a swap before the open. Returns `Ok(true)`
+/// when this call created `to`, `Ok(false)` when a regular
+/// file already occupied `to` (see
+/// [`classify_existing_destination`]; a dangling symlink is
+/// an error, never written through). Source permissions are
+/// applied to the new file before any bytes land, so a
+/// migrated token/config file never sits at the default mode
+/// wider than its source; a failed copy removes the partial
+/// destination so the next launch retries cleanly.
+fn copy_regular_file_missing(
+    from: &std::path::Path,
+    to: &std::path::Path,
+) -> std::io::Result<bool> {
+    use std::io::Write as _;
+    if let Some(done) = classify_existing_destination(to)? {
+        return Ok(done);
+    }
+    let mut source = etlp_core::open_regular_file(from)?;
+    let permissions = source.metadata()?.permissions();
+    let mut dest = match etlp_core::open_regular_file_with_options(
+        to,
+        std::fs::OpenOptions::new().write(true).create_new(true),
+    ) {
+        Ok(dest) => dest,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Appeared between the classification and the
+            // create: only a regular file counts as migrated.
+            return match classify_existing_destination(to)? {
+                Some(done) => Ok(done),
+                None => Err(e),
+            };
+        }
+        Err(e) => return Err(e),
+    };
+    let copied = dest
+        .set_permissions(permissions.clone())
+        .and_then(|()| std::io::copy(&mut source, &mut dest))
+        .and_then(|_| dest.flush());
+    if let Err(e) = copied {
+        remove_partial_destination(dest, to, &permissions);
+        return Err(e);
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -581,5 +727,362 @@ mod tests {
 
         migrate_legacy_dir_pair(&old_dir, &new_dir);
         assert!(!new_dir.exists());
+    }
+
+    #[test]
+    fn copy_regular_file_missing_preserves_existing_and_permissions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let from = dir.path().join("config.toml");
+        let to = dir.path().join("copied.toml");
+        std::fs::write(&from, b"secret").expect("write source");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(
+                &from,
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .expect("chmod source");
+        }
+        assert!(copy_regular_file_missing(&from, &to).expect("copy"));
+        assert_eq!(std::fs::read(&to).expect("read copy"), b"secret");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&to)
+                .expect("copy metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "migrated file keeps source mode");
+        }
+        // Second copy is a no-op, never an overwrite.
+        std::fs::write(&from, b"changed").expect("rewrite source");
+        assert!(!copy_regular_file_missing(&from, &to).expect("recopy"));
+        assert_eq!(std::fs::read(&to).expect("read copy"), b"secret");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_regular_file_missing_rejects_fifo_without_blocking() {
+        // The swap shape: enumeration saw a regular file, the
+        // path is a FIFO (or a symlink to one) by copy time.
+        // A bare `fs::copy` would block startup on open; the
+        // helper must error promptly and create nothing. Run
+        // on a thread so a regression fails instead of hanging
+        // the suite.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("config.toml");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo {}", fifo.display());
+        let link = dir.path().join("linked.toml");
+        std::os::unix::fs::symlink(&fifo, &link).expect("symlink to FIFO");
+        for source in [fifo, link] {
+            let to = dir.path().join("copied.toml");
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(copy_regular_file_missing(&source, &to));
+            });
+            let err = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("copy blocked (FIFO regression?)")
+                .expect_err("FIFO source must not copy");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+            assert!(!dir.path().join("copied.toml").exists());
+        }
+    }
+
+    #[test]
+    fn copy_regular_file_missing_existing_dest_skips_bad_source() {
+        // Destination already migrated: the source is never
+        // opened, so a source deleted (or swapped) after
+        // enumeration cannot keep the marker unwritten.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let to = dir.path().join("config.toml");
+        std::fs::write(&to, b"new").expect("write dest");
+        let missing = dir.path().join("gone.toml");
+        assert!(!copy_regular_file_missing(&missing, &to).expect("skip"));
+        assert_eq!(std::fs::read(&to).expect("read dest"), b"new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_regular_file_missing_existing_dest_skips_fifo_source() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let to = dir.path().join("config.toml");
+        std::fs::write(&to, b"new").expect("write dest");
+        let fifo = dir.path().join("legacy.toml");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo {}", fifo.display());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(copy_regular_file_missing(&fifo, &to));
+        });
+        assert!(
+            !rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("copy blocked (FIFO regression?)")
+                .expect("existing dest skips FIFO source")
+        );
+    }
+
+    #[test]
+    fn copy_regular_file_missing_rejects_nonregular_dest() {
+        // A directory (or FIFO / dangling symlink) at the
+        // destination is not a completed migration: error so
+        // the marker stays unwritten and a later launch can
+        // retry once the obstruction is removed.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let from = dir.path().join("legacy.toml");
+        std::fs::write(&from, b"old").expect("write source");
+        let dest_dir = dir.path().join("config.toml");
+        std::fs::create_dir(&dest_dir).expect("mkdir dest");
+        let err = copy_regular_file_missing(&from, &dest_dir)
+            .expect_err("directory dest must not count as migrated");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(dest_dir.is_dir(), "dest directory untouched");
+        #[cfg(unix)]
+        {
+            let fifo = dir.path().join("fifo.toml");
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .expect("run mkfifo");
+            assert!(status.success(), "mkfifo {}", fifo.display());
+            let dangling = dir.path().join("dangling.toml");
+            std::os::unix::fs::symlink(dir.path().join("absent"), &dangling)
+                .expect("dangling symlink");
+            for dest in [fifo, dangling.clone()] {
+                assert!(
+                    copy_regular_file_missing(&from, &dest).is_err(),
+                    "non-regular dest {} must error",
+                    dest.display()
+                );
+            }
+            assert!(
+                std::fs::symlink_metadata(&dangling)
+                    .expect("dangling link preserved")
+                    .file_type()
+                    .is_symlink(),
+                "dangling symlink never written through"
+            );
+            // A symlink to a regular file is a migrated dest.
+            let target = dir.path().join("target.toml");
+            std::fs::write(&target, b"new").expect("write target");
+            let link = dir.path().join("linked.toml");
+            std::os::unix::fs::symlink(&target, &link)
+                .expect("symlink to file");
+            assert!(!copy_regular_file_missing(&from, &link).expect("skip"));
+            assert_eq!(std::fs::read(&target).expect("read target"), b"new");
+        }
+    }
+
+    #[test]
+    fn migrate_legacy_dir_pair_nonregular_dest_blocks_marker_until_removed() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let old_dir = root.path().join("etlp");
+        let new_dir = root.path().join("kiseki");
+        std::fs::create_dir_all(&old_dir).expect("mkdir old");
+        std::fs::create_dir_all(new_dir.join("config.toml"))
+            .expect("mkdir dest config");
+        std::fs::write(old_dir.join("config.toml"), b"old")
+            .expect("write config");
+
+        migrate_legacy_dir_pair(&old_dir, &new_dir);
+        assert!(
+            !new_dir.join(MIGRATED_FROM_ETLP_MARKER).exists(),
+            "marker must not seal an unmigrated config"
+        );
+
+        std::fs::remove_dir(new_dir.join("config.toml"))
+            .expect("remove obstruction");
+        migrate_legacy_dir_pair(&old_dir, &new_dir);
+        assert_eq!(
+            std::fs::read(new_dir.join("config.toml")).expect("read config"),
+            b"old"
+        );
+        assert!(new_dir.join(MIGRATED_FROM_ETLP_MARKER).is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migrate_legacy_dir_pair_copies_symlinked_config_and_seals() {
+        // Dotfiles shape: legacy `config.toml` is a symlink into
+        // a synced repo. It must be copied through (content, as
+        // a regular file) before the marker seals — skipping it
+        // silently lost the user's settings (incl. a custom
+        // Trakt Client ID) to a fresh default config.
+        let root = tempfile::tempdir().expect("tempdir");
+        let old_dir = root.path().join("etlp");
+        let new_dir = root.path().join("kiseki");
+        let dotfiles = root.path().join("dotfiles");
+        std::fs::create_dir_all(&old_dir).expect("mkdir old");
+        std::fs::create_dir_all(&dotfiles).expect("mkdir dotfiles");
+        std::fs::write(
+            dotfiles.join("config.toml"),
+            b"[trakt]\nclient_id = \"my-id\"\n",
+        )
+        .expect("write dotfiles config");
+        std::os::unix::fs::symlink(
+            dotfiles.join("config.toml"),
+            old_dir.join("config.toml"),
+        )
+        .expect("symlink config");
+        std::fs::write(old_dir.join("device_id"), b"dev-123")
+            .expect("write device_id");
+
+        migrate_legacy_dir_pair(&old_dir, &new_dir);
+
+        let copied = new_dir.join("config.toml");
+        assert!(
+            !std::fs::symlink_metadata(&copied)
+                .expect("copied config metadata")
+                .file_type()
+                .is_symlink(),
+            "migrated config is a regular file, not a link"
+        );
+        assert_eq!(
+            std::fs::read(&copied).expect("read config"),
+            b"[trakt]\nclient_id = \"my-id\"\n"
+        );
+        assert_eq!(
+            std::fs::read(new_dir.join("device_id")).expect("read id"),
+            b"dev-123"
+        );
+        assert!(new_dir.join(MIGRATED_FROM_ETLP_MARKER).is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migrate_legacy_dir_pair_unmigratable_symlink_blocks_marker() {
+        // A symlink to a directory / FIFO / dangling target is
+        // not migrated: the marker must stay unwritten so a
+        // later launch retries, while regular siblings still
+        // copy. Fixing the link then completes the migration.
+        for shape in ["dir", "fifo", "dangling"] {
+            let root = tempfile::tempdir().expect("tempdir");
+            let old_dir = root.path().join("etlp");
+            let new_dir = root.path().join("kiseki");
+            std::fs::create_dir_all(&old_dir).expect("mkdir old");
+            std::fs::write(old_dir.join("device_id"), b"dev-123")
+                .expect("write device_id");
+            let link = old_dir.join("config.toml");
+            match shape {
+                "dir" => {
+                    let target = root.path().join("elsewhere");
+                    std::fs::create_dir_all(&target).expect("mkdir target");
+                    std::os::unix::fs::symlink(&target, &link)
+                        .expect("symlink to dir");
+                }
+                "fifo" => {
+                    let target = root.path().join("pipe");
+                    let status = std::process::Command::new("mkfifo")
+                        .arg(&target)
+                        .status()
+                        .expect("run mkfifo");
+                    assert!(status.success(), "mkfifo {}", target.display());
+                    std::os::unix::fs::symlink(&target, &link)
+                        .expect("symlink to FIFO");
+                }
+                _ => {
+                    std::os::unix::fs::symlink(
+                        root.path().join("absent.toml"),
+                        &link,
+                    )
+                    .expect("dangling symlink");
+                }
+            }
+
+            // Thread + timeout: the FIFO shape must error fast,
+            // never block startup on open.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (old, new) = (old_dir.clone(), new_dir.clone());
+            std::thread::spawn(move || {
+                migrate_legacy_dir_pair(&old, &new);
+                let _ = tx.send(());
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("migration blocked (FIFO regression?)");
+            assert!(
+                !new_dir.join(MIGRATED_FROM_ETLP_MARKER).exists(),
+                "{shape} symlink must not seal the marker"
+            );
+            assert!(
+                !new_dir.join("config.toml").exists(),
+                "{shape} symlink must not materialize a config"
+            );
+            assert_eq!(
+                std::fs::read(new_dir.join("device_id")).expect("read id"),
+                b"dev-123",
+                "{shape}: regular siblings still migrate"
+            );
+
+            // Replace the link with a regular file: the retry
+            // completes and seals.
+            std::fs::remove_file(&link).expect("remove link");
+            std::fs::write(&link, b"player = \"mpv\"\n").expect("write config");
+            migrate_legacy_dir_pair(&old_dir, &new_dir);
+            assert_eq!(
+                std::fs::read(new_dir.join("config.toml"))
+                    .expect("read config"),
+                b"player = \"mpv\"\n",
+                "{shape}: retry migrates the fixed config"
+            );
+            assert!(
+                new_dir.join(MIGRATED_FROM_ETLP_MARKER).is_file(),
+                "{shape}: retry seals the marker"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migrate_legacy_dir_pair_direct_fifo_blocks_marker() {
+        // Same closure without the symlink: a direct FIFO entry
+        // is not migrated and must not be sealed over.
+        let root = tempfile::tempdir().expect("tempdir");
+        let old_dir = root.path().join("etlp");
+        let new_dir = root.path().join("kiseki");
+        std::fs::create_dir_all(&old_dir).expect("mkdir old");
+        let fifo = old_dir.join("config.toml");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo {}", fifo.display());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (old, new) = (old_dir.clone(), new_dir.clone());
+        std::thread::spawn(move || {
+            migrate_legacy_dir_pair(&old, &new);
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("migration blocked (FIFO regression?)");
+        assert!(!new_dir.join(MIGRATED_FROM_ETLP_MARKER).exists());
+        assert!(!new_dir.join("config.toml").exists());
+    }
+
+    #[test]
+    fn remove_partial_destination_removes_readonly_file() {
+        // Windows refuses to delete read-only files; the
+        // cleanup clears the flag through the handle first.
+        // (Unix deletion ignores the flag, so there this only
+        // pins the helper contract — Windows CI discriminates.)
+        let dir = tempfile::tempdir().expect("tempdir");
+        let to = dir.path().join("partial.toml");
+        let dest = std::fs::File::create(&to).expect("create partial");
+        let mut permissions =
+            dest.metadata().expect("partial metadata").permissions();
+        permissions.set_readonly(true);
+        dest.set_permissions(permissions.clone())
+            .expect("make readonly");
+        remove_partial_destination(dest, &to, &permissions);
+        assert!(!to.exists(), "read-only partial destination removed");
     }
 }

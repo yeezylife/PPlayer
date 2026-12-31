@@ -2,6 +2,8 @@ import { zhCN } from "./zh-CN";
 
 export const ja: typeof zhCN = {
     ...zhCN,
+    ov_addr_copy_failed: "ローカルアドレスのコピーに失敗しました",
+    vp_filter_checking: "検証中…",
     ov_recent_sync: "最近の同期",
     ov_recent_sync_clear: "クリア",
     ov_recent_sync_clear_failed: "最近の同期履歴を消去できませんでした",
@@ -21,6 +23,8 @@ export const ja: typeof zhCN = {
     sys_sync_notify_mode: "同期結果の通知",
     sys_sync_notify_mode_desc:
         "Bangumi / Trakt の同期結果をデスクトップ通知で表示するかを制御します（1 セッションにつき最大 1 件に集約）",
+    sys_local_playback_history: "ローカル再生履歴",
+    sys_local_playback_history_desc: "同期結果のない完了した再生をローカル履歴に保存",
     sys_sync_notify_off: "オフ",
     sys_sync_notify_failure_only: "失敗時のみ",
     sys_sync_notify_all: "すべての結果",
@@ -233,7 +237,7 @@ export const ja: typeof zhCN = {
     sys_trakt_secret_placeholder: "任意：自前アプリの Client Secret",
     sys_trakt_host: "有効にするホスト",
     sys_trakt_host_desc:
-        'カンマ区切りのホストキーワード、空で無効；例 emby.local, 192.168.1；"." のみで全ホスト有効',
+        "カンマ区切りのホストキーワード、いずれかに一致すると同期を有効にします；空欄ではどのサーバーにも一致しません。",
     sys_trakt_host_placeholder: "例：localhost, 192.168., emby.example.com",
     sys_trakt_dup: "重複マークを許可",
     sys_trakt_dup_desc:
@@ -250,7 +254,7 @@ export const ja: typeof zhCN = {
     sys_bangumi_enabled_desc: "オフにすると、視聴データはBangumiへ同期されません",
     sys_bangumi_host: "有効にするホスト",
     sys_bangumi_host_desc:
-        'カンマ区切りのホストキーワード、空で無効；例 emby.local, 192.168.1；"." のみで全ホスト有効',
+        "カンマ区切りのホストキーワード、いずれかに一致すると同期を有効にします；空欄ではどのサーバーにも一致しません。",
     sys_bangumi_host_placeholder: "例：localhost, 192.168., emby.example.com",
     sys_bangumi_user: "ユーザー名 / UID",
     sys_bangumi_user_desc: "bgm.tv のユーザー名、または bgm.tv/user/123456 の数字",
@@ -289,6 +293,8 @@ export const ja: typeof zhCN = {
     map_import_url_placeholder: "https://example.com/bangumi_map.json",
     map_import_url_confirm: "インポート",
     cfg_backup_busy: "バックアップ中…",
+    cfg_write_in_progress:
+        "別の設定変更を保存中です。少し待ってからもう一度お試しください",
     cfg_importing: "インポート中…",
     bgm_auto_mark_subject_watched: "自動的に視聴済みにする",
     bgm_auto_mark_subject_watched_desc:
@@ -529,7 +535,7 @@ export const ja: typeof zhCN = {
     sys_tmdb_key_placeholder: "",
 
     // ── Brand refresh (v7) ────────────────────────────────────────────────────
-    nav_top_overview: "軌跡",
+    nav_top_overview: "ホーム",
     nav_top_play: "再生",
     nav_top_sync: "同期",
     nav_top_logs: "ログ",
@@ -559,7 +565,7 @@ export const ja: typeof zhCN = {
     sys_motion_level: "モーション",
     sys_motion_level_desc:
         "ロゴの軌道と画面切り替えの動きを制御します。OS の「視差効果を減らす」設定に常に従います",
-    sys_motion_level_flow10: "標準（ごくゆっくりした軌道）",
+    sys_motion_level_flow10: "標準（オービット旋流）",
     sys_motion_level_instant: "起動・停止の瞬間のみ",
     sys_motion_level_static: "控えめ（静止）",
     sys_topbar_status: "トップバーにポートと稼働時間を表示",
@@ -577,16 +583,19 @@ export const ja: typeof zhCN = {
     ov_diag_copy_tip: "不具合報告用に匿名化した診断情報をコピー",
     ov_diag_copied: "診断情報をコピーしました",
     ov_diag_copy_failed: "診断情報のコピーに失敗しました",
-    ov_empty_stopped_title: "ローカルサービスは停止中です",
+    ov_empty_stopped_title: "ローカルサービス一時停止中",
     ov_empty_stopped_sub:
         "左上の Kiseki アイコンを押せば、いつでもローカルサービスを再起動できます。",
     ov_empty_waiting_title: "視聴の軌跡を待っています",
     ov_empty_waiting_sub:
-        "Emby や Jellyfin のブラウザ再生を始めると、同期記録がここに静かに集まります。",
-    ov_empty_ready_title: "ローカルブリッジの準備ができました",
+        "Emby または Jellyfin のブラウザ再生を始めると、同期の軌跡がここに記録されます。",
+    ov_home_facade_records_sub: "幕が下りた後も、この瞬間はここに。",
+    ov_home_timeline_lift: "Timeline を見る",
+    ov_home_curtain_pull: "ダイヤルを表示",
+    ov_empty_ready_title: "ローカル待機中",
     ov_empty_ready_sub:
-        "同期サービスは未設定です。Kiseki はブラウザ再生をそのままお使いのプレーヤーへ渡します。",
-    ov_empty_ready_cta: "必要に応じて Bangumi / Trakt 同期を有効にする →",
+        "ブラウザで再生を押すと、そのままローカルプレーヤーを起動します。",
+    ov_empty_ready_cta: "Bangumi / Trakt 自動同期を有効にする →",
     logs_diag_copy: "直近のエラー診断をコピー",
     logs_diag_copy_tip: "直近の Bangumi エラー記録の匿名化済み Markdown をコピー",
     logs_diag_copied: "診断情報をコピーしました",
@@ -634,4 +643,45 @@ export const ja: typeof zhCN = {
     bgm_group_advanced: "詳細設定",
     trakt_not_connected_title: "Trakt アカウント未接続",
     trakt_not_connected_desc: "ログインすると視聴履歴が自動で同期されます",
+
+    // Phase 10 visual polish & modernized settings
+    sys_accent_color: "アクセントカラー",
+    sys_accent_color_desc:
+        "既定はモノクロ。パレットやカラーピッカーから自由に差し色を選べます",
+    accent_mono: "モノクロ（既定）",
+    accent_lavender: "ラベンダー",
+    accent_rose: "ローズ",
+    accent_cobalt: "コバルト",
+    accent_amber: "アンバー",
+    accent_teal: "ティール",
+    accent_coral: "コーラル",
+    accent_custom: "カスタムカラー",
+    sync_host_scope: "対象サーバー",
+    sync_host_scope_desc:
+        "既定ではすべての Emby / Jellyfin サーバーに適用、または指定ドメインに限定",
+    sync_host_scope_all: "すべてのサーバー",
+    sync_host_scope_custom: "指定ドメイン",
+    tag_add_duplicate: "重複した項目はスキップされます",
+    tag_add_invalid: "有効な項目を入力してください",
+    tag_add_failed: "保存できませんでした — 入力は保持されています。再試行してください",
+    sync_host_scope_wildcard:
+        "「.」はすべてのサーバーを意味するためここには追加できません。上で「すべてのサーバー」を選ぶか、削除してください",
+    trakt_queued: "キュー済み: {action} — 現在の変更が終わり次第実行します",
+    trakt_queued_cancel: "キューを取り消す",
+    trakt_queued_dropped: "キュー済み操作を取り消しました: {action}",
+    vp_filter_empty: "未設定",
+    vp_filter_edit: "編集を開く",
+    unit_eps: "話",
+    unit_items: "件",
+    unit_files: "件",
+    trakt_limit_hint:
+        "Trakt で連携アプリ上限に達した場合は、Trakt の Connected Apps から不要な連携を解除してやり直してください。",
+    ov_addr_copied: "{addr} をコピーしました",
+    ov_copy_addr_tip: "クリックして {addr} をコピー",
+    ov_dial_start_tip: "クリックしてローカルサービスを起動",
+    ov_dial_stop_tip: "クリックしてローカルサービスを停止",
+    ov_node_open_tip: "{server} を開く",
+    ov_unmatched_short: "未一致",
+    ov_search_in_bgm: "Bangumi で「{title}」を検索",
+    logs_latest: "↓ 最新",
 };

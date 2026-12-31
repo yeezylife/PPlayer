@@ -1,12 +1,14 @@
 //! Core domain types and trait contracts shared across the etlp workspace.
 //!
-//! This crate carries no business logic and performs no IO. It defines the
-//! vocabulary (media-server kinds, player kinds, subtitle/intro descriptors)
-//! and—incrementally—the trait boundaries that upper layers depend on, so they
-//! can be mocked in tests.
+//! This crate carries no business logic. It defines the vocabulary
+//! (media-server kinds, player kinds, subtitle/intro descriptors) and—
+//! incrementally—the trait boundaries that upper layers depend on, so they
+//! can be mocked in tests, plus the regular-file-only filesystem primitives
+//! in [`fs`] that every state-file owner routes through.
 
 mod agent;
 mod error;
+mod fs;
 mod media;
 mod playback;
 mod player;
@@ -16,6 +18,12 @@ pub use agent::{
     auth_headers, device_name, wire_device_id,
 };
 pub use error::{CoreError, Result};
+pub use fs::{
+    open_regular_file, open_regular_file_append,
+    open_regular_file_with_options,
+    open_regular_file_with_options_and_extra_flags, read_regular_file,
+    read_regular_file_to_string, write_regular_file,
+};
 pub use media::{ChaptersPriority, IntroMarkers, MediaChapter, Subtitle};
 pub use playback::ActiveSession;
 pub use playback::{

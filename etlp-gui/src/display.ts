@@ -22,8 +22,32 @@ export type NavStyle = "boxed" | "flat";
 /** Optional ambient background atmosphere (pure CSS, zero cost). */
 export type BgAtmos = "none" | "corners" | "mist";
 
-/** Motion level for the logo track + view transitions. */
+/**
+ * Motion level for the logo track + view transitions.
+ * - `"flow10"`: standard motion with userscript-aligned start/stop beams and
+ *   staggered continuous full-orbit gradient rotation (key preserved for
+ *   backward compatibility with saved localStorage preferences).
+ * - `"instant"`: start/stop beams only, static canonical orbits at rest.
+ * - `"static"`: all motion and transitions disabled.
+ */
 export type MotionLevel = "flow10" | "instant" | "static";
+
+/** Curated non-intrusive accent presets (monochrome "" is Kiseki default). */
+export interface AccentPreset {
+    id: string;
+    hex: string;
+    labelKey: string;
+}
+
+export const ACCENT_PRESETS: readonly AccentPreset[] = [
+    { id: "mono", hex: "", labelKey: "accent_mono" },
+    { id: "lavender", hex: "#9880d6", labelKey: "accent_lavender" },
+    { id: "rose", hex: "#e08c99", labelKey: "accent_rose" },
+    { id: "cobalt", hex: "#5b8def", labelKey: "accent_cobalt" },
+    { id: "amber", hex: "#d4975a", labelKey: "accent_amber" },
+    { id: "teal", hex: "#5ba893", labelKey: "accent_teal" },
+    { id: "coral", hex: "#c97867", labelKey: "accent_coral" },
+];
 
 const VALID_UI_STYLES: ReadonlySet<string> = new Set<UiStyle>([
     "kiseki",
@@ -49,13 +73,55 @@ const VALID_MOTION_LEVELS: ReadonlySet<string> = new Set<MotionLevel>([
     "static",
 ]);
 
+const VALID_THEMES: ReadonlySet<string> = new Set<ThemeMode>(["system", "light", "dark"]);
+
+/** Every `LangMode` value; keep in sync with the type and LANG_OPTIONS. */
+const VALID_LANGS: ReadonlySet<string> = new Set<LangMode>([
+    "system",
+    "zh-CN",
+    "zh-TW",
+    "en",
+    "ja",
+    "ko",
+    "de",
+    "it",
+    "fr",
+    "ar",
+    "es",
+    "ru",
+    "pt",
+    "sk",
+    "uk",
+    "sr",
+    "tr",
+    "he",
+    "th",
+    "pl",
+    "id",
+]);
+
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
 function normalizeUiStyle(value: unknown): UiStyle {
     if (value === "glass") return "slate";
     if (typeof value === "string" && VALID_UI_STYLES.has(value)) {
         return value as UiStyle;
     }
-    // Missing/invalid saved values land on the brand-native style.
     return "kiseki";
+}
+
+function normalizeTheme(value: unknown): ThemeMode {
+    if (typeof value === "string" && VALID_THEMES.has(value)) {
+        return value as ThemeMode;
+    }
+    return "system";
+}
+
+function normalizeLang(value: unknown): LangMode {
+    if (typeof value === "string" && VALID_LANGS.has(value)) {
+        return value as LangMode;
+    }
+    return "system";
 }
 
 function normalizeNavStyle(value: unknown): NavStyle {
@@ -78,6 +144,25 @@ function normalizeMotionLevel(value: unknown): MotionLevel {
     }
     return "flow10";
 }
+
+export function normalizeAccentColor(value: unknown): string {
+    if (typeof value !== "string") return "";
+    const trimmed = value.trim().toLowerCase();
+    if (!trimmed) return "";
+    return HEX_COLOR_RE.test(trimmed) ? trimmed : "";
+}
+
+/** Pick dark or light contrasting ink over a hex accent color. */
+function contrastInkForHex(hex: string): string {
+    const r = parseInt(hex.slice(1, 3), 16) / 255;
+    const g = parseInt(hex.slice(3, 5), 16) / 255;
+    const b = parseInt(hex.slice(5, 7), 16) / 255;
+    const toLin = (c: number) =>
+        c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+    const luminance = 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
+    return luminance > 0.179 ? "#10100f" : "#ffffff";
+}
+
 export type LangMode =
     | "system"
     | "zh-CN"
@@ -144,11 +229,15 @@ export function isRTL(lang: LangMode): boolean {
 export interface DisplaySettings {
     theme: ThemeMode;
     uiStyle: UiStyle;
+    /** User-chosen hex accent (`""` = monochrome Kiseki default). */
+    accentColor: string;
     lang: LangMode;
     fontSize: number;
     zoom: number;
     fontFamily: string;
+    /** Show the brand name text next to the topbar logo. */
     showBrandLogo: boolean;
+    /** Custom brand name; empty uses the localized built-in name. */
     customBrandName: string;
     materialBlur: number;
     liveBackdropBlur: boolean;
@@ -168,6 +257,7 @@ export function defaultDisplay(): DisplaySettings {
     return {
         theme: "system",
         uiStyle: "kiseki",
+        accentColor: "",
         lang: "system",
         fontSize: 13,
         zoom: 1,
@@ -185,9 +275,54 @@ export function defaultDisplay(): DisplaySettings {
 }
 
 function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
-    const parsed = typeof value === "number" ? value : Number(value);
+    // Only numbers and numeric strings count: Number(null) is 0
+    // and Number(true) is 1, which would clamp a corrupted field
+    // to an extreme instead of the fallback.
+    const parsed =
+        typeof value === "number"
+            ? value
+            : typeof value === "string" && value.trim() !== ""
+              ? Number(value)
+              : NaN;
     if (!Number.isFinite(parsed)) return fallback;
     return Math.min(max, Math.max(min, parsed));
+}
+
+/**
+ * Normalize a persisted display-settings blob (hand-edited or
+ * from an older build) into a valid `DisplaySettings`: unknown
+ * enum values fall back to their defaults and numeric fields
+ * clamp to the ranges the Settings UI offers, so a corrupted
+ * `fontSize: 9999` or `zoom: 0` cannot wedge the layout or the
+ * WebView zoom. Font size rounds to whole pixels, matching the
+ * discrete options; zoom keeps its (clamped) fractional value.
+ */
+export function normalizeDisplaySettings(value: unknown): DisplaySettings {
+    const base = defaultDisplay();
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        return base;
+    }
+    const parsed = value as Partial<DisplaySettings>;
+    return {
+        theme: normalizeTheme(parsed.theme),
+        uiStyle: normalizeUiStyle(parsed.uiStyle),
+        accentColor: normalizeAccentColor(parsed.accentColor),
+        lang: normalizeLang(parsed.lang),
+        fontSize: Math.round(clampNumber(parsed.fontSize, 12, 16, base.fontSize)),
+        zoom: clampNumber(parsed.zoom, 0.8, 2, base.zoom),
+        fontFamily:
+            typeof parsed.fontFamily === "string" ? parsed.fontFamily : base.fontFamily,
+        showBrandLogo: parsed.showBrandLogo !== false,
+        customBrandName:
+            typeof parsed.customBrandName === "string" ? parsed.customBrandName : "",
+        materialBlur: clampNumber(parsed.materialBlur, 0, 18, 9),
+        liveBackdropBlur: parsed.liveBackdropBlur === true,
+        navStyle: normalizeNavStyle(parsed.navStyle),
+        bgAtmos: normalizeBgAtmos(parsed.bgAtmos),
+        motionLevel: normalizeMotionLevel(parsed.motionLevel),
+        showTopbarStatus: parsed.showTopbarStatus === true,
+        centerNav: false,
+    };
 }
 
 const UI_STYLE_FORCED_RESET_KEY = "kiseki-ui-style-forced-reset-v7";
@@ -202,40 +337,13 @@ export function loadDisplay(): DisplaySettings {
     try {
         const raw = localStorage.getItem("etlp-display");
         if (raw) {
-            // Retired keys left behind by older builds (`accentColor`,
-            // `accentSidebarActive`, `materialOpacity`, …) are simply never
-            // read back — only the fields listed below are picked.
-            const parsed = JSON.parse(raw) as Partial<DisplaySettings>;
-            const base = defaultDisplay();
-            const loaded: DisplaySettings = {
-                theme: parsed.theme ?? base.theme,
-                uiStyle: normalizeUiStyle(parsed.uiStyle),
-                lang: parsed.lang ?? base.lang,
-                fontSize: parsed.fontSize ?? base.fontSize,
-                zoom: parsed.zoom ?? base.zoom,
-                fontFamily:
-                    typeof parsed.fontFamily === "string"
-                        ? parsed.fontFamily
-                        : base.fontFamily,
-                showBrandLogo: parsed.showBrandLogo !== false,
-                customBrandName:
-                    typeof parsed.customBrandName === "string"
-                        ? parsed.customBrandName
-                        : "",
-                materialBlur: clampNumber(parsed.materialBlur, 0, 18, 9),
-                liveBackdropBlur: parsed.liveBackdropBlur === true,
-                navStyle: normalizeNavStyle(parsed.navStyle),
-                bgAtmos: normalizeBgAtmos(parsed.bgAtmos),
-                motionLevel: normalizeMotionLevel(parsed.motionLevel),
-                showTopbarStatus: parsed.showTopbarStatus === true,
-                centerNav: false,
-            };
+            const loaded = normalizeDisplaySettings(JSON.parse(raw));
             if (!forcedResetDone) {
-                // One-time upgrade migration: every existing display record is
-                // reset to the new brand default once, regardless of the old
-                // saved uiStyle. The marker ensures a later manual style choice
-                // is preserved on subsequent launches.
+                // One-time upgrade migration: reset to brand default kiseki and
+                // monochrome ink once so legacy green accents / old styles don't
+                // stick unintentionally.
                 loaded.uiStyle = "kiseki";
+                loaded.accentColor = "";
                 try {
                     localStorage.setItem("etlp-display", JSON.stringify(loaded));
                     localStorage.setItem(UI_STYLE_FORCED_RESET_KEY, "1");
@@ -247,8 +355,6 @@ export function loadDisplay(): DisplaySettings {
         }
         if (!forcedResetDone) {
             try {
-                // Fresh installs start on kiseki; mark the migration handled so
-                // a future manual style selection is not force-reset later.
                 localStorage.setItem(UI_STYLE_FORCED_RESET_KEY, "1");
             } catch {
                 /* ignore */
@@ -295,29 +401,23 @@ export function applyDisplay(s: DisplaySettings) {
     const mode = resolveThemeMode(s.theme);
     const uiStyle = normalizeUiStyle(s.uiStyle);
     const motionLevel = normalizeMotionLevel(s.motionLevel);
+    const accent = normalizeAccentColor(s.accentColor);
 
-    // `data-theme` / `data-mode` drive the token blocks; `data-style` carries the
-    // brand palette (with `data-ui-style` kept as the legacy attribute name).
     root.setAttribute("data-theme", mode);
     root.setAttribute("data-mode", mode);
     root.setAttribute("data-style", uiStyle);
     root.setAttribute("data-ui-style", uiStyle);
     root.setAttribute("data-nav", normalizeNavStyle(s.navStyle));
     root.setAttribute("data-bg", normalizeBgAtmos(s.bgAtmos));
-    // System reduced-motion always wins over the stored motion level.
     root.setAttribute("data-orbit", prefersReducedMotion() ? "static" : motionLevel);
     root.setAttribute("data-addr", s.showTopbarStatus === true ? "full" : "none");
     root.setAttribute("dir", isRTL(s.lang) ? "rtl" : "ltr");
 
-    // Native webview zoom is applied from App.tsx. Keeping CSS zoom off avoids
-    // scroll invalidation bugs in scaled WebView layouts.
     const effectiveZoom = displayZoomFactor(s);
     root.style.setProperty("--base-font-size", `${s.fontSize}px`);
     root.style.removeProperty("--app-zoom");
     root.style.setProperty("--material-blur", `${s.materialBlur}px`);
 
-    // Leaving `--app-font` unset falls through to the brand font stack; an
-    // explicit user pick overrides it.
     const fontCss = s.fontFamily ? `"${s.fontFamily}"` : "";
     if (fontCss) {
         root.style.setProperty("--app-font", fontCss);
@@ -325,8 +425,23 @@ export function applyDisplay(s: DisplaySettings) {
         root.style.removeProperty("--app-font");
     }
 
-    // Kiseki is strictly monochrome: `--accent` / `--accent-soft` come straight
-    // from the CSS token blocks, so no per-theme hue is written from JS.
+    if (accent) {
+        root.setAttribute("data-accent", "custom");
+        root.style.setProperty("--accent", accent);
+        root.style.setProperty("--accent-fg", contrastInkForHex(accent));
+        root.style.setProperty(
+            "--accent-soft",
+            `color-mix(in srgb, ${accent} 16%, transparent)`,
+        );
+        root.style.setProperty("--toggle-on", accent);
+    } else {
+        root.removeAttribute("data-accent");
+        root.style.removeProperty("--accent");
+        root.style.removeProperty("--accent-fg");
+        root.style.removeProperty("--accent-soft");
+        root.style.removeProperty("--toggle-on");
+    }
+
     root.removeAttribute("data-center-nav");
 
     const computed = getComputedStyle(root);
@@ -337,6 +452,6 @@ export function applyDisplay(s: DisplaySettings) {
             `| size: ${s.fontSize}px, zoom: ${s.zoom} ` +
             `→ effective: ${effectiveZoom.toFixed(3)} ` +
             `| lang: ${s.lang} (rtl=${isRTL(s.lang)}) ` +
-            `| style: ${uiStyle}, mode: ${mode}`,
+            `| style: ${uiStyle}, mode: ${mode}, accent: ${accent || "mono"}`,
     );
 }

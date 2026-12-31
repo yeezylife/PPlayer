@@ -4,7 +4,7 @@
 //! Acquiring returns `false` (non-blocking) if another process already holds
 //! the lock, so the caller can read-only the state without clobbering it.
 
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{File, TryLockError};
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -60,12 +60,14 @@ impl TaskFileLock {
     /// Returns `Ok(true)` if the lock was acquired, `Ok(false)` if another
     /// process already holds it.
     pub fn try_lock(&mut self) -> Result<bool, LockError> {
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&self.lock_path)?;
+        let file = etlp_core::open_regular_file_with_options(
+            &self.lock_path,
+            std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true),
+        )?;
         match file.try_lock() {
             Ok(()) => {
                 self.lock_file = Some(file);

@@ -19,7 +19,8 @@ pub use router::{build_router, build_router_for_bind};
 pub use state::{AppState, ConfigReloadOutcome, SharedState};
 pub use sync_notify::{
     BangumiSyncDiagnostic, FormattedNotification, HostEvent,
-    PlaybackLaunchOutcome, SyncBatchSummary, SyncHistoryStore,
-    SyncNotifySender, SyncOutcome, SyncPlatform, SyncPlatformResult,
-    SyncRecord, seed_next_record_id,
+    PlaybackLaunchOutcome, PlaybackMeta, SyncBatchSummary, SyncHistoryEpoch,
+    SyncHistoryStore, SyncNotifySender, SyncNotifySink, SyncOutcome,
+    SyncPlatform, SyncPlatformResult, SyncRecord, ToastRow,
+    build_playback_web_url, sanitize_host_label, seed_next_record_id,
 };

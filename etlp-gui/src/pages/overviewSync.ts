@@ -108,33 +108,63 @@ export function isOpenableSyncUrl(url: string): boolean {
     }
 }
 
-export type SyncPillAction =
-    | { kind: "link"; url: string }
-    | { kind: "split"; mappingHint: string | undefined; searchUrl: string }
-    | { kind: "mapping"; mappingHint: string | undefined }
-    | { kind: "static" };
+/**
+ * What a platform pill renders as: an optional https link half
+ * plus an optional Bangumi-mapping half. The two halves are
+ * independent — a failed unmatched outcome can carry both (search
+ * or subject link beside the `未匹配` mapping jump), either, or
+ * neither (static pill).
+ */
+export interface SyncPillAction {
+    /** Guard-passing https URL for the pill half, or null for static. */
+    linkUrl: string | null;
+    /** True when `linkUrl` is the Bangumi search URL, not a subject page. */
+    linkIsSearch: boolean;
+    /** True when the mapping-jump half renders beside the pill. */
+    hasMapping: boolean;
+    /** Prefill for the mapping jump; undefined when none was recorded. */
+    mappingHint: string | undefined;
+}
 
 /**
- * What a platform pill does when clicked: open its subject page, jump to
- * Bangumi ID Mapping (split with a Bangumi search half when a usable
- * search URL is present), or nothing. A URL that fails the https guard
- * never produces a link/split half; the mapping jump still applies.
+ * Decide a platform pill's halves. Only https URLs link (see
+ * `isOpenableSyncUrl`): a subject/search URL failing the guard
+ * falls through to the next usable half instead of rendering a
+ * button whose click can only fail — a failed outcome with a
+ * dead subject URL still links its search URL, and one with both
+ * dead keeps its mapping jump beside a static pill. The mapping
+ * half requires a failed Bangumi outcome with `open_mapping`;
+ * for such an outcome the search URL is the primary link (it is
+ * how the user finds the subject to map), with the subject URL
+ * as fallback. Other failed outcomes prefer the subject URL and
+ * fall back to search; non-failed outcomes link only their
+ * subject URL.
  */
 export function syncPillAction(
     platform: string,
     outcome: SyncOutcomeLike,
 ): SyncPillAction {
-    if (outcome.url && isOpenableSyncUrl(outcome.url)) {
-        return { kind: "link", url: outcome.url };
-    }
-    if (platform === "bangumi" && outcome.kind === "failed" && outcome.open_mapping) {
-        const mappingHint = outcome.mapping_hint ?? undefined;
-        if (outcome.search_url && isOpenableSyncUrl(outcome.search_url)) {
-            return { kind: "split", mappingHint, searchUrl: outcome.search_url };
-        }
-        return { kind: "mapping", mappingHint };
-    }
-    return { kind: "static" };
+    const hasMapping =
+        platform === "bangumi" &&
+        outcome.kind === "failed" &&
+        Boolean(outcome.open_mapping);
+    const subjectUrl = outcome.url && isOpenableSyncUrl(outcome.url) ? outcome.url : null;
+    const searchUrl =
+        outcome.kind === "failed" &&
+        outcome.search_url &&
+        isOpenableSyncUrl(outcome.search_url)
+            ? outcome.search_url
+            : null;
+    const linkIsSearch = hasMapping
+        ? searchUrl !== null
+        : subjectUrl === null && searchUrl !== null;
+    const linkUrl = linkIsSearch ? searchUrl : subjectUrl;
+    return {
+        linkUrl,
+        linkIsSearch,
+        hasMapping,
+        mappingHint: hasMapping ? (outcome.mapping_hint ?? undefined) : undefined,
+    };
 }
 
 /**
@@ -149,4 +179,16 @@ export function syncSubtitleShowsMultiBgm(
     bgmCount: number,
 ): boolean {
     return (kind === "backfill" || kind === "completed") && bgmCount > 1;
+}
+
+/**
+ * Identity signature for the recent-sync list: the full serialized
+ * records. The previous field-picked signature (id, timestamp,
+ * result count, diagnostic presence, web_url) missed same-id
+ * updates — a record whose outcome/summaries changed in place
+ * never re-rendered. The list is capped at 20 records and polled
+ * every 5s, so serializing it is cheaper than the render it skips.
+ */
+export function syncRecordsSignature(list: readonly unknown[]): string {
+    return JSON.stringify(list);
 }

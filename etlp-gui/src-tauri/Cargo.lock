@@ -1082,7 +1082,7 @@ dependencies = [
 
 [[package]]
 name = "etlp-config"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "etlp-core",
  "serde",
@@ -1093,15 +1093,16 @@ dependencies = [
 
 [[package]]
 name = "etlp-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
+ "libc",
  "serde",
  "thiserror 2.0.18",
 ]
 
 [[package]]
 name = "etlp-download"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "etlp-core",
  "etlp-media-server",
@@ -1117,7 +1118,7 @@ dependencies = [
 
 [[package]]
 name = "etlp-gui"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1158,8 +1159,9 @@ dependencies = [
 
 [[package]]
 name = "etlp-logging"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
+ "etlp-core",
  "regex",
  "tracing",
  "tracing-subscriber",
@@ -1167,7 +1169,7 @@ dependencies = [
 
 [[package]]
 name = "etlp-media-server"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "etlp-config",
  "etlp-core",
@@ -1183,14 +1185,14 @@ dependencies = [
 
 [[package]]
 name = "etlp-metrics"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "tracing",
 ]
 
 [[package]]
 name = "etlp-net"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "etlp-core",
  "percent-encoding",
@@ -1204,7 +1206,7 @@ dependencies = [
 
 [[package]]
 name = "etlp-player"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "etlp-core",
  "etlp-net",
@@ -1218,7 +1220,7 @@ dependencies = [
 
 [[package]]
 name = "etlp-server"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "dirs 6.0.0",
@@ -1235,6 +1237,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sysinfo",
+ "tempfile",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
@@ -1247,7 +1250,7 @@ dependencies = [
 
 [[package]]
 name = "etlp-sync"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "etlp-core",

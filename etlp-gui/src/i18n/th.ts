@@ -2,6 +2,8 @@ import { zhCN } from "./zh-CN";
 
 export const th: typeof zhCN = {
     ...zhCN,
+    ov_addr_copy_failed: "Failed to copy local address",
+    vp_filter_checking: "Checking…",
     ov_recent_sync: "การซิงค์ล่าสุด",
     ov_recent_sync_clear: "ล้าง",
     ov_recent_sync_clear_failed: "Failed to clear recent sync history",
@@ -21,6 +23,9 @@ export const th: typeof zhCN = {
     sys_sync_notify_mode: "การแจ้งเตือนผลการซิงค์",
     sys_sync_notify_mode_desc:
         "ควบคุมว่าจะแสดงการแจ้งเตือนบนเดสก์ท็อปสำหรับผลการซิงค์ Bangumi / Trakt หรือไม่ (รวมเป็นป๊อปอัปสูงสุด 1 รายการต่อเซสชัน)",
+    sys_local_playback_history: "ประวัติการเล่นในเครื่อง",
+    sys_local_playback_history_desc:
+        "บันทึกการเล่นที่เสร็จสมบูรณ์โดยไม่มีผลการซิงค์ลงประวัติในเครื่อง",
     sys_sync_notify_off: "ปิด",
     sys_sync_notify_failure_only: "เฉพาะที่ล้มเหลว",
     sys_sync_notify_all: "ผลลัพธ์ทั้งหมด",
@@ -232,7 +237,7 @@ export const th: typeof zhCN = {
     sys_trakt_secret_placeholder: "ไม่บังคับ: Client Secret ของแอปของคุณเอง",
     sys_trakt_host: "เปิดใช้งานโฮสต์",
     sys_trakt_host_desc:
-        'คำหลักโฮสต์คั่นด้วยจุลภาค ปล่อยว่างเพื่อปิด；เช่น emby.local, 192.168.1；กรอก "." เพื่อเปิดทั้งหมด',
+        "คำหลักโฮสต์คั่นด้วยจุลภาค ปล่อยว่างเพื่อปิด；เช่น emby.local, 192.168.1",
     sys_trakt_host_placeholder: "เช่น localhost, 192.168., emby.example.com",
     sys_trakt_dup: "อนุญาตการทำเครื่องหมายซ้ำ",
     sys_trakt_dup_desc:
@@ -249,7 +254,7 @@ export const th: typeof zhCN = {
     sys_bangumi_enabled_desc: "เมื่อปิด จะไม่ซิงค์ข้อมูลการรับชมไปยัง Bangumi",
     sys_bangumi_host: "เปิดใช้งานโฮสต์",
     sys_bangumi_host_desc:
-        'คำหลักโฮสต์คั่นด้วยจุลภาค ปล่อยว่างเพื่อปิด；เช่น emby.local, 192.168.1；กรอก "." เพื่อเปิดทั้งหมด',
+        "คำหลักโฮสต์คั่นด้วยจุลภาค ปล่อยว่างเพื่อปิด；เช่น emby.local, 192.168.1",
     sys_bangumi_host_placeholder: "เช่น localhost, 192.168., emby.example.com",
     sys_bangumi_user: "ชื่อผู้ใช้ / UID",
     sys_bangumi_user_desc: "ชื่อผู้ใช้ bgm.tv หรือตัวเลขใน bgm.tv/user/123456",
@@ -288,6 +293,8 @@ export const th: typeof zhCN = {
     map_import_url_placeholder: "https://example.com/bangumi_map.json",
     map_import_url_confirm: "นำเข้า",
     cfg_backup_busy: "กำลังสำรองข้อมูล…",
+    cfg_write_in_progress:
+        "การเปลี่ยนแปลงการตั้งค่าอื่นกำลังบันทึกอยู่ — โปรดลองอีกครั้งในอีกสักครู่",
     cfg_importing: "กำลังนำเข้า…",
     bgm_auto_mark_subject_watched: "ทำเครื่องหมายว่าดูแล้วอัตโนมัติ",
     bgm_auto_mark_subject_watched_desc:
@@ -523,7 +530,7 @@ export const th: typeof zhCN = {
     sys_tmdb_key_placeholder: "",
 
     // ── Brand refresh (v7) — English fallback ────────────────────────────────
-    nav_top_overview: "Trail",
+    nav_top_overview: "หน้าแรก",
     nav_top_play: "Play",
     nav_top_sync: "Sync",
     nav_top_logs: "Logs",
@@ -552,7 +559,7 @@ export const th: typeof zhCN = {
     sys_motion_level: "Motion",
     sys_motion_level_desc:
         "Controls the logo orbit and view transitions; always follows the system reduced-motion setting",
-    sys_motion_level_flow10: "Standard (slow ambient orbit)",
+    sys_motion_level_flow10: "Standard (continuous orbit flow)",
     sys_motion_level_instant: "Only on start / stop",
     sys_motion_level_static: "Reduced (static)",
     sys_topbar_status: "Show port and uptime in the topbar",
@@ -576,6 +583,9 @@ export const th: typeof zhCN = {
     ov_empty_waiting_title: "Waiting for your trail",
     ov_empty_waiting_sub:
         "Start playing on Emby or Jellyfin in your browser and sync records will quietly gather here.",
+    ov_home_facade_records_sub: "หลังม่านปิดลง ช่วงเวลานี้ยังคงอยู่",
+    ov_home_timeline_lift: "ดู Timeline",
+    ov_home_curtain_pull: "แสดงหน้าปัด",
     ov_empty_ready_title: "Local bridge ready",
     ov_empty_ready_sub:
         "No sync service is enabled, so Kiseki simply hands browser playback to your local player.",
@@ -628,4 +638,45 @@ export const th: typeof zhCN = {
     bgm_group_advanced: "Advanced",
     trakt_not_connected_title: "Trakt account not connected",
     trakt_not_connected_desc: "Sign in to sync your viewing history automatically",
+
+    // Phase 10 visual polish & modernized settings
+    sys_accent_color: "Accent Color",
+    sys_accent_color_desc:
+        "Monochrome ink by default, or pick any tint from the palette for active controls",
+    accent_mono: "Monochrome (default)",
+    accent_lavender: "Lavender",
+    accent_rose: "Rose",
+    accent_cobalt: "Cobalt",
+    accent_amber: "Amber",
+    accent_teal: "Teal",
+    accent_coral: "Coral",
+    accent_custom: "Custom color",
+    sync_host_scope: "Active Servers",
+    sync_host_scope_desc:
+        "Applies to all Emby / Jellyfin servers by default, or restrict to specific domains",
+    sync_host_scope_all: "All servers",
+    sync_host_scope_custom: "Specific domains",
+    tag_add_duplicate: "รายการที่ซ้ำจะถูกข้าม",
+    tag_add_invalid: "โปรดป้อนรายการที่ถูกต้อง",
+    tag_add_failed: "บันทึกไม่สำเร็จ — ข้อมูลที่ป้อนยังอยู่ที่นี่ โปรดลองอีกครั้ง",
+    sync_host_scope_wildcard:
+        "“.” หมายถึงเซิร์ฟเวอร์ทั้งหมดและเพิ่มที่นี่ไม่ได้ — เลือก “เซิร์ฟเวอร์ทั้งหมด” ด้านบนหรือลบออก",
+    trakt_queued: "เข้าคิวแล้ว: {action} — จะทำงานเมื่อการเปลี่ยนแปลงปัจจุบันเสร็จสิ้น",
+    trakt_queued_cancel: "ยกเลิกคิว",
+    trakt_queued_dropped: "ยกเลิกการกระทำในคิวแล้ว: {action}",
+    vp_filter_empty: "Not configured",
+    vp_filter_edit: "Edit rule",
+    unit_eps: "eps",
+    unit_items: "items",
+    unit_files: "files",
+    trakt_limit_hint:
+        "If Trakt says you hit the connected-apps limit, revoke an old app under Trakt Connected Apps and try again.",
+    ov_addr_copied: "Copied {addr}",
+    ov_copy_addr_tip: "Click to copy {addr}",
+    ov_dial_start_tip: "Click to start the local service",
+    ov_dial_stop_tip: "Click to stop the local service",
+    ov_node_open_tip: "Open in {server}",
+    ov_unmatched_short: "Unmatched",
+    ov_search_in_bgm: "Search “{title}” on Bangumi",
+    logs_latest: "↓ Latest",
 };

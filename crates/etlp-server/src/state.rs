@@ -589,7 +589,7 @@ pub struct AppState {
     last_config_reload_error: RwLock<Option<String>>,
     /// Optional host channel receiving aggregated Bangumi / Trakt sync batch
     /// outcomes. `None` in headless CLI mode.
-    pub sync_notify_tx: RwLock<Option<crate::sync_notify::SyncNotifySender>>,
+    pub sync_notify_sink: RwLock<Option<crate::sync_notify::SyncNotifySink>>,
     /// New-episode toasts already shown, keyed by
     /// `server|user_id|series_id|episode_id`: the mid-playback tail
     /// check notifies once per episode per process, even
@@ -664,7 +664,7 @@ impl AppState {
             bangumi_probe_cursor: RwLock::new(HashMap::new()),
             bgm_read_cache: RwLock::new(etlp_sync::new_bgm_read_cache()),
             last_config_reload_error: RwLock::new(None),
-            sync_notify_tx: RwLock::new(None),
+            sync_notify_sink: RwLock::new(None),
             tail_notify_seen: std::sync::Mutex::new(VecDeque::new()),
             trakt_pkce_pending: std::sync::Mutex::new(HashMap::new()),
         }
@@ -749,13 +749,15 @@ impl AppState {
         })
     }
 
-    /// Install or clear the optional host channel for sync result events.
-    pub fn set_sync_notify_sender(
+    /// Install or clear the optional host channel for sync result
+    /// events. The sink carries the history epoch batches are
+    /// stamped with at emit time (Local deviation).
+    pub fn set_sync_notify_sink(
         &self,
-        tx: Option<crate::sync_notify::SyncNotifySender>,
+        sink: Option<crate::sync_notify::SyncNotifySink>,
     ) {
-        if let Ok(mut slot) = self.sync_notify_tx.write() {
-            *slot = tx;
+        if let Ok(mut slot) = self.sync_notify_sink.write() {
+            *slot = sink;
         }
     }
 
@@ -766,11 +768,14 @@ impl AppState {
         if batch.is_empty() {
             return;
         }
-        let Ok(slot) = self.sync_notify_tx.read() else {
+        let Ok(slot) = self.sync_notify_sink.read() else {
             return;
         };
-        if let Some(tx) = slot.as_ref() {
-            let _ = tx.send(crate::sync_notify::HostEvent::SyncBatch(batch));
+        if let Some(sink) = slot.as_ref() {
+            // Stamps the clear epoch now, at emit time: a clear
+            // landing while the batch sits in the channel drops
+            // it at the consumer instead of resurrecting history.
+            let _ = sink.send_sync_batch(batch);
         }
     }
 
@@ -782,15 +787,16 @@ impl AppState {
         media_title: String,
         outcome: crate::sync_notify::PlaybackLaunchOutcome,
     ) {
-        let Ok(slot) = self.sync_notify_tx.read() else {
+        let Ok(slot) = self.sync_notify_sink.read() else {
             return;
         };
-        if let Some(tx) = slot.as_ref() {
-            let _ =
-                tx.send(crate::sync_notify::HostEvent::PlaybackLaunchFailed {
+        if let Some(sink) = slot.as_ref() {
+            let _ = sink.send(
+                crate::sync_notify::HostEvent::PlaybackLaunchFailed {
                     media_title,
                     outcome,
-                });
+                },
+            );
         }
     }
 
@@ -811,14 +817,14 @@ impl AppState {
     ) -> bool {
         // Sender first: claiming the key with nowhere to
         // deliver would burn the once-per-process slot.
-        let tx = {
-            let Ok(slot) = self.sync_notify_tx.read() else {
+        let sink = {
+            let Ok(slot) = self.sync_notify_sink.read() else {
                 return false;
             };
-            let Some(tx) = slot.as_ref() else {
+            let Some(sink) = slot.as_ref() else {
                 return false;
             };
-            tx.clone()
+            sink.clone()
         };
         {
             let mut seen = self
@@ -833,7 +839,7 @@ impl AppState {
             }
             seen.push_back(dedupe_key.to_owned());
         }
-        if tx
+        if sink
             .send(crate::sync_notify::HostEvent::NewEpisodeAvailable {
                 series_name,
                 season_number,
@@ -1388,7 +1394,10 @@ impl AppState {
         }
         let json =
             serde_json::to_string_pretty(map).map_err(std::io::Error::other)?;
-        std::fs::write(&path, json)
+        // Regular-file write: this runs under the session-store
+        // lock, so a FIFO swapped in after the load must fail
+        // fast instead of wedging every session update.
+        etlp_core::write_regular_file(&path, json.as_bytes())
     }
 
     /// Load persisted active sessions, distinguishing a missing file
@@ -1399,7 +1408,10 @@ impl AppState {
         working_dir: &std::path::Path,
     ) -> Result<HashMap<usize, etlp_core::ActiveSession>, String> {
         let path = working_dir.join("active_sessions.json");
-        let data = match std::fs::read_to_string(&path) {
+        // Regular-file read: a FIFO store is a read failure
+        // (below), not a blocking open at startup / under the
+        // session-store lock.
+        let data = match etlp_core::read_regular_file_to_string(&path) {
             Ok(data) => data,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(HashMap::new());
@@ -1534,7 +1546,11 @@ mod tests {
             target.clone(),
         ));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        *state.sync_notify_tx.write().expect("tx slot") = Some(tx);
+        *state.sync_notify_sink.write().expect("sink slot") =
+            Some(crate::sync_notify::SyncNotifySink::new(
+                tx,
+                crate::sync_notify::SyncHistoryEpoch::default(),
+            ));
         // Same key now delivers; second call dedupes.
         assert!(state.emit_new_episode_available(
             "k1",
@@ -1565,7 +1581,11 @@ mod tests {
         // the send fails and must not burn the key.
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         drop(rx);
-        *state.sync_notify_tx.write().expect("tx slot") = Some(tx);
+        *state.sync_notify_sink.write().expect("sink slot") =
+            Some(crate::sync_notify::SyncNotifySink::new(
+                tx,
+                crate::sync_notify::SyncHistoryEpoch::default(),
+            ));
         assert!(!state.emit_new_episode_available(
             "k1",
             "Show".into(),
@@ -1575,7 +1595,11 @@ mod tests {
         ));
         // A later live host can still deliver the same key.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        *state.sync_notify_tx.write().expect("tx slot") = Some(tx);
+        *state.sync_notify_sink.write().expect("sink slot") =
+            Some(crate::sync_notify::SyncNotifySink::new(
+                tx,
+                crate::sync_notify::SyncHistoryEpoch::default(),
+            ));
         assert!(state.emit_new_episode_available(
             "k1",
             "Show".into(),
@@ -1584,6 +1608,96 @@ mod tests {
             target,
         ));
         assert!(rx.try_recv().is_ok());
+    }
+
+    #[test]
+    fn sync_batch_enqueued_before_clear_is_dropped_on_receive() {
+        // Local deviation, discriminating order: emit (enqueue)
+        // -> clear -> receive. The batch must carry the pre-clear
+        // epoch stamped at emit time; capturing the epoch at
+        // receive time (the old consumer behaviour) would stamp
+        // the post-clear epoch and resurrect the batch in the
+        // JSONL file and memory. A batch emitted after the clear
+        // still lands.
+        use crate::sync_notify::{
+            HostEvent, SyncBatchSummary, SyncHistoryStore, SyncNotifySink,
+            SyncOutcome, SyncPlatform, SyncPlatformResult, SyncRecord,
+        };
+        let (state, dir) = test_state();
+        let mut store = SyncHistoryStore::new(dir.path().to_path_buf());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        state.set_sync_notify_sink(Some(SyncNotifySink::new(
+            tx,
+            store.epoch_handle(),
+        )));
+        let batch = |id: u64| SyncBatchSummary {
+            timestamp_ms: id,
+            items: vec![SyncRecord {
+                id,
+                timestamp_ms: id,
+                title: format!("Show {id}"),
+                series_title: format!("Show {id}"),
+                season_label: None,
+                watched_summary: "E1".to_owned(),
+                backfill_count: 0,
+                is_movie: false,
+                results: vec![SyncPlatformResult {
+                    platform: SyncPlatform::Bangumi,
+                    outcome: SyncOutcome::Failed {
+                        target_title: format!("Show {id}"),
+                        reason: "x".to_owned(),
+                        url: None,
+                        open_mapping: false,
+                        mapping_hint: None,
+                        search_url: None,
+                    },
+                }],
+                bangumi_diagnostic: None,
+                playback: None,
+            }],
+        };
+        // Enqueued before the clear, received after it.
+        state.emit_sync_batch(batch(1));
+        store.clear().expect("clear history");
+        let event = rx.try_recv().expect("queued batch");
+        let HostEvent::SyncBatch {
+            batch: received,
+            history_epoch,
+        } = event
+        else {
+            panic!("expected a sync batch, got {event:?}");
+        };
+        assert_ne!(
+            history_epoch,
+            store.epoch(),
+            "stamp must predate the clear, not the receive"
+        );
+        assert!(
+            !store
+                .append_batch_if_epoch(&received, history_epoch)
+                .expect("append check"),
+            "pre-clear batch must be dropped, not resurrected"
+        );
+        assert!(store.load_recent(20).is_empty());
+        // Emitted after the clear: stamped fresh, lands normally.
+        state.emit_sync_batch(batch(2));
+        let event = rx.try_recv().expect("post-clear batch");
+        let HostEvent::SyncBatch {
+            batch: received,
+            history_epoch,
+        } = event
+        else {
+            panic!("expected a sync batch, got {event:?}");
+        };
+        assert_eq!(history_epoch, store.epoch());
+        assert!(
+            store
+                .append_batch_if_epoch(&received, history_epoch)
+                .expect("append")
+        );
+        let loaded: Vec<u64> =
+            store.load_recent(20).iter().map(|r| r.id).collect();
+        assert_eq!(loaded, vec![2]);
     }
 
     #[test]
@@ -2263,6 +2377,50 @@ mod tests {
         );
         // The change still lands in this instance's memory.
         assert_eq!(state.max_active_session_id(), Some(7));
+    }
+
+    /// Non-regular-file closure: a FIFO `active_sessions.json`
+    /// is a read failure (not an empty store, not a blocking
+    /// open at startup / under the session-store lock), and a
+    /// persist onto a FIFO fails fast. Thread + timeout so a
+    /// regression fails instead of hanging the suite.
+    #[cfg(unix)]
+    #[test]
+    fn session_store_fifo_file_fails_fast_without_blocking() {
+        let (state, dir) = test_state();
+        let path = dir.path().join("active_sessions.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo {}", path.display());
+        let working_dir = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let checked =
+                super::AppState::load_active_sessions_checked(&working_dir);
+            let from_disk =
+                super::AppState::load_active_sessions_from_disk(&working_dir);
+            let map: std::collections::HashMap<
+                usize,
+                etlp_core::ActiveSession,
+            > = [(1, store_test_session(1))].into_iter().collect();
+            let persist =
+                super::AppState::persist_sessions_to_disk(&working_dir, &map);
+            let _ = tx.send((checked.is_err(), from_disk.is_empty(), persist));
+        });
+        let (checked_err, disk_empty, persist) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("active-session FIFO access blocked (regression?)");
+        assert!(checked_err, "FIFO store must be a read failure");
+        assert!(disk_empty, "startup load of a FIFO store is empty");
+        assert!(persist.is_err(), "persist onto a FIFO must fail fast");
+        // A save against the FIFO store stays memory-only (the
+        // P2-5 unreadable path) instead of blocking or writing
+        // into the pipe.
+        state.save_active_session(store_test_session(7));
+        assert_eq!(state.max_active_session_id(), Some(7));
+        assert!(!path.is_file(), "FIFO store must be left untouched");
     }
 
     /// Local deviation (P2-5): when persisting fails, the intended

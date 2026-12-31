@@ -661,7 +661,9 @@ pub struct SessionStore {
 impl SessionStore {
     fn new(dir: &Path) -> Self {
         let path = dir.join(SESSION_FILENAME);
-        let mut data: Value = std::fs::read_to_string(&path)
+        // Regular-file read: a FIFO session store starts empty
+        // instead of wedging startup in a blocking open.
+        let mut data: Value = etlp_core::read_regular_file_to_string(&path)
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .filter(Value::is_object)
@@ -728,12 +730,13 @@ impl SessionStore {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)
-            {
+            if let Ok(mut f) = etlp_core::open_regular_file_with_options(
+                &tmp,
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600),
+            ) {
                 use std::io::Write;
                 if f.write_all(text.as_bytes()).is_err() {
                     let _ = std::fs::remove_file(&tmp);
@@ -745,7 +748,7 @@ impl SessionStore {
         }
         #[cfg(not(unix))]
         {
-            if std::fs::write(&tmp, &text).is_err() {
+            if etlp_core::write_regular_file(&tmp, text.as_bytes()).is_err() {
                 let _ = std::fs::remove_file(&tmp);
                 return false;
             }
@@ -2024,7 +2027,7 @@ impl LocalClient {
         ))
     }
     fn read_cache(&self, file: &Path) -> Option<(f64, Value)> {
-        let text = std::fs::read_to_string(file).ok()?;
+        let text = etlp_core::read_regular_file_to_string(file).ok()?;
         let data: Value = serde_json::from_str(&text).ok()?;
         let fetched = data.get("fetched_at")?.as_f64()?;
         Some((fetched, data.get("data")?.clone()))
@@ -2044,7 +2047,7 @@ impl LocalClient {
             fetched_at: f64,
             started_at: Option<f64>,
         }
-        let text = std::fs::read_to_string(file).ok()?;
+        let text = etlp_core::read_regular_file_to_string(file).ok()?;
         let stamp = serde_json::from_str::<CacheStamp>(&text).ok()?;
         Some((
             stamp.fetched_at,
@@ -4438,7 +4441,8 @@ impl LocalClient {
                     continue;
                 }
                 let file = e.path();
-                let Ok(text) = std::fs::read_to_string(&file) else {
+                let Ok(text) = etlp_core::read_regular_file_to_string(&file)
+                else {
                     scan_failures += 1;
                     continue;
                 };
@@ -4551,7 +4555,7 @@ impl LocalClient {
                 &format!("Users/{uid}/Items/{raw}"),
                 &params,
             );
-            let Ok(text) = std::fs::read_to_string(&file) else {
+            let Ok(text) = etlp_core::read_regular_file_to_string(&file) else {
                 continue;
             };
             let Some((fetched, started, mut data)) = parse_cache_text(&text)
@@ -5035,8 +5039,9 @@ fn write_cache_payload(file: &Path, payload: &Value) -> std::io::Result<()> {
     }
     let tmp =
         file.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
-    let result = std::fs::write(&tmp, payload.to_string())
-        .and_then(|()| std::fs::rename(&tmp, file));
+    let result =
+        etlp_core::write_regular_file(&tmp, payload.to_string().as_bytes())
+            .and_then(|()| std::fs::rename(&tmp, file));
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -5536,7 +5541,7 @@ impl LocalClient {
                         })
                     });
                     if fresh
-                        && let Ok(bytes) = std::fs::read(&file)
+                        && let Ok(bytes) = etlp_core::read_regular_file(&file)
                         && !bytes.is_empty()
                         && bytes.len() <= MAX_IMAGE_BYTES
                     {
@@ -5612,7 +5617,7 @@ impl LocalClient {
                     "{}.tmp",
                     uuid::Uuid::new_v4().simple()
                 ));
-                if std::fs::write(&tmp, &bytes).is_ok() {
+                if etlp_core::write_regular_file(&tmp, &bytes).is_ok() {
                     let _ = std::fs::rename(&tmp, &file);
                 }
             }
@@ -8041,6 +8046,39 @@ mod tests {
         assert_eq!(client.store.search_history(), before);
         assert!(client.store.clear_search_history().is_err());
         assert_eq!(client.store.search_history(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Non-regular-file closure: a FIFO session file starts
+    /// empty promptly instead of wedging startup in a blocking
+    /// open. Thread + timeout so a regression fails instead of
+    /// hanging the suite.
+    #[cfg(unix)]
+    #[test]
+    fn session_store_fifo_file_starts_empty_without_blocking() {
+        let dir = std::env::temp_dir().join(format!(
+            "pplayer-local-test-session-fifo-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = dir.join(SESSION_FILENAME);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&session)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo {}", session.display());
+        let thread_dir = dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(SessionStore::new(&thread_dir));
+        });
+        let store = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("SessionStore::new blocked on FIFO (regression?)");
+        let state = store.public_state();
+        assert_eq!(field(&state, "servers"), &json!([]));
+        assert_eq!(field(&state, "server"), &Value::Null);
+        assert!(!store.device_id().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

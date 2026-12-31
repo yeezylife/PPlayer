@@ -356,7 +356,7 @@ impl SyncNotifyMode {
 }
 
 /// `[gui]` section — download and cache options.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct GuiSection {
     /// Download speed cap in MiB/s (0 = unlimited).
@@ -388,6 +388,36 @@ pub struct GuiSection {
     pub autostart: bool,
     /// Controls desktop notification emission for Bangumi / Trakt sync results.
     pub sync_notify_mode: SyncNotifyMode,
+    /// Record completed playbacks in the local Overview timeline even
+    /// when no Bangumi / Trakt sync result was produced for them.
+    /// Defaults to `true` (the upstream local-timeline behaviour).
+    /// Accepted decision (user, 2026-12-31): the default stays
+    /// `true`, so upgrading starts recording completed playbacks
+    /// to the local JSONL history even when Bangumi / Trakt sync
+    /// was never configured. Setting it to `false` is the privacy
+    /// opt-out for local-only playback records: nothing is
+    /// persisted for a completion that produced no sync result.
+    /// Records that do carry a Bangumi / Trakt result are
+    /// unaffected and keep persisting to the local sync history
+    /// exactly as before.
+    #[serde(default = "default_true")]
+    pub local_playback_history: bool,
+}
+
+impl Default for GuiSection {
+    fn default() -> Self {
+        Self {
+            speed_limit_mb: 0,
+            server_cache_path: None,
+            download_dir: None,
+            silent_start: false,
+            check_update: false,
+            update_channel: None,
+            autostart: false,
+            sync_notify_mode: SyncNotifyMode::default(),
+            local_playback_history: true,
+        }
+    }
 }
 
 fn default_redirect_uri() -> String {
@@ -447,6 +477,15 @@ pub struct TraktSection {
     #[serde(default = "default_redirect_uri")]
     pub redirect_uri: String,
     /// Comma-separated host keywords that trigger the Trakt scrobble.
+    ///
+    /// Local deviation (existing-config closure): a field missing from
+    /// an existing config file deserializes to empty (disabled, the
+    /// pre-port posture), *not* to the fresh-install `.` wildcard in
+    /// [`TraktSection::default`]. Fresh templates/`with_defaults`
+    /// carry `.` explicitly, so upgrading never silently enables
+    /// Trakt sync for configs that never opted in; an explicit
+    /// `enable_host = ""` likewise stays disabled.
+    #[serde(default)]
     pub enable_host: String,
     /// Allow re-marking the same episode/movie within a single process run.
     /// When `false` (default), each item is marked at most once per run in
@@ -523,6 +562,13 @@ impl TraktSection {
     }
 }
 
+/// Fresh-install Trakt defaults: `enable_host = "."` (all hosts).
+///
+/// This is deliberately *not* what a missing `[trakt]` section/field
+/// in an existing config file deserializes to (see the `enable_host`
+/// field docs): only fresh templates and
+/// [`Config::with_defaults`](crate::Config::with_defaults) — which
+/// funnel through this `Default` impl, not serde — start enabled.
 impl Default for TraktSection {
     fn default() -> Self {
         Self {
@@ -531,10 +577,21 @@ impl Default for TraktSection {
             client_secret: String::new(),
             user_name: String::new(),
             redirect_uri: default_redirect_uri(),
-            enable_host: String::new(),
+            enable_host: ".".to_owned(),
             allow_duplicate: false,
             duplicate_throttle_secs: DEFAULT_DUPLICATE_THROTTLE_SECS,
         }
+    }
+}
+
+/// `[trakt]` section for an existing config file that has no such
+/// section: identical to the fresh defaults except `enable_host`
+/// stays empty (disabled), matching the pre-port posture so an
+/// upgrade cannot silently enable Trakt sync.
+fn trakt_section_missing_from_existing_config() -> TraktSection {
+    TraktSection {
+        enable_host: String::new(),
+        ..TraktSection::default()
     }
 }
 
@@ -736,6 +793,11 @@ struct RawConfig {
     playlist: PlaylistSection,
     dandan: DanDanSection,
     gui: GuiSection,
+    // Missing section in an existing file: keep Trakt disabled (see
+    // `trakt_section_missing_from_existing_config`). `RawConfig`'s
+    // derived `Default` (fresh `with_defaults`) still uses
+    // `TraktSection::default`, i.e. `enable_host = "."`.
+    #[serde(default = "trakt_section_missing_from_existing_config")]
     trakt: TraktSection,
     bangumi: BangumiSection,
     tmdb: TmdbSection,
@@ -768,15 +830,104 @@ pub struct Config {
 /// this file, so the loaded path always matches the written path.
 pub const CONFIG_FILE_NAME: &str = "config.toml";
 
-/// The path of the config file in `dir`, if it exists.
+/// What occupies the canonical config path in a directory.
 ///
-/// Returns `None` when no config is present yet. Because there is only one
-/// canonical name, the file callers write to always matches the one the app
-/// loaded — no shadow file can ever reset the user's settings.
+/// Local deviation (bad-config-shape closure): `is_file()` alone
+/// conflates a genuinely absent config with a present but
+/// unusable one (a directory, a symlink loop, a FIFO, an
+/// unreadable path). Treating the latter as missing made callers
+/// materialize-or-fall-back to fresh-install defaults — including
+/// Trakt `enable_host = "."` — silently running with sync fully
+/// open over a config the user actually has. Only
+/// [`ConfigPresence::Missing`] may take the fresh-install path;
+/// [`ConfigPresence::Invalid`] must fail closed with the error
+/// surfaced.
+#[derive(Debug)]
+pub enum ConfigPresence {
+    /// No config yet: the path (or its parent) does not exist, or
+    /// it is a dangling symlink whose target does not exist yet
+    /// (materializing seeds the target, keeping the link).
+    Missing,
+    /// A regular file is present (possibly through symlinks).
+    Present(PathBuf),
+    /// Something is present but cannot be a config file, or its
+    /// shape cannot even be determined (permission error, symlink
+    /// loop, non-regular file).
+    Invalid {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+/// Classify the canonical config path in `dir` (see
+/// [`ConfigPresence`]).
+#[must_use]
+pub fn config_presence(dir: &Path) -> ConfigPresence {
+    let path = dir.join(CONFIG_FILE_NAME);
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => ConfigPresence::Present(path),
+        Ok(_) => ConfigPresence::Invalid {
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "config path exists but is not a regular file",
+            ),
+            path,
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Genuinely absent, or a dangling symlink: only the
+            // latter has a link at the path itself. A dangling
+            // chain ending at a missing target is still a fresh
+            // install (seeding creates the target); a chain that
+            // cannot be resolved (loop, permission) is present
+            // but invalid, never missing.
+            match std::fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    ConfigPresence::Missing
+                }
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    match resolve_symlink_target(&path) {
+                        Ok(_) => ConfigPresence::Missing,
+                        Err(source) => ConfigPresence::Invalid { path, source },
+                    }
+                }
+                // Raced with a create/delete between the two stats,
+                // or a non-link whose target vanished: treat as
+                // missing; the subsequent load/materialize
+                // re-checks and surfaces any real error.
+                Ok(_) => ConfigPresence::Missing,
+                Err(source) => ConfigPresence::Invalid { path, source },
+            }
+        }
+        Err(source) => ConfigPresence::Invalid { path, source },
+    }
+}
+
+/// Whether `dir` genuinely has no config yet, so fresh-install
+/// defaults (Trakt `enable_host = "."`) may apply. A present but
+/// unreadable/invalid-shape config returns `false`: callers must
+/// fail closed instead of running defaults with sync open.
+#[must_use]
+pub fn config_genuinely_missing(dir: &Path) -> bool {
+    matches!(config_presence(dir), ConfigPresence::Missing)
+}
+
+/// The path of the config file in `dir`, if a regular file is
+/// present there.
+///
+/// Returns `None` when no config file is present yet — including
+/// a present-but-invalid shape (directory, symlink loop), which
+/// [`config_presence`] distinguishes; callers deciding whether
+/// fresh-install defaults may apply must use
+/// [`config_genuinely_missing`], not this. Because there is only
+/// one canonical name, the file callers write to always matches
+/// the one the app loaded — no shadow file can ever reset the
+/// user's settings.
 #[must_use]
 pub fn existing_config_path(dir: &Path) -> Option<PathBuf> {
-    let path = dir.join(CONFIG_FILE_NAME);
-    path.is_file().then_some(path)
+    match config_presence(dir) {
+        ConfigPresence::Present(path) => Some(path),
+        ConfigPresence::Missing | ConfigPresence::Invalid { .. } => None,
+    }
 }
 
 /// Write TOML config text to `path` with platform-appropriate encoding,
@@ -793,7 +944,7 @@ pub fn write_config_str(path: &Path, content: &str) -> std::io::Result<()> {
     // synced repo): replacing the link itself with a regular file would
     // silently detach it from its target. The atomic replace below then
     // happens on the target, in the target's directory.
-    let target = resolve_symlink_target(path);
+    let target = resolve_symlink_target(path)?;
     let dir = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -830,20 +981,47 @@ pub fn write_config_str(path: &Path, content: &str) -> std::io::Result<()> {
 /// A dangling link cannot canonicalize, so its target is resolved
 /// manually (relative targets against the link's directory), following
 /// further links up to a bound; the write then creates the target file
-/// and the link stays intact. Non-links (and unresolvable loops, where
-/// the subsequent write surfaces the real error) return `path` as-is.
-fn resolve_symlink_target(path: &Path) -> PathBuf {
+/// and the link stays intact. Non-links (including not-yet-existing
+/// paths) return `path` as-is.
+///
+/// A chain that exceeds the hop bound — a symlink loop, or an
+/// implausibly long chain — is an error, never a fallback to writing
+/// over the link itself: the atomic replace in the caller would
+/// otherwise silently swap the user's symlink (e.g. a dotfiles link)
+/// for a regular file instead of surfacing the loop.
+fn resolve_symlink_target(path: &Path) -> std::io::Result<PathBuf> {
     let mut current = path.to_path_buf();
-    // Bound chain following like the kernel's ELOOP limit.
-    for _ in 0..40 {
+    // Bound chain following like the kernel's ELOOP limit: at most
+    // 40 links are followed, the 41st is the error.
+    let mut hops = 0;
+    loop {
         match std::fs::symlink_metadata(&current) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                if let Ok(canonical) = std::fs::canonicalize(&current) {
-                    return canonical;
+                // Canonicalize only the initial path: retrying it
+                // after each manual hop would let a 41..=80-link
+                // chain to an existing target slip past the bound
+                // below (once the remaining chain fits the kernel
+                // limit, canonicalize succeeds), contradicting the
+                // strict hop bound. After the first hop, resolution
+                // is manual-only.
+                if hops == 0
+                    && let Ok(canonical) = std::fs::canonicalize(&current)
+                {
+                    return Ok(canonical);
                 }
-                let Ok(link) = std::fs::read_link(&current) else {
-                    break;
-                };
+                if hops >= 40 {
+                    return Err(std::io::Error::other(format!(
+                        "too many levels of symbolic links (ELOOP) \
+                         resolving {}",
+                        path.display()
+                    )));
+                }
+                hops += 1;
+                // Dangling (or looping) link: follow it manually.
+                // A read_link failure here (e.g. the link vanished
+                // mid-resolve) propagates instead of falling back to
+                // replacing the link path itself.
+                let link = std::fs::read_link(&current)?;
                 current = if link.is_absolute() {
                     link
                 } else {
@@ -854,10 +1032,13 @@ fn resolve_symlink_target(path: &Path) -> PathBuf {
                         .join(link)
                 };
             }
-            _ => return current,
+            Ok(_) => return Ok(current),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(current);
+            }
+            Err(e) => return Err(e),
         }
     }
-    current
 }
 
 /// Like [`write_config_str`], but never overwrites an existing file:
@@ -875,25 +1056,43 @@ pub fn write_config_str_if_absent(
     content: &str,
 ) -> std::io::Result<bool> {
     use std::io::Write as _;
-    if let Some(dir) = path.parent() {
+    // Follow a symlinked config like `write_config_str`: a link to an
+    // existing file is "already exists" (never overwritten), while a
+    // dangling link seeds its target and stays intact. `create_new`
+    // on the link itself would report `AlreadyExists` for both and
+    // leave a dangling-link config unmaterialized forever.
+    let target = resolve_symlink_target(path)?;
+    if let Some(dir) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
     let body = content.strip_prefix('\u{feff}').unwrap_or(content);
-    let file = match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // A seeded config may carry tokens (a user template adopted
+    // verbatim): create it owner-only on Unix instead of inheriting
+    // the umask default (typically world-readable 0o644), matching
+    // `write_config_str`'s restrictive tempfile default for new
+    // files. Existing files are never touched (AlreadyExists).
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = match etlp_core::open_regular_file_with_options(
+        &target,
+        &mut options,
+    ) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             return Ok(false);
         }
         Err(e) => return Err(e),
     };
-    write_created_config_file(path, file, |file| {
+    write_created_config_file(&target, file, |file| {
         #[cfg(target_os = "windows")]
         file.write_all(&[0xEF, 0xBB, 0xBF])?;
-        file.write_all(body.as_bytes())
+        file.write_all(body.as_bytes())?;
+        file.sync_all()
     })
 }
 
@@ -925,22 +1124,41 @@ fn write_created_config_file(
 
 impl Config {
     /// Load `config.toml` from `dir`.
+    ///
+    /// [`ConfigError::NotFound`] means genuinely missing (fresh
+    /// install; defaults may apply). A present but
+    /// invalid-shape config (directory, symlink loop, unreadable)
+    /// is [`ConfigError::Io`], never `NotFound`, so no caller can
+    /// mistake it for a new install and run fresh defaults with
+    /// Trakt sync fully open.
     pub fn load_from_dir(dir: &Path) -> Result<Self> {
-        let path = dir.join(CONFIG_FILE_NAME);
-        if path.is_file() {
-            return Self::load_file(&path);
+        match config_presence(dir) {
+            ConfigPresence::Present(path) => Self::load_file(&path),
+            ConfigPresence::Missing => {
+                Err(ConfigError::NotFound(dir.to_path_buf()))
+            }
+            ConfigPresence::Invalid { path, source } => {
+                Err(ConfigError::Io { path, source })
+            }
         }
-        Err(ConfigError::NotFound(dir.to_path_buf()))
     }
 
     /// Load a specific TOML config file, tolerating a UTF-8 BOM.
+    ///
+    /// A non-regular file at `path` (FIFO, directory, device) is
+    /// an IO error, never read: opening a FIFO would block until
+    /// a writer appears, deadlocking callers holding the config
+    /// lock (see [`etlp_core::open_regular_file`]). Every config read goes
+    /// through here or [`Self::load_from_dir`], so no entry point
+    /// can bypass the presence closure with a bare read.
     pub fn load_file(path: &Path) -> Result<Self> {
-        let raw = std::fs::read_to_string(path).map_err(|source| {
-            ConfigError::Io {
-                path: path.to_path_buf(),
-                source,
-            }
-        })?;
+        let raw =
+            etlp_core::read_regular_file_to_string(path).map_err(|source| {
+                ConfigError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                }
+            })?;
         Self::parse_toml(&raw, path)
     }
 
@@ -1062,6 +1280,14 @@ impl Config {
         bangumi.duplicate_throttle_secs = bangumi
             .duplicate_throttle_secs
             .clamp(MIN_BANGUMI_THROTTLE_SECS, MAX_BANGUMI_THROTTLE_SECS);
+        // A whitespace-only token is unconfigured, and a pasted
+        // token's surrounding whitespace is not part of it.
+        // Trimming at this single load boundary makes every
+        // downstream `is_empty` gate (sync skip, account
+        // fingerprint, GUI status) agree, instead of a blank
+        // token reaching the API as `Bearer    ` and failing
+        // as a rejected credential.
+        bangumi.access_token = bangumi.access_token.trim().to_owned();
 
         Self {
             server,
@@ -1114,6 +1340,12 @@ const DEFAULT_CONFIG_TOML: &str = "\
 # kill_process_at_start = true
 # pretty_title = true
 # user_agent = \"Kiseki\"   # inert: identity is fixed to Tsukimi, this no longer takes effect
+
+[trakt]
+# Fresh installs sync Trakt for every host (\".\"). This line is explicit:
+# deleting it from an existing config disables Trakt sync (empty), it does
+# not fall back to \".\".
+enable_host = \".\"
 ";
 
 #[cfg(test)]
@@ -1385,6 +1617,66 @@ speed_dummy = 1.5
     }
 
     #[test]
+    fn bangumi_whitespace_only_token_loads_as_unconfigured() {
+        let dir = tempdir().expect("tempdir");
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[bangumi]\naccess_token = \"   \"\n",
+        );
+        let cfg = Config::load_from_dir(dir.path()).expect("load");
+        assert!(cfg.bangumi.access_token.is_empty());
+
+        let dir = tempdir().expect("tempdir");
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[bangumi]\naccess_token = \"  tok  \"\n",
+        );
+        let cfg = Config::load_from_dir(dir.path()).expect("load");
+        assert_eq!(cfg.bangumi.access_token, "tok");
+    }
+
+    #[test]
+    fn trakt_enable_host_fresh_defaults_to_dot() {
+        // Fresh-install posture only: struct default, in-memory
+        // defaults, and the seeded CLI template all start at ".".
+        assert_eq!(TraktSection::default().enable_host, ".");
+        let fresh = Config::with_defaults(PathBuf::from("config.toml"));
+        assert_eq!(fresh.trakt.enable_host, ".");
+        let seeded =
+            Config::parse_toml(DEFAULT_CONFIG_TOML, Path::new("c.toml"))
+                .expect("default template parses");
+        assert_eq!(seeded.trakt.enable_host, ".");
+    }
+
+    #[test]
+    fn trakt_enable_host_missing_in_existing_config_stays_disabled()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        // Missing field, missing section, and explicit empty all keep
+        // the pre-port disabled posture; only an explicit "." (or a
+        // fresh template) enables every host. Discriminates against
+        // the fresh default leaking into existing configs on upgrade.
+        for (label, text, expected) in [
+            ("missing field", "[trakt]\nclient_id = \"x\"\n", ""),
+            ("missing section", "[emby]\nplayer = \"mpv\"\n", ""),
+            ("explicit empty", "[trakt]\nenable_host = \"\"\n", ""),
+            ("explicit dot", "[trakt]\nenable_host = \".\"\n", "."),
+            (
+                "explicit list",
+                "[trakt]\nenable_host = \"emby.example\"\n",
+                "emby.example",
+            ),
+        ] {
+            let dir = tempdir()?;
+            write_config(dir.path(), "config.toml", text);
+            let cfg = Config::load_from_dir(dir.path())?;
+            assert_eq!(cfg.trakt.enable_host, expected, "{label}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn blank_player_path_is_normalized_to_none() {
         let dir = tempdir().expect("tempdir");
         write_config(
@@ -1644,6 +1936,134 @@ speed_dummy = 1.5
         assert_eq!(cfg.emby.player, "iina");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn write_config_str_if_absent_creates_owner_only_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        assert!(
+            write_config_str_if_absent(&path, "[emby]\nplayer = \"iina\"\n")
+                .expect("seed absent")
+        );
+        let mode = std::fs::metadata(&path).expect("meta").permissions().mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "seeded config must not be world-readable");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_config_str_if_absent_seeds_dangling_symlink_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().expect("tempdir");
+        let link = dir.path().join("config.toml");
+        symlink("sub/real.toml", &link).expect("dangling symlink");
+        assert!(
+            write_config_str_if_absent(&link, "[emby]\nplayer = \"iina\"\n")
+                .expect("seed dangling link target"),
+            "dangling link must materialize its target, not read as existing"
+        );
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("link meta")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            Config::load_file(&link)
+                .expect("load through link")
+                .emby
+                .player,
+            "iina"
+        );
+        // Now the target exists: a second seed must not overwrite it.
+        assert!(
+            !write_config_str_if_absent(&link, "[emby]\nplayer = \"vlc\"\n")
+                .expect("seed existing target")
+        );
+        assert_eq!(
+            Config::load_file(&link).expect("reload").emby.player,
+            "iina"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_config_str_symlink_loop_errors_and_keeps_links() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().expect("tempdir");
+        let a = dir.path().join("a.toml");
+        let b = dir.path().join("b.toml");
+        symlink(&b, &a).expect("link a -> b");
+        symlink(&a, &b).expect("link b -> a");
+
+        // Both writers must surface the loop instead of atomically
+        // replacing one of the links with a regular file.
+        let err = write_config_str(&a, "[emby]\nplayer = \"vlc\"\n")
+            .expect_err("loop must error");
+        assert!(
+            err.to_string().contains("ELOOP"),
+            "error must name the loop, got: {err}"
+        );
+        let err = write_config_str_if_absent(&a, "[emby]\n")
+            .expect_err("loop must error on seed path too");
+        assert!(err.to_string().contains("ELOOP"), "got: {err}");
+        for link in [&a, &b] {
+            assert!(
+                std::fs::symlink_metadata(link)
+                    .expect("link meta")
+                    .file_type()
+                    .is_symlink(),
+                "loop links must stay intact: {}",
+                link.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_config_str_41_hop_chain_to_existing_target_errors() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().expect("tempdir");
+        let target = dir.path().join("real.toml");
+        std::fs::write(&target, "[emby]\nplayer = \"iina\"\n")
+            .expect("write target");
+        // 41 links in a row ending at an existing file: one past
+        // the 40-hop bound. Canonicalizing after a manual hop
+        // would rescue this chain (the remaining 40 links fit the
+        // kernel limit); the bound must still error and leave
+        // every link and the target untouched.
+        let mut next = target.clone();
+        for i in (0..41).rev() {
+            let link = dir.path().join(format!("link{i}.toml"));
+            symlink(&next, &link).expect("chain link");
+            next = link;
+        }
+        let head = next;
+        let err = write_config_str(&head, "[emby]\nplayer = \"vlc\"\n")
+            .expect_err("41-hop chain must exceed the bound");
+        assert!(
+            err.to_string().contains("ELOOP"),
+            "error must name the bound, got: {err}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&head)
+                .expect("head meta")
+                .file_type()
+                .is_symlink(),
+            "head link must stay intact"
+        );
+        assert_eq!(
+            Config::load_file(&target).expect("load target").emby.player,
+            "iina",
+            "target must be untouched"
+        );
+    }
+
     #[test]
     fn write_created_config_file_removes_partial_on_write_failure() {
         use std::io::Write as _;
@@ -1706,6 +2126,190 @@ speed_dummy = 1.5
             existing_config_path(dir.path()),
             Some(dir.path().join("config.toml")),
             "config.toml must resolve once present"
+        );
+    }
+
+    #[test]
+    fn config_presence_distinguishes_missing_from_invalid_shape() {
+        // Genuinely missing: fresh-install defaults may apply.
+        let dir = tempdir().expect("tempdir");
+        assert!(config_genuinely_missing(dir.path()));
+        assert!(matches!(
+            Config::load_from_dir(dir.path()),
+            Err(ConfigError::NotFound(_))
+        ));
+
+        // A directory at the config path is present-but-invalid,
+        // never missing: load must fail closed (Io), not report
+        // NotFound for callers to run fresh defaults with Trakt
+        // sync fully open.
+        std::fs::create_dir(dir.path().join(CONFIG_FILE_NAME))
+            .expect("config directory");
+        assert!(!config_genuinely_missing(dir.path()));
+        assert_eq!(existing_config_path(dir.path()), None);
+        let err = Config::load_from_dir(dir.path())
+            .expect_err("directory config must not load as missing");
+        assert!(
+            matches!(err, ConfigError::Io { .. }),
+            "directory config must be Io, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_presence_symlink_shapes() {
+        use std::os::unix::fs::symlink;
+
+        // Dangling symlink: genuinely missing (materializing
+        // seeds the target), so fresh defaults may apply.
+        let dir = tempdir().expect("tempdir");
+        symlink("sub/real.toml", dir.path().join(CONFIG_FILE_NAME))
+            .expect("dangling symlink");
+        assert!(config_genuinely_missing(dir.path()));
+        assert!(matches!(
+            Config::load_from_dir(dir.path()),
+            Err(ConfigError::NotFound(_))
+        ));
+
+        // Symlink loop: present-but-invalid, fail closed.
+        let dir = tempdir().expect("tempdir");
+        let other = dir.path().join("other.toml");
+        symlink(&other, dir.path().join(CONFIG_FILE_NAME))
+            .expect("loop link a");
+        symlink(dir.path().join(CONFIG_FILE_NAME), &other)
+            .expect("loop link b");
+        assert!(!config_genuinely_missing(dir.path()));
+        let err = Config::load_from_dir(dir.path())
+            .expect_err("symlink loop must not load as missing");
+        assert!(
+            matches!(err, ConfigError::Io { .. }),
+            "symlink loop must be Io, got: {err}"
+        );
+
+        // Symlink to a directory: present-but-invalid.
+        let dir = tempdir().expect("tempdir");
+        let target = dir.path().join("real-dir");
+        std::fs::create_dir(&target).expect("target dir");
+        symlink(&target, dir.path().join(CONFIG_FILE_NAME))
+            .expect("symlink to dir");
+        assert!(!config_genuinely_missing(dir.path()));
+        assert!(matches!(
+            Config::load_from_dir(dir.path()),
+            Err(ConfigError::Io { .. })
+        ));
+
+        // Symlink to a regular file: present and loadable.
+        let dir = tempdir().expect("tempdir");
+        let target = dir.path().join("real.toml");
+        std::fs::write(&target, "[emby]\nplayer = \"iina\"\n")
+            .expect("write target");
+        symlink(&target, dir.path().join(CONFIG_FILE_NAME))
+            .expect("symlink to file");
+        assert!(!config_genuinely_missing(dir.path()));
+        assert_eq!(
+            existing_config_path(dir.path()),
+            Some(dir.path().join(CONFIG_FILE_NAME))
+        );
+        assert_eq!(
+            Config::load_from_dir(dir.path())
+                .expect("load through link")
+                .emby
+                .player,
+            "iina"
+        );
+    }
+
+    /// Run `f` on a thread and fail (rather than hang the suite)
+    /// if it does not finish promptly: a regression to a bare
+    /// blocking read of a FIFO must surface as a test failure,
+    /// not a stuck CI job.
+    #[cfg(unix)]
+    fn without_hanging<T: Send + 'static>(
+        f: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("operation blocked (FIFO read regression?)")
+    }
+
+    #[cfg(unix)]
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo {}", path.display());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_config_is_rejected_without_blocking() {
+        // A FIFO at the config path is present-but-invalid, and
+        // every read entry point rejects it promptly instead of
+        // blocking on open until a writer appears (which, under
+        // the GUI config lock, deadlocked all config operations).
+        let dir = tempdir().expect("tempdir");
+        let fifo = dir.path().join(CONFIG_FILE_NAME);
+        make_fifo(&fifo);
+        assert!(!config_genuinely_missing(dir.path()));
+        assert_eq!(existing_config_path(dir.path()), None);
+
+        let dir_path = dir.path().to_path_buf();
+        let err = without_hanging(move || Config::load_from_dir(&dir_path))
+            .expect_err("FIFO config must not load");
+        assert!(
+            matches!(err, ConfigError::Io { .. }),
+            "FIFO config must be Io, got: {err}"
+        );
+
+        // Direct `load_file` (the reload / hot-reload entry
+        // points) is closed too, not just the presence path.
+        let fifo_path = fifo.clone();
+        let err = without_hanging(move || Config::load_file(&fifo_path))
+            .expect_err("FIFO load_file must not block or load");
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "unexpected error: {err}"
+        );
+
+        // The shared regular-file readers reject it as well.
+        let fifo_path = fifo.clone();
+        let err =
+            without_hanging(move || etlp_core::read_regular_file(&fifo_path))
+                .expect_err("FIFO read_regular_file must error");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // A symlink to a FIFO is the same shape through the link.
+        let dir = tempdir().expect("tempdir");
+        let target = dir.path().join("real-fifo");
+        make_fifo(&target);
+        let link = dir.path().join(CONFIG_FILE_NAME);
+        std::os::unix::fs::symlink(&target, &link).expect("symlink to FIFO");
+        assert!(!config_genuinely_missing(dir.path()));
+        let link_path = link.clone();
+        let err = without_hanging(move || Config::load_file(&link_path))
+            .expect_err("symlink-to-FIFO load_file must error");
+        assert!(
+            err.to_string().contains("not a regular file"),
+            "unexpected error: {err}"
+        );
+
+        // A symlink to a regular file still loads (no overreach).
+        let dir = tempdir().expect("tempdir");
+        let target = dir.path().join("real.toml");
+        std::fs::write(&target, "[emby]\nplayer = \"iina\"\n")
+            .expect("write target");
+        let link = dir.path().join(CONFIG_FILE_NAME);
+        std::os::unix::fs::symlink(&target, &link).expect("symlink to file");
+        assert_eq!(
+            Config::load_file(&link)
+                .expect("load through link")
+                .emby
+                .player,
+            "iina"
         );
     }
 
@@ -1981,12 +2585,35 @@ dst = 'F:\media'
     }
 
     #[test]
+    fn gui_local_playback_history_defaults_on_and_parses_opt_out()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        // Absent key (and the in-code default) keep the upstream
+        // local-timeline behaviour; only an explicit `false` opts out.
+        assert!(GuiSection::default().local_playback_history);
+        let dir = tempdir()?;
+        write_config(dir.path(), "config.toml", "[gui]\ncheck_update = true\n");
+        let cfg = Config::load_from_dir(dir.path())?;
+        assert!(cfg.gui.local_playback_history);
+
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[gui]\nlocal_playback_history = false\n",
+        );
+        let cfg = Config::load_from_dir(dir.path())?;
+        assert!(!cfg.gui.local_playback_history);
+        Ok(())
+    }
+
+    #[test]
     fn gui_legacy_onboarding_and_sync_history_keys_are_ignored()
     -> std::result::Result<(), Box<dyn std::error::Error>> {
         // Local deviation: no onboarding flow and no configurable
-        // recent-sync persistence (the JSONL history is always on,
-        // capped in the GUI). Configs written by upstream builds that
-        // carry those keys must still load, with the keys ignored.
+        // recent-sync persistence (the JSONL history for sync records
+        // is always on, capped in the GUI; only local-only playback
+        // records have an opt-out, `local_playback_history`). Configs
+        // written by upstream builds that carry those keys must still
+        // load, with the keys ignored.
         let dir = tempdir()?;
         write_config(
             dir.path(),

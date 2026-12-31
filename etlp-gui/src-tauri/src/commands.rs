@@ -83,7 +83,21 @@ fn custom_icon_info_from_bytes(bytes: &[u8]) -> CustomIconInfo {
     }
 }
 
+/// Ceiling on the encoded custom-icon PNG. The icon is persisted
+/// and shipped to the frontend as a base64 data URL on every
+/// load, so an unbounded file (e.g. megabytes of ancillary
+/// chunks around a small image) would tax every startup; the
+/// decoded-pixel ceiling lives in `decode_png_icon`.
+const MAX_CUSTOM_ICON_BYTES: usize = 16 * 1024 * 1024;
+
 fn validate_custom_icon(bytes: &[u8]) -> Result<(Vec<u8>, u32, u32), String> {
+    if bytes.len() > MAX_CUSTOM_ICON_BYTES {
+        return Err(format!(
+            "ICON_INVALID:icon file is {} bytes, over the \
+             {MAX_CUSTOM_ICON_BYTES}-byte limit",
+            bytes.len()
+        ));
+    }
     let (rgba, width, height) = crate::decode_png_icon(bytes)
         .map_err(|e| format!("ICON_INVALID:{e}"))?;
     if width < 512 || height < 512 {
@@ -179,7 +193,10 @@ fn truncate_log_file_with_diagnostics(
     open_stage: &str,
     truncate_stage: &str,
 ) -> Result<(), String> {
-    match std::fs::OpenOptions::new().write(true).open(path) {
+    match etlp_core::open_regular_file_with_options(
+        path,
+        std::fs::OpenOptions::new().write(true),
+    ) {
         Ok(file) => match file.set_len(0) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -241,6 +258,29 @@ pub(crate) fn push_recent_syncs(
     }
 }
 
+/// Copy `src` over `dest` through the regular-file
+/// primitives (see `etlp_core::open_regular_file`): a FIFO
+/// or device at either path fails fast instead of blocking,
+/// and the destination keeps the source permissions like
+/// `fs::copy`.
+fn copy_regular_file(
+    src: &std::path::Path,
+    dest: &std::path::Path,
+) -> std::io::Result<u64> {
+    let mut source = etlp_core::open_regular_file(src)?;
+    let permissions = source.metadata()?.permissions();
+    let mut target = etlp_core::open_regular_file_with_options(
+        dest,
+        std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true),
+    )?;
+    let copied = std::io::copy(&mut source, &mut target)?;
+    target.set_permissions(permissions)?;
+    Ok(copied)
+}
+
 /// Write `body` to `path` through a sibling `.tmp` file + `sync_all` + rename so
 /// a crash can never leave a half-written file behind.
 ///
@@ -258,16 +298,47 @@ fn write_file_atomic(path: &Path, body: &str) -> Result<(), String> {
             .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
     }
 
-    let mut tmp_name = path
+    // Unpredictable-enough sibling temp (pid + counter,
+    // `create_new`): the old fixed `<name>.tmp` could be
+    // pre-placed as a symlink/FIFO in the data dir and the
+    // truncating create would write through it or block.
+    // The only caller is the update-check cooldown stamp.
+    static TEMP_COUNTER: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    let base_name = path
         .file_name()
-        .map(|n| n.to_os_string())
+        .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    tmp_name.push(".tmp");
-    let tmp = path.with_file_name(tmp_name);
+    let mut allocated = None;
+    for _ in 0..16 {
+        let seq =
+            TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = path.with_file_name(format!(
+            ".{base_name}.tmp-{}-{seq}",
+            std::process::id()
+        ));
+        match etlp_core::open_regular_file_with_options(
+            &candidate,
+            std::fs::OpenOptions::new().write(true).create_new(true),
+        ) {
+            Ok(file) => {
+                allocated = Some((candidate, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(format!("create {}: {e}", candidate.display()));
+            }
+        }
+    }
+    let Some((tmp, mut file)) = allocated else {
+        return Err(format!(
+            "create temp file next to {}: name collision",
+            path.display()
+        ));
+    };
 
     {
-        let mut file = std::fs::File::create(&tmp)
-            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
         if let Err(e) = file
             .write_all(body.as_bytes())
             .and_then(|()| file.sync_all())
@@ -338,6 +409,10 @@ pub struct GuiState {
     /// Single-flight flag preventing concurrent `download_and_apply_update`
     /// calls from racing on the update staging directory.
     pub update_in_progress: AtomicBool,
+    /// Monotonic generation counter bumped on every hide/show transition so a
+    /// pending delayed-destroy task can tell whether the window was reopened
+    /// before the idle grace period elapsed.
+    pub window_hide_epoch: AtomicU64,
     /// Set when the user triggers "About" from the tray before the frontend
     /// listener is ready (window not yet created, or created but not yet
     /// mounted); consumed once by the frontend.
@@ -357,8 +432,10 @@ pub struct GuiState {
     /// on Windows Portable, `%LOCALAPPDATA%\kiseki` installed. Its mutex
     /// is also the disk lock serializing appends and clears.
     pub sync_history_store: Arc<Mutex<etlp_server::SyncHistoryStore>>,
-    /// Reusable channel sender attached to each newly created `AppState`.
-    pub sync_notify_tx: Mutex<Option<etlp_server::SyncNotifySender>>,
+    /// Reusable host-event sink (channel + history clear epoch,
+    /// bound together at setup) attached to each newly created
+    /// `AppState`, so batches are stamped at emit time.
+    pub sync_notify_sink: Mutex<Option<etlp_server::SyncNotifySink>>,
     /// Generation counter for the single active Trakt device-auth poll.
     pub trakt_auth_epoch: AtomicU64,
     /// Active Trakt device-auth session: cancellation handle plus
@@ -366,6 +443,11 @@ pub struct GuiState {
     /// Client ID change cancels it even when no token (or only a
     /// legacy unbound token) is on disk (Trakt P2-7).
     pub trakt_auth_session: Mutex<TraktDeviceAuthSession>,
+    /// Active Trakt device-code authorization session paired with its epoch.
+    pub trakt_pending_auth: Mutex<Option<(u64, TraktPendingAuth)>>,
+    /// Last effective Trakt `Client ID` reconciled by this process. A change
+    /// cancels any active device-auth poll, even when no token file exists.
+    pub trakt_effective_client_id: Mutex<Option<String>>,
     /// Set once the one-shot startup session recovery has been launched, so
     /// stop/start and reload cycles never recover/track the same session twice.
     pub session_recovery_started: AtomicBool,
@@ -390,6 +472,15 @@ impl Default for GuiState {
         let data = platform::data_dir().unwrap_or_else(|| PathBuf::from("."));
         let initial_config = platform::config_dir()
             .and_then(|d| etlp_config::Config::load_from_dir(&d).ok());
+        Self::from_initial_config(initial_config, data)
+    }
+}
+
+impl GuiState {
+    fn from_initial_config(
+        initial_config: Option<etlp_config::Config>,
+        data: PathBuf,
+    ) -> Self {
         let initial_port = initial_config
             .as_ref()
             .and_then(|c| u16::try_from(c.server.listen_port).ok())
@@ -401,6 +492,8 @@ impl Default for GuiState {
         let mut sync_history_store =
             etlp_server::SyncHistoryStore::new(data.clone());
         let sync_history = sync_history_store.load_recent(SYNC_HISTORY_MAX);
+        let initial_trakt_client_id =
+            initial_config.as_ref().map(effective_trakt_client_id);
         Self {
             running: AtomicBool::new(false),
             app_state: Mutex::new(None),
@@ -415,23 +508,29 @@ impl Default for GuiState {
             log_read_pos: Mutex::new(0),
             log_handle: Mutex::new(None),
             update_in_progress: AtomicBool::new(false),
+            window_hide_epoch: AtomicU64::new(0),
             pending_about: AtomicBool::new(false),
             overview_nav_state: std::sync::atomic::AtomicU8::new(
                 OVERVIEW_NAV_NOT_READY,
             ),
             sync_history: Arc::new(Mutex::new(sync_history)),
             sync_history_store: Arc::new(Mutex::new(sync_history_store)),
-            sync_notify_tx: Mutex::new(None),
+            sync_notify_sink: Mutex::new(None),
             trakt_auth_epoch: AtomicU64::new(0),
             trakt_auth_session: Mutex::new(TraktDeviceAuthSession::default()),
+            trakt_pending_auth: Mutex::new(None),
+            trakt_effective_client_id: Mutex::new(initial_trakt_client_id),
             session_recovery_started: AtomicBool::new(false),
             kill_player_done: AtomicBool::new(false),
             startup_update: Mutex::new(None),
         }
     }
-}
 
-impl GuiState {
+    /// State for tests: never reads the host's config dir or data dir.
+    #[cfg(test)]
+    fn new_for_test() -> Self {
+        Self::from_initial_config(None, PathBuf::from("."))
+    }
     /// Return the count of currently active player sessions, or 0 when idle/stopped.
     #[must_use]
     pub fn active_players(&self) -> usize {
@@ -526,6 +625,19 @@ impl GuiState {
         );
     }
 
+    /// Advance and return the monotonic window hide/show generation counter.
+    pub fn bump_window_hide_epoch(&self) -> u64 {
+        self.window_hide_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    /// Read the current window hide/show generation counter.
+    #[must_use]
+    pub fn current_window_hide_epoch(&self) -> u64 {
+        self.window_hide_epoch.load(Ordering::Acquire)
+    }
+
     /// Drop a queued `OVERVIEW_NAV_PENDING` (e.g. the window could not be
     /// created to honour it) so a later, unrelated window open does not
     /// jump to Overview. A live `READY` frontend is left untouched.
@@ -562,10 +674,11 @@ pub fn get_recent_syncs(
 
 /// Append `batch` to the persisted JSONL history and the in-memory list
 /// as one critical section (local scheme): the store lock is held
-/// across both, and the epoch captured at receive time is checked under
-/// it, so a clear landing in between drops the batch from both file and
-/// memory instead of letting it resurrect in either. Lock order is
-/// always store → history. Returns `Ok(false)` when the batch was
+/// across both, and the epoch stamped at emit time is checked under
+/// it, so a clear landing while the batch sat in the channel drops
+/// it from both file and memory instead of letting it resurrect in
+/// either.
+/// Lock order is always store → history. Returns `Ok(false)` when the batch was
 /// dropped as stale; a persist failure is returned but the in-memory
 /// push still happens (history display must not depend on the file).
 pub(crate) fn append_and_push_recent_syncs(
@@ -677,6 +790,7 @@ pub struct ConfigDto {
     pub check_update: bool,
     pub update_channel: String,
     pub sync_notify_mode: String,
+    pub local_playback_history: bool,
     // [trakt]
     pub trakt_client_id: String,
     pub trakt_client_secret: String,
@@ -764,6 +878,7 @@ impl From<&Config> for ConfigDto {
                 etlp_config::UpdateChannel::Nightly => "nightly".to_string(),
             },
             sync_notify_mode: c.gui.sync_notify_mode.as_str().to_string(),
+            local_playback_history: c.gui.local_playback_history,
             trakt_client_id: c.trakt.client_id.clone(),
             trakt_client_secret: c.trakt.client_secret.clone(),
             trakt_user_name: c.trakt.user_name.clone(),
@@ -934,8 +1049,8 @@ fn build_new_app_state(
         clients.http,
         data_dir.to_path_buf(),
     ));
-    if let Ok(tx_guard) = state.sync_notify_tx.lock() {
-        app_state.set_sync_notify_sender(tx_guard.clone());
+    if let Ok(sink_guard) = state.sync_notify_sink.lock() {
+        app_state.set_sync_notify_sink(sink_guard.clone());
     }
     app_state
 }
@@ -1051,14 +1166,42 @@ async fn start_server_locked(state: &GuiState) -> Result<u16, String> {
     platform::migrate_layout(&data_dir);
     std::fs::create_dir_all(platform::log_dir_in(&data_dir)).ok();
 
-    let config = load_or_default_config(&cfg_dir)?;
-    // External config edits can change the effective Trakt Client ID while
-    // the app was idle; drop a token minted under a different application.
-    // Cleanup failure is non-fatal so a locked token file cannot block server
-    // startup.
-    if let Err(e) = reconcile_trakt_client_id(state, &config).await {
-        warn!("trakt credential reconciliation failed at startup: {e}");
-    }
+    // External config edits can change the effective Trakt Client ID while the
+    // app was idle, and materializing a missing config must cancel any active
+    // device-auth poll. Cleanup/marker failure is non-fatal so a locked token
+    // file cannot block server startup; the token is preserved on failure.
+    let config = match load_or_create_config_with_state(state, &cfg_dir).await {
+        Ok((config, cleanup)) => {
+            if let Some(e) = cleanup {
+                if e.blocks_adoption {
+                    // Fail closed: an ungated legacy token survives
+                    // under a known Client ID change, so starting
+                    // the server would adopt the new ID and replay
+                    // it. The tracker was not advanced, so fixing
+                    // the gate/token file and retrying re-runs the
+                    // gate. Non-blocking cleanup failures (e.g. a
+                    // bound token that cannot be deleted yet, which
+                    // its binding already keeps unusable) still do
+                    // not block startup.
+                    return Err(format!(
+                        "trakt credential reconciliation failed at startup: {e}"
+                    ));
+                }
+                warn!("trakt credential reconciliation failed at startup: {e}");
+            }
+            config
+        }
+        Err(e) if etlp_config::config_genuinely_missing(&cfg_dir) => {
+            warn!(
+                "cannot persist default config ({e}); running with in-memory defaults"
+            );
+            let defaults = Config::with_defaults(cfg_dir.join("config.toml"));
+            let next = effective_trakt_client_id(&defaults);
+            observe_trakt_effective_client_id_without_adoption(state, &next);
+            defaults
+        }
+        Err(e) => return Err(e),
+    };
 
     // Apply the configured log level now that we have a running config.
     apply_live_log_settings(state, &config)?;
@@ -1179,32 +1322,26 @@ pub fn get_server_status(state: State<'_, GuiState>) -> serde_json::Value {
 
 /// Return all user-visible config fields, loading from disk.
 ///
-/// If no config file exists, writes a default one first so the UI always has
-/// something to show and subsequent `update_config_field` calls have a file to
-/// patch into.
+/// If no config file exists, writes a default one first (with the
+/// unknown-baseline sentinel) and reconciles Trakt credentials so the UI always
+/// has something to show and subsequent `update_config_field` calls have a file
+/// to patch into.
 #[tauri::command]
 pub async fn get_config(
     state: State<'_, GuiState>,
 ) -> Result<ConfigDto, String> {
-    // Local deviation (config-writer closure): get_config may seed a
-    // default config, so it takes config_lock like every other config
-    // writer instead of racing update/restore/reset.
+    // Local deviation (config-writer closure): get_config may
+    // materialize a default config, so it takes config_lock like
+    // every other config writer instead of racing update/restore/
+    // reset. An existing but unreadable/invalid config is still
+    // reported as an error by the read helper (never silently
+    // replaced with defaults), and the helper reconciles Trakt
+    // credentials for the loaded config.
     let _cfg_guard = state.config_lock.lock().await;
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
     std::fs::create_dir_all(&cfg_dir).map_err(err_create_config_dir)?;
 
-    // Local deviation from upstream: an existing but unreadable/invalid
-    // config is reported (Settings surfaces it as a toast) instead of
-    // silently showing defaults, which hid hand-edit breakage. Only a
-    // missing file falls through to the write-defaults path.
-    if let Some(path) = etlp_config::existing_config_path(&cfg_dir) {
-        let config = Config::load_file(&path).map_err(|e| {
-            error!(path = %path.display(), "config load failed: {e}");
-            format!("config {} is invalid: {e}", path.display())
-        })?;
-        return Ok(ConfigDto::from(&config));
-    }
-    let config = load_or_default_config(&cfg_dir)?;
+    let config = load_config_for_read(&state, &cfg_dir).await?;
     Ok(ConfigDto::from(&config))
 }
 
@@ -1305,6 +1442,18 @@ async fn apply_running_port_change_locked(
     let mut new_config = old_config.clone();
     new_config.server.listen_port = u32::from(next_port);
 
+    // The port switch adopts the persisted config into the running
+    // server, so it is an adoption path like reload: a hand-edited
+    // Trakt Client ID must be reconciled first, and an ungated
+    // legacy token surviving a known change blocks the switch
+    // (the old server keeps serving untouched).
+    if let Err(e) = reconcile_trakt_client_id(state, &new_config).await {
+        if e.blocks_adoption {
+            return Err(format!("trakt credential reconciliation failed: {e}"));
+        }
+        warn!("trakt credential reconciliation failed during port change: {e}");
+    }
+
     let clients = build_server_clients(&new_config)?;
     let addr = SocketAddr::from(([127, 0, 0, 1], next_port));
     let listener = tokio::net::TcpListener::bind(addr)
@@ -1319,7 +1468,9 @@ async fn apply_running_port_change_locked(
         .ok_or_else(|| "server state unavailable".to_owned())?;
 
     stop_server_locked(state).await?;
-    if let Err(e) = apply_config_to_app_state(&app_state, new_config, clients).await {
+    if let Err(e) =
+        apply_config_to_app_state(&app_state, new_config, clients).await
+    {
         return Err(recover_failed_port_switch(
             state,
             &app_state,
@@ -1329,9 +1480,12 @@ async fn apply_running_port_change_locked(
         )
         .await);
     }
-    if let Err(e) =
-        install_and_spawn_server(state, Arc::clone(&app_state), next_port, listener)
-    {
+    if let Err(e) = install_and_spawn_server(
+        state,
+        Arc::clone(&app_state),
+        next_port,
+        listener,
+    ) {
         return Err(recover_failed_port_switch(
             state,
             &app_state,
@@ -1383,8 +1537,13 @@ async fn recover_failed_port_switch(
         error = %failure,
         "port switch failed after stopping the old server; restoring previous server"
     );
-    match rollback_running_port_change(state, app_state, old_config, previous_port)
-        .await
+    match rollback_running_port_change(
+        state,
+        app_state,
+        old_config,
+        previous_port,
+    )
+    .await
     {
         Ok(()) => format!(
             "{failure}; previous server restored on port {previous_port}"
@@ -1469,11 +1628,19 @@ pub async fn update_config_field(
     let path = etlp_config::existing_config_path(&cfg_dir)
         .unwrap_or_else(|| cfg_dir.join("config.toml"));
 
-    // If the file does not exist yet, seed the default template so
-    // toml_edit has a valid document to patch into. Seeding never
-    // overwrites (atomic create-new), so a file appearing concurrently
-    // is patched, not clobbered.
-    seed_default_config(&path)?;
+    let config_existed = path.exists();
+    // If the file does not exist yet, write the default template so toml_edit
+    // has a valid document to patch into. Going through the state-aware helper
+    // records the unknown-baseline sentinel before publishing, cancels any
+    // active device-auth poll for the new effective Client ID, and reconciles
+    // cached credentials even if a later validation returns early.
+    if !config_existed {
+        let (_config, cleanup) =
+            load_or_create_config_with_state(&state, &cfg_dir).await?;
+        if let Some(e) = cleanup {
+            return Err(e.to_string());
+        }
+    }
 
     // Refuse to patch a config file that cannot be parsed: a typo elsewhere in
     // the file must be reported to the user rather than silently rewritten.
@@ -1511,13 +1678,46 @@ pub async fn update_config_field(
         }
     }
 
-    // Capture the outgoing Trakt Client ID before patching so a change can
-    // invalidate the token that was minted under it.
-    let previous_trakt_client_id = if section == "trakt" && key == "client_id" {
-        Some(configured_trakt_client_id(&cfg_dir))
-    } else {
-        None
-    };
+    // Capture the outgoing Trakt custom/effective Client ID before
+    // patching so an explicit edit/clear can cancel the active poll,
+    // gate a surviving legacy token under the outgoing ID, and drop
+    // the old token.
+    let (previous_custom_trakt_client_id, previous_effective_trakt_client_id) =
+        if section == "trakt" && key == "client_id" {
+            match load_or_default_config(&cfg_dir) {
+                Ok(config) => (
+                    Some(config.trakt.client_id.trim().to_owned()),
+                    effective_trakt_client_id(&config),
+                ),
+                Err(_) => (Some(String::new()), String::new()),
+            }
+        } else {
+            (None, String::new())
+        };
+    // Gate before the patch lands, not just before deletion: a
+    // settlement snapshotting the new config in between must
+    // already find the unbound token gated to the outgoing ID.
+    // Fail closed: if the gate cannot be recorded and the token
+    // (whose deletion an explicit change already intends) cannot
+    // be deleted either, the new Client ID is not written at
+    // all, so the surviving token can never replay under it.
+    // `Null` removes the key (custom ID becomes empty), so it is
+    // an explicit change too; non-string scalars are rejected by
+    // config validation in `patch_field` before anything lands.
+    if let Some(previous_custom) = &previous_custom_trakt_client_id
+        && trakt_client_id_patch_next_custom(&value)
+            .is_some_and(|next| trakt_client_id_changed(previous_custom, next))
+    {
+        let token_path = platform::data_dir()
+            .map(|dir| dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME));
+        ensure_legacy_token_gated_before_client_id_change(
+            &previous_effective_trakt_client_id,
+            token_path.as_deref(),
+            LegacyTokenGateFailure::DeleteToken,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    }
 
     match patch_field(&path, &section, &key, &value) {
         Ok(()) => {
@@ -1562,38 +1762,88 @@ pub async fn update_config_field(
                     "log masking rules applied live"
                 );
             }
-            // cannot loop forever. A token cleanup failure is logged but never
-            // turned into a failed config save, because the new config is
-            // already persisted and applied.
-            if previous_trakt_client_id.is_some()
-                && configured_trakt_client_id(&cfg_dir).is_empty()
-                && etlp_config::TraktSection::has_builtin_client_id()
-            {
-                // Clearing a personal Client ID while this build ships the
-                // built-in public one makes any leftover `client_secret`
-                // meaningless (and unsafe to send alongside it): drop it from
-                // disk so the config stays clean.
-                let empty = serde_json::Value::String(String::new());
-                if let Err(e) =
-                    patch_field(&path, "trakt", "client_secret", &empty)
-                {
-                    warn!("clear trakt.client_secret failed: {e}");
-                }
-            }
             // Re-read the persisted config on every successful patch so an
             // external hand edit (e.g. changing `trakt.client_id`) followed by
-            // saving any unrelated UI field still reconciles the cached token.
+            // saving an unrelated UI field still reconciles the cached token.
+            let mut cleanup_errors: Vec<String> = Vec::new();
+            // Set when an ungated legacy token survives a known
+            // Client ID change: the persisted config must not be
+            // adopted into the running server (reload or in-memory
+            // sync) until a retry gates or removes the token.
+            let mut blocks_adoption = false;
             match load_or_default_config(&cfg_dir) {
                 Ok(new_config) => {
-                    if let Err(e) =
-                        reconcile_trakt_client_id(&state, &new_config).await
-                    {
-                        warn!("trakt credential reconciliation failed: {e}");
+                    match trakt_post_save_action(
+                        previous_custom_trakt_client_id.as_deref(),
+                        &new_config.trakt.client_id,
+                        config_existed,
+                    ) {
+                        TraktPostSaveAction::ExplicitChange => {
+                            // Explicitly editing/clearing client_id always stops
+                            // the old poll, whether or not a token binding exists,
+                            // and drops the token minted under the old app.
+                            let token_path = platform::data_dir().map(|dir| {
+                                dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME)
+                            });
+                            let outcome =
+                                apply_explicit_trakt_client_id_change(
+                                    &state,
+                                    &cfg_dir,
+                                    &path,
+                                    &previous_effective_trakt_client_id,
+                                    &new_config,
+                                    token_path.as_deref(),
+                                )
+                                .await;
+                            blocks_adoption = outcome.blocks_adoption;
+                            cleanup_errors.extend(outcome.errors);
+                        }
+                        TraktPostSaveAction::Reconcile => {
+                            if let Err(e) =
+                                reconcile_trakt_client_id(&state, &new_config)
+                                    .await
+                            {
+                                warn!(
+                                    "trakt credential reconciliation failed: {e}"
+                                );
+                                blocks_adoption = e.blocks_adoption;
+                                cleanup_errors.push(e.to_string());
+                            }
+                        }
+                        TraktPostSaveAction::RecordUnknownBaseline => {
+                            // The default config was just materialized: remember
+                            // its effective ID so unrelated saves/restarts keep
+                            // preserving the pre-existing token until the ID
+                            // actually changes.
+                            let next = effective_trakt_client_id(&new_config);
+                            if let Err(e) =
+                                record_trakt_unknown_baseline(&cfg_dir, &next)
+                            {
+                                warn!("{e}");
+                                cleanup_errors.push(e);
+                            }
+                            let _ =
+                                sync_trakt_effective_client_id(&state, &next);
+                            debug!(
+                                "config was missing; preserving cached Trakt token"
+                            );
+                        }
                     }
                 }
                 Err(e) => {
                     warn!("load config after patch failed: {e}");
+                    cleanup_errors
+                        .push(format!("load config after patch: {e}"));
                 }
+            }
+            if blocks_adoption {
+                // Keep the running server on the previous config:
+                // adopting the new Client ID now would replay the
+                // ungated legacy token. The tracker was not
+                // advanced, so the next save/reload retries the
+                // gate. The unrelated field patch itself is already
+                // persisted and applies once adoption succeeds.
+                return Err(cleanup_errors.join("; "));
             }
             let should_reload = if let Some(previous) = previous_listen_port {
                 let next = configured_listen_port(&cfg_dir)?;
@@ -1660,7 +1910,11 @@ pub async fn update_config_field(
                     }
                 }
             }
-            Ok(())
+            if cleanup_errors.is_empty() {
+                Ok(())
+            } else {
+                Err(cleanup_errors.join("; "))
+            }
         }
         Err(e) => {
             error!(
@@ -1803,7 +2057,8 @@ pub async fn export_bangumi_map(app: tauri::AppHandle) -> Result<bool, String> {
         std::path::PathBuf::from(format!("{path_str}.json"))
     };
 
-    std::fs::write(&path, json).map_err(|e| format!("write error: {e}"))?;
+    etlp_core::write_regular_file(&path, json.as_bytes())
+        .map_err(|e| format!("write error: {e}"))?;
     debug!(path = %path.display(), "bangumi map exported");
     Ok(true)
 }
@@ -1831,8 +2086,9 @@ pub async fn import_bangumi_map(
     };
 
     let path_str = src.to_string();
-    let content = std::fs::read_to_string(&path_str)
-        .map_err(|e| format!("read error: {e}"))?;
+    let content =
+        etlp_core::read_regular_file_to_string(std::path::Path::new(&path_str))
+            .map_err(|e| format!("read error: {e}"))?;
     let imported: Vec<String> = serde_json::from_str(&content)
         .map_err(|e| format!("JSON parse error: {e}"))?;
 
@@ -1902,7 +2158,8 @@ pub fn get_custom_app_icon() -> Result<Option<CustomIconInfo>, String> {
     if !path.is_file() {
         return Ok(None);
     }
-    let bytes = std::fs::read(&path).map_err(|e| format!("ICON_READ:{e}"))?;
+    let bytes = etlp_core::read_regular_file(&path)
+        .map_err(|e| format!("ICON_READ:{e}"))?;
     validate_custom_icon(&bytes)?;
     Ok(Some(custom_icon_info_from_bytes(&bytes)))
 }
@@ -1928,8 +2185,8 @@ pub async fn pick_custom_app_icon(
     };
 
     let src_path = PathBuf::from(src.to_string());
-    let bytes =
-        std::fs::read(&src_path).map_err(|e| format!("ICON_READ:{e}"))?;
+    let bytes = etlp_core::read_regular_file(&src_path)
+        .map_err(|e| format!("ICON_READ:{e}"))?;
     validate_custom_icon(&bytes)?;
     let dest = custom_icon_path()?;
     crate::elevated_fs::write_file(&dest, &bytes)
@@ -1968,26 +2225,58 @@ pub async fn reload_config(state: State<'_, GuiState>) -> Result<(), String> {
     reload_config_locked(&state).await
 }
 
+/// Load the on-disk config for a reload, presence-check first.
+///
+/// Local deviation (non-regular-file closure): resolving through
+/// `existing_config_path` conflates `Missing` with `Invalid`
+/// (directory, symlink loop, FIFO) and the fallback bare
+/// `load_file` then opened whatever occupied the path — a FIFO
+/// blocked forever under `config_lock`, deadlocking every config
+/// operation. `Missing` and `Invalid` now error without any read;
+/// only a present regular file is loaded (and `load_file` itself
+/// re-checks the opened handle, so a swap to a FIFO after the
+/// presence check still cannot block).
+fn load_config_for_reload(cfg_dir: &std::path::Path) -> Result<Config, String> {
+    match etlp_config::config_presence(cfg_dir) {
+        etlp_config::ConfigPresence::Present(path) => Config::load_file(&path)
+            .map_err(|e| format!("reload config {}: {e}", path.display())),
+        etlp_config::ConfigPresence::Missing => Err(format!(
+            "reload config {}: no config file found",
+            cfg_dir.join("config.toml").display()
+        )),
+        etlp_config::ConfigPresence::Invalid { path, source } => {
+            Err(format!("reload config {}: {source}", path.display()))
+        }
+    }
+}
+
 async fn reload_config_locked(state: &GuiState) -> Result<(), String> {
     let working_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
-    let path = etlp_config::existing_config_path(&working_dir)
-        .unwrap_or_else(|| working_dir.join("config.toml"));
-    let new_config = match Config::load_file(&path) {
+    let new_config = match load_config_for_reload(&working_dir) {
         Ok(cfg) => cfg,
         Err(e) => {
             warn!(
-                path = %path.display(),
                 "config reload failed; keeping existing in-memory config: {e}"
             );
-            return Err(format!("reload config {}: {e}", path.display()));
+            return Err(e);
         }
     };
     let new_port = config_listen_port(&new_config)?;
 
     // External config edits can change the effective Trakt Client ID; a token
     // minted under the old application must not be reused for the new one.
-    // Cleanup failure is logged without blocking the reload itself.
+    // A cleanup failure that leaves an ungated legacy token
+    // replayable under the new ID blocks the reload (the running
+    // server keeps the previous config and the tracker is not
+    // advanced, so a later reload retries the gate); other
+    // cleanup failures are logged without blocking the reload.
     if let Err(e) = reconcile_trakt_client_id(state, &new_config).await {
+        if e.blocks_adoption {
+            return Err(format!(
+                "trakt credential reconciliation failed during reload: {e}; \
+                 keeping existing in-memory config"
+            ));
+        }
         warn!("trakt credential reconciliation failed during reload: {e}");
     }
 
@@ -2058,7 +2347,9 @@ async fn switch_running_server_port_locked(
         .clone();
 
     stop_server_locked(state).await?;
-    if let Err(e) = apply_config_to_app_state(&app_state, new_config, clients).await {
+    if let Err(e) =
+        apply_config_to_app_state(&app_state, new_config, clients).await
+    {
         return Err(recover_failed_port_switch(
             state,
             &app_state,
@@ -2068,9 +2359,12 @@ async fn switch_running_server_port_locked(
         )
         .await);
     }
-    if let Err(e) =
-        install_and_spawn_server(state, Arc::clone(&app_state), new_port, listener)
-    {
+    if let Err(e) = install_and_spawn_server(
+        state,
+        Arc::clone(&app_state),
+        new_port,
+        listener,
+    ) {
         return Err(recover_failed_port_switch(
             state,
             &app_state,
@@ -2156,11 +2450,22 @@ pub async fn edit_config(
     // config_lock; the guard is held across the editor launch (spawn
     // only, never waits on the editor) so no writer interleaves.
     let _cfg_guard = state.config_lock.lock().await;
+    let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
     let path = config_file_path()?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(err_create_config_dir)?;
     }
-    seed_default_config(&path)?;
+    if !path.exists() {
+        let (_config, cleanup) =
+            load_or_create_config_with_state(&state, &cfg_dir).await?;
+        if let Some(e) = cleanup {
+            // Opening the config is a repair path: never block the editor on
+            // a non-fatal credential cleanup failure.
+            warn!(
+                "trakt credential cleanup failed (opening config anyway): {e}"
+            );
+        }
+    }
     #[cfg(target_os = "windows")]
     {
         // `app` drives the opener on other platforms; the shell verb and the
@@ -2231,18 +2536,56 @@ fn build_trakt_api() -> Result<Option<etlp_sync::TraktApi>, String> {
     Ok(Some(api))
 }
 
+/// [`build_trakt_api`] after reconciling the persisted config's
+/// effective Client ID, for probe commands that load/refresh the
+/// cached token directly from disk. Without this, a hand-edited
+/// Client ID followed by a status refresh would replay an
+/// ungated legacy token under the new ID even though server
+/// adoption was blocked; a blocking reconciliation failure
+/// therefore refuses the probe. Local file operations only —
+/// reconciliation issues no Trakt requests.
+async fn build_trakt_api_reconciled(
+    state: &GuiState,
+) -> Result<Option<etlp_sync::TraktApi>, String> {
+    let _cfg_guard = state.config_lock.lock().await;
+    let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
+    let config = load_or_default_config(&cfg_dir)?;
+    if let Err(e) = reconcile_trakt_client_id(state, &config).await {
+        if e.blocks_adoption {
+            return Err(e.to_string());
+        }
+        warn!("trakt credential reconciliation failed before probe: {e}");
+    }
+    build_trakt_api()
+}
+
 /// Build a [`BangumiApi`] from the saved config.
 ///
 /// Returns `Ok(None)` when Bangumi is not configured (empty `access_token`).
 fn build_bangumi_api() -> Result<Option<etlp_sync::BangumiApi>, String> {
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
     let config = load_or_default_config(&cfg_dir)?;
-    if config.bangumi.access_token.is_empty() {
+    build_bangumi_api_with_credentials(
+        &config,
+        &config.bangumi.username,
+        &config.bangumi.access_token,
+    )
+}
+
+/// Build a [`BangumiApi`] for explicit form credentials using the proxy/network
+/// settings from `config`.
+fn build_bangumi_api_with_credentials(
+    config: &Config,
+    username: &str,
+    access_token: &str,
+) -> Result<Option<etlp_sync::BangumiApi>, String> {
+    let token = access_token.trim();
+    if token.is_empty() {
         return Ok(None);
     }
     let api = etlp_sync::BangumiApi::new(
-        &config.bangumi.username,
-        &config.bangumi.access_token,
+        username.trim(),
+        token,
         config.bangumi.private,
         etlp_sync::BangumiApi::DEFAULT_BASE_URL,
         etlp_sync::new_bgm_read_cache(),
@@ -2256,18 +2599,6 @@ fn build_bangumi_api() -> Result<Option<etlp_sync::BangumiApi>, String> {
     Ok(Some(api))
 }
 
-fn trakt_device_activation_url(
-    verification_url: &str,
-    user_code: &str,
-) -> String {
-    let base = verification_url.trim().trim_end_matches('/');
-    if base.is_empty() {
-        format!("{}/{user_code}", etlp_sync::TraktApi::DEFAULT_ACTIVATE_URL)
-    } else {
-        format!("{base}/{user_code}")
-    }
-}
-
 // ── Trakt device-code authorization (GUI) ─────────────────────────────────────
 
 /// Tauri event carrying the outcome of the background device-code poll.
@@ -2276,6 +2607,10 @@ pub const TRAKT_DEVICE_AUTH_STATUS_EVENT: &str = "trakt-device-auth-status";
 /// Descriptor returned by [`start_trakt_device_auth`].
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct TraktDeviceAuthStart {
+    /// Device-auth generation this flow belongs to; terminal
+    /// events carry the same epoch so the UI can tell a stale
+    /// flow's late event from the live flow's.
+    pub epoch: u64,
     pub user_code: String,
     pub verification_url: String,
     pub activation_url: String,
@@ -2286,10 +2621,24 @@ pub struct TraktDeviceAuthStart {
 /// Payload emitted on [`TRAKT_DEVICE_AUTH_STATUS_EVENT`].
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct TraktDeviceAuthStatusEvent {
+    /// Device-auth generation that produced this event.
+    pub epoch: u64,
     pub status: String,
     pub username: Option<String>,
     pub error: Option<String>,
     pub invalid_client: bool,
+}
+
+/// Active Trakt device-code authorization details cached until completion,
+/// cancellation, superseding, or expiration.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TraktPendingAuth {
+    /// Device-auth generation this pending flow belongs to.
+    pub epoch: u64,
+    pub user_code: String,
+    pub verification_url: String,
+    pub activation_url: String,
+    pub expires_at_ms: u64,
 }
 
 /// Aggregate Trakt connection state rendered by Settings.
@@ -2300,6 +2649,69 @@ pub struct TraktAccountStatus {
     pub has_effective_client_id: bool,
     pub authorized: bool,
     pub username: Option<String>,
+    pub pending_auth: Option<TraktPendingAuth>,
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+fn set_trakt_pending_auth(
+    state: &GuiState,
+    epoch: u64,
+    pending: TraktPendingAuth,
+) {
+    let mut slot = state
+        .trakt_pending_auth
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = Some((epoch, pending));
+}
+
+fn clear_trakt_pending_auth_if_epoch(state: &GuiState, epoch: u64) -> bool {
+    let mut slot = state
+        .trakt_pending_auth
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot
+        .as_ref()
+        .is_some_and(|(stored_epoch, _)| *stored_epoch == epoch)
+    {
+        *slot = None;
+        true
+    } else {
+        false
+    }
+}
+
+fn clear_trakt_pending_auth(state: &GuiState) {
+    let mut slot = state
+        .trakt_pending_auth
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *slot = None;
+}
+
+fn active_trakt_pending_auth_at(
+    state: &GuiState,
+    now_ms: u64,
+) -> Option<TraktPendingAuth> {
+    let mut slot = state
+        .trakt_pending_auth
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match slot.as_ref() {
+        Some((_, info)) if now_ms < info.expires_at_ms => Some(info.clone()),
+        Some(_) => {
+            *slot = None;
+            None
+        }
+        None => None,
+    }
 }
 
 /// Whether `message` reports a Trakt `invalid_client` rejection (custom
@@ -2352,6 +2764,7 @@ fn cancel_trakt_device_auth_locked(
     if let Some(tx) = session.cancel.take() {
         let _ = tx.send(());
     }
+    clear_trakt_pending_auth(state);
     epoch
 }
 
@@ -2434,6 +2847,259 @@ fn effective_trakt_client_id(config: &Config) -> String {
         .to_owned()
 }
 
+/// Trakt credential cleanup failure.
+///
+/// `blocks_adoption` is the fail-closed half of the legacy-token
+/// gate: it is set exactly when an unbound legacy token survives a
+/// known Client ID change without a recorded gate, i.e. adopting
+/// the new ID (writing it, reloading it into the running server,
+/// or starting the server with it) would let the token replay
+/// under an app it was not known under. Callers on an adoption
+/// path must then keep the previous config/ID; the effective-ID
+/// tracker is likewise not advanced, so the next reconcile
+/// retries the gate. Other cleanup failures (a bound token that
+/// cannot be deleted yet — its binding already keeps it unusable
+/// under the new ID — or a marker that cannot be cleared) do not
+/// block adoption and are only surfaced/logged.
+#[derive(Debug)]
+struct TraktCleanupError {
+    message: String,
+    blocks_adoption: bool,
+}
+
+impl TraktCleanupError {
+    fn non_blocking(message: String) -> Self {
+        Self {
+            message,
+            blocks_adoption: false,
+        }
+    }
+
+    fn blocking(message: String) -> Self {
+        Self {
+            message,
+            blocks_adoption: true,
+        }
+    }
+}
+
+impl std::fmt::Display for TraktCleanupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<String> for TraktCleanupError {
+    fn from(message: String) -> Self {
+        Self::non_blocking(message)
+    }
+}
+
+/// What to do when recording the legacy-token gate fails before a
+/// known Client ID change is written/adopted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacyTokenGateFailure {
+    /// Token deletion is already intended (explicit edit, switch
+    /// to built-in): delete the token as the fallback, and only
+    /// fail closed when deletion also fails.
+    DeleteToken,
+    /// Token preservation is intended (restore/reset, where the
+    /// token may revive under the restored ID): fail closed
+    /// without deleting, so the credential survives for a retry.
+    PreserveToken,
+}
+
+/// Ensure a legacy token known under `previous_effective_client_id`
+/// cannot replay under a new Client ID, before that new ID is
+/// written or adopted.
+///
+/// Recording the gate is the normal path (the token stays usable
+/// only under the previous ID, and revives if it is restored).
+/// When the gate cannot be recorded, `policy` decides the
+/// fallback; either way an `Err` is always
+/// [`TraktCleanupError::blocking`]: the caller must not write or
+/// adopt the new ID. A missing token path is blocking too —
+/// without it there is no proof the token is gated or gone.
+async fn ensure_legacy_token_gated_before_client_id_change(
+    previous_effective_client_id: &str,
+    token_path: Option<&Path>,
+    policy: LegacyTokenGateFailure,
+) -> Result<(), TraktCleanupError> {
+    let Some(token_path) = token_path else {
+        return Err(TraktCleanupError::blocking(
+            "cannot resolve data directory for trakt token cleanup; \
+             refusing to change Trakt Client ID while a legacy token \
+             may survive ungated"
+                .to_owned(),
+        ));
+    };
+    let gate_error = match etlp_sync::trakt::record_legacy_token_gate(
+        token_path,
+        previous_effective_client_id,
+    ) {
+        Ok(_) => return Ok(()),
+        Err(e) => format!("record legacy trakt token gate: {e}"),
+    };
+    match policy {
+        LegacyTokenGateFailure::PreserveToken => {
+            Err(TraktCleanupError::blocking(format!(
+                "{gate_error}; refusing to write the new Trakt Client \
+                 ID while the legacy token survives ungated"
+            )))
+        }
+        LegacyTokenGateFailure::DeleteToken => {
+            match delete_trakt_token_file_at(token_path).await {
+                Ok(_) => {
+                    info!(
+                        "trakt token file removed after legacy gate \
+                         recording failed"
+                    );
+                    Ok(())
+                }
+                Err(delete_error) => Err(TraktCleanupError::blocking(format!(
+                    "{gate_error}; remove cached trakt token: \
+                         {delete_error}; refusing to change Trakt \
+                         Client ID while the legacy token survives \
+                         ungated"
+                ))),
+            }
+        }
+    }
+}
+
+/// Whether the Trakt baseline is known: no unknown-baseline
+/// marker on disk. A present or unreadable marker means the
+/// effective ID was materialized as a guess, so a change away
+/// from it must not gate a legacy token to that guess (restoring
+/// the minting ID has to revive it for refresh proof).
+fn trakt_baseline_is_known(cfg_dir: &Path) -> bool {
+    // Regular-file read: this runs under the config lock, so a
+    // FIFO at the marker path must error fast (marker present
+    // or unreadable => baseline unknown), never block.
+    matches!(
+        etlp_core::read_regular_file(&trakt_unknown_baseline_path(cfg_dir)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+/// Gate a legacy token before `next_config` is written over the
+/// current config (restore/reset), mirroring the reconcile gate
+/// condition exactly: known baseline, this process observed the
+/// previous effective ID, and it actually changes. Recording the
+/// gate *before* the write closes the crash window where the new
+/// config is on disk but no gate exists yet — a restart would
+/// seed the tracker from the new ID and the token would replay
+/// under it. Only an unbound token can replay, so a bound token
+/// (whose binding already enforces usability, and which
+/// reconciliation deletes on mismatch) never blocks the write;
+/// its gate is still recorded best-effort as strip protection.
+/// The token is preserved on gate failure: restore/reset do not
+/// intend its deletion, and it may be the restored ID's token.
+async fn ensure_trakt_gate_before_config_write(
+    state: &GuiState,
+    cfg_dir: &Path,
+    token_path: Option<&Path>,
+    next_config: &Config,
+) -> Result<(), TraktCleanupError> {
+    let next = effective_trakt_client_id(next_config);
+    let previous_known = state
+        .trakt_effective_client_id
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let Some(previous) = previous_known else {
+        return Ok(());
+    };
+    if !trakt_client_id_changed(&previous, &next)
+        || !trakt_baseline_is_known(cfg_dir)
+    {
+        return Ok(());
+    }
+    let Some(token_path) = token_path else {
+        return Err(TraktCleanupError::blocking(
+            "cannot resolve data directory for trakt token cleanup; \
+             refusing to write the new Trakt Client ID while a \
+             legacy token may survive ungated"
+                .to_owned(),
+        ));
+    };
+    if !token_path.is_file() {
+        return Ok(());
+    }
+    if etlp_sync::trakt::token_client_id_at(token_path).is_some() {
+        let _ =
+            etlp_sync::trakt::record_legacy_token_gate(token_path, &previous);
+        return Ok(());
+    }
+    ensure_legacy_token_gated_before_client_id_change(
+        &previous,
+        Some(token_path),
+        LegacyTokenGateFailure::PreserveToken,
+    )
+    .await
+}
+
+/// Run a config write (restore/reset) only after the legacy-token
+/// gate for the ID it carries is recorded; see
+/// [`ensure_trakt_gate_before_config_write`]. On gate failure the
+/// write never runs and the current config stays in place.
+async fn write_config_after_trakt_gate<F, Fut>(
+    state: &GuiState,
+    cfg_dir: &Path,
+    token_path: Option<&Path>,
+    next_config: &Config,
+    write: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    ensure_trakt_gate_before_config_write(
+        state,
+        cfg_dir,
+        token_path,
+        next_config,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    write().await
+}
+
+/// The custom Client ID a `trakt.client_id` patch would land:
+/// a string verbatim, `Null` as empty (key removal). Any other
+/// JSON type fails full-Config validation in `patch_field`
+/// before anything is written, so it needs no gate.
+fn trakt_client_id_patch_next_custom(
+    value: &serde_json::Value,
+) -> Option<&str> {
+    match value {
+        serde_json::Value::String(s) => Some(s),
+        serde_json::Value::Null => Some(""),
+        _ => None,
+    }
+}
+
+/// Observe an effective Client ID without adopting it: cancel a
+/// device-auth poll started under a different ID, and seed the
+/// tracker only when it is unset. Advancing the tracker over a
+/// known different ID is reconciliation's job, after the
+/// legacy-token gate succeeds — advancing it here (device-auth
+/// start, in-memory-defaults fallbacks) would erase the known
+/// change a later reconcile needs to retry the gate.
+fn observe_trakt_effective_client_id_without_adoption(
+    state: &GuiState,
+    next: &str,
+) {
+    let _ = cancel_trakt_device_auth_if_client_id_changed(state, next);
+    let mut slot = state
+        .trakt_effective_client_id
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.is_none() {
+        *slot = Some(next.to_owned());
+    }
+}
+
 /// Check the persisted token's recorded `Client ID` against the currently
 /// effective one and drop mismatched credentials.
 ///
@@ -2441,16 +3107,68 @@ fn effective_trakt_client_id(config: &Config) -> String {
 /// works after offline config edits and restarts without trusting a mutable
 /// in-memory baseline. An in-flight device-auth poll started under a
 /// different Client ID is cancelled first, token file or not.
-/// Legacy tokens without a binding are left on disk:
-/// `TraktApi` treats them as not authorized under the built-in `Client ID`
-/// (no network with the wrong ID, re-auth required) while keeping them
-/// usable if the custom ID is restored, so deleting them here would only
-/// destroy a still-valid credential. Cleanup failure is returned so callers
-/// can log it without blocking config application or server startup.
+/// Local deviation (legacy-binding closure): a legacy token without
+/// a binding is never bound here, on any baseline. Even a
+/// known-source config may have been edited offline (or restored
+/// from a backup) since the token was minted, so binding it to the
+/// effective ID without refresh proof could misattribute it, and
+/// restoring the original config would then delete a still-valid
+/// token as "bound to a different ID". It binds instead on its
+/// first successful refresh rotation, which only succeeds under
+/// the minting app (see `TraktApi::ensure_auth`). Bound tokens are
+/// always validated against the effective ID, unknown baseline or
+/// not, so a mismatched bound token cannot wedge reconciliation
+/// forever — except with no effective ID at all (custom-first
+/// builds ship an empty built-in), where there is no authoritative
+/// app to validate against and the token is preserved for a
+/// restored custom ID. Cleanup failure is returned so explicit
+/// callers can surface it to the user; a failure that leaves an
+/// ungated legacy token replayable under the new ID is marked
+/// `blocks_adoption` (see [`TraktCleanupError`]) and adoption
+/// paths must keep the previous config instead of applying the
+/// new one.
 async fn reconcile_trakt_client_id(
     state: &GuiState,
     config: &Config,
-) -> Result<(), String> {
+) -> Result<(), TraktCleanupError> {
+    // Without the config/data dirs there is no proof a legacy
+    // token is gated or gone, so adoption fails closed.
+    let cfg_dir = platform::config_dir()
+        .ok_or_else(|| TraktCleanupError::blocking(err_no_config_dir()))?;
+    let data_dir = platform::data_dir()
+        .ok_or_else(|| TraktCleanupError::blocking(err_no_data_dir()))?;
+    let token_path = data_dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+    reconcile_trakt_client_id_at(state, config, &cfg_dir, &token_path).await
+}
+
+/// Testable core of [`reconcile_trakt_client_id`] with explicit
+/// config and token paths.
+///
+/// A genuinely missing config must not enter reconciliation at
+/// all: `config` is then in-memory defaults whose effective ID is
+/// a guess (the built-in), no unknown-baseline sentinel has been
+/// recorded yet, and the absent marker would read as a known
+/// baseline — so a status probe running before materialization
+/// would delete a token bound to the custom ID of a config that
+/// was merely moved or deleted, and restoring that config could
+/// not recover it. Preserving everything (token, marker, poll,
+/// and the effective-ID tracker) keeps the restore path intact;
+/// the token's own binding already prevents replay under the
+/// guessed ID. Materialization records the sentinel first and
+/// only then reconciles, as before.
+async fn reconcile_trakt_client_id_at(
+    state: &GuiState,
+    config: &Config,
+    cfg_dir: &Path,
+    token_path: &Path,
+) -> Result<(), TraktCleanupError> {
+    if etlp_config::config_genuinely_missing(cfg_dir) {
+        debug!(
+            "trakt config missing; preserving cached token until a \
+             config is materialized or restored"
+        );
+        return Ok(());
+    }
     let next = effective_trakt_client_id(config);
     // A device-auth poll started under a different Client ID is
     // cancelled even when the token file gives reconciliation
@@ -2458,21 +3176,489 @@ async fn reconcile_trakt_client_id(
     // otherwise the old poll completes and its token lands under
     // the new configuration (Trakt P2-7).
     let _ = cancel_trakt_device_auth_if_client_id_changed(state, &next);
-    let data_dir = platform::data_dir().ok_or_else(err_no_data_dir)?;
-    let token_path = data_dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
-    let bound = etlp_sync::trakt::token_client_id_at(&token_path);
-    match bound {
-        Some(bound) if !trakt_client_id_changed(&bound, &next) => Ok(()),
+    reconcile_trakt_token_at_with_baseline(
+        state,
+        config,
+        token_path,
+        Some(cfg_dir),
+    )
+    .await
+}
+
+/// Outcome of [`apply_explicit_trakt_client_id_change`].
+struct ExplicitTraktChangeOutcome {
+    errors: Vec<String>,
+    /// An ungated legacy token survives: the new Client ID (already
+    /// persisted by the explicit edit) must not be adopted into
+    /// the running server, and the tracker was not advanced, so a
+    /// later reconcile retries the gate.
+    blocks_adoption: bool,
+}
+
+/// Cancel any old poll, clear a now-meaningless `client_secret`,
+/// remove the old token, and only then clear the unknown baseline
+/// marker and record the new effective ID after an explicit
+/// `client_id` edit. The caller gates (or deletes) the token
+/// before the edit is written, so this is the retry/cleanup half;
+/// if gate recording and token deletion both fail here anyway
+/// (e.g. the token was replaced between the two), the outcome
+/// blocks adoption and the tracker stays on the previous ID so
+/// reconciliation retries instead of the token replaying under
+/// the new ID. The marker is retained when token removal fails
+/// so a later reconcile cannot adopt an unbound legacy token for
+/// the new Client ID — and, as enforcement rather than
+/// accounting, a legacy-token gate recorded under
+/// `previous_effective_client_id` before deletion keeps a
+/// surviving unbound token unusable under any other ID until it
+/// is deleted, re-authorized, or the previous ID is restored.
+async fn apply_explicit_trakt_client_id_change(
+    state: &GuiState,
+    cfg_dir: &Path,
+    config_path: &Path,
+    previous_effective_client_id: &str,
+    new_config: &Config,
+    token_path: Option<&Path>,
+) -> ExplicitTraktChangeOutcome {
+    let mut errors: Vec<String> = Vec::new();
+    let _ = cancel_trakt_device_auth_task(state);
+    if should_clear_trakt_client_secret(
+        &new_config.trakt.client_id,
+        etlp_config::TraktSection::has_builtin_client_id(),
+    ) {
+        // Clearing a personal Client ID while this build ships the built-in
+        // public one makes leftover `client_secret` meaningless: drop it, but
+        // keep going with token removal if this patch fails.
+        let empty = serde_json::Value::String(String::new());
+        if let Err(e) =
+            patch_field(config_path, "trakt", "client_secret", &empty)
+        {
+            warn!("clear trakt.client_secret failed: {e}");
+            errors.push(format!("clear trakt.client_secret: {e}"));
+        }
+    }
+    // Gate first, delete second: if deletion fails, the gate is
+    // already the enforcement that keeps the surviving unbound
+    // token from being replayed under the new Client ID. A gate
+    // failure only matters when deletion also fails (a deleted
+    // token needs no gate), so it is reported in that case.
+    let gate_error = match token_path {
+        Some(path) => etlp_sync::trakt::record_legacy_token_gate(
+            path,
+            previous_effective_client_id,
+        )
+        .err()
+        .map(|e| format!("record legacy trakt token gate: {e}")),
+        None => Some(
+            "record legacy trakt token gate: data directory unavailable"
+                .to_owned(),
+        ),
+    };
+    let token_error = match token_path {
+        Some(path) => match delete_trakt_token_file_at(path).await {
+            Ok(true) => {
+                info!("trakt token file removed after client_id edit");
+                None
+            }
+            Ok(false) => None,
+            Err(e) => {
+                warn!("cannot remove trakt token file: {e}");
+                Some(format!("remove cached trakt token: {e}"))
+            }
+        },
+        None => {
+            warn!("cannot resolve data directory for trakt token cleanup");
+            Some(
+                "remove cached trakt token: data directory unavailable"
+                    .to_owned(),
+            )
+        }
+    };
+    let mut blocks_adoption = false;
+    if let Some(e) = token_error {
+        errors.push(e);
+        if let Some(gate_error) = gate_error {
+            // Ungated survivor: do not advance the tracker and do
+            // not let the caller adopt the new ID into the running
+            // server; the next reconcile still sees the known
+            // change and retries the gate.
+            warn!("{gate_error}");
+            errors.push(gate_error);
+            blocks_adoption = true;
+        }
+    } else if let Err(e) = clear_trakt_unknown_baseline(cfg_dir) {
+        warn!("{e}");
+        errors.push(e);
+    } else {
+        debug!("unknown Trakt baseline marker cleared after client_id edit");
+    }
+    if !blocks_adoption {
+        let _ = note_trakt_effective_client_id(
+            state,
+            &effective_trakt_client_id(new_config),
+        );
+    }
+    ExplicitTraktChangeOutcome {
+        errors,
+        blocks_adoption,
+    }
+}
+
+const TRAKT_UNKNOWN_BASELINE_FILE: &str = ".trakt-baseline-unknown";
+const TRAKT_UNKNOWN_BASELINE_SENTINEL: &str = "?";
+const TRAKT_UNKNOWN_BASELINE_PREFIX: &str = "id:";
+
+pub(crate) fn trakt_unknown_baseline_path(cfg_dir: &Path) -> PathBuf {
+    cfg_dir.join(TRAKT_UNKNOWN_BASELINE_FILE)
+}
+
+fn write_trakt_baseline_marker(
+    cfg_dir: &Path,
+    content: &str,
+) -> Result<(), String> {
+    let path = trakt_unknown_baseline_path(cfg_dir);
+    match etlp_config::write_config_str(&path, content) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            // Unpredictable O_EXCL staging file: the old
+            // pid+counter name was guessable, so a pre-placed
+            // symlink there would redirect the marker write
+            // (write_config_str follows symlinks) onto its target.
+            let tmp = crate::elevated_fs::stage_temp_config(
+                "etlp-trakt-baseline-",
+                content,
+            )
+            .map_err(|e| {
+                format!("write temporary Trakt baseline marker: {e}")
+            })?;
+            crate::elevated_fs::copy_file(&tmp, &path).map_err(|e| {
+                format!(
+                    "record unknown Trakt credential baseline with elevation: {e}"
+                )
+            })
+        }
+        Err(e) => Err(format!(
+            "record unknown Trakt credential baseline {}: {e}",
+            path.display()
+        )),
+    }
+}
+
+/// Mark the baseline as unknown before the default config file is published.
+fn record_trakt_unknown_baseline_sentinel(
+    cfg_dir: &Path,
+) -> Result<(), String> {
+    write_trakt_baseline_marker(cfg_dir, TRAKT_UNKNOWN_BASELINE_SENTINEL)
+}
+
+fn record_trakt_unknown_baseline(
+    cfg_dir: &Path,
+    effective_id: &str,
+) -> Result<(), String> {
+    let encoded = format!("{TRAKT_UNKNOWN_BASELINE_PREFIX}{effective_id}");
+    write_trakt_baseline_marker(cfg_dir, &encoded)
+}
+
+fn clear_trakt_unknown_baseline(cfg_dir: &Path) -> Result<(), String> {
+    let path = trakt_unknown_baseline_path(cfg_dir);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            crate::elevated_fs::remove_file_if_exists(&path).map_err(|e| {
+                format!(
+                    "clear unknown Trakt credential baseline {} with elevation: {e}",
+                    path.display()
+                )
+            })
+        }
+        Err(e) => Err(format!(
+            "clear unknown Trakt credential baseline {}: {e}",
+            path.display()
+        )),
+    }
+}
+
+/// Outcome of checking the unknown-baseline marker against the effective
+/// `Client ID`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TraktBaselineOutcome {
+    /// No unknown-baseline marker. Bound tokens are validated
+    /// against the effective ID; an unbound legacy token is still
+    /// preserved unbound (the config may have been edited offline
+    /// since the token was minted).
+    Known,
+    /// Unknown baseline, effective ID still at (or not provably past)
+    /// the recorded baseline: preserve an unbound legacy token
+    /// *unbound* — never bind it to the materialized ID without
+    /// refresh proof. Bound tokens are still validated.
+    Preserve,
+    /// The unknown baseline was superseded by a different effective
+    /// Client ID (e.g. the original config was restored). Bound
+    /// tokens are validated against the new ID; an unbound legacy
+    /// token is preserved unbound for refresh proof under the new
+    /// ID instead of being deleted as unknown-provenance. The
+    /// marker stays on disk until a bound token matching the new
+    /// ID (or a successful invalidation) settles provenance, so a
+    /// failed cleanup retry still rejects a conflicting token.
+    ChangedFromUnknown,
+}
+
+/// Inspect the unknown-baseline marker. Missing marker means known baseline.
+/// Any readable-but-unrecognized marker, read error, or failure to promote the
+/// sentinel to a concrete baseline fails safe by preserving the token and
+/// reporting the marker error.
+fn trakt_unknown_baseline_state(
+    cfg_dir: &Path,
+    next: &str,
+) -> Result<TraktBaselineOutcome, String> {
+    let path = trakt_unknown_baseline_path(cfg_dir);
+    // Regular-file read (config lock held by callers): a FIFO
+    // marker is a read error and fails safe to `Preserve`
+    // below instead of blocking.
+    match etlp_core::read_regular_file_to_string(&path) {
+        Ok(raw) => {
+            let content = raw.strip_prefix('\u{feff}').unwrap_or(&raw).trim();
+            if content.is_empty() || content == TRAKT_UNKNOWN_BASELINE_SENTINEL
+            {
+                record_trakt_unknown_baseline(cfg_dir, next)?;
+                return Ok(TraktBaselineOutcome::Preserve);
+            }
+            let Some(baseline) =
+                content.strip_prefix(TRAKT_UNKNOWN_BASELINE_PREFIX)
+            else {
+                warn!(
+                    path = %path.display(),
+                    "unrecognized unknown Trakt baseline marker; preserving token"
+                );
+                return Ok(TraktBaselineOutcome::Preserve);
+            };
+            let baseline = baseline.trim();
+            if !trakt_client_id_changed(baseline, next) {
+                return Ok(TraktBaselineOutcome::Preserve);
+            }
+            Ok(TraktBaselineOutcome::ChangedFromUnknown)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(TraktBaselineOutcome::Known)
+        }
+        Err(e) => {
+            warn!(
+                path = %path.display(),
+                "cannot read unknown Trakt credential baseline; preserving token: {e}"
+            );
+            Ok(TraktBaselineOutcome::Preserve)
+        }
+    }
+}
+
+/// Update the in-memory effective Trakt `Client ID` tracker and return whether
+/// it actually changed from a previously known value.
+fn note_trakt_effective_client_id(state: &GuiState, next: &str) -> bool {
+    let mut slot = state
+        .trakt_effective_client_id
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let changed = slot
+        .as_deref()
+        .is_none_or(|previous| trakt_client_id_changed(previous, next));
+    *slot = Some(next.to_owned());
+    changed
+}
+
+/// Note the new effective Client ID and cancel any active device-auth poll
+/// when it changed, regardless of whether a token file exists yet.
+fn sync_trakt_effective_client_id(state: &GuiState, next: &str) -> bool {
+    let changed = note_trakt_effective_client_id(state, next);
+    if changed {
+        let _ = cancel_trakt_device_auth_task(state);
+    }
+    changed
+}
+
+/// Testable core of [`reconcile_trakt_client_id`] operating on an explicit
+/// token path (without an unknown-baseline marker directory).
+#[cfg(test)]
+async fn reconcile_trakt_token_at(
+    state: &GuiState,
+    config: &Config,
+    token_path: &Path,
+) -> Result<(), TraktCleanupError> {
+    reconcile_trakt_token_at_with_baseline(state, config, token_path, None)
+        .await
+}
+
+/// Testable core of [`reconcile_trakt_client_id`] operating on explicit token
+/// and optional unknown-baseline marker paths.
+///
+/// One decision table for every baseline (see
+/// [`reconcile_trakt_client_id`] for the policy):
+///
+/// | baseline | bound == next | bound != next | unbound legacy |
+/// |----------|---------------|---------------|----------------|
+/// | Known    | keep          | invalidate    | keep unbound, gate to previous ID on a known in-process change |
+/// | Preserve | keep          | invalidate*   | keep unbound   |
+/// | Changed  | keep, clear marker | invalidate, clear marker | keep unbound, keep marker |
+///
+/// `*` except when there is no effective ID at all: with nothing to
+/// validate against, a bound token is preserved for a restored
+/// custom ID instead of being deleted by a materialized default
+/// config. An unbound token under `Changed` keeps the marker until
+/// refresh rotation binds it (proof of the minting app) or a bound
+/// token settles provenance; deleting it would destroy the very
+/// credential a config restore just made usable again.
+async fn reconcile_trakt_token_at_with_baseline(
+    state: &GuiState,
+    config: &Config,
+    token_path: &Path,
+    baseline_dir: Option<&Path>,
+) -> Result<(), TraktCleanupError> {
+    let next = effective_trakt_client_id(config);
+    // Capture the previously reconciled ID first: it is the
+    // "known" side of a known in-process change (hand edit +
+    // unrelated save, restore, reset) for gating an unbound
+    // legacy token below. `None` (no config at process start)
+    // and an unknown baseline are not known provenance. The
+    // tracker is only advanced once reconciliation succeeds:
+    // advancing it before the gate is recorded would erase the
+    // known change, so a gate failure would never be retried
+    // and the token would replay under the new ID.
+    let previous_known = state
+        .trakt_effective_client_id
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    // Cancel a poll started under a different ID (or, with no
+    // recorded session ID, any poll when the tracker changed)
+    // without advancing the tracker. A poll already running
+    // under `next` — e.g. re-auth after a failed cleanup — is
+    // left alone.
+    let session_client_id = state
+        .trakt_auth_session
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .client_id
+        .clone();
+    let tracker_changed = previous_known
+        .as_deref()
+        .is_none_or(|previous| trakt_client_id_changed(previous, &next));
+    match &session_client_id {
+        Some(started) if trakt_client_id_changed(started, &next) => {
+            let _ = cancel_trakt_device_auth_task(state);
+        }
+        None if tracker_changed => {
+            let _ = cancel_trakt_device_auth_task(state);
+        }
+        _ => {}
+    }
+    let outcome = match baseline_dir {
+        Some(dir) => match trakt_unknown_baseline_state(dir, &next) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                warn!("{e}");
+                return Err(TraktCleanupError::non_blocking(e));
+            }
+        },
+        // No marker directory (test core): known-source baseline.
+        None => TraktBaselineOutcome::Known,
+    };
+    if !token_path.is_file() {
+        let _ = note_trakt_effective_client_id(state, &next);
+        return Ok(());
+    }
+    // `None` conflates unbound legacy and malformed files; both are
+    // preserved unbound below, so neither can be misbound.
+    let bound = etlp_sync::trakt::token_client_id_at(token_path);
+    let mut clear_marker = false;
+    let result = match bound {
+        Some(bound) if !trakt_client_id_changed(&bound, &next) => {
+            // Provenance settled: a bound token for the effective ID
+            // retires an unknown-baseline marker that a restore or
+            // re-auth has overtaken.
+            clear_marker = outcome == TraktBaselineOutcome::ChangedFromUnknown;
+            Ok(())
+        }
+        Some(bound)
+            if outcome == TraktBaselineOutcome::Preserve && next.is_empty() =>
+        {
+            debug!(
+                bound = %bound,
+                "trakt baseline unknown with no effective client_id; preserving bound token for a restored config"
+            );
+            Ok(())
+        }
         Some(bound) => {
+            // Validate bound tokens under every baseline: returning
+            // early on `Preserve` left a mismatched bound token in
+            // place forever, permanently wedging the account as
+            // disconnected with no reconcile path to clean it up.
             debug!(
                 bound = %bound,
                 next = %next,
                 "trakt token bound to different client_id; invalidating credentials"
             );
-            invalidate_trakt_credentials(state).await
+            clear_marker = outcome == TraktBaselineOutcome::ChangedFromUnknown;
+            // A bound token that cannot be deleted yet is still
+            // unusable under the new ID (its binding enforces
+            // that), so this failure does not block adoption;
+            // the un-advanced tracker keeps the retry alive.
+            invalidate_trakt_credentials(state, token_path)
+                .await
+                .map_err(TraktCleanupError::non_blocking)
         }
-        None => Ok(()),
+        None => {
+            // Any baseline: never bind without refresh proof, and
+            // never delete for unknown provenance. The token
+            // binds on refresh rotation under its minting app;
+            // restoring the original config therefore revives it
+            // instead of deleting it. But on a known baseline
+            // where this process observed the effective ID
+            // change, gate the token to the previous ID:
+            // otherwise the next settlement replays the unbound
+            // grant under the new custom ID, which is exactly
+            // what an explicit change + failed deletion did.
+            // Unknown baselines (Preserve/Changed) never gate:
+            // the previous ID there is a materialized guess, and
+            // gating to it would block the restored minting ID.
+            if outcome == TraktBaselineOutcome::Known
+                && let Some(previous) = &previous_known
+                && trakt_client_id_changed(previous, &next)
+            {
+                // Gate failure leaves the unbound token
+                // replayable under the new ID: blocking, and the
+                // tracker stays on the previous ID so the next
+                // reconcile retries instead of adopting `next`.
+                etlp_sync::trakt::record_legacy_token_gate(
+                    token_path, previous,
+                )
+                .map_err(|e| {
+                    TraktCleanupError::blocking(format!(
+                        "record legacy trakt token gate: {e}"
+                    ))
+                })?;
+                debug!(
+                    "trakt legacy token gated to previous client_id after known change"
+                );
+            } else {
+                debug!(
+                    "trakt token has no client_id binding; leaving untouched until refresh"
+                );
+            }
+            Ok(())
+        }
+    };
+    let result = if clear_marker
+        && result.is_ok()
+        && let Some(dir) = baseline_dir
+    {
+        let marker_error = clear_trakt_unknown_baseline(dir).err();
+        combine_cleanup_error(marker_error, result)
+    } else {
+        result
+    };
+    if result.is_ok() {
+        let _ = note_trakt_effective_client_id(state, &next);
     }
+    result
 }
 
 /// Whether the effective Trakt `Client ID` changed between two values.
@@ -2480,12 +3666,54 @@ fn trakt_client_id_changed(previous: &str, next: &str) -> bool {
     previous.trim() != next.trim()
 }
 
-/// Read `[trakt].client_id` (trimmed) from the config on disk; an unreadable
-/// config yields an empty string.
-fn configured_trakt_client_id(cfg_dir: &Path) -> String {
-    load_or_default_config(cfg_dir)
-        .map(|config| config.trakt.client_id.trim().to_owned())
-        .unwrap_or_default()
+/// Combine an optional marker-clear error with a reconciliation result,
+/// preserving both messages when both fail.
+fn combine_cleanup_error(
+    marker_error: Option<String>,
+    reconcile: Result<(), TraktCleanupError>,
+) -> Result<(), TraktCleanupError> {
+    match (marker_error, reconcile) {
+        (None, result) => result,
+        (Some(marker), Ok(())) => Err(TraktCleanupError::non_blocking(marker)),
+        (Some(marker), Err(reconcile)) => Err(TraktCleanupError {
+            message: format!("{marker}; {reconcile}"),
+            blocks_adoption: reconcile.blocks_adoption,
+        }),
+    }
+}
+
+/// Whether clearing a personal Client ID should also blank the persisted
+/// `client_secret` (only when this build can fall back to the built-in ID).
+fn should_clear_trakt_client_secret(
+    new_custom_id: &str,
+    has_builtin_client_id: bool,
+) -> bool {
+    new_custom_id.trim().is_empty() && has_builtin_client_id
+}
+
+/// Decision for credential reconciliation after a config patch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TraktPostSaveAction {
+    ExplicitChange,
+    Reconcile,
+    RecordUnknownBaseline,
+}
+
+fn trakt_post_save_action(
+    previous_custom_client_id: Option<&str>,
+    new_custom_client_id: &str,
+    config_existed: bool,
+) -> TraktPostSaveAction {
+    if previous_custom_client_id.is_some_and(|previous| {
+        trakt_client_id_changed(previous, new_custom_client_id)
+    }) {
+        return TraktPostSaveAction::ExplicitChange;
+    }
+    if config_existed {
+        TraktPostSaveAction::Reconcile
+    } else {
+        TraktPostSaveAction::RecordUnknownBaseline
+    }
 }
 
 /// Delete a token file, treating an absent file as success (test helper).
@@ -2529,23 +3757,31 @@ fn trakt_token_usable_at(path: &Path, config: &Config) -> bool {
     )
 }
 
-/// Delete the cached Trakt token bound to the previous `Client ID`.
+/// Delete the cached Trakt token at `path`.
 ///
 /// Uses the sync crate's token lock so an in-flight refresh/authorization
 /// cannot rewrite a stale token after invalidation.
-async fn delete_trakt_token_file() -> Result<bool, String> {
-    let data_dir = platform::data_dir().ok_or_else(err_no_data_dir)?;
-    let path = data_dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
-    etlp_sync::trakt::remove_token_file(&path)
+async fn delete_trakt_token_file_at(path: &Path) -> Result<bool, String> {
+    etlp_sync::trakt::remove_token_file(path)
         .await
         .map_err(|e| format!("remove {}: {e}", path.display()))
 }
 
+/// Delete the cached Trakt token.
+async fn delete_trakt_token_file() -> Result<bool, String> {
+    let data_dir = platform::data_dir().ok_or_else(err_no_data_dir)?;
+    let path = data_dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+    delete_trakt_token_file_at(&path).await
+}
+
 /// Abort any in-flight device-auth poll and drop the cached token so it can
 /// never be refreshed against a different `Client ID`.
-async fn invalidate_trakt_credentials(state: &GuiState) -> Result<(), String> {
+async fn invalidate_trakt_credentials(
+    state: &GuiState,
+    token_path: &Path,
+) -> Result<(), String> {
     let _ = cancel_trakt_device_auth_task(state);
-    match delete_trakt_token_file().await {
+    match delete_trakt_token_file_at(token_path).await {
         Ok(true) => {
             info!("trakt token file removed after client_id change");
             Ok(())
@@ -2605,6 +3841,16 @@ pub async fn start_trakt_device_auth(
     .with_custom_client_id(config.trakt.using_custom_client_id())
     .with_redirect_uri(config.trakt.redirect_uri.clone());
 
+    // Remember which effective Client ID this poll belongs to so any
+    // later config reconciliation can cancel it even without a token.
+    // Observe only: advancing the tracker over a known different ID
+    // here would erase the change a pending legacy-token gate
+    // still has to be retried for.
+    observe_trakt_effective_client_id_without_adoption(
+        &state,
+        &effective_trakt_client_id(&config),
+    );
+
     // Only one poll may be live at a time: abort any previous session
     // first, and record the Client ID this generation runs under so a
     // later Client ID change cancels it (Trakt P2-7). Still under
@@ -2624,13 +3870,25 @@ pub async fn start_trakt_device_auth(
         }
     };
 
-    let activation_url = trakt_device_activation_url(
+    // Server-supplied URL: only Trakt's own https hosts may be
+    // opened (or handed to the UI); anything else falls back to
+    // the default activation page. See
+    // `TraktApi::validated_verification_url`.
+    let verification_url = etlp_sync::TraktApi::validated_verification_url(
+        &code_resp.verification_url,
+    );
+    let activation_url = etlp_sync::TraktApi::device_activation_url(
         &code_resp.verification_url,
         &code_resp.user_code,
     );
 
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let expires_at_ms = now_epoch_ms()
+        .saturating_add(code_resp.expires_in.saturating_mul(1000));
     {
+        // Re-acquire config_lock so a concurrent client_id save cannot land
+        // between the epoch check and cancel/pending registration.
+        let _cfg_guard = state.config_lock.lock().await;
         let mut session = state
             .trakt_auth_session
             .lock()
@@ -2642,6 +3900,17 @@ pub async fn start_trakt_device_auth(
             return Err("trakt_auth_cancelled".to_owned());
         }
         session.cancel = Some(cancel_tx);
+        set_trakt_pending_auth(
+            &state,
+            epoch,
+            TraktPendingAuth {
+                epoch,
+                user_code: code_resp.user_code.clone(),
+                verification_url: verification_url.clone(),
+                activation_url: activation_url.clone(),
+                expires_at_ms,
+            },
+        );
     }
 
     info!(
@@ -2662,6 +3931,23 @@ pub async fn start_trakt_device_auth(
     let token_path_for_task = token_path.clone();
     tauri::async_runtime::spawn(async move {
         use tauri::Manager as _;
+
+        struct PendingAuthGuard {
+            app: tauri::AppHandle,
+            epoch: u64,
+        }
+        impl Drop for PendingAuthGuard {
+            fn drop(&mut self) {
+                clear_trakt_pending_auth_if_epoch(
+                    &self.app.state::<GuiState>(),
+                    self.epoch,
+                );
+            }
+        }
+        let pending_guard = PendingAuthGuard {
+            app: app_handle.clone(),
+            epoch,
+        };
 
         let epoch_now = |app: &tauri::AppHandle| {
             app.state::<GuiState>()
@@ -2739,13 +4025,13 @@ pub async fn start_trakt_device_auth(
                                         %message,
                                         "start_trakt_device_auth: cannot remove cancelled token"
                                     );
-                                    let payload =
-                                        TraktDeviceAuthStatusEvent {
-                                            status: "cancelled".to_owned(),
-                                            username: None,
-                                            error: Some(message),
-                                            invalid_client: false,
-                                        };
+                                    let payload = TraktDeviceAuthStatusEvent {
+                                        epoch,
+                                        status: "cancelled".to_owned(),
+                                        username: None,
+                                        error: Some(message),
+                                        invalid_client: false,
+                                    };
                                     // Recorded residual: if this emit
                                     // itself fails, only the log remains;
                                     // accepted because the next visit to
@@ -2772,6 +4058,7 @@ pub async fn start_trakt_device_auth(
                             "trakt device authorization completed"
                         );
                         TraktDeviceAuthStatusEvent {
+                            epoch,
                             status: "authorized".to_owned(),
                             username,
                             error: None,
@@ -2782,6 +4069,7 @@ pub async fn start_trakt_device_auth(
                         let message = format!("save trakt token: {e}");
                         warn!(%message, "trakt device authorization failed");
                         TraktDeviceAuthStatusEvent {
+                            epoch,
                             status: "error".to_owned(),
                             username: None,
                             error: Some(message),
@@ -2801,6 +4089,7 @@ pub async fn start_trakt_device_auth(
                     "trakt device authorization failed"
                 );
                 TraktDeviceAuthStatusEvent {
+                    epoch,
                     status: status.to_owned(),
                     username: None,
                     error: Some(message),
@@ -2808,6 +4097,7 @@ pub async fn start_trakt_device_auth(
                 }
             }
         };
+        drop(pending_guard);
         if let Err(e) = app_handle.emit(TRAKT_DEVICE_AUTH_STATUS_EVENT, payload)
         {
             warn!("cannot emit trakt device auth status: {e}");
@@ -2815,8 +4105,9 @@ pub async fn start_trakt_device_auth(
     });
 
     Ok(TraktDeviceAuthStart {
+        epoch,
         user_code: code_resp.user_code,
-        verification_url: code_resp.verification_url,
+        verification_url,
         activation_url,
         expires_in: code_resp.expires_in,
         interval: code_resp.interval,
@@ -2853,7 +4144,9 @@ fn trakt_connected_after_refresh(
 /// Report the Trakt connection state: built-in vs. custom `Client ID` and
 /// whether a token for the effective `Client ID` is stored.
 ///
-/// Local deviation: with `refresh = false` (the Settings-page mount path)
+/// Local deviation: with `refresh` absent/`false` (the Settings-page
+/// mount path, which also reads any active device-code authorization
+/// from `pending_auth`)
 /// this is local-only — config plus the stored-token file, no network — so
 /// merely opening the Trakt tab issues no Trakt requests (and cannot consume
 /// a single-use refresh token or flip to "disconnected" while offline);
@@ -2864,7 +4157,8 @@ fn trakt_connected_after_refresh(
 /// [`trakt_connected_after_refresh`]).
 #[tauri::command]
 pub async fn get_trakt_account_status(
-    refresh: bool,
+    state: State<'_, GuiState>,
+    refresh: Option<bool>,
 ) -> Result<TraktAccountStatus, String> {
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
     let config = load_or_default_config(&cfg_dir)?;
@@ -2875,12 +4169,18 @@ pub async fn get_trakt_account_status(
 
     let mut authorized = false;
     let mut username = None;
-    if has_effective_client_id && let Some(mut api) = build_trakt_api()? {
+    // Reconcile unconditionally, like the test/fetch probes:
+    // with no effective Client ID (hand-cleared config) a pending
+    // device-auth poll must still be cancelled by the
+    // reconciliation, or it can complete and store a token under
+    // the old ID. `build_trakt_api_reconciled` returns `None`
+    // when no effective ID exists, after reconciling.
+    if let Some(mut api) = build_trakt_api_reconciled(&state).await? {
         // `load_token` is a local parse + Client-ID binding check; an
         // expired access token still counts as connected here because its
         // refresh token is only exercised on explicit refresh / sync.
         authorized = api.load_token().unwrap_or(false);
-        if authorized && refresh {
+        if authorized && refresh.unwrap_or(false) {
             let outcome = api.ensure_auth().await;
             authorized = trakt_connected_after_refresh(authorized, &outcome);
             if matches!(outcome, Ok(true)) {
@@ -2890,20 +4190,129 @@ pub async fn get_trakt_account_status(
         }
     }
 
+    let pending_auth = active_trakt_pending_auth_at(&state, now_epoch_ms());
+
     Ok(TraktAccountStatus {
         has_builtin_client_id,
         using_custom_client_id,
         has_effective_client_id,
         authorized,
         username,
+        pending_auth,
     })
 }
 
+/// Fetch the connected Trakt account name without blocking the initial local
+/// status probe. Returns `None` when unauthorized or offline.
+///
+/// Recorded residual: no frontend caller today (Settings mount uses
+/// the local-only status probe instead). Retained as upstream shape
+/// so future ports stay a clean three-way merge; deleting it (and
+/// its command registration) is a deliberate upstream-deviation
+/// decision, not an oversight.
+#[tauri::command]
+pub async fn fetch_trakt_username(
+    state: State<'_, GuiState>,
+) -> Result<Option<String>, String> {
+    let Some(mut api) = build_trakt_api_reconciled(&state).await? else {
+        return Ok(None);
+    };
+    let has_token = match api.load_token() {
+        Ok(has_token) => has_token,
+        Err(e) => return Err(format!("{e}")),
+    };
+    if !has_token {
+        return Ok(None);
+    }
+    match api.ensure_auth().await {
+        Ok(true) => Ok(api.get_user_settings().await.ok().map(|p| p.username)),
+        Ok(false) => Ok(None),
+        Err(e) => {
+            debug!("fetch_trakt_username: auth probe failed: {e}");
+            Ok(None)
+        }
+    }
+}
+
+/// Whether switching to the built-in Trakt `Client ID` would change
+/// anything: only a non-empty custom `client_id` is an actual
+/// switch. Already-built-in (empty/whitespace custom ID) must be a
+/// credential no-op — deleting the token there destroys a valid
+/// built-in authorization for a switch that never happened.
+fn trakt_switch_to_builtin_changes_client_id(custom_client_id: &str) -> bool {
+    !custom_client_id.trim().is_empty()
+}
+
+/// Default-config write the Trakt switch owes before it can read
+/// the persisted custom ID, if any.
+///
+/// Unlike reset, the switch never overwrites an existing config:
+/// it only needs one to read and patch. A single
+/// [`etlp_config::config_presence`] measurement therefore decides.
+/// Only `Missing` (absent, or a dangling symlink/chain whose
+/// target materializing seeds) is
+/// [`DefaultConfigIntent::MaterializeMissing`], with its
+/// unknown-baseline sentinel and create-new adoption. `Present`
+/// is read as-is, and `Invalid` (a directory, a symlink loop, a
+/// config this process cannot see through an ACL, any other
+/// non-regular shape) also gets no write, so the load below
+/// fails closed on it. Mixing `exists()` with a second missing
+/// check and overwriting the remainder could clobber a real
+/// config that appeared between the two measurements — or one
+/// merely invisible to this process, via the elevated copy —
+/// with no sentinel recorded.
+fn trakt_switch_default_config_intent(
+    cfg_dir: &std::path::Path,
+) -> Option<DefaultConfigIntent> {
+    match etlp_config::config_presence(cfg_dir) {
+        etlp_config::ConfigPresence::Missing => {
+            Some(DefaultConfigIntent::MaterializeMissing)
+        }
+        etlp_config::ConfigPresence::Present(_)
+        | etlp_config::ConfigPresence::Invalid { .. } => None,
+    }
+}
+
+/// Clear the persisted Trakt custom credentials for the switch to
+/// the built-in `Client ID`, returning whether `client_id` was
+/// actually cleared plus any patch errors to surface.
+///
+/// Ordering is load-bearing when `switching`: `client_id` is
+/// patched first and a failure there aborts before
+/// `client_secret` is touched. Clearing the secret while the
+/// custom ID survives would strand the custom app — its token
+/// could no longer refresh — for a switch that never happened.
+/// Once the ID is cleared, a `client_secret` failure is only
+/// collected: the caller must still drop the old token and
+/// reload. Already-built-in (`switching == false`) clears only a
+/// leftover `client_secret`, as before.
+fn clear_trakt_custom_credentials(
+    switching: bool,
+    mut patch: impl FnMut(&str) -> Result<(), String>,
+) -> (bool, Vec<String>) {
+    let mut errors: Vec<String> = Vec::new();
+    let mut client_id_cleared = false;
+    if switching {
+        match patch("client_id") {
+            Ok(()) => client_id_cleared = true,
+            Err(e) => {
+                errors.push(format!("clear trakt.client_id: {e}"));
+                return (false, errors);
+            }
+        }
+    }
+    if let Err(e) = patch("client_secret") {
+        errors.push(format!("clear trakt.client_secret: {e}"));
+    }
+    (client_id_cleared, errors)
+}
+
 /// Switch Trakt to the built-in Kiseki `Client ID`: cancel any active device
-/// auth, clear the custom credentials, drop the token bound to the old
-/// `Client ID` (a legacy unbound token is kept on disk but reads as not
-/// authorized under the built-in ID until re-auth), and reload the running
-/// server config.
+/// auth, clear the custom credentials, drop the token minted under the old
+/// custom `Client ID`, and reload the running server config. When the
+/// built-in ID is already in use this is idempotent: the token, any
+/// active device-auth poll, and the unknown-baseline marker are all
+/// left untouched (only a leftover `client_secret` is cleared).
 #[tauri::command]
 pub async fn switch_trakt_to_builtin(
     state: State<'_, GuiState>,
@@ -2915,22 +4324,87 @@ pub async fn switch_trakt_to_builtin(
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
     let path = etlp_config::existing_config_path(&cfg_dir)
         .unwrap_or_else(|| cfg_dir.join("config.toml"));
-    if !path.exists() {
-        write_default_config(&path)?;
+    if let Some(intent) = trakt_switch_default_config_intent(&cfg_dir) {
+        // Intent is fixed here, at the missing check: the template
+        // read inside `write_default_config` must not re-measure
+        // existence, or a config appearing during that read would
+        // be overwritten by defaults with no unknown-baseline
+        // sentinel instead of adopted.
+        write_default_config(&path, intent)?;
     }
+    // Read the persisted custom ID before touching anything: an
+    // unreadable config must fail here rather than read as
+    // already-built-in and skip (or perform) credential cleanup
+    // based on a guessed baseline.
+    let config = load_or_default_config(&cfg_dir)?;
+    let switching =
+        trakt_switch_to_builtin_changes_client_id(&config.trakt.client_id);
 
-    let _ = cancel_trakt_device_auth_task(&state);
-    let empty = serde_json::Value::String(String::new());
-    let mut errors: Vec<String> = Vec::new();
-    if let Err(e) = patch_field(&path, "trakt", "client_id", &empty) {
-        errors.push(format!("clear trakt.client_id: {e}"));
+    if switching {
+        // Gate a surviving legacy token to the outgoing custom
+        // ID before clearing it: under the built-in ID it is
+        // already unusable, but the gate also blocks replay
+        // under a different custom ID entered later if token
+        // deletion below fails. Fail closed: if the gate cannot
+        // be recorded and the token (whose deletion the switch
+        // already intends) cannot be deleted either, nothing is
+        // patched and the custom ID stays in place.
+        let token_path = platform::data_dir()
+            .map(|dir| dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME));
+        ensure_legacy_token_gated_before_client_id_change(
+            &effective_trakt_client_id(&config),
+            token_path.as_deref(),
+            LegacyTokenGateFailure::DeleteToken,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let _ = cancel_trakt_device_auth_task(&state);
     }
-    if let Err(e) = patch_field(&path, "trakt", "client_secret", &empty) {
-        errors.push(format!("clear trakt.client_secret: {e}"));
+    let empty = serde_json::Value::String(String::new());
+    // A client_id patch failure aborts inside the helper before
+    // client_secret is cleared, so the surviving custom app keeps
+    // a refreshable credential pair; the error is still surfaced
+    // after the reload below.
+    let (client_id_cleared, mut errors) =
+        clear_trakt_custom_credentials(switching, |key| {
+            patch_field(&path, "trakt", key, &empty)
+        });
+    // The effective Client ID changed only when a custom client_id
+    // was actually cleared: drop the old token even if clearing
+    // client_secret failed and surface any cleanup failure to the
+    // caller. Keep the unknown-baseline marker until the token is
+    // actually gone, otherwise a later reconcile could adopt an
+    // unbound legacy token for the new Client ID. Already-built-in
+    // never reaches here, so its valid token survives.
+    if client_id_cleared {
+        let token_removed = match delete_trakt_token_file().await {
+            Ok(true) => {
+                info!("trakt token file removed after switch to built-in");
+                true
+            }
+            Ok(false) => true,
+            Err(e) => {
+                warn!("cannot remove trakt token file: {e}");
+                errors.push(format!("remove cached trakt token: {e}"));
+                false
+            }
+        };
+        if token_removed {
+            if let Err(e) = clear_trakt_unknown_baseline(&cfg_dir) {
+                warn!("{e}");
+                errors.push(e);
+            }
+        } else {
+            debug!(
+                "unknown Trakt baseline marker retained until old token is removed"
+            );
+        }
     }
     // Even if one field patch failed, reload the persisted config so the
-    // running server, disk config, and cached token stay consistent. The
-    // reload path reconciles a token bound to the previous Client ID.
+    // running server, disk config, and cached token stay consistent.
+    // Reload reconciliation still validates a bound token against
+    // the built-in ID, so a stale custom-bound token is cleaned up
+    // there rather than by an unconditional delete here.
     if let Err(e) = reload_config_locked(&state).await {
         errors.push(format!("reload config: {e}"));
     }
@@ -2976,8 +4450,10 @@ pub async fn refresh_bangumi_auth(
 /// Returns `true` when a valid (or refreshable) token is present, `false` when
 /// interactive re-authorization is required.
 #[tauri::command]
-pub async fn test_trakt_auth() -> Result<bool, String> {
-    let Some(mut api) = build_trakt_api()? else {
+pub async fn test_trakt_auth(
+    state: State<'_, GuiState>,
+) -> Result<bool, String> {
+    let Some(mut api) = build_trakt_api_reconciled(&state).await? else {
         return Err(ERR_NOT_CONFIGURED.to_owned());
     };
     let has_token = match api.load_token() {
@@ -3306,7 +4782,7 @@ fn diagnostic_log_files(base: &Path, max_files: usize) -> Vec<PathBuf> {
 /// Best-effort first/last timestamp of a log file for skipping files whose
 /// entire range lies outside the diagnostic window.
 fn log_file_timestamp_bounds(path: &Path) -> (Option<i64>, Option<i64>) {
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(file) = etlp_core::open_regular_file(path) else {
         return (None, None);
     };
     let mut reader = std::io::BufReader::new(file);
@@ -3433,6 +4909,9 @@ fn scan_log_file_window_backwards(
     windowed: &mut VecDeque<String>,
     has_timestamped_log: &mut bool,
 ) -> bool {
+    if windowed.len() >= DIAGNOSTIC_LOG_MAX_LINES {
+        return true;
+    }
     let Ok(mut end) = std::fs::metadata(path).map(|m| m.len()) else {
         return false;
     };
@@ -3462,6 +4941,20 @@ fn scan_log_file_window_backwards(
                 && windowed.len() < DIAGNOSTIC_LOG_MAX_LINES
             {
                 windowed.push_front(line.clone());
+                // Early stop: scanning newest→oldest, the first
+                // DIAGNOSTIC_LOG_MAX_LINES matches are exactly the
+                // newest ones the report keeps; older lines in
+                // the window would be discarded, so scanning on
+                // (potentially the whole window of a huge log,
+                // synchronously on the async command) buys
+                // nothing. Recorded residual: the scan itself
+                // still runs on the async command rather than
+                // `spawn_blocking`; with the early stop the
+                // remaining exposure is a window with few matches
+                // in a very large log.
+                if windowed.len() >= DIAGNOSTIC_LOG_MAX_LINES {
+                    return true;
+                }
             }
         }
         if reached_before_window || start == 0 {
@@ -3822,7 +5315,7 @@ fn read_lines_before(
     use std::io::{Read as _, Seek as _, SeekFrom};
 
     const CHUNK: u64 = 64 * 1024;
-    let mut file = std::fs::File::open(path)?;
+    let mut file = etlp_core::open_regular_file(path)?;
     let mut start = end;
     let mut buf: Vec<u8> = Vec::new();
 
@@ -3939,7 +5432,7 @@ pub async fn get_log_lines(
         return Ok(serde_json::json!({ "lines": [], "next_bytes": 0u64 }));
     }
 
-    let mut file = std::fs::File::open(&log_path)
+    let mut file = etlp_core::open_regular_file(&log_path)
         .map_err(|e| format!("open log file: {e}"))?;
     let len = file
         .metadata()
@@ -4308,10 +5801,56 @@ pub async fn list_config_backups()
 pub async fn backup_config(
     state: State<'_, GuiState>,
 ) -> Result<crate::backup::BackupEntry, String> {
-    // Local deviation (config-writer closure): create_backup may seed
-    // a default config when none exists, and must snapshot a config
-    // that no concurrent writer is mid-way through replacing.
+    // Local deviation (config-writer closure): a missing config is
+    // materialized below, and the backup must snapshot a config that
+    // no concurrent writer is mid-way through replacing.
     let _cfg_guard = state.config_lock.lock().await;
+    let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
+    // Never parse the existing config here: backup is a recovery path for
+    // corrupt files and must archive the raw bytes. Only a missing config is
+    // materialized statefully so its sentinel/poll reconciliation still runs.
+    if etlp_config::config_genuinely_missing(&cfg_dir) {
+        match load_or_create_config_with_state(&state, &cfg_dir).await {
+            Ok((_config, cleanup)) => {
+                if let Some(e) = cleanup {
+                    warn!(
+                        "trakt credential cleanup failed (continuing with backup): {e}"
+                    );
+                }
+            }
+            Err(e) => {
+                warn!(
+                    "stateful config materialization before backup failed: {e}"
+                );
+                // The stateful helper can fail before publishing defaults
+                // (e.g. data dir unavailable). Materialize the default here
+                // while still observing the effective Client ID so any
+                // active device-auth poll for the previous ID is
+                // cancelled, without advancing the tracker past a
+                // known change whose legacy-token gate is still owed.
+                if etlp_config::config_genuinely_missing(&cfg_dir) {
+                    let path = cfg_dir.join("config.toml");
+                    // Same intent capture as every materializing
+                    // caller: fixed at this missing check, before
+                    // the template read inside the write.
+                    write_default_config(
+                        &path,
+                        DefaultConfigIntent::MaterializeMissing,
+                    )?;
+                    // `write_default_config` may seed from the user's
+                    // ~/Downloads/config.toml template, so read the file that
+                    // was actually published instead of assuming built-in
+                    // defaults; fall back only if that read/parse fails.
+                    let defaults = load_or_default_config(&cfg_dir)
+                        .unwrap_or_else(|_| Config::with_defaults(path));
+                    let next = effective_trakt_client_id(&defaults);
+                    observe_trakt_effective_client_id_without_adoption(
+                        &state, &next,
+                    );
+                }
+            }
+        }
+    }
     let entry =
         tauri::async_runtime::spawn_blocking(crate::backup::create_backup)
             .await
@@ -4329,21 +5868,45 @@ pub async fn restore_config(
     state: State<'_, GuiState>,
     path: String,
 ) -> Result<(), String> {
-    // Serialize with update_config_field/reload_config so a concurrent UI
-    // edit cannot interleave with the restore write + reload.
+    // Serialize the backup restore + marker/token reconciliation + reload with
+    // every other config writer and Trakt device-auth entry point.
     let _cfg_guard = state.config_lock.lock().await;
+    let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
+    // Read and validate the backup before writing anything: the
+    // legacy-token gate for a known Client ID change must be
+    // recorded before the restored config lands, or a crash in
+    // between would leave the new ID on disk with no gate and a
+    // restart would seed the tracker from it. Gate failure
+    // aborts the restore with the current config untouched.
     let path_clone = path.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        crate::backup::restore_backup(&path_clone)
+    let (body, restored) = tauri::async_runtime::spawn_blocking(move || {
+        crate::backup::read_validated_backup(&path_clone)
     })
     .await
     .map_err(|e| format!("restore task panicked: {e}"))??;
+    let token_path = platform::data_dir()
+        .map(|dir| dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME));
+    write_config_after_trakt_gate(
+        &state,
+        &cfg_dir,
+        token_path.as_deref(),
+        &restored,
+        move || async move {
+            tauri::async_runtime::spawn_blocking(move || {
+                crate::backup::write_restored_config(&body)
+            })
+            .await
+            .map_err(|e| format!("restore task panicked: {e}"))?
+        },
+    )
+    .await?;
     debug!(path = %path, "config restored from backup");
     // A restored config may carry a different Trakt Client ID, which makes
     // the cached token unusable. Reconcile before reloading the server, and
-    // surface a cleanup failure instead of leaving a stale token behind.
-    let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
-    let restored = load_or_default_config(&cfg_dir)?;
+    // surface a cleanup failure instead of leaving a stale token behind. The
+    // unknown-baseline marker is intentionally left to reconciliation: it is
+    // only cleared after token invalidation succeeds, and only when the
+    // effective Client ID actually differs from the recorded baseline.
     let mut errors = Vec::new();
     if let Err(e) = reconcile_trakt_client_id(&state, &restored).await {
         warn!("trakt credential reconciliation failed after restore: {e}");
@@ -4387,16 +5950,50 @@ pub async fn reveal_config_backup(
 /// Reset the config to the bundled default, then reload the server.
 #[tauri::command]
 pub async fn reset_config(state: State<'_, GuiState>) -> Result<(), String> {
-    // Local deviation (config-writer closure): reset is a config
-    // writer; hold config_lock across the overwrite + reload so a
-    // concurrent field edit cannot land between them (and use the
-    // already-locked reload to avoid re-acquiring).
+    // Serialize the default-config write + marker/token reconciliation +
+    // reload with every other config writer and Trakt device-auth entry point.
     let _cfg_guard = state.config_lock.lock().await;
-    crate::backup::reset_config()?;
+    let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
+    let config_path = etlp_config::existing_config_path(&cfg_dir)
+        .unwrap_or_else(|| cfg_dir.join("config.toml"));
+    // Fix the write intent at this existence check, before the
+    // template read and the legacy-token gate below: resetting a
+    // config that existed overwrites it, while resetting with no
+    // config materializes one — and a config that appears during
+    // the template read/gate is adopted with the unknown-baseline
+    // sentinel, never overwritten by defaults. A present but
+    // invalid shape is not genuinely missing, so it takes the
+    // overwrite path and surfaces its write error instead of
+    // being sentinel-marked as a fresh install.
+    let intent = if etlp_config::config_genuinely_missing(&cfg_dir) {
+        DefaultConfigIntent::MaterializeMissing
+    } else {
+        DefaultConfigIntent::OverwriteExisting
+    };
+    // Resolve and parse the exact template that will be written
+    // first: the legacy-token gate for a known Client ID change
+    // must be recorded before the reset config lands (same crash
+    // window as restore), and gate failure aborts the reset with
+    // the current config untouched.
+    let template = default_config_template();
+    let fresh = parse_default_template_config(&config_path, &template)?;
+    let token_path = platform::data_dir()
+        .map(|dir| dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME));
+    write_config_after_trakt_gate(
+        &state,
+        &cfg_dir,
+        token_path.as_deref(),
+        &fresh,
+        move || async move { crate::backup::reset_config(&template, intent) },
+    )
+    .await?;
     debug!("config reset to default");
     // Resetting drops any personal Trakt Client ID; drop its cached token too
-    // and surface cleanup failures before refreshing the running server.
-    let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
+    // and surface cleanup failures before refreshing the running server. The
+    // unknown-baseline marker is cleared by reconciliation only after token
+    // invalidation succeeds. Re-read the published config for
+    // reconciliation: materializing a missing config can adopt a
+    // file that appeared in the meantime instead of the template.
     let fresh = load_or_default_config(&cfg_dir)?;
     let mut errors = Vec::new();
     if let Err(e) = reconcile_trakt_client_id(&state, &fresh).await {
@@ -5072,6 +6669,26 @@ async fn github_release_optional_with_client(
     fetch_json_with_policy::<GithubRelease>(client, api, true).await
 }
 
+/// Absolute ceiling on a downloaded update asset (2 GiB). Real
+/// assets are tens of MiB; the cap is generous headroom, not a
+/// sizing estimate. It exists because the meta's SHA-256 vouches
+/// for content, not size: a compromised or mirrored release
+/// could otherwise pair a valid digest with an asset large
+/// enough to fill the disk. Meta declaring a larger `size` is
+/// rejected, and the download itself aborts past the declared
+/// size (or this cap when the meta declares none).
+const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Ceiling on the total expanded size of the portable update zip
+/// (4 GiB, twice the download cap to leave room for compression)
+/// and on its entry count. Bounds zip-bomb expansion — in memory
+/// and on disk — from an archive whose compressed size and
+/// digest both passed.
+#[cfg(any(target_os = "windows", test))]
+const MAX_UPDATE_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+#[cfg(any(target_os = "windows", test))]
+const MAX_UPDATE_ZIP_ENTRIES: usize = 10_000;
+
 /// What a fetched `update-meta-<target>.json` must agree with before it
 /// may vouch for a download. Every field the producer emits is checked
 /// against the release the client actually asked about, so a stale,
@@ -5090,9 +6707,9 @@ struct UpdateMetaExpectation<'a> {
 
 /// Validate update metadata, returning the normalized SHA-256 the
 /// download must match. Fail-closed: unknown schema, channel/tag/version
-/// mismatch, a filename for another platform/version, a zero size, or a
-/// missing/malformed `sha256` all reject — never downgrade to an
-/// unverified download.
+/// mismatch, a filename for another platform/version, a zero or
+/// over-cap size, or a missing/malformed `sha256` all reject —
+/// never downgrade to an unverified download.
 fn validate_update_meta(
     meta: &UpdateMeta,
     expected: &UpdateMetaExpectation<'_>,
@@ -5138,8 +6755,14 @@ fn validate_update_meta(
             "update-meta filename {filename:?} is not a compatible spelling of {expected_filename:?}"
         ));
     }
-    if meta.size == Some(0) {
-        return Err("update-meta size is zero".to_owned());
+    match meta.size {
+        Some(0) => return Err("update-meta size is zero".to_owned()),
+        Some(size) if size > MAX_UPDATE_DOWNLOAD_BYTES => {
+            return Err(format!(
+                "update-meta size {size} exceeds limit {MAX_UPDATE_DOWNLOAD_BYTES}"
+            ));
+        }
+        _ => {}
     }
     meta.sha256
         .as_deref()
@@ -5586,6 +7209,11 @@ struct DownloadTarget {
     /// update metadata carrying a SHA-256 (fail-closed, no unverified
     /// direct-asset or API fallback).
     expected_sha256: String,
+    /// Meta-declared asset size, already validated against
+    /// [`MAX_UPDATE_DOWNLOAD_BYTES`]. The download aborts past
+    /// this many bytes and must land on it exactly; `None`
+    /// (meta without a size) leaves only the absolute cap.
+    expected_size: Option<u64>,
 }
 
 async fn resolve_download_target_with(
@@ -5636,6 +7264,7 @@ async fn resolve_download_target_with(
         filename,
         url,
         expected_sha256,
+        expected_size: meta.size,
     })
 }
 
@@ -5656,18 +7285,76 @@ fn release_asset_url(
         })
 }
 
-/// Reset the update staging directory before downloading a fresh asset.
+/// Create a fresh, unpredictable update staging directory under
+/// `base`, creating `base` itself when missing.
 ///
-/// A previous interrupted download can leave a partial archive with the same
-/// filename. Removing the whole staging tree first guarantees the following
-/// extraction sees only files from the current update attempt.
-fn reset_update_staging_dir(dir: &std::path::Path) -> Result<(), String> {
-    if dir.exists() {
-        std::fs::remove_dir_all(dir)
-            .map_err(|e| format!("cleanup update directory: {e}"))?;
+/// The staging tree holds a SHA-verified asset that is then
+/// executed (installer, or the portable updater via `runas`), so
+/// its path must not be guessable in advance: a fixed
+/// `kiseki-update/` tree let a local attacker pre-plant symlinks
+/// inside it and swap files between verification and launch,
+/// and resetting it with `remove_dir_all` would delete through
+/// a planted symlink to an unrelated tree. Here nothing
+/// pre-existing is ever removed, and a `base` that is itself a
+/// symlink (or not a directory) is refused rather than followed
+/// into the link target. The random suffix comes from
+/// [`tempfile::Builder`], which creates the directory
+/// exclusively; the returned [`tempfile::TempDir`] cleans up on
+/// drop, so error paths need no explicit removal.
+fn create_update_staging_dir_in(
+    base: &std::path::Path,
+) -> Result<tempfile::TempDir, String> {
+    match std::fs::symlink_metadata(base) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(format!(
+                "update staging base {} is not a plain directory; refusing to follow it",
+                base.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(base).map_err(|e| {
+                format!("create update staging base {}: {e}", base.display())
+            })?;
+            // Re-check after creation: if a symlink raced into
+            // place, refuse it instead of staging through it.
+            let meta = std::fs::symlink_metadata(base).map_err(|e| {
+                format!("stat update staging base {}: {e}", base.display())
+            })?;
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                return Err(format!(
+                    "update staging base {} is not a plain directory; refusing to follow it",
+                    base.display()
+                ));
+            }
+        }
+        Err(e) => {
+            return Err(format!(
+                "stat update staging base {}: {e}",
+                base.display()
+            ));
+        }
     }
-    std::fs::create_dir_all(dir)
-        .map_err(|e| format!("create download directory: {e}"))
+    tempfile::Builder::new()
+        .prefix("kiseki-update-")
+        .tempdir_in(base)
+        .map_err(|e| format!("create update staging directory: {e}"))
+}
+
+/// Create the update staging directory for this install mode:
+/// inside the exe directory's `update/` for Windows Portable
+/// (the updater swap expects staging there), otherwise an
+/// unpredictable directory in the system temp dir. Either way
+/// the leaf directory name is random — see
+/// [`create_update_staging_dir_in`].
+fn create_update_staging_dir() -> Result<tempfile::TempDir, String> {
+    match etlp_server::platform::portable_update_dir() {
+        Some(base) => create_update_staging_dir_in(&base),
+        None => tempfile::Builder::new()
+            .prefix("kiseki-update-")
+            .tempdir()
+            .map_err(|e| format!("create update staging directory: {e}")),
+    }
 }
 
 /// Check GitHub for the latest release and compare it to the running version.
@@ -5756,7 +7443,7 @@ fn auto_update_cooldown_active(last_ms: u64, now_ms: u64) -> bool {
 }
 
 fn read_auto_update_stamp(path: &Path) -> Option<u64> {
-    std::fs::read_to_string(path)
+    etlp_core::read_regular_file_to_string(path)
         .ok()?
         .trim()
         .parse::<u64>()
@@ -5929,14 +7616,22 @@ fn inner_asset_name(_version: &str) -> String {
 
 /// Stream `url` into `dest` while computing SHA-256 in a single pass.
 ///
-/// When `expected_sha256` is provided and does not match the downloaded bytes,
-/// `dest` is closed and removed before returning an error so corrupt or
-/// tampered archives never reach extraction/installation.
+/// Size is bounded independently of the digest: the hard cap is
+/// `expected_size` (the meta-declared size) when present, else
+/// [`MAX_UPDATE_DOWNLOAD_BYTES`]. A `Content-Length` over the
+/// cap is refused before `dest` is created; a body that grows
+/// past the cap mid-stream (chunked, or a lying header) aborts
+/// before the excess is written. When `expected_size` is
+/// present the final byte count must match it exactly. Every
+/// failure after `dest` is created removes it, so a partial,
+/// oversized, or corrupt archive never reaches
+/// extraction/installation.
 async fn download_to_path_with_sha256<F>(
     client: &reqwest::Client,
     url: &str,
     dest: &std::path::Path,
     expected_sha256: Option<&str>,
+    expected_size: Option<u64>,
     mut on_progress: F,
 ) -> Result<(), String>
 where
@@ -5947,6 +7642,12 @@ where
 
     const PROGRESS_INTERVAL: std::time::Duration =
         std::time::Duration::from_millis(120);
+
+    // Meta validation already rejects a declared size over the
+    // absolute cap; the `min` keeps direct callers bounded too.
+    let cap = expected_size
+        .unwrap_or(MAX_UPDATE_DOWNLOAD_BYTES)
+        .min(MAX_UPDATE_DOWNLOAD_BYTES);
 
     let mut resp = client
         .get(url)
@@ -5964,45 +7665,107 @@ where
         return Err(format!("download failed: HTTP {status}"));
     }
 
-    // `Content-Length` is absent for chunked responses; `0` then renders as an
-    // indeterminate bar on the frontend instead of a misleading percentage.
-    let total = resp.content_length().unwrap_or(0);
+    // Refuse an over-cap body up front, before creating `dest`.
+    // `Content-Length` is absent for chunked responses; the
+    // streaming check below is the authoritative bound either
+    // way.
+    if let Some(content_length) = resp.content_length()
+        && content_length > cap
+    {
+        warn!(
+            content_length,
+            cap, url, "update download exceeds size limit; refusing"
+        );
+        return Err(format!(
+            "update download size {content_length} exceeds limit {cap}"
+        ));
+    }
+    // Progress total: the header when present, else the
+    // meta-declared size, else `0` (indeterminate bar).
+    let total = resp
+        .content_length()
+        .unwrap_or_else(|| expected_size.unwrap_or(0));
 
     if let Some(parent) = dest.parent() {
         tokio::fs::create_dir_all(parent)
             .await
             .map_err(|e| format!("create download dir: {e}"))?;
     }
-    let mut file = tokio::fs::File::create(dest)
-        .await
-        .map_err(|e| format!("create downloaded file: {e}"))?;
+    // Regular-file create_new: the staging dir is freshly
+    // created for this attempt, so `dest` must not exist yet.
+    // create_new makes any pre-placed entry — FIFO, device,
+    // or a symlink to a regular file planted while the GET was
+    // in flight — fail with AlreadyExists instead of blocking
+    // or being truncated through the link.
+    let mut file = tokio::fs::File::from_std(
+        etlp_core::open_regular_file_with_options(
+            dest,
+            std::fs::OpenOptions::new().create_new(true).write(true),
+        )
+        .map_err(|e| format!("create downloaded file: {e}"))?,
+    );
 
     let mut hasher = Sha256::new();
     let mut received: u64 = 0;
     let mut last_emit = std::time::Instant::now();
     on_progress(0, total);
 
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("read response chunk: {e}"))?
-    {
-        file.write_all(&chunk)
+    let stream_result: Result<(), String> = async {
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| format!("write downloaded file: {e}"))?;
-        hasher.update(&chunk);
-        received += chunk.len() as u64;
-        if last_emit.elapsed() >= PROGRESS_INTERVAL {
-            on_progress(received, total);
-            last_emit = std::time::Instant::now();
+            .map_err(|e| format!("read response chunk: {e}"))?
+        {
+            // Check before writing so the file on disk never
+            // grows past the cap, however the body is framed.
+            let next = received.saturating_add(chunk.len() as u64);
+            if next > cap {
+                return Err(format!(
+                    "update download size exceeds limit {cap}"
+                ));
+            }
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| format!("write downloaded file: {e}"))?;
+            hasher.update(&chunk);
+            received = next;
+            if last_emit.elapsed() >= PROGRESS_INTERVAL {
+                on_progress(received, total);
+                last_emit = std::time::Instant::now();
+            }
         }
+        file.flush()
+            .await
+            .map_err(|e| format!("flush downloaded file: {e}"))
     }
-
-    file.flush()
-        .await
-        .map_err(|e| format!("flush downloaded file: {e}"))?;
+    .await;
     // Close the file handle before any potential Windows `remove_file`.
     drop(file);
+    if let Err(e) = stream_result {
+        let _ = tokio::fs::remove_file(dest).await;
+        warn!(
+            received,
+            cap,
+            dest = %dest.display(),
+            "update download failed; removed partial file: {e}"
+        );
+        return Err(e);
+    }
+
+    if let Some(expected) = expected_size
+        && received != expected
+    {
+        let _ = tokio::fs::remove_file(dest).await;
+        warn!(
+            expected,
+            received,
+            dest = %dest.display(),
+            "downloaded update size mismatch; removed file"
+        );
+        return Err(format!(
+            "update download size mismatch: expected {expected}, got {received}"
+        ));
+    }
 
     if let Some(expected) = expected_sha256 {
         let actual = sha256_hex(&hasher.finalize());
@@ -6037,6 +7800,7 @@ async fn download_file(
     url: &str,
     dest: &std::path::Path,
     expected_sha256: Option<&str>,
+    expected_size: Option<u64>,
 ) -> Result<(), String> {
     let client = build_updater_download_client()?;
     download_to_path_with_sha256(
@@ -6044,6 +7808,7 @@ async fn download_file(
         url,
         dest,
         expected_sha256,
+        expected_size,
         |received, total| {
             emit_update_progress(app, "download", received, total)
         },
@@ -6051,27 +7816,68 @@ async fn download_file(
     .await
 }
 
-/// Extract a zip archive to `output_dir`.
+/// Stream one zip entry to `out`, charging the bytes written
+/// against the shared expanded-size `budget`.
 ///
-/// Path components containing `..` are rejected to prevent zip-slip attacks.
-#[cfg(target_os = "windows")]
-fn extract_zip(
-    app: &tauri::AppHandle,
+/// Reads through `take(budget + 1)` so an entry that expands
+/// past the remaining budget is detected after at most one
+/// excess byte and never buffered whole in memory; the caller
+/// aborts extraction on the error, so the partial file left in
+/// the staging dir is discarded with it.
+#[cfg(any(target_os = "windows", test))]
+fn copy_zip_entry_capped(
+    entry: &mut impl std::io::Read,
+    out: &mut impl std::io::Write,
+    budget: &mut u64,
+) -> std::io::Result<u64> {
+    let mut limited = std::io::Read::take(entry, budget.saturating_add(1));
+    let copied = std::io::copy(&mut limited, out)?;
+    if copied > *budget {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "extracted update exceeds size limit",
+        ));
+    }
+    *budget -= copied;
+    Ok(copied)
+}
+
+/// Extract a zip archive to `output_dir`, bounding the entry
+/// count and the total expanded size.
+///
+/// Path components containing `..` are dropped to prevent
+/// zip-slip attacks. Entries are streamed to disk (never
+/// buffered whole) under a shared expanded-size budget, so a
+/// zip bomb is stopped by [`MAX_UPDATE_EXTRACTED_BYTES`] /
+/// [`MAX_UPDATE_ZIP_ENTRIES`] rather than by filling memory or
+/// the disk; the declared entry size is checked first as a
+/// cheap pre-filter, but the streamed byte count is
+/// authoritative if a header understates it.
+#[cfg(any(target_os = "windows", test))]
+fn extract_zip_with_limits(
     zip_path: &std::path::Path,
     output_dir: &std::path::Path,
+    max_entries: usize,
+    max_expanded_bytes: u64,
+    mut on_progress: impl FnMut(u64, u64),
 ) -> Result<(), String> {
-    use std::io::Read as _;
-
-    let file = std::fs::File::open(zip_path)
+    let file = etlp_core::open_regular_file(zip_path)
         .map_err(|e| format!("open zip archive: {e}"))?;
     let mut archive = zip::ZipArchive::new(file)
         .map_err(|e| format!("parse zip archive: {e}"))?;
 
+    let entry_count = archive.len();
+    if entry_count > max_entries {
+        return Err(format!(
+            "update zip has {entry_count} entries, exceeding limit {max_entries}"
+        ));
+    }
+
     std::fs::create_dir_all(output_dir)
         .map_err(|e| format!("create extraction dir: {e}"))?;
 
-    let entry_count = archive.len();
-    emit_update_progress(app, "extract", 0, entry_count as u64);
+    let mut budget = max_expanded_bytes;
+    on_progress(0, entry_count as u64);
     for i in 0..entry_count {
         let mut entry = archive
             .by_index(i)
@@ -6089,27 +7895,50 @@ fn extract_zip(
             std::fs::create_dir_all(&entry_path)
                 .map_err(|e| format!("mkdir {}: {e}", entry_path.display()))?;
         } else {
+            if entry.size() > budget {
+                return Err(format!(
+                    "extracted update exceeds size limit {max_expanded_bytes}"
+                ));
+            }
             if let Some(parent) = entry_path.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("mkdir parent: {e}"))?;
             }
-            let mut out = std::fs::File::create(&entry_path)
-                .map_err(|e| format!("create {}: {e}", entry_path.display()))?;
-            let mut buf = Vec::new();
-            entry
-                .read_to_end(&mut buf)
-                .map_err(|e| format!("read zip entry: {e}"))?;
-            std::io::Write::write_all(&mut out, &buf)
+            let out = etlp_core::open_regular_file_with_options(
+                &entry_path,
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true),
+            )
+            .map_err(|e| format!("create {}: {e}", entry_path.display()))?;
+            let mut out = std::io::BufWriter::with_capacity(64 * 1024, out);
+            copy_zip_entry_capped(&mut entry, &mut out, &mut budget).map_err(
+                |e| format!("extract {}: {e}", entry_path.display()),
+            )?;
+            std::io::Write::flush(&mut out)
                 .map_err(|e| format!("write {}: {e}", entry_path.display()))?;
         }
-        emit_update_progress(
-            app,
-            "extract",
-            (i + 1) as u64,
-            entry_count as u64,
-        );
+        on_progress((i + 1) as u64, entry_count as u64);
     }
     Ok(())
+}
+
+/// Extract the portable update zip, reporting progress to the
+/// frontend. See [`extract_zip_with_limits`] for the bounds.
+#[cfg(target_os = "windows")]
+fn extract_zip(
+    app: &tauri::AppHandle,
+    zip_path: &std::path::Path,
+    output_dir: &std::path::Path,
+) -> Result<(), String> {
+    extract_zip_with_limits(
+        zip_path,
+        output_dir,
+        MAX_UPDATE_ZIP_ENTRIES,
+        MAX_UPDATE_EXTRACTED_BYTES,
+        |done, total| emit_update_progress(app, "extract", done, total),
+    )
 }
 
 /// Launch the downloaded installer on the current platform.
@@ -6223,6 +8052,30 @@ fi
 open -a "$FINAL_TARGET"
 "#;
 
+/// Write an update helper script to an unpredictable O_EXCL temp
+/// file and return its path, kept (not deleted on drop): the
+/// detached `/bin/sh` must still find it after this process
+/// exits, and every helper script removes itself (`rm -f "$0"`)
+/// on exit. The old `kiseki-update-{pid}.sh` name was guessable,
+/// so a pre-placed symlink there would redirect the write and
+/// the shell would then run the link target's content with the
+/// update arguments. Callers remove the file if spawning fails.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn write_update_script(prefix: &str, script: &str) -> Result<PathBuf, String> {
+    use std::io::Write as _;
+    let mut file = tempfile::Builder::new()
+        .prefix(prefix)
+        .suffix(".sh")
+        .tempfile()
+        .map_err(|e| format!("create install script: {e}"))?;
+    file.write_all(script.as_bytes())
+        .and_then(|()| file.flush())
+        .map_err(|e| format!("write install script: {e}"))?;
+    file.into_temp_path()
+        .keep()
+        .map_err(|e| format!("keep install script: {e}"))
+}
+
 #[cfg(target_os = "macos")]
 fn apply_installer_inner(
     app: &tauri::AppHandle,
@@ -6247,19 +8100,20 @@ fn apply_installer_inner(
 
     let pid = std::process::id();
     let script_path =
-        std::env::temp_dir().join(format!("kiseki-update-{pid}.sh"));
-    std::fs::write(&script_path, MACOS_UPDATE_SCRIPT)
-        .map_err(|e| format!("write install script: {e}"))?;
+        write_update_script("kiseki-update-", MACOS_UPDATE_SCRIPT)?;
 
     // Spawn detached via `/bin/sh` with positional arguments so arbitrary paths
     // (including `$`, backticks, quotes, or spaces) are never shell-expanded.
-    std::process::Command::new("/bin/sh")
+    if let Err(e) = std::process::Command::new("/bin/sh")
         .arg(&script_path)
         .arg(pid.to_string())
         .arg(dest)
         .arg(bundle)
         .spawn()
-        .map_err(|e| format!("launch install script: {e}"))?;
+    {
+        let _ = std::fs::remove_file(&script_path);
+        return Err(format!("launch install script: {e}"));
+    }
     info!("macOS update helper launched; exiting to allow bundle swap");
     app.exit(0);
     Ok(true)
@@ -6452,16 +8306,16 @@ trap 'rm -f "$0"' EXIT
 while kill -0 "$PID" 2>/dev/null; do sleep 0.3; done
 "$NEW" &
 "#;
-        let script_path =
-            std::env::temp_dir().join(format!("kiseki-update-launch-{pid}.sh"));
-        std::fs::write(&script_path, script)
-            .map_err(|e| format!("write launch script: {e}"))?;
-        std::process::Command::new("/bin/sh")
+        let script_path = write_update_script("kiseki-update-launch-", script)?;
+        if let Err(e) = std::process::Command::new("/bin/sh")
             .arg(&script_path)
             .arg(pid.to_string())
             .arg(dest)
             .spawn()
-            .map_err(|e| format!("launch AppImage helper: {e}"))?;
+        {
+            let _ = std::fs::remove_file(&script_path);
+            return Err(format!("launch AppImage helper: {e}"));
+        }
         app.exit(0);
         Ok(true)
     };
@@ -6501,17 +8355,17 @@ UPDATED=1
 "$TARGET" &
 "#;
 
-    let script_path =
-        std::env::temp_dir().join(format!("kiseki-update-{pid}.sh"));
-    std::fs::write(&script_path, script)
-        .map_err(|e| format!("write install script: {e}"))?;
-    std::process::Command::new("/bin/sh")
+    let script_path = write_update_script("kiseki-update-", script)?;
+    if let Err(e) = std::process::Command::new("/bin/sh")
         .arg(&script_path)
         .arg(pid.to_string())
         .arg(dest)
         .arg(&target)
         .spawn()
-        .map_err(|e| format!("launch install script: {e}"))?;
+    {
+        let _ = std::fs::remove_file(&script_path);
+        return Err(format!("launch install script: {e}"));
+    }
     info!("Linux update helper launched; exiting to allow AppImage swap");
     app.exit(0);
     Ok(true)
@@ -6531,13 +8385,26 @@ fn apply_installer_inner(
 
 /// Download the platform-appropriate release asset and launch the installer.
 ///
-/// **Windows Portable**: downloads the portable zip, extracts it to
-/// `update/tmp/`, launches `updater.exe` to perform the in-place swap while
-/// the app exits, then quits.
+/// **Windows Portable**: downloads the portable zip into a fresh
+/// unpredictable staging directory under `update/`, extracts it
+/// to that staging directory's `tmp/`, launches a staged copy of
+/// `updater.exe` to perform the in-place swap while the app
+/// exits, then quits.
 ///
-/// **Installer builds** (NSIS / DMG / AppImage): downloads and launches the
-/// platform installer. On Windows the app exits immediately so NSIS can
-/// replace the locked executable.
+/// **Installer builds** (NSIS / DMG / AppImage): downloads into
+/// an unpredictable system-temp staging directory and launches
+/// the platform installer. On Windows the app exits immediately
+/// so NSIS can replace the locked executable.
+///
+/// Staging lifetime: the [`tempfile::TempDir`] is held across
+/// download/extract/launch, so every error path cleans the
+/// whole tree up on drop. Only once the installer/updater (or
+/// the manual DMG fallback) has been launched is the directory
+/// deliberately kept — those consumers need the files after
+/// this process exits or returns. The portable updater removes
+/// the extracted `tmp/` itself; the kept staging directory then
+/// holds only the running `updater-runner.exe` copy, which
+/// cannot delete itself on Windows.
 #[tauri::command]
 pub async fn download_and_apply_update(
     app: tauri::AppHandle,
@@ -6588,17 +8455,12 @@ pub async fn download_and_apply_update(
     .await
     .map_err(UpdateFetchError::into_message)?;
 
-    // Portable installations stage updates inside the exe directory;
-    // installer builds use the system temp directory (auto-cleaned on reboot).
-    let dl_dir = etlp_server::platform::portable_update_dir()
-        .unwrap_or_else(|| std::env::temp_dir().join("kiseki-update"));
-
-    let dl_dir_c = dl_dir.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        reset_update_staging_dir(&dl_dir_c)
-    })
-    .await
-    .map_err(|e| format!("cleanup update directory task panicked: {e}"))??;
+    // Fresh unpredictable staging per attempt; nothing
+    // pre-existing is reset or removed (see
+    // `create_update_staging_dir_in`). Held until the install
+    // handoff below succeeds.
+    let staging = create_update_staging_dir()?;
+    let dl_dir = staging.path().to_owned();
 
     let dest = dl_dir.join(&target.filename);
     info!(
@@ -6607,8 +8469,14 @@ pub async fn download_and_apply_update(
         has_sha256 = true,
         "downloading update asset"
     );
-    download_file(&app, &target.url, &dest, Some(&target.expected_sha256))
-        .await?;
+    download_file(
+        &app,
+        &target.url,
+        &dest,
+        Some(&target.expected_sha256),
+        target.expected_size,
+    )
+    .await?;
     info!(dest = %dest.display(), "update asset downloaded");
 
     // Windows Portable: extract zip and delegate file-swap to updater.exe.
@@ -6618,16 +8486,20 @@ pub async fn download_and_apply_update(
         let dest_c = dest.clone();
         let tmp_c = tmp_dir.clone();
         let app_c = app.clone();
-        tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
-            if tmp_c.exists() {
-                std::fs::remove_dir_all(&tmp_c)
-                    .map_err(|e| format!("cleanup tmp dir: {e}"))?;
-            }
+        // Fresh staging: `tmp/` cannot pre-exist, so extraction
+        // needs no cleanup of a previous attempt's tree.
+        tauri::async_runtime::spawn_blocking(move || {
             extract_zip(&app_c, &dest_c, &tmp_c)
         })
         .await
         .map_err(|e| format!("extract task panicked: {e}"))?
         .map_err(|e| format!("extract update zip: {e}"))?;
+
+        // The updater swaps from the extracted `tmp/`; the zip
+        // itself is dead weight in the kept staging directory.
+        // Best-effort: a failed removal only leaves the archive
+        // behind, it must not fail the update.
+        let _ = std::fs::remove_file(&dest);
 
         // Signal the install stage so the frontend shows the "installing" toast
         // before the app exits to hand control to updater.exe.
@@ -6647,11 +8519,12 @@ pub async fn download_and_apply_update(
                 .to_owned());
         }
 
-        // Run a staged copy of updater.exe from `update/` so the installed
-        // `<install_dir>/updater.exe` is unlocked and can be overwritten by the
-        // new release package without hitting a Windows sharing violation.
+        // Run a staged copy of updater.exe from the staging
+        // directory so the installed `<install_dir>/updater.exe`
+        // is unlocked and can be overwritten by the new release
+        // package without hitting a Windows sharing violation.
         let runner_exe = dl_dir.join("updater-runner.exe");
-        std::fs::copy(&updater_exe, &runner_exe)
+        copy_regular_file(&updater_exe, &runner_exe)
             .map_err(|e| format!("stage updater runner: {e}"))?;
 
         let pid = std::process::id();
@@ -6663,6 +8536,9 @@ pub async fn download_and_apply_update(
             &current_exe,
         )?;
 
+        // Keep the staging directory: the runner is executing
+        // from it and swaps from its `tmp/` after we exit.
+        let _ = staging.keep();
         info!("updater-runner.exe launched; exiting to allow file swap");
         app.exit(0);
         return Ok(true);
@@ -6671,7 +8547,16 @@ pub async fn download_and_apply_update(
     // Installer builds (DMG / NSIS / AppImage): announce the install stage, then
     // hand off to the platform installer (which relaunches the new version).
     emit_update_progress(&app, "install", 0, 0);
-    apply_update_installer(&app, &dest)
+    let result = apply_update_installer(&app, &dest);
+    if result.is_ok() {
+        // Keep the staging directory: the installer/helper (or
+        // the manual DMG fallback) reads the asset after this
+        // process exits or returns. The system temp dir is
+        // reaped by the OS. On error the TempDir drop at
+        // return cleans up instead.
+        let _ = staging.keep();
+    }
+    result
 }
 
 /// Returns `true` when the process is running as a Windows Portable
@@ -6761,7 +8646,7 @@ fn collect_font_files(
 /// family and a Latin-script name so the value matches what CSS `font-family`
 /// expects. Falls back to nothing on parse failure (the caller keeps the stem).
 fn font_family_names(path: &std::path::Path) -> Vec<String> {
-    let Ok(data) = std::fs::read(path) else {
+    let Ok(data) = etlp_core::read_regular_file(path) else {
         return Vec::new();
     };
     let face_count = ttf_parser::fonts_in_collection(&data).unwrap_or(1).max(1);
@@ -6916,7 +8801,18 @@ fn config_file_path() -> Result<PathBuf, String> {
         .unwrap_or_else(|| dir.join("config.toml")))
 }
 
-/// Load config, writing the default template only when no file exists at all.
+/// Load config, falling back to in-memory defaults (Trakt
+/// `enable_host = "."`) only when the config is genuinely
+/// missing. A present but unreadable/invalid-shape config
+/// (directory, symlink loop, permission error) is an IO error,
+/// never defaults: running fresh defaults would silently open
+/// Trakt sync over a config the user actually has.
+///
+/// This function never creates or writes config files. Materializing a missing
+/// config must go through [`load_or_create_config_with_state`] so the
+/// unknown-baseline sentinel is recorded, active Trakt device-auth polls are
+/// cancelled when the effective Client ID changes, and cached tokens are
+/// reconciled through [`reconcile_trakt_client_id`].
 ///
 /// IO and parse errors are returned to the caller with the file path and the
 /// underlying reason, and the existing file on disk is left untouched so a
@@ -6930,31 +8826,11 @@ pub(crate) fn load_or_default_config(
         Ok(c) => Ok(c),
         Err(ConfigError::NotFound(_)) => {
             let path = cfg_dir.join("config.toml");
-            // Attempt to persist defaults; failure is non-fatal. This covers
-            // the case where the user cleared the config directory but it still
-            // exists — the app should start with defaults rather than erroring.
-            // Seed only: never overwrite a file that appeared (or was
-            // patched) since the load check above.
-            let _ = seed_default_config(&path);
-            match Config::load_file(&path) {
-                Ok(c) => {
-                    debug!(
-                        path = %c.path().display(),
-                        "default config written and loaded"
-                    );
-                    Ok(c)
-                }
-                Err(e) => {
-                    // Write failed (e.g. read-only mount) or the file still
-                    // doesn't exist — continue with in-memory defaults.
-                    warn!(
-                        path = %path.display(),
-                        "cannot persist default config ({e}); running with \
-                         in-memory defaults"
-                    );
-                    Ok(Config::with_defaults(path))
-                }
-            }
+            debug!(
+                path = %path.display(),
+                "config missing; using in-memory defaults"
+            );
+            Ok(Config::with_defaults(path))
         }
         Err(ConfigError::Io { path, source }) => {
             error!(
@@ -6973,16 +8849,153 @@ pub(crate) fn load_or_default_config(
     }
 }
 
-/// Overwrite `path` with the default template (reset path). The
-/// template — which may be a user-provided `~/Downloads/config.toml`
-/// adopted verbatim — is validated as a full [`Config`] before
-/// persisting, so an invalid template can never replace a live config
-/// and only fail the subsequent reload (Local deviation:
-/// config-writer closure).
+/// Materialize a missing config (with the unknown-baseline sentinel written
+/// first), then reconcile the effective Trakt Client ID: cancel any active
+/// device-auth poll on change and invalidate tokens bound to a different app.
+///
+/// Returns an error when the config cannot be published (including a failure to
+/// record the unknown-baseline sentinel); the default config is never published
+/// without the sentinel. Token-cleanup errors are returned as `Some(error)` so
+/// callers can decide whether they are fatal; adoption paths must
+/// treat a `blocks_adoption` error as fatal for adoption.
+async fn load_or_create_config_with_state(
+    state: &GuiState,
+    cfg_dir: &std::path::Path,
+) -> Result<(Config, Option<TraktCleanupError>), String> {
+    let data_dir = platform::data_dir().ok_or_else(err_no_data_dir)?;
+    load_or_create_config_with_state_at(state, cfg_dir, &data_dir).await
+}
+
+/// Testable core of [`load_or_create_config_with_state`] with explicit config
+/// and data directories.
+async fn load_or_create_config_with_state_at(
+    state: &GuiState,
+    cfg_dir: &std::path::Path,
+    data_dir: &std::path::Path,
+) -> Result<(Config, Option<TraktCleanupError>), String> {
+    if etlp_config::config_genuinely_missing(cfg_dir) {
+        let path = cfg_dir.join("config.toml");
+        write_default_config(&path, DefaultConfigIntent::MaterializeMissing)?;
+    }
+    let config = load_or_default_config(cfg_dir)?;
+    // No pre-sync of the effective-ID tracker here: reconcile
+    // syncs it, and it needs the previous value to gate a legacy
+    // token on a known in-process change.
+    let token_path = data_dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+    let cleanup = match reconcile_trakt_token_at_with_baseline(
+        state,
+        &config,
+        &token_path,
+        Some(cfg_dir),
+    )
+    .await
+    {
+        Ok(()) => None,
+        Err(e) => {
+            warn!("trakt credential reconciliation failed: {e}");
+            Some(e)
+        }
+    };
+    Ok((config, cleanup))
+}
+
+/// Read wrapper used by UI startup: log and continue after non-fatal
+/// credential cleanup errors, and when a genuinely missing config cannot be
+/// published, run with in-memory defaults while still cancelling any active
+/// poll for the resulting effective Client ID. No token is deleted because
+/// no unknown-baseline marker exists on this fallback path. A present but
+/// invalid-shape config fails closed with the error surfaced instead of
+/// running defaults with Trakt sync open.
+async fn load_config_for_read(
+    state: &GuiState,
+    cfg_dir: &std::path::Path,
+) -> Result<Config, String> {
+    match load_or_create_config_with_state(state, cfg_dir).await {
+        Ok((config, None)) => Ok(config),
+        Ok((config, Some(e))) => {
+            warn!(
+                "trakt credential cleanup failed (continuing with loaded config): {e}"
+            );
+            Ok(config)
+        }
+        Err(e) if etlp_config::config_genuinely_missing(cfg_dir) => {
+            warn!(
+                "cannot persist default config ({e}); running with in-memory defaults"
+            );
+            let defaults = Config::with_defaults(cfg_dir.join("config.toml"));
+            let next = effective_trakt_client_id(&defaults);
+            observe_trakt_effective_client_id_without_adoption(state, &next);
+            Ok(defaults)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Publish the default template at `path` (reset / materialize path).
+/// The template — which may be a user-provided `~/Downloads/config.toml`
+/// adopted verbatim apart from the fresh Trakt default below — is
+/// validated as a full [`Config`] before persisting, so an invalid
+/// template can never replace a live config and only fail the
+/// subsequent reload (Local deviation: config-writer closure).
+///
+/// Materializing a missing config keeps create-new protection: the
+/// unknown-baseline sentinel is established first (if it cannot be
+/// written, nothing is published), then the file is created with
+/// `create_new`, so a config that appeared in the meantime — a
+/// restore, a hand-placed file, another process seeding first — is
+/// adopted byte-identical instead of being overwritten by defaults.
+/// Only [`DefaultConfigIntent::OverwriteExisting`] (resetting a
+/// config that existed at the caller's check) overwrites.
 pub(crate) fn write_default_config(
     path: &std::path::Path,
+    intent: DefaultConfigIntent,
 ) -> Result<(), String> {
-    write_default_config_with_template(path, &default_config_template())
+    // The template read (a user `~/Downloads/config.toml` may be
+    // adopted) happens after the caller fixed `intent` at its
+    // missing/existing check, so it cannot flip a materialization
+    // into an overwrite.
+    write_default_config_with_template(path, &default_config_template(), intent)
+}
+
+/// Whether publishing the default template materializes a config
+/// the caller found missing, or overwrites one the caller found
+/// present (reset).
+///
+/// The caller decides this at its own existence check and passes
+/// it in; the write functions never re-measure existence to
+/// decide. Re-measuring after the template read (or, on the reset
+/// path, after the legacy-token gate) flipped a materialization
+/// into an ordinary overwrite when a config appeared in between:
+/// the appeared file was clobbered by defaults and no
+/// unknown-baseline sentinel was recorded, so Trakt reconciliation
+/// could bind a pre-existing token to a guessed baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DefaultConfigIntent {
+    /// No config at the caller's check: record the
+    /// unknown-baseline sentinel first, then publish with
+    /// create-new protection, adopting a config that appeared in
+    /// the meantime byte-identical. A dangling config symlink is
+    /// materializing: create-new seeds its target without
+    /// replacing the link.
+    MaterializeMissing,
+    /// A config existed at the caller's check (reset): overwrite
+    /// it with the template; no sentinel is recorded, because the
+    /// previous baseline was known.
+    OverwriteExisting,
+}
+
+/// Parse the config a default-template write would publish
+/// (including the fresh-install Trakt `enable_host` stamp),
+/// without writing anything. Reset uses it to gate a legacy
+/// Trakt token for the template's Client ID before the write.
+fn parse_default_template_config(
+    path: &std::path::Path,
+    template: &str,
+) -> Result<Config, String> {
+    let stamped = fresh_template_with_trakt_enable_host(template)?;
+    Config::parse_toml(&stamped, path).map_err(|e| {
+        format!("default config template is invalid, not written: {e}")
+    })
 }
 
 fn validate_default_template(
@@ -6994,26 +9007,118 @@ fn validate_default_template(
     })
 }
 
-fn write_default_config_with_template(
+/// Stamp the fresh-install Trakt default (`enable_host = "."`) into
+/// a template that does not specify it.
+///
+/// Local deviation (existing-config closure): a missing
+/// `enable_host` in an *existing* config deserializes to disabled,
+/// so a fresh template must carry the wildcard explicitly or the
+/// materialized file would load as disabled on the next read. An
+/// explicit template value — including `""` (disabled) — is
+/// respected verbatim. Formatting/comments are preserved via
+/// `toml_edit`.
+fn fresh_template_with_trakt_enable_host(
+    template: &str,
+) -> Result<String, String> {
+    let body = template.strip_prefix('\u{feff}').unwrap_or(template);
+    let mut doc = body
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| format!("default config template is invalid: {e}"))?;
+    match doc.get_mut("trakt") {
+        Some(item) => {
+            let Some(table) = item.as_table_like_mut() else {
+                return Err(
+                    "default config template is invalid: [trakt] is not a table"
+                        .to_owned(),
+                );
+            };
+            if table.contains_key("enable_host") {
+                return Ok(template.to_owned());
+            }
+            table.insert("enable_host", toml_edit::value("."));
+        }
+        None => {
+            let mut table = toml_edit::Table::new();
+            table.insert("enable_host", toml_edit::value("."));
+            doc.insert("trakt", toml_edit::Item::Table(table));
+        }
+    }
+    Ok(doc.to_string())
+}
+
+pub(crate) fn write_default_config_with_template(
     path: &std::path::Path,
     template: &str,
+    intent: DefaultConfigIntent,
 ) -> Result<(), String> {
+    let materializing = intent == DefaultConfigIntent::MaterializeMissing;
     validate_default_template(path, template)?;
-    let template = template.to_owned();
-    match etlp_config::write_config_str(path, &template) {
-        Ok(()) => {
+    let template = fresh_template_with_trakt_enable_host(template)?;
+    validate_default_template(path, &template)?;
+    if materializing {
+        let cfg_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        record_trakt_unknown_baseline_sentinel(cfg_dir)?;
+    }
+    let written = if materializing {
+        etlp_config::write_config_str_if_absent(path, &template)
+    } else {
+        etlp_config::write_config_str(path, &template).map(|()| true)
+    };
+    match written {
+        Ok(true) => {
             debug!(path = %path.display(), "default config written");
             Ok(())
         }
+        Ok(false) => {
+            // Create-new lost the race: a config appeared after the
+            // existence check. Adopt it untouched; callers load it
+            // next, and the sentinel just recorded makes Trakt
+            // reconciliation preserve an unbound token until refresh
+            // proof instead of binding it to a guessed baseline.
+            debug!(
+                path = %path.display(),
+                "config appeared during materialization; adopting it instead of overwriting with defaults"
+            );
+            Ok(())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            let tmp = std::env::temp_dir().join(format!(
-                "etlp-default-config-{}.toml",
-                std::process::id()
-            ));
-            etlp_config::write_config_str(&tmp, &template)
-                .map_err(|e| format!("write temp default config: {e}"))?;
-            let result = crate::elevated_fs::copy_file(&tmp, path);
-            let _ = std::fs::remove_file(&tmp);
+            // A config that appeared while the direct write was
+            // denied is adopted, never elevated-overwritten. The
+            // recheck-to-copy window cannot be closed with the
+            // elevated copy primitive; it is the same narrow race
+            // the pre-existing elevated overwrite already had, now
+            // confined to permission-denied materialization.
+            if materializing && path.exists() {
+                debug!(
+                    path = %path.display(),
+                    "config appeared during materialization; adopting it instead of overwriting with defaults"
+                );
+                return Ok(());
+            }
+            // Recorded residual (2026-12-31): `path.exists()`
+            // above is false for a dangling symlink, so a link
+            // pre-planted at the config path would be written
+            // through by the elevated `Copy-Item -Force` below.
+            // Exploiting it needs write access to the config
+            // directory plus the user's UAC consent; the backup
+            // path already refuses this shape. Accepted, not
+            // fixed, to avoid reworking the elevated primitive.
+            // Unpredictable O_EXCL staging file: a symlink
+            // pre-placed at the old pid-derived name would have
+            // redirected the template write onto its target.
+            let tmp = crate::elevated_fs::stage_temp_config(
+                "etlp-default-config-",
+                &template,
+            )
+            .map_err(|e| format!("write temp default config: {e}"))?;
+            let result = if materializing && path.exists() {
+                Ok(())
+            } else {
+                crate::elevated_fs::copy_file(&tmp, path)
+            };
             result.map_err(|e| {
                 format!("write default config with elevation: {e}")
             })
@@ -7025,90 +9130,19 @@ fn write_default_config_with_template(
     }
 }
 
-/// Seed the default template only when no config exists yet; returns
-/// whether this call created the file. Never overwrites: the create
-/// is atomic (`write_config_str_if_absent`), so seeding writers that
-/// cannot take `config_lock` (the many `load_or_default_config`
-/// readers) still cannot clobber a concurrent create/patch.
-///
-/// Local deviation: existence is checked first and returns `Ok(false)`
-/// without even resolving the template, so an invalid user template in
-/// `~/Downloads/config.toml` cannot block saves/edits when a live
-/// config already exists. The template is validated as a full
-/// [`Config`] only when actually seeding, like
-/// [`write_default_config`]. Local deviation: config-writer closure.
-pub(crate) fn seed_default_config(
-    path: &std::path::Path,
-) -> Result<bool, String> {
-    if path.is_file() {
-        return Ok(false);
-    }
-    seed_default_config_with_template(path, &default_config_template())
-}
-
-fn seed_default_config_with_template(
-    path: &std::path::Path,
-    template: &str,
-) -> Result<bool, String> {
-    // Local deviation (see seed_default_config): a live config wins
-    // over template validation, including one that appeared after the
-    // caller's existence check — re-check on validation failure so a
-    // concurrent create is not reported as a template error.
-    if path.is_file() {
-        return Ok(false);
-    }
-    if let Err(e) = validate_default_template(path, template) {
-        if path.is_file() {
-            return Ok(false);
-        }
-        return Err(e);
-    }
-    match etlp_config::write_config_str_if_absent(path, template) {
-        Ok(created) => {
-            if created {
-                debug!(path = %path.display(), "default config seeded");
-            }
-            Ok(created)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            // Elevated copy overwrites unconditionally, so only use it
-            // when the file is still absent; a file that appeared in
-            // the meantime wins. (Residual: a create landing between
-            // this check and the elevated copy can still be clobbered;
-            // that path needs both a permission-denied config dir and
-            // a concurrent creator.)
-            if path.exists() {
-                return Ok(false);
-            }
-            let tmp = std::env::temp_dir().join(format!(
-                "etlp-default-config-{}.toml",
-                std::process::id()
-            ));
-            etlp_config::write_config_str(&tmp, template)
-                .map_err(|e| format!("write temp default config: {e}"))?;
-            let result = crate::elevated_fs::copy_file(&tmp, path);
-            let _ = std::fs::remove_file(&tmp);
-            result
-                .map(|()| true)
-                .map_err(|e| format!("seed default config with elevation: {e}"))
-        }
-        Err(e) => {
-            error!(path = %path.display(), "seed default config failed: {e}");
-            Err(format!("seed default config: {e}"))
-        }
-    }
-}
-
 /// Resolve the template used to seed a brand-new config.
 ///
 /// Prefers a user-provided `~/Downloads/config.toml` so users can drop in a
 /// pre-filled file and have it adopted verbatim on first run; falls back to
 /// the template embedded at build time when none is present (or unreadable).
-fn default_config_template() -> String {
+pub(crate) fn default_config_template() -> String {
     if let Some(home) = dirs::home_dir() {
         let user_template = home.join("Downloads").join("config.toml");
         if user_template.is_file() {
-            match std::fs::read_to_string(&user_template) {
+            // Regular-file read: a FIFO swapped in after the
+            // `is_file` check must not block template seeding
+            // (which runs under the config lock) forever.
+            match etlp_core::read_regular_file_to_string(&user_template) {
                 Ok(contents) => {
                     debug!(
                         path = %user_template.display(),
@@ -7134,7 +9168,7 @@ mod tests {
         effective_update_channel, is_listen_port_field, listen_port_changed,
         needs_server_reload, read_lines_before, release_asset_url,
         resolve_nightly_update, resolve_stable_update, scan_system_fonts,
-        version_gt,
+        version_gt, write_file_atomic,
     };
     use std::io::Write as _;
     use std::sync::Arc;
@@ -7239,7 +9273,7 @@ mod tests {
 
     #[tokio::test]
     async fn lifecycle_lock_serializes_concurrent_port_work() {
-        let state = Arc::new(GuiState::default());
+        let state = Arc::new(GuiState::new_for_test());
         let active = Arc::new(AtomicUsize::new(0));
         let max_active = Arc::new(AtomicUsize::new(0));
         let mut tasks = Vec::new();
@@ -7491,94 +9525,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn update_resolution_gates_on_platform_asset_and_per_asset_sha() {
-        // Stable release without the current platform's asset must not offer
-        // an update yet (prevents 404 while slower runners are still building).
-        let stable_pending = GithubRelease {
-            tag_name: "v0.1.9".to_owned(),
-            name: None,
-            target_commitish: None,
-            html_url: Some("https://stable/0.1.9".to_owned()),
-            assets: vec![],
-        };
-        let info =
-            resolve_stable_update("0.1.7", "stable", "abcdef1", stable_pending);
-        assert!(!info.has_update);
-
-        // Nightly release title moved to new commit `2222222`, but the current
-        // platform's asset still carries `nightly-1111111` (e.g. macOS queued):
-        // must not prompt a reinstall loop.
-        let nightly_partial = GithubRelease {
-            tag_name: "nightly".to_owned(),
-            name: Some("Nightly (2222222)".to_owned()),
-            target_commitish: Some("2222222".to_owned()),
-            html_url: Some("https://nightly/release".to_owned()),
-            assets: current_platform_asset("nightly", Some("nightly-1111111")),
-        };
-        let stable_pending_for_nightly = GithubRelease {
-            tag_name: "v0.1.9".to_owned(),
-            name: None,
-            target_commitish: None,
-            html_url: Some("https://stable/0.1.9".to_owned()),
-            assets: vec![],
-        };
-        let info = resolve_nightly_update(
-            "0.1.7",
-            "nightly",
-            "1111111",
-            Some(nightly_partial),
-            Some(stable_pending_for_nightly),
-        )
-        .expect("update info");
-        assert!(!info.has_update);
-        assert_eq!(info.channel, "nightly");
-        assert_eq!(info.latest, "nightly-1111111");
-
-        // Once the current platform's asset label updates to include the new
-        // commit SHA (e.g. `<filename> (2222222)`), the client detects the
-        // update.
-        let nightly_updated = GithubRelease {
-            tag_name: "nightly".to_owned(),
-            name: Some("Nightly (2222222)".to_owned()),
-            target_commitish: Some("2222222".to_owned()),
-            html_url: Some("https://nightly/release".to_owned()),
-            assets: current_platform_asset(
-                "nightly",
-                Some("Kiseki-portable-x64-nightly.zip (2222222)"),
-            ),
-        };
-        let info = resolve_nightly_update(
-            "0.1.7",
-            "nightly",
-            "1111111",
-            Some(nightly_updated),
-            None,
-        )
-        .expect("update info");
-        assert!(info.has_update);
-        assert_eq!(info.latest, "nightly-2222222");
-
-        // Nightly release missing the current platform's asset must not offer
-        // an update.
-        let nightly_missing_asset = GithubRelease {
-            tag_name: "nightly".to_owned(),
-            name: Some("Nightly (2222222)".to_owned()),
-            target_commitish: Some("2222222".to_owned()),
-            html_url: None,
-            assets: vec![],
-        };
-        let info = resolve_nightly_update(
-            "0.1.7",
-            "nightly",
-            "1111111",
-            Some(nightly_missing_asset),
-            None,
-        )
-        .expect("update info");
-        assert!(!info.has_update);
-    }
-
     fn write_tmp(content: &str) -> tempfile::NamedTempFile {
         let mut f = tempfile::NamedTempFile::new().expect("tempfile");
         f.write_all(content.as_bytes()).expect("write");
@@ -7628,7 +9574,7 @@ mod tests {
 
     #[test]
     fn update_in_progress_guard_prevents_reentry_and_releases_on_drop() {
-        let state = GuiState::default();
+        let state = GuiState::new_for_test();
         let guard = state.try_begin_update();
         assert!(guard.is_some());
         assert!(state.is_update_in_progress());
@@ -7639,8 +9585,18 @@ mod tests {
     }
 
     #[test]
+    fn window_hide_epoch_is_monotonic() {
+        let state = GuiState::new_for_test();
+        assert_eq!(state.current_window_hide_epoch(), 0);
+        assert_eq!(state.bump_window_hide_epoch(), 1);
+        assert_eq!(state.current_window_hide_epoch(), 1);
+        assert_eq!(state.bump_window_hide_epoch(), 2);
+        assert_eq!(state.current_window_hide_epoch(), 2);
+    }
+
+    #[test]
     fn pending_about_flag_is_consumed_once() {
-        let state = GuiState::default();
+        let state = GuiState::new_for_test();
         assert!(!state.take_pending_about_flag());
         state.set_pending_about();
         assert!(state.take_pending_about_flag());
@@ -7677,6 +9633,7 @@ mod tests {
                         },
                     }],
                     bangumi_diagnostic: None,
+                    playback: None,
                 }],
             };
             super::push_recent_syncs(&history, &batch);
@@ -7711,6 +9668,7 @@ mod tests {
                 },
             }],
             bangumi_diagnostic: None,
+            playback: None,
         };
 
         let history = std::sync::Mutex::new(std::collections::VecDeque::new());
@@ -7773,9 +9731,12 @@ mod tests {
             "[gui]\nsync_notify_mode = \"loud\"\n",
             "[server\n",
         ] {
-            let err =
-                super::write_default_config_with_template(&path, template)
-                    .expect_err("invalid template must be rejected");
+            let err = super::write_default_config_with_template(
+                &path,
+                template,
+                super::DefaultConfigIntent::OverwriteExisting,
+            )
+            .expect_err("invalid template must be rejected");
             assert!(err.contains("not written"), "unexpected: {err}");
             assert_eq!(
                 std::fs::read_to_string(&path).expect("read"),
@@ -7787,8 +9748,14 @@ mod tests {
         super::write_default_config_with_template(
             &path,
             include_str!("../default_config.toml"),
+            super::DefaultConfigIntent::OverwriteExisting,
         )
         .expect("embedded template writes");
+        assert!(
+            !super::trakt_unknown_baseline_path(dir.path()).exists(),
+            "overwriting an existing config must not record the \
+             unknown-baseline sentinel"
+        );
         let seeded =
             Config::load_file(&path).expect("embedded template parses");
         // Local deviation: new installs keep the pre-Kiseki defaults, not
@@ -7798,65 +9765,35 @@ mod tests {
     }
 
     #[test]
-    fn seed_default_config_skips_template_validation_when_config_exists() {
-        // Local deviation: an invalid Downloads template must not block
-        // saves when a live config exists (existence check first, no
-        // validation), but must still be rejected when actually seeding.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("config.toml");
-        let original = "[server]\nlisten_port = 58000\n";
-        let invalid = "[server]\nlisten_port = \"abc\"\n";
-
-        // Existing config + invalid template: Ok(false), untouched.
-        std::fs::write(&path, original).expect("write original");
-        assert_eq!(
-            super::seed_default_config_with_template(&path, invalid)
-                .expect("existing config must not validate template"),
-            false
-        );
-        assert_eq!(
-            std::fs::read_to_string(&path).expect("read"),
-            original,
-            "seed over existing config must leave the file untouched"
-        );
-
-        // Missing config + invalid template: Err, nothing seeded.
-        std::fs::remove_file(&path).expect("remove original");
-        let err = super::seed_default_config_with_template(&path, invalid)
-            .expect_err("invalid template must be rejected when seeding");
-        assert!(err.contains("not written"), "unexpected: {err}");
-        assert!(!path.exists(), "rejected template must not be seeded");
-
-        // Missing config + valid template: seeded once, then no-op.
-        assert_eq!(
-            super::seed_default_config_with_template(
-                &path,
-                include_str!("../default_config.toml"),
-            )
-            .expect("embedded template seeds"),
-            true
-        );
-        Config::load_file(&path).expect("seeded template parses");
-        assert_eq!(
-            super::seed_default_config_with_template(&path, invalid)
-                .expect("seeded config must not validate template"),
-            false
-        );
+    fn validate_custom_icon_rejects_oversized_file() {
+        let bytes = vec![0u8; super::MAX_CUSTOM_ICON_BYTES + 1];
+        let err = super::validate_custom_icon(&bytes)
+            .expect_err("oversized icon must be rejected");
+        assert!(err.starts_with("ICON_INVALID:"), "unexpected: {err}");
+        assert!(err.contains("over the"), "unexpected: {err}");
     }
 
     #[test]
     fn trakt_device_activation_url_falls_back_to_auth_trakt_tv() {
         assert_eq!(
-            super::trakt_device_activation_url("", "ABCD-1234"),
+            etlp_sync::TraktApi::device_activation_url("", "ABCD-1234"),
             "https://auth.trakt.tv/activate/ABCD-1234"
         );
         assert_eq!(
-            super::trakt_device_activation_url("   ", "ABCD-1234"),
+            etlp_sync::TraktApi::device_activation_url("   ", "ABCD-1234"),
             "https://auth.trakt.tv/activate/ABCD-1234"
         );
         assert_eq!(
-            super::trakt_device_activation_url(
+            etlp_sync::TraktApi::device_activation_url(
                 "https://auth.trakt.tv/activate/",
+                "ABCD-1234"
+            ),
+            "https://auth.trakt.tv/activate/ABCD-1234"
+        );
+        // A non-Trakt verification_url must never be opened.
+        assert_eq!(
+            etlp_sync::TraktApi::device_activation_url(
+                "https://evil.example/activate",
                 "ABCD-1234"
             ),
             "https://auth.trakt.tv/activate/ABCD-1234"
@@ -7900,6 +9837,7 @@ mod tests {
                     },
                 }],
                 bangumi_diagnostic: None,
+                playback: None,
             }],
         };
         let epoch0 = store.lock().unwrap().epoch();
@@ -7941,60 +9879,6 @@ mod tests {
             .unwrap()
         );
         assert_eq!(history.lock().unwrap().front().map(|r| r.id), Some(3));
-    }
-
-    #[test]
-    fn prepare_trakt_pkce_auth_requires_running_service_and_registers_state() {
-        let gui = super::GuiState::default();
-        let err = super::prepare_trakt_pkce_auth(&gui, "cid_1", 58_000)
-            .err()
-            .expect("stopped service must reject PKCE auth");
-        assert!(err.contains(super::ERR_SERVICE_NOT_RUNNING));
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cfg =
-            etlp_config::Config::with_defaults(dir.path().join("config.toml"));
-        let reqwest_client =
-            reqwest::Client::builder().build().expect("client");
-        let dl = etlp_download::DownloadManager::new(
-            dir.path().to_path_buf(),
-            0,
-            etlp_download::DEFAULT_MAX_CONCURRENT,
-            etlp_download::DEFAULT_MAX_PER_DOMAIN,
-            reqwest_client,
-        );
-        let http = etlp_net::HttpClientBuilder::new()
-            .build()
-            .expect("http client");
-        let app_state = std::sync::Arc::new(etlp_server::AppState::new(
-            cfg,
-            dl,
-            http,
-            dir.path().to_path_buf(),
-        ));
-        {
-            let mut slot = gui.app_state.lock().unwrap();
-            *slot = Some(app_state.clone());
-        }
-        gui.port.store(58_123, std::sync::atomic::Ordering::Release);
-        gui.running
-            .store(true, std::sync::atomic::Ordering::Release);
-
-        let (_st, pkce_state, redirect_uri, auth_url) =
-            super::prepare_trakt_pkce_auth(&gui, "cid_1", 58_000)
-                .expect("running service should prepare PKCE auth");
-        assert_eq!(redirect_uri, "http://localhost:58123/trakt_auth");
-        assert!(auth_url.starts_with("https://auth.trakt.tv/oauth/authorize?"));
-        assert!(auth_url.contains("client_id=cid_1"));
-        assert!(auth_url.contains("code_challenge_method=S256"));
-        assert!(auth_url.contains(&format!("state={pkce_state}")));
-
-        let pending = app_state
-            .take_trakt_pkce(&pkce_state)
-            .expect("registered PKCE state must be retrievable");
-        assert_eq!(pending.redirect_uri, "http://localhost:58123/trakt_auth");
-        assert_eq!(pending.code_verifier.len(), 43);
-        assert!(app_state.take_trakt_pkce(&pkce_state).is_none());
     }
 
     async fn spawn_mock_http(router: axum::Router) -> String {
@@ -8608,6 +10492,7 @@ mod tests {
         .expect("resolve via meta");
         assert_eq!(win_target.filename, "Kiseki-portable-x64-0.4.0.zip");
         assert_eq!(win_target.expected_sha256, "c".repeat(64));
+        assert_eq!(win_target.expected_size, Some(4096));
 
         // No meta for this platform: even though the Kiseki asset itself
         // exists, an unverified download (no SHA-256) is refused.
@@ -8994,6 +10879,14 @@ mod tests {
         let mut bad = good.clone();
         bad.size = Some(0);
         assert!(super::validate_update_meta(&bad, &expected).is_err());
+        // Over the absolute download cap rejects even with a
+        // well-formed digest; exactly at the cap still passes.
+        let mut bad = good.clone();
+        bad.size = Some(super::MAX_UPDATE_DOWNLOAD_BYTES + 1);
+        assert!(super::validate_update_meta(&bad, &expected).is_err());
+        let mut at_cap = good.clone();
+        at_cap.size = Some(super::MAX_UPDATE_DOWNLOAD_BYTES);
+        assert!(super::validate_update_meta(&at_cap, &expected).is_ok());
         // Missing/malformed SHA-256 rejects, never downgrades.
         let mut bad = good.clone();
         bad.sha256 = None;
@@ -9098,6 +10991,7 @@ mod tests {
             &format!("{base}/asset.zip"),
             &ok_path,
             Some(&expected),
+            Some(payload.len() as u64),
             |_, _| {},
         )
         .await
@@ -9110,6 +11004,7 @@ mod tests {
             &format!("{base}/asset.zip"),
             &bad_path,
             Some(&wrong),
+            Some(payload.len() as u64),
             |_, _| {},
         )
         .await
@@ -9118,6 +11013,278 @@ mod tests {
         assert!(
             !bad_path.exists(),
             "corrupt downloaded file must be deleted"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn download_refuses_symlink_dest_without_truncating_target() {
+        // A symlink planted at the predictable staging dest
+        // must fail (create_new), never truncate through the
+        // link to the victim file.
+        let payload = b"etlp-verified-release-bytes";
+        let base = spawn_mock_http(axum::Router::new().route(
+            "/asset.zip",
+            axum::routing::get(|| async { payload.as_slice() }),
+        ))
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, b"keep me").expect("write victim");
+        let dest = dir.path().join("asset.zip");
+        std::os::unix::fs::symlink(&victim, &dest).expect("plant symlink");
+        let client = reqwest::Client::builder().build().expect("reqwest");
+        super::download_to_path_with_sha256(
+            &client,
+            &format!("{base}/asset.zip"),
+            &dest,
+            None,
+            None,
+            |_, _| {},
+        )
+        .await
+        .expect_err("symlink dest must be refused");
+        assert_eq!(
+            std::fs::read(&victim).expect("read victim"),
+            b"keep me",
+            "victim must not be truncated through the link"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_enforces_declared_size_cap_and_removes_dest() {
+        // Content-Length over the declared size: refused up
+        // front, dest never created.
+        let payload = b"etlp-verified-release-bytes";
+        let base = spawn_mock_http(axum::Router::new().route(
+            "/asset.zip",
+            axum::routing::get(|| async { payload.as_slice() }),
+        ))
+        .await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = reqwest::Client::builder().build().expect("reqwest");
+
+        let over_path = dir.path().join("over.zip");
+        let err = super::download_to_path_with_sha256(
+            &client,
+            &format!("{base}/asset.zip"),
+            &over_path,
+            None,
+            Some(10),
+            |_, _| {},
+        )
+        .await
+        .expect_err("content-length over the cap must fail");
+        assert!(err.contains("exceeds limit"), "unexpected error: {err}");
+        assert!(!over_path.exists(), "over-cap dest must not remain");
+
+        // Declared size larger than the body: final exact-size
+        // check fails and removes the short file.
+        let short_path = dir.path().join("short.zip");
+        let err = super::download_to_path_with_sha256(
+            &client,
+            &format!("{base}/asset.zip"),
+            &short_path,
+            None,
+            Some(4096),
+            |_, _| {},
+        )
+        .await
+        .expect_err("short body must fail the exact-size check");
+        assert!(err.contains("size mismatch"), "unexpected error: {err}");
+        assert!(!short_path.exists(), "short dest must be removed");
+    }
+
+    #[tokio::test]
+    async fn download_aborts_chunked_body_past_cap_and_removes_dest() {
+        // No Content-Length to pre-check: a chunked body that
+        // grows past the declared size mid-stream must abort
+        // and remove the partial file. Raw TCP because the axum
+        // mock always frames a known-length body.
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind chunked mock");
+        let addr = listener.local_addr().expect("mock addr");
+        tokio::spawn(async move {
+            let (mut socket, _) =
+                listener.accept().await.expect("accept download");
+            // Drain the request head before responding.
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let read = socket.read(&mut buf).await.expect("read request");
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buf[..read]);
+            }
+            // Two 16-byte chunks against a 20-byte cap: the
+            // second chunk crosses it.
+            let response = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "transfer-encoding: chunked\r\n",
+                "connection: close\r\n",
+                "\r\n",
+                "10\r\n0123456789abcdef\r\n",
+                "10\r\n0123456789abcdef\r\n",
+                "0\r\n\r\n",
+            );
+            socket
+                .write_all(response.as_bytes())
+                .await
+                .expect("write chunked response");
+        });
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("asset.zip");
+        let client = reqwest::Client::builder().build().expect("reqwest");
+        let err = super::download_to_path_with_sha256(
+            &client,
+            &format!("http://{addr}/asset.zip"),
+            &dest,
+            None,
+            Some(20),
+            |_, _| {},
+        )
+        .await
+        .expect_err("chunked body past the cap must fail");
+        assert!(err.contains("exceeds limit"), "unexpected error: {err}");
+        assert!(!dest.exists(), "partial over-cap dest must be removed");
+    }
+
+    #[test]
+    fn extract_zip_enforces_entry_and_expanded_size_caps() {
+        // Build a real zip: two stored entries, 8 + 8 bytes.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let zip_path = dir.path().join("update.zip");
+        {
+            let file = etlp_core::open_regular_file_with_options(
+                &zip_path,
+                std::fs::OpenOptions::new().create_new(true).write(true),
+            )
+            .expect("create zip");
+            let mut writer = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for name in ["a.txt", "sub/b.txt"] {
+                writer.start_file(name, options).expect("start entry");
+                writer.write_all(b"12345678").expect("write entry");
+            }
+            writer.finish().expect("finish zip");
+        }
+
+        // Within limits: both entries land intact.
+        let out = dir.path().join("out-ok");
+        super::extract_zip_with_limits(&zip_path, &out, 10, 1024, |_, _| {})
+            .expect("extract within limits");
+        assert_eq!(
+            std::fs::read(out.join("a.txt")).expect("read a"),
+            b"12345678"
+        );
+        assert_eq!(
+            std::fs::read(out.join("sub").join("b.txt")).expect("read b"),
+            b"12345678"
+        );
+
+        // Entry-count cap: 2 entries against a limit of 1.
+        let err = super::extract_zip_with_limits(
+            &zip_path,
+            &dir.path().join("out-entries"),
+            1,
+            1024,
+            |_, _| {},
+        )
+        .expect_err("entry count over the cap must fail");
+        assert!(err.contains("entries"), "unexpected error: {err}");
+
+        // Expanded-size cap: 16 bytes total against a budget of
+        // 12 — the second entry crosses the shared budget.
+        let err = super::extract_zip_with_limits(
+            &zip_path,
+            &dir.path().join("out-size"),
+            10,
+            12,
+            |_, _| {},
+        )
+        .expect_err("expanded size over the cap must fail");
+        assert!(err.contains("size limit"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn copy_zip_entry_capped_charges_shared_budget() {
+        // The streamed accounting itself (headers can understate
+        // an entry): copying past the remaining budget errors,
+        // copying within it deducts exactly.
+        let mut budget = 10u64;
+        let mut out: Vec<u8> = Vec::new();
+        let copied = super::copy_zip_entry_capped(
+            &mut std::io::Cursor::new(b"123456".to_vec()),
+            &mut out,
+            &mut budget,
+        )
+        .expect("within budget");
+        assert_eq!(copied, 6);
+        assert_eq!(budget, 4);
+        super::copy_zip_entry_capped(
+            &mut std::io::Cursor::new(b"12345".to_vec()),
+            &mut out,
+            &mut budget,
+        )
+        .expect_err("past the remaining budget must fail");
+    }
+
+    #[test]
+    fn update_staging_dir_is_unpredictable_and_never_resets_existing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().join("update");
+        // A pre-existing tree at the old predictable name must
+        // survive staging creation untouched (no reset delete).
+        let planted = base.join("kiseki-update");
+        std::fs::create_dir_all(&planted).expect("plant old tree");
+        std::fs::write(planted.join("keep.txt"), b"keep").expect("plant file");
+
+        let first =
+            super::create_update_staging_dir_in(&base).expect("staging 1");
+        let second =
+            super::create_update_staging_dir_in(&base).expect("staging 2");
+        assert_ne!(first.path(), second.path(), "staging names must differ");
+        assert_eq!(first.path().parent(), Some(base.as_path()));
+        assert_eq!(
+            std::fs::read(planted.join("keep.txt")).expect("planted intact"),
+            b"keep"
+        );
+
+        // Drop cleans only the staging dir it created.
+        let first_path = first.path().to_owned();
+        drop(first);
+        assert!(!first_path.exists());
+        assert!(second.path().exists());
+        assert!(planted.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn update_staging_dir_refuses_symlink_base_without_touching_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let victim = dir.path().join("victim");
+        std::fs::create_dir_all(&victim).expect("victim dir");
+        std::fs::write(victim.join("keep.txt"), b"keep").expect("victim file");
+        let base = dir.path().join("update");
+        std::os::unix::fs::symlink(&victim, &base).expect("plant symlink");
+
+        super::create_update_staging_dir_in(&base)
+            .expect_err("symlink staging base must be refused");
+        // Nothing created or deleted inside the link target.
+        assert_eq!(
+            std::fs::read(victim.join("keep.txt")).expect("victim intact"),
+            b"keep"
+        );
+        assert_eq!(
+            std::fs::read_dir(&victim).expect("list victim").count(),
+            1,
+            "no staging dir may be created through the symlink"
         );
     }
 
@@ -9146,6 +11313,7 @@ mod tests {
                 },
             }],
             bangumi_diagnostic: None,
+            playback: None,
         }
     }
 
@@ -9665,7 +11833,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_trakt_device_auth_signals_poll_and_bumps_epoch() {
-        let state = super::GuiState::default();
+        let state = super::GuiState::new_for_test();
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         if let Ok(mut session) = state.trakt_auth_session.lock() {
             session.cancel = Some(tx);
@@ -9680,6 +11848,1826 @@ mod tests {
         // The slot is drained, so a repeated cancel is a harmless bump.
         assert_eq!(super::cancel_trakt_device_auth_task(&state), 2);
         assert_eq!(state.trakt_auth_epoch.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn trakt_unknown_baseline_preserves_until_effective_id_changes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            super::trakt_unknown_baseline_state(dir.path(), "client-a")
+                .expect("missing marker is known"),
+            super::TraktBaselineOutcome::Known
+        );
+        super::record_trakt_unknown_baseline(dir.path(), "client-a")
+            .expect("record baseline");
+        assert_eq!(
+            super::trakt_unknown_baseline_state(dir.path(), "client-a")
+                .expect("preserve opaque baseline"),
+            super::TraktBaselineOutcome::Preserve
+        );
+        assert!(super::trakt_unknown_baseline_path(dir.path()).is_file());
+        assert_eq!(
+            super::trakt_unknown_baseline_state(dir.path(), "client-b")
+                .expect("retire stale baseline"),
+            super::TraktBaselineOutcome::ChangedFromUnknown
+        );
+        assert!(
+            super::trakt_unknown_baseline_path(dir.path()).is_file(),
+            "state probe must leave marker cleanup to a successful reconcile"
+        );
+    }
+
+    #[test]
+    fn trakt_unknown_baseline_sentinel_and_unreadable_marker_fail_safe() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        super::record_trakt_unknown_baseline_sentinel(dir.path())
+            .expect("record sentinel");
+        assert_eq!(
+            super::trakt_unknown_baseline_state(dir.path(), "client-a")
+                .expect("promote sentinel"),
+            super::TraktBaselineOutcome::Preserve
+        );
+        assert_eq!(
+            super::trakt_unknown_baseline_state(dir.path(), "client-a")
+                .expect("preserve recorded id"),
+            super::TraktBaselineOutcome::Preserve
+        );
+        assert_eq!(
+            super::trakt_unknown_baseline_state(dir.path(), "client-b")
+                .expect("retire on change"),
+            super::TraktBaselineOutcome::ChangedFromUnknown
+        );
+        // An unreadable marker must fail safe and preserve the token without
+        // binding it to a guessed ID.
+        std::fs::remove_file(super::trakt_unknown_baseline_path(dir.path()))
+            .expect("remove recorded marker");
+        std::fs::create_dir(super::trakt_unknown_baseline_path(dir.path()))
+            .expect("marker dir");
+        assert_eq!(
+            super::trakt_unknown_baseline_state(dir.path(), "client-b")
+                .expect("unreadable marker preserves"),
+            super::TraktBaselineOutcome::Preserve
+        );
+    }
+
+    /// Non-regular-file closure: a FIFO marker must fail safe
+    /// (`Preserve`, baseline unknown) promptly — these reads
+    /// run under the config lock, where a bare read would
+    /// wedge every config operation. Thread + timeout so a
+    /// regression fails instead of hanging the suite.
+    #[cfg(unix)]
+    #[test]
+    fn trakt_unknown_baseline_fifo_marker_fails_safe_without_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let marker = super::trakt_unknown_baseline_path(dir.path());
+        let status = std::process::Command::new("mkfifo")
+            .arg(&marker)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo {}", marker.display());
+        let cfg_dir = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send((
+                super::trakt_unknown_baseline_state(&cfg_dir, "client-b"),
+                super::trakt_baseline_is_known(&cfg_dir),
+            ));
+        });
+        let (state, known) = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("marker read blocked (FIFO regression?)");
+        assert_eq!(
+            state.expect("FIFO marker preserves"),
+            super::TraktBaselineOutcome::Preserve
+        );
+        assert!(!known, "FIFO marker means baseline unknown");
+        assert!(
+            !marker.is_file(),
+            "FIFO marker must not be promoted or replaced by a probe"
+        );
+    }
+
+    #[test]
+    fn materialized_default_config_records_sentinel_and_blocks_publish_on_marker_failure()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let template = "[server]\nlisten_port = 58000\n";
+        super::write_default_config_with_template(
+            &path,
+            template,
+            super::DefaultConfigIntent::MaterializeMissing,
+        )
+        .expect("write default config");
+        assert!(path.is_file());
+        let cfg = etlp_config::Config::load_file(&path).expect("load config");
+        // Fresh template carries the Trakt wildcard explicitly, so
+        // the materialized file does not load as disabled (missing
+        // `enable_host` in an existing config means disabled).
+        assert_eq!(cfg.trakt.enable_host, ".");
+        let next = super::effective_trakt_client_id(&cfg);
+        assert_eq!(
+            super::trakt_unknown_baseline_state(dir.path(), &next)
+                .expect("promote sentinel"),
+            super::TraktBaselineOutcome::Preserve
+        );
+
+        // A marker that cannot be written must prevent publishing the default
+        // config so a later reconcile cannot mistake it for a known baseline
+        // and delete a pre-existing token. `write_config_str` creates parent
+        // directories, so place a regular file where the config directory
+        // should be: `create_dir_all` then fails with AlreadyExists (never the
+        // PermissionDenied elevation fallback).
+        let blocked = tempfile::tempdir().expect("blocked dir");
+        let blocked_dir = blocked.path().join("missing");
+        std::fs::write(&blocked_dir, b"not a directory")
+            .expect("blocking file");
+        let blocked_cfg = blocked_dir.join("config.toml");
+        assert!(
+            super::write_default_config_with_template(
+                &blocked_cfg,
+                template,
+                super::DefaultConfigIntent::MaterializeMissing,
+            )
+            .is_err()
+        );
+        assert!(
+            !blocked_cfg.exists(),
+            "config must not be published without the unknown-baseline marker"
+        );
+        assert!(blocked_dir.is_file(), "blocking file must remain untouched");
+    }
+
+    #[test]
+    fn materializing_default_config_adopts_just_appeared_config() {
+        // Stage the race deterministically: the caller's existence
+        // check saw no config and fixed the materializing intent,
+        // then a config appeared during the template read / gate,
+        // before the publish. The write must honor the caller's
+        // intent rather than re-measuring existence (which now
+        // sees the appeared file and would flip to an ordinary
+        // overwrite with no sentinel): the appeared config is
+        // adopted byte-identical and the sentinel is recorded so
+        // Trakt reconciliation treats provenance as unknown.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let appeared = "[trakt]\nclient_id = \"client-a\"\n";
+        std::fs::write(&path, appeared).expect("write appeared config");
+        super::write_default_config_with_template(
+            &path,
+            "[server]\nlisten_port = 58000\n",
+            super::DefaultConfigIntent::MaterializeMissing,
+        )
+        .expect("adopt appeared config");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read adopted"),
+            appeared,
+            "just-appeared config must not be overwritten by defaults"
+        );
+        assert!(super::trakt_unknown_baseline_path(dir.path()).is_file());
+
+        // The reset path (config existed at entry) still overwrites,
+        // and stamps the fresh Trakt wildcard when the template
+        // does not specify `enable_host`.
+        super::write_default_config_with_template(
+            &path,
+            "[server]\nlisten_port = 58000\n",
+            super::DefaultConfigIntent::OverwriteExisting,
+        )
+        .expect("reset overwrites existing config");
+        let cfg = etlp_config::Config::load_file(&path).expect("load reset");
+        assert_eq!(cfg.trakt.enable_host, ".");
+        assert!(cfg.trakt.client_id.is_empty());
+    }
+
+    #[test]
+    fn fresh_template_stamp_respects_explicit_trakt_enable_host() {
+        // Explicit values in a fresh template — including disabled
+        // ("") — are respected; only a missing field/section gets
+        // the fresh "." wildcard.
+        for (template, expected) in [
+            ("[trakt]\nenable_host = \"\"\n", ""),
+            ("[trakt]\nenable_host = \"emby.example\"\n", "emby.example"),
+            ("[trakt]\nclient_id = \"client-a\"\n", "."),
+            ("[server]\nlisten_port = 58000\n", "."),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("config.toml");
+            super::write_default_config_with_template(
+                &path,
+                template,
+                super::DefaultConfigIntent::MaterializeMissing,
+            )
+            .expect("write fresh template");
+            let cfg =
+                etlp_config::Config::load_file(&path).expect("load fresh");
+            assert_eq!(cfg.trakt.enable_host, expected, "{template:?}");
+        }
+    }
+
+    #[test]
+    fn switch_trakt_to_builtin_only_changes_a_custom_client_id() {
+        // Already-built-in (empty/whitespace custom ID) is a
+        // credential no-op: the valid built-in token must survive.
+        assert!(!super::trakt_switch_to_builtin_changes_client_id(""));
+        assert!(!super::trakt_switch_to_builtin_changes_client_id("   "));
+        assert!(super::trakt_switch_to_builtin_changes_client_id("client-a"));
+        assert!(super::trakt_switch_to_builtin_changes_client_id(
+            " client-a "
+        ));
+    }
+
+    #[test]
+    fn clear_trakt_credentials_aborts_before_secret_on_client_id_failure() {
+        use std::cell::RefCell;
+
+        // client_id patch fails: client_secret must never be
+        // attempted, or the surviving custom app loses the
+        // secret its token refresh needs.
+        let calls = RefCell::new(Vec::new());
+        let (cleared, errors) =
+            super::clear_trakt_custom_credentials(true, |key| {
+                calls.borrow_mut().push(key.to_owned());
+                Err("disk full".to_owned())
+            });
+        assert!(!cleared);
+        assert_eq!(calls.borrow().as_slice(), ["client_id"]);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("trakt.client_id"));
+
+        // Both succeed, in order.
+        let calls = RefCell::new(Vec::new());
+        let (cleared, errors) =
+            super::clear_trakt_custom_credentials(true, |key| {
+                calls.borrow_mut().push(key.to_owned());
+                Ok(())
+            });
+        assert!(cleared);
+        assert!(errors.is_empty());
+        assert_eq!(calls.borrow().as_slice(), ["client_id", "client_secret"]);
+
+        // client_secret fails after the ID cleared: still
+        // reports cleared so the caller drops the old token.
+        let (cleared, errors) =
+            super::clear_trakt_custom_credentials(true, |key| {
+                if key == "client_secret" {
+                    Err("disk full".to_owned())
+                } else {
+                    Ok(())
+                }
+            });
+        assert!(cleared);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("trakt.client_secret"));
+
+        // Already-built-in: only the leftover secret is cleared.
+        let calls = RefCell::new(Vec::new());
+        let (cleared, errors) =
+            super::clear_trakt_custom_credentials(false, |key| {
+                calls.borrow_mut().push(key.to_owned());
+                Ok(())
+            });
+        assert!(!cleared);
+        assert!(errors.is_empty());
+        assert_eq!(calls.borrow().as_slice(), ["client_secret"]);
+    }
+
+    #[test]
+    fn trakt_switch_default_config_intent_only_materializes_missing() {
+        // Missing: materialize (sentinel + create-new adoption).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        assert_eq!(
+            super::trakt_switch_default_config_intent(dir.path()),
+            Some(super::DefaultConfigIntent::MaterializeMissing)
+        );
+
+        // Present regular file: no default write at all; the
+        // switch reads and patches this config.
+        std::fs::write(&path, "[trakt]\nclient_id = \"client-a\"\n")
+            .expect("write config");
+        assert_eq!(super::trakt_switch_default_config_intent(dir.path()), None);
+
+        // Invalid shape (a directory): the switch never
+        // overwrites, so still no default write; the subsequent
+        // load fails closed on it, with no sentinel recorded.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::create_dir(&path).expect("config directory");
+        assert_eq!(super::trakt_switch_default_config_intent(dir.path()), None);
+        assert!(super::load_or_default_config(dir.path()).is_err());
+        assert!(!super::trakt_unknown_baseline_path(dir.path()).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trakt_switch_loop_never_overwrites_but_dangling_materializes() {
+        use std::os::unix::fs::symlink;
+
+        // A symlink loop is present but invalid, yet `exists()`
+        // follows the link and reports it absent. The switch
+        // must not write over it (nor sentinel-mark it as
+        // fresh): no intent, the subsequent load fails closed,
+        // and both links are left untouched.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let other = dir.path().join("other.toml");
+        symlink(&other, &path).expect("loop link a");
+        symlink(&path, &other).expect("loop link b");
+        assert!(!path.exists(), "a symlink loop looks absent to exists()");
+        assert_eq!(super::trakt_switch_default_config_intent(dir.path()), None);
+        assert!(super::load_or_default_config(dir.path()).is_err());
+        assert!(
+            !super::trakt_unknown_baseline_path(dir.path()).exists(),
+            "an invalid shape must not be sentinel-marked as fresh"
+        );
+        assert_eq!(
+            std::fs::read_link(&path).expect("loop link a intact"),
+            other,
+            "the switch must not replace the link"
+        );
+        assert_eq!(
+            std::fs::read_link(&other).expect("loop link b intact"),
+            path,
+            "the switch must not replace the link target"
+        );
+
+        // A dangling symlink is the opposite shape: also absent
+        // to `exists()`, but `config_presence` classifies it
+        // Missing, so it keeps the materializing intent that
+        // seeds its target.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        symlink("sub/real.toml", &path).expect("dangling symlink");
+        assert!(!path.exists());
+        assert_eq!(
+            super::trakt_switch_default_config_intent(dir.path()),
+            Some(super::DefaultConfigIntent::MaterializeMissing)
+        );
+
+        // A dangling chain ending at a missing target is
+        // likewise Missing: materializing seeds the end of the
+        // chain, keeping every link.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        symlink("middle.toml", &path).expect("dangling chain link a");
+        symlink("sub/real.toml", dir.path().join("middle.toml"))
+            .expect("dangling chain link b");
+        assert!(!path.exists());
+        assert_eq!(
+            super::trakt_switch_default_config_intent(dir.path()),
+            Some(super::DefaultConfigIntent::MaterializeMissing)
+        );
+    }
+
+    #[test]
+    fn load_config_for_reload_presence_shapes() {
+        // Missing: error (reload never falls back to defaults),
+        // and nothing is materialized.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = super::load_config_for_reload(dir.path())
+            .expect_err("missing config must not reload");
+        assert!(
+            err.contains("no config file found"),
+            "unexpected error: {err}"
+        );
+        assert!(!dir.path().join("config.toml").exists());
+
+        // Present regular file: loads.
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[emby]\nplayer = \"iina\"\n",
+        )
+        .expect("write config");
+        assert_eq!(
+            super::load_config_for_reload(dir.path())
+                .expect("reload present config")
+                .emby
+                .player,
+            "iina"
+        );
+
+        // Directory at the config path: Invalid errors without a
+        // bare read, never defaults.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("config.toml"))
+            .expect("config directory");
+        let err = super::load_config_for_reload(dir.path())
+            .expect_err("directory config must not reload");
+        assert!(
+            err.contains("not a regular file"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_config_for_reload_fifo_errors_without_blocking() {
+        // Reload holds `config_lock`: a FIFO at the config path
+        // previously blocked the bare `load_file` open forever,
+        // deadlocking every config operation. It must error
+        // promptly via the presence check. Run on a thread with
+        // a timeout so a regression fails instead of hanging.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("config.toml");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo {}", fifo.display());
+
+        let dir_path = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(super::load_config_for_reload(&dir_path));
+        });
+        let err = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("reload blocked (FIFO read regression?)")
+            .expect_err("FIFO config must not reload");
+        assert!(
+            err.contains("not a regular file"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn load_or_default_config_does_not_materialize_missing_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        super::load_or_default_config(dir.path()).expect("defaults");
+        assert!(!dir.path().join("config.toml").exists());
+        assert!(!super::trakt_unknown_baseline_path(dir.path()).exists());
+    }
+
+    #[tokio::test]
+    async fn config_materialization_helper_keeps_legacy_token_unbound_without_host_dirs()
+     {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let data_dir = tempfile::tempdir().expect("data dir");
+        std::fs::write(
+            cfg_dir.path().join("config.toml"),
+            "[trakt]\nclient_id = \"client-a\"\n",
+        )
+        .expect("write config");
+        let token_path =
+            data_dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        let legacy = serde_json::json!({
+            "access_token": "acc",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "ref",
+            "created_at": 1
+        });
+        std::fs::write(
+            &token_path,
+            serde_json::to_string(&legacy).expect("json"),
+        )
+        .expect("write token");
+        let state = super::GuiState::new_for_test();
+        let (config, cleanup) = super::load_or_create_config_with_state_at(
+            &state,
+            cfg_dir.path(),
+            data_dir.path(),
+        )
+        .await
+        .expect("materialize + reconcile");
+        assert!(cleanup.is_none());
+        assert_eq!(config.trakt.client_id, "client-a");
+        // Never bind without refresh proof (see
+        // known_baseline_never_binds_legacy_token).
+        assert_eq!(etlp_sync::trakt::token_client_id_at(&token_path), None);
+    }
+
+    #[test]
+    fn sync_trakt_effective_client_id_cancels_active_poll_even_without_token() {
+        let state = super::GuiState::new_for_test();
+        {
+            let mut slot = state
+                .trakt_effective_client_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Some("client-a".to_owned());
+        }
+        let pending = super::TraktPendingAuth {
+            epoch: 0,
+            user_code: "ABCD-1234".to_owned(),
+            verification_url: "https://trakt.tv/activate".to_owned(),
+            activation_url: "https://trakt.tv/activate?code=ABCD-1234"
+                .to_owned(),
+            expires_at_ms: 10_000,
+        };
+        super::set_trakt_pending_auth(&state, 7, pending);
+        assert!(super::sync_trakt_effective_client_id(&state, "client-b"));
+        assert!(super::active_trakt_pending_auth_at(&state, 9_999).is_none());
+        let epoch = state.trakt_auth_epoch.load(Ordering::Acquire);
+        assert!(epoch >= 1);
+        // Repeating the same effective ID must not bump the epoch again.
+        assert!(!super::sync_trakt_effective_client_id(&state, "client-b"));
+        assert_eq!(state.trakt_auth_epoch.load(Ordering::Acquire), epoch);
+    }
+
+    #[tokio::test]
+    async fn missing_config_probe_preserves_bound_token_until_config_present() {
+        // Config moved/deleted, then a status probe runs before
+        // materialization: `load_or_default_config` yields
+        // in-memory defaults (effective ID guessed as the
+        // built-in, simulated here by `builtin-guess`) and no
+        // unknown-baseline sentinel exists, so reconciliation
+        // must not delete the token bound to the missing
+        // config's custom ID — restoring the config has to
+        // recover it. Once a config file is present the same
+        // mismatch is authoritative and invalidates as before.
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let token_path =
+            data_dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        let token = serde_json::json!({
+            "access_token": "acc",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "ref",
+            "created_at": 1,
+            "client_id": "custom-id"
+        });
+        std::fs::write(
+            &token_path,
+            serde_json::to_string(&token).expect("json"),
+        )
+        .expect("write token");
+        let state = super::GuiState::new_for_test();
+        let mut config = super::load_or_default_config(cfg_dir.path())
+            .expect("in-memory defaults for missing config");
+        config.trakt.client_id = "builtin-guess".to_owned();
+
+        super::reconcile_trakt_client_id_at(
+            &state,
+            &config,
+            cfg_dir.path(),
+            &token_path,
+        )
+        .await
+        .expect("missing config preserves token");
+        assert!(
+            token_path.is_file(),
+            "missing config must not enter the deletion branch"
+        );
+        assert_eq!(
+            etlp_sync::trakt::token_client_id_at(&token_path).as_deref(),
+            Some("custom-id")
+        );
+        assert!(
+            !cfg_dir.path().join("config.toml").exists(),
+            "probe must not materialize the config"
+        );
+        assert!(
+            !super::trakt_unknown_baseline_path(cfg_dir.path()).exists(),
+            "probe must not record a sentinel"
+        );
+        // The guessed ID must not seed the tracker either:
+        // restoring the custom config then sees no known change
+        // away from the guess.
+        assert!(
+            state
+                .trakt_effective_client_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none(),
+            "missing config must not advance the effective-ID tracker"
+        );
+
+        // Discriminating half: with a config file present, the
+        // identical bound mismatch invalidates the token.
+        std::fs::write(
+            cfg_dir.path().join("config.toml"),
+            "[trakt]\nclient_id = \"builtin-guess\"\n",
+        )
+        .expect("write config");
+        super::reconcile_trakt_client_id_at(
+            &state,
+            &config,
+            cfg_dir.path(),
+            &token_path,
+        )
+        .await
+        .expect("present config reconciles");
+        assert!(
+            !token_path.exists(),
+            "present config with a mismatched bound token invalidates it"
+        );
+    }
+
+    #[tokio::test]
+    async fn preserve_baseline_validates_bound_token_instead_of_wedging() {
+        // A bound token whose ID differs from the materialized
+        // baseline must be invalidated under `Preserve` too:
+        // returning early left it in place forever, permanently
+        // disconnected with no reconcile path to clean it up. The
+        // one exception is no effective ID at all, where the bound
+        // token is preserved for a restored custom config.
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let token_path =
+            data_dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        let write_bound = |client_id: &str| {
+            let token = serde_json::json!({
+                "access_token": "acc",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "refresh_token": "ref",
+                "created_at": 1,
+                "client_id": client_id
+            });
+            std::fs::write(
+                &token_path,
+                serde_json::to_string(&token).expect("json"),
+            )
+            .expect("write token");
+        };
+        let state = super::GuiState::new_for_test();
+        let mut config = etlp_config::Config::with_defaults(
+            cfg_dir.path().join("config.toml"),
+        );
+
+        // No effective ID (empty baseline, no custom ID; a built-in
+        // ID baked into a test build would make this a mismatch
+        // invalidation instead, so only stage it when absent).
+        if !etlp_config::TraktSection::has_builtin_client_id() {
+            write_bound("client-old");
+            super::record_trakt_unknown_baseline(cfg_dir.path(), "")
+                .expect("record empty baseline");
+            config.trakt.client_id = String::new();
+            super::reconcile_trakt_token_at_with_baseline(
+                &state,
+                &config,
+                &token_path,
+                Some(cfg_dir.path()),
+            )
+            .await
+            .expect("preserve bound token with no effective id");
+            assert!(token_path.is_file());
+            assert_eq!(
+                etlp_sync::trakt::token_client_id_at(&token_path).as_deref(),
+                Some("client-old")
+            );
+        }
+
+        // Bound mismatch under a concrete baseline: invalidated,
+        // marker retained (a later unbound token still gets
+        // unknown-baseline protection).
+        write_bound("client-old");
+        super::record_trakt_unknown_baseline(cfg_dir.path(), "client-a")
+            .expect("record baseline");
+        config.trakt.client_id = "client-a".to_owned();
+        super::reconcile_trakt_token_at_with_baseline(
+            &state,
+            &config,
+            &token_path,
+            Some(cfg_dir.path()),
+        )
+        .await
+        .expect("validate bound token under preserve baseline");
+        assert!(
+            !token_path.exists(),
+            "mismatched bound token must not wedge under Preserve"
+        );
+        assert!(super::trakt_unknown_baseline_path(cfg_dir.path()).is_file());
+
+        // Bound match under the baseline: kept.
+        write_bound("client-a");
+        super::reconcile_trakt_token_at_with_baseline(
+            &state,
+            &config,
+            &token_path,
+            Some(cfg_dir.path()),
+        )
+        .await
+        .expect("keep bound token matching baseline");
+        assert!(token_path.is_file());
+    }
+
+    #[tokio::test]
+    async fn unknown_baseline_never_binds_legacy_token_and_restore_revives_it()
+    {
+        // P1: binding a legacy token to the materialized baseline
+        // without refresh proof misattributes it; restoring the
+        // original config then deleted a still-valid token. The
+        // token must stay unbound under the baseline, survive the
+        // restore (ChangedFromUnknown), and only settle provenance
+        // once a bound token for the restored ID exists (refresh
+        // rotation / re-auth), which clears the marker.
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let token_path =
+            data_dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        let legacy = serde_json::json!({
+            "access_token": "acc",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "ref",
+            "created_at": 1
+        });
+        std::fs::write(
+            &token_path,
+            serde_json::to_string(&legacy).expect("json"),
+        )
+        .expect("write token");
+        super::record_trakt_unknown_baseline(cfg_dir.path(), "client-a")
+            .expect("record baseline");
+        let state = super::GuiState::new_for_test();
+        let mut config = etlp_config::Config::with_defaults(
+            cfg_dir.path().join("config.toml"),
+        );
+        config.trakt.client_id = "client-a".to_owned();
+        super::reconcile_trakt_token_at_with_baseline(
+            &state,
+            &config,
+            &token_path,
+            Some(cfg_dir.path()),
+        )
+        .await
+        .expect("preserve legacy token unbound");
+        assert!(token_path.is_file());
+        assert_eq!(
+            etlp_sync::trakt::token_client_id_at(&token_path),
+            None,
+            "unknown baseline must not bind without refresh proof"
+        );
+
+        // Restore the original config (client-b minted the token):
+        // kept unbound, marker retained until provenance settles.
+        config.trakt.client_id = "client-b".to_owned();
+        super::reconcile_trakt_token_at_with_baseline(
+            &state,
+            &config,
+            &token_path,
+            Some(cfg_dir.path()),
+        )
+        .await
+        .expect("restore must not delete the legacy token");
+        assert!(token_path.is_file());
+        assert_eq!(etlp_sync::trakt::token_client_id_at(&token_path), None);
+        assert!(super::trakt_unknown_baseline_path(cfg_dir.path()).is_file());
+
+        // Refresh rotation under client-b binds the token; the next
+        // reconcile sees a bound match and clears the marker.
+        let rotated = serde_json::json!({
+            "access_token": "acc2",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "ref2",
+            "created_at": 2,
+            "client_id": "client-b"
+        });
+        std::fs::write(
+            &token_path,
+            serde_json::to_string(&rotated).expect("json"),
+        )
+        .expect("write rotated token");
+        super::reconcile_trakt_token_at_with_baseline(
+            &state,
+            &config,
+            &token_path,
+            Some(cfg_dir.path()),
+        )
+        .await
+        .expect("bound match settles provenance");
+        assert!(token_path.is_file());
+        assert!(!super::trakt_unknown_baseline_path(cfg_dir.path()).exists());
+    }
+
+    #[tokio::test]
+    async fn known_baseline_never_binds_legacy_token() {
+        // Offline-edited / restored config with no unknown-baseline
+        // marker: binding the legacy token to the effective ID
+        // without refresh proof would misattribute it, and
+        // restoring the minting ID would then delete it. It must
+        // stay unbound under every ID until refresh rotation.
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let token_path =
+            data_dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        let legacy = serde_json::json!({
+            "access_token": "acc",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "ref",
+            "created_at": 1
+        });
+        std::fs::write(
+            &token_path,
+            serde_json::to_string(&legacy).expect("json"),
+        )
+        .expect("write token");
+        let state = super::GuiState::new_for_test();
+        let mut config = etlp_config::Config::with_defaults(
+            cfg_dir.path().join("config.toml"),
+        );
+        for client_id in ["client-b", "client-a"] {
+            config.trakt.client_id = client_id.to_owned();
+            super::reconcile_trakt_token_at_with_baseline(
+                &state,
+                &config,
+                &token_path,
+                Some(cfg_dir.path()),
+            )
+            .await
+            .expect("known baseline keeps legacy token unbound");
+            assert!(token_path.is_file());
+            assert_eq!(
+                etlp_sync::trakt::token_client_id_at(&token_path),
+                None,
+                "known baseline must not bind without refresh proof"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn known_client_id_change_gates_legacy_token_to_previous_id() {
+        // In-process known change (hand edit + unrelated save,
+        // restore, reset): reconcile must gate the unbound
+        // legacy token to the previous ID instead of leaving it
+        // replayable under the new custom ID. It stays unbound
+        // (no binding without refresh proof) and revives under
+        // the previous ID; an explicit change back then deletes
+        // it and clears the gate.
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let token_path =
+            data_dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        let legacy = serde_json::json!({
+            "access_token": "acc",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "ref",
+            "created_at": 1
+        });
+        let write_legacy = || {
+            std::fs::write(
+                &token_path,
+                serde_json::to_string(&legacy).expect("json"),
+            )
+            .expect("write token");
+        };
+        write_legacy();
+        let state = super::GuiState::new_for_test();
+        {
+            let mut slot = state
+                .trakt_effective_client_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Some("client-a".to_owned());
+        }
+        let mut config = etlp_config::Config::with_defaults(
+            cfg_dir.path().join("config.toml"),
+        );
+        config.trakt.client_id = "client-b".to_owned();
+        super::reconcile_trakt_token_at_with_baseline(
+            &state,
+            &config,
+            &token_path,
+            Some(cfg_dir.path()),
+        )
+        .await
+        .expect("known change gates legacy token");
+        assert!(token_path.is_file(), "gated token is kept, not deleted");
+        assert_eq!(
+            etlp_sync::trakt::token_client_id_at(&token_path),
+            None,
+            "gate must not bind without refresh proof"
+        );
+        assert!(
+            !etlp_sync::trakt::token_file_usable_with(
+                &token_path,
+                "client-b",
+                true
+            ),
+            "gated token must not replay under the new ID"
+        );
+        assert!(etlp_sync::trakt::token_file_usable_with(
+            &token_path,
+            "client-a",
+            true
+        ));
+
+        // Reconciling back to the previous ID keeps the first
+        // known provenance and the token usable there.
+        config.trakt.client_id = "client-a".to_owned();
+        super::reconcile_trakt_token_at_with_baseline(
+            &state,
+            &config,
+            &token_path,
+            Some(cfg_dir.path()),
+        )
+        .await
+        .expect("restore previous ID");
+        assert!(etlp_sync::trakt::token_file_usable_with(
+            &token_path,
+            "client-a",
+            true
+        ));
+        assert!(!etlp_sync::trakt::token_file_usable_with(
+            &token_path,
+            "client-b",
+            true
+        ));
+
+        // Explicit change with successful deletion clears the
+        // gate: the same grant dropped back in is a fresh legacy
+        // token again.
+        let config_path = cfg_dir.path().join("config.toml");
+        std::fs::write(&config_path, "[trakt]\nclient_id = \"client-b\"\n")
+            .expect("write config");
+        config.trakt.client_id = "client-b".to_owned();
+        let outcome = super::apply_explicit_trakt_client_id_change(
+            &state,
+            cfg_dir.path(),
+            &config_path,
+            "client-a",
+            &config,
+            Some(&token_path),
+        )
+        .await;
+        assert!(
+            outcome.errors.is_empty(),
+            "explicit cleanup failed: {:?}",
+            outcome.errors
+        );
+        assert!(!token_path.exists());
+        write_legacy();
+        assert!(
+            etlp_sync::trakt::token_file_usable_with(
+                &token_path,
+                "client-b",
+                true
+            ),
+            "successful deletion must clear the gate"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_baseline_change_does_not_gate_legacy_token() {
+        // ChangedFromUnknown (materialized guess superseded by a
+        // restored config): the previous ID is not known
+        // provenance, so no gate — the restored minting ID must
+        // revive the token for refresh proof.
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let token_path =
+            data_dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        let legacy = serde_json::json!({
+            "access_token": "acc",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "ref",
+            "created_at": 1
+        });
+        std::fs::write(
+            &token_path,
+            serde_json::to_string(&legacy).expect("json"),
+        )
+        .expect("write token");
+        super::record_trakt_unknown_baseline(cfg_dir.path(), "client-a")
+            .expect("record baseline");
+        let state = super::GuiState::new_for_test();
+        {
+            let mut slot = state
+                .trakt_effective_client_id
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Some("client-a".to_owned());
+        }
+        let mut config = etlp_config::Config::with_defaults(
+            cfg_dir.path().join("config.toml"),
+        );
+        config.trakt.client_id = "client-b".to_owned();
+        super::reconcile_trakt_token_at_with_baseline(
+            &state,
+            &config,
+            &token_path,
+            Some(cfg_dir.path()),
+        )
+        .await
+        .expect("unknown baseline restore preserves token");
+        assert!(
+            etlp_sync::trakt::token_file_usable_with(
+                &token_path,
+                "client-b",
+                true
+            ),
+            "unknown baseline must not gate to the materialized guess"
+        );
+        assert!(super::trakt_unknown_baseline_path(cfg_dir.path()).is_file());
+    }
+
+    #[tokio::test]
+    async fn changed_unknown_baseline_keeps_marker_when_token_invalidation_fails()
+     {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let token_path =
+            data_dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        // Bound to a third ID: conflicting under the restored
+        // client-b, so invalidation (and marker retention on its
+        // failure) is what is under test. An unbound legacy token
+        // would be preserved instead (see
+        // `unknown_baseline_never_binds_legacy_token_and_restore_revives_it`).
+        let bound_other = serde_json::json!({
+            "access_token": "acc",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "ref",
+            "created_at": 1,
+            "client_id": "client-old"
+        });
+        std::fs::write(
+            &token_path,
+            serde_json::to_string(&bound_other).expect("json"),
+        )
+        .expect("write token");
+        super::record_trakt_unknown_baseline(cfg_dir.path(), "client-a")
+            .expect("record baseline");
+        let state = super::GuiState::new_for_test();
+        let mut config = etlp_config::Config::with_defaults(
+            cfg_dir.path().join("config.toml"),
+        );
+        config.trakt.client_id = "client-b".to_owned();
+
+        {
+            let Some(_lock_guard) = TokenFileLock::lock(&token_path) else {
+                eprintln!(
+                    "skipping changed_unknown_baseline test: directory permissions are not enforced (root/CAP_DAC_OVERRIDE)"
+                );
+                return;
+            };
+            let err = super::reconcile_trakt_token_at_with_baseline(
+                &state,
+                &config,
+                &token_path,
+                Some(cfg_dir.path()),
+            )
+            .await
+            .expect_err("failed token removal must surface an error");
+            assert!(!err.to_string().is_empty());
+            assert!(
+                !err.blocks_adoption,
+                "bound token binding already blocks replay; adoption need not fail"
+            );
+            assert!(token_path.is_file(), "failed cleanup must keep the token");
+            assert!(
+                super::trakt_unknown_baseline_path(cfg_dir.path()).is_file(),
+                "marker must remain until token invalidation succeeds"
+            );
+        }
+
+        super::reconcile_trakt_token_at_with_baseline(
+            &state,
+            &config,
+            &token_path,
+            Some(cfg_dir.path()),
+        )
+        .await
+        .expect("retry must invalidate the unbound token");
+        assert!(
+            !token_path.exists(),
+            "retry must delete the conflicting bound token"
+        );
+        assert!(!super::trakt_unknown_baseline_path(cfg_dir.path()).exists());
+    }
+
+    /// Restores token deletion permissions/handles on drop so a failed
+    /// assertion never leaves the tempdir locked or read-only.
+    struct TokenFileLock {
+        #[cfg(windows)]
+        file: Option<std::fs::File>,
+        #[cfg(unix)]
+        dir: std::path::PathBuf,
+        #[cfg(unix)]
+        mode: u32,
+    }
+
+    impl TokenFileLock {
+        #[cfg(windows)]
+        fn lock(path: &std::path::Path) -> Option<Self> {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            // Rust 1.86+ deletes read-only files on Windows via
+            // FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, so the readonly
+            // attribute no longer blocks `remove_file`. Hold an exclusive
+            // handle instead: `remove_file` fails with a sharing violation
+            // until the guard drops and releases it.
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(path)
+                .expect("open token file without sharing");
+            Some(Self { file: Some(file) })
+        }
+
+        #[cfg(unix)]
+        fn lock(path: &std::path::Path) -> Option<Self> {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = path.parent().expect("token parent");
+            let metadata = std::fs::metadata(dir).expect("dir metadata");
+            let original_mode = metadata.permissions().mode() & 0o7777;
+            let locked_mode = original_mode & !0o222;
+            std::fs::set_permissions(
+                dir,
+                std::fs::Permissions::from_mode(locked_mode),
+            )
+            .expect("set dir permissions");
+            let guard = Self {
+                dir: dir.to_path_buf(),
+                mode: original_mode,
+            };
+            // root / CAP_DAC_OVERRIDE (and some filesystems) ignore directory
+            // write bits; probe first and skip instead of relying on a delete
+            // failure that cannot happen there.
+            let probe = dir.join(".kiseki-write-probe");
+            if std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&probe)
+                .is_ok()
+            {
+                let _ = std::fs::remove_file(&probe);
+                drop(guard);
+                return None;
+            }
+            Some(guard)
+        }
+    }
+
+    impl Drop for TokenFileLock {
+        fn drop(&mut self) {
+            #[cfg(windows)]
+            {
+                drop(self.file.take());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &self.dir,
+                    std::fs::Permissions::from_mode(self.mode),
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_client_id_change_cleanup_cancels_poll_and_reports_failure()
+     {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let config_path = cfg_dir.path().join("config.toml");
+        // Use a controlled fixture instead of the real Downloads template.
+        std::fs::write(
+            &config_path,
+            "[trakt]\nclient_id = \"\"\nclient_secret = \"secret\"\n",
+        )
+        .expect("write config");
+        let mut config =
+            etlp_config::Config::load_file(&config_path).expect("load config");
+        config.trakt.client_id = String::new();
+        let token_path =
+            data_dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        let token = serde_json::json!({
+            "access_token": "acc",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "ref",
+            "created_at": 1,
+            "client_id": "old"
+        });
+        std::fs::write(
+            &token_path,
+            serde_json::to_string(&token).expect("json"),
+        )
+        .expect("write token");
+        super::record_trakt_unknown_baseline(cfg_dir.path(), "old")
+            .expect("record baseline");
+        let state = super::GuiState::new_for_test();
+        let pending = super::TraktPendingAuth {
+            epoch: 0,
+            user_code: "ABCD-1234".to_owned(),
+            verification_url: "https://trakt.tv/activate".to_owned(),
+            activation_url: "https://trakt.tv/activate?code=ABCD-1234"
+                .to_owned(),
+            expires_at_ms: 10_000,
+        };
+        super::set_trakt_pending_auth(&state, 11, pending);
+        let before_epoch = state.trakt_auth_epoch.load(Ordering::Acquire);
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        if let Ok(mut session) = state.trakt_auth_session.lock() {
+            session.cancel = Some(cancel_tx);
+        }
+
+        let outcome = super::apply_explicit_trakt_client_id_change(
+            &state,
+            cfg_dir.path(),
+            &config_path,
+            "old",
+            &config,
+            Some(&token_path),
+        )
+        .await;
+        assert!(
+            outcome.errors.is_empty(),
+            "cleanup failed: {:?}",
+            outcome.errors
+        );
+        assert!(!token_path.exists());
+        assert!(!super::trakt_unknown_baseline_path(cfg_dir.path()).exists());
+        assert!(super::active_trakt_pending_auth_at(&state, 9_999).is_none());
+        assert!(state.trakt_auth_epoch.load(Ordering::Acquire) > before_epoch);
+        assert!(
+            cancel_rx.await.is_ok(),
+            "active poll must receive the cancel signal"
+        );
+
+        // A token path that cannot be removed must return an error, cancel the
+        // poll, and retain the unknown-baseline marker until token removal
+        // succeeds on a retry.
+        let blocked_path = data_dir.path().join("blocked-token");
+        std::fs::create_dir(&blocked_path).expect("blocked dir");
+        super::record_trakt_unknown_baseline(cfg_dir.path(), "old")
+            .expect("record baseline");
+        let pending2 = super::TraktPendingAuth {
+            epoch: 0,
+            user_code: "EFGH-5678".to_owned(),
+            verification_url: "https://trakt.tv/activate".to_owned(),
+            activation_url: "https://trakt.tv/activate?code=EFGH-5678"
+                .to_owned(),
+            expires_at_ms: 10_000,
+        };
+        super::set_trakt_pending_auth(&state, 12, pending2);
+        let before_second = state.trakt_auth_epoch.load(Ordering::Acquire);
+        let (cancel_tx2, cancel_rx2) = tokio::sync::oneshot::channel::<()>();
+        if let Ok(mut session) = state.trakt_auth_session.lock() {
+            session.cancel = Some(cancel_tx2);
+        }
+        let outcome = super::apply_explicit_trakt_client_id_change(
+            &state,
+            cfg_dir.path(),
+            &config_path,
+            "old",
+            &config,
+            Some(&blocked_path),
+        )
+        .await;
+        assert!(
+            !outcome.errors.is_empty(),
+            "remove failure must be surfaced to the caller"
+        );
+        assert!(
+            outcome.blocks_adoption,
+            "gate + delete both failing must block adopting the new ID"
+        );
+        assert!(
+            super::trakt_unknown_baseline_path(cfg_dir.path()).is_file(),
+            "failed token removal must retain the unknown-baseline marker"
+        );
+        assert!(super::active_trakt_pending_auth_at(&state, 9_999).is_none());
+        assert!(state.trakt_auth_epoch.load(Ordering::Acquire) > before_second);
+        assert!(
+            cancel_rx2.await.is_ok(),
+            "poll cancellation must still fire when token removal fails"
+        );
+
+        // Retrying once the token can be removed clears the marker.
+        std::fs::remove_dir(&blocked_path).expect("remove blocked dir");
+        let legacy = serde_json::json!({
+            "access_token": "acc",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "ref",
+            "created_at": 1
+        });
+        std::fs::write(
+            &token_path,
+            serde_json::to_string(&legacy).expect("json"),
+        )
+        .expect("write legacy token");
+        let outcome = super::apply_explicit_trakt_client_id_change(
+            &state,
+            cfg_dir.path(),
+            &config_path,
+            "old",
+            &config,
+            Some(&token_path),
+        )
+        .await;
+        assert!(
+            outcome.errors.is_empty(),
+            "retry cleanup failed: {:?}",
+            outcome.errors
+        );
+        assert!(!token_path.exists());
+        assert!(!super::trakt_unknown_baseline_path(cfg_dir.path()).exists());
+    }
+
+    fn write_legacy_trakt_token(token_path: &std::path::Path) {
+        let legacy = serde_json::json!({
+            "access_token": "acc",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "ref",
+            "created_at": 1
+        });
+        std::fs::write(
+            token_path,
+            serde_json::to_string(&legacy).expect("json"),
+        )
+        .expect("write legacy token");
+    }
+
+    fn set_trakt_tracker(state: &super::GuiState, client_id: &str) {
+        let mut slot = state
+            .trakt_effective_client_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = Some(client_id.to_owned());
+    }
+
+    fn trakt_tracker(state: &super::GuiState) -> Option<String> {
+        state
+            .trakt_effective_client_id
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn config_with_trakt_id(
+        cfg_dir: &std::path::Path,
+        client_id: &str,
+    ) -> etlp_config::Config {
+        let mut config =
+            etlp_config::Config::with_defaults(cfg_dir.join("config.toml"));
+        config.trakt.client_id = client_id.to_owned();
+        config
+    }
+
+    /// Force `record_legacy_token_gate` to fail: the gate path is
+    /// a directory, so the atomic rename onto it cannot succeed.
+    fn block_legacy_token_gate(
+        token_path: &std::path::Path,
+    ) -> std::path::PathBuf {
+        let gate_path = token_path
+            .parent()
+            .expect("token parent")
+            .join(".trakt-legacy-token-gate.json");
+        std::fs::create_dir(&gate_path).expect("block gate path");
+        gate_path
+    }
+
+    #[tokio::test]
+    async fn reconcile_gate_failure_blocks_adoption_and_retries() {
+        // Known change A -> B with the gate unwritable: reconcile
+        // must fail closed (blocks_adoption) and must not advance
+        // the tracker, or the next reconcile would see no change
+        // and never retry the gate, leaving the token replayable
+        // under B once B is adopted.
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let token_path =
+            data_dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        write_legacy_trakt_token(&token_path);
+        let gate_path = block_legacy_token_gate(&token_path);
+        let state = super::GuiState::new_for_test();
+        set_trakt_tracker(&state, "client-a");
+        let config = config_with_trakt_id(cfg_dir.path(), "client-b");
+
+        let err = super::reconcile_trakt_token_at_with_baseline(
+            &state,
+            &config,
+            &token_path,
+            Some(cfg_dir.path()),
+        )
+        .await
+        .expect_err("unwritable gate must fail reconcile");
+        assert!(err.blocks_adoption, "ungated survivor must block adoption");
+        assert_eq!(
+            trakt_tracker(&state).as_deref(),
+            Some("client-a"),
+            "tracker must not advance past a failed gate"
+        );
+        assert!(token_path.is_file(), "token is preserved for the retry");
+
+        // Retry once the gate is writable: the still-known change
+        // gates the token to A and only then advances the tracker.
+        std::fs::remove_dir(&gate_path).expect("unblock gate path");
+        super::reconcile_trakt_token_at_with_baseline(
+            &state,
+            &config,
+            &token_path,
+            Some(cfg_dir.path()),
+        )
+        .await
+        .expect("retry gates the legacy token");
+        assert!(gate_path.is_file());
+        assert!(!etlp_sync::trakt::token_file_usable_with(
+            &token_path,
+            "client-b",
+            true
+        ));
+        assert!(etlp_sync::trakt::token_file_usable_with(
+            &token_path,
+            "client-a",
+            true
+        ));
+        assert_eq!(trakt_tracker(&state).as_deref(), Some("client-b"));
+    }
+
+    #[tokio::test]
+    async fn gate_before_change_delete_fallback_and_both_fail() {
+        // Explicit change / switch-to-built-in policy: gate
+        // failure falls back to deleting the token (already
+        // intended); only gate + delete both failing blocks.
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let token_path =
+            data_dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        write_legacy_trakt_token(&token_path);
+        let _gate_path = block_legacy_token_gate(&token_path);
+        super::ensure_legacy_token_gated_before_client_id_change(
+            "client-a",
+            Some(&token_path),
+            super::LegacyTokenGateFailure::DeleteToken,
+        )
+        .await
+        .expect("delete fallback covers gate failure");
+        assert!(!token_path.exists(), "fallback deletes the token");
+
+        // Preserve policy (restore/reset): gate failure blocks
+        // without deleting the possibly-revivable token.
+        write_legacy_trakt_token(&token_path);
+        let err = super::ensure_legacy_token_gated_before_client_id_change(
+            "client-a",
+            Some(&token_path),
+            super::LegacyTokenGateFailure::PreserveToken,
+        )
+        .await
+        .expect_err("preserve policy must fail closed on gate failure");
+        assert!(err.blocks_adoption);
+        assert!(token_path.is_file(), "preserve policy keeps the token");
+
+        // Both gate and delete failing blocks under DeleteToken too.
+        let Some(lock) = TokenFileLock::lock(&token_path) else {
+            eprintln!(
+                "skipping both-fail gate test: directory permissions \
+                 are not enforced (root/CAP_DAC_OVERRIDE)"
+            );
+            return;
+        };
+        let err = super::ensure_legacy_token_gated_before_client_id_change(
+            "client-a",
+            Some(&token_path),
+            super::LegacyTokenGateFailure::DeleteToken,
+        )
+        .await
+        .expect_err("gate + delete both failing must block the change");
+        assert!(err.blocks_adoption);
+        drop(lock);
+        assert!(token_path.is_file(), "surviving token is left in place");
+
+        // No token path at all is blocking, never a silent pass.
+        let err = super::ensure_legacy_token_gated_before_client_id_change(
+            "client-a",
+            None,
+            super::LegacyTokenGateFailure::DeleteToken,
+        )
+        .await
+        .expect_err("missing token path must block");
+        assert!(err.blocks_adoption);
+    }
+
+    #[tokio::test]
+    async fn config_write_gates_legacy_token_before_writing() {
+        // Restore/reset order: the gate must exist before the new
+        // config lands (crash window), and a gate failure must
+        // leave the current config untouched.
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let data_dir = tempfile::tempdir().expect("data dir");
+        let config_path = cfg_dir.path().join("config.toml");
+        std::fs::write(&config_path, "[trakt]\nclient_id = \"client-a\"\n")
+            .expect("write config A");
+        let token_path =
+            data_dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        write_legacy_trakt_token(&token_path);
+        let state = super::GuiState::new_for_test();
+        set_trakt_tracker(&state, "client-a");
+        let next = config_with_trakt_id(cfg_dir.path(), "client-b");
+
+        let gate_path = data_dir.path().join(".trakt-legacy-token-gate.json");
+        let write_config_path = config_path.clone();
+        let write_gate_path = gate_path.clone();
+        super::write_config_after_trakt_gate(
+            &state,
+            cfg_dir.path(),
+            Some(&token_path),
+            &next,
+            || async move {
+                assert!(
+                    write_gate_path.is_file(),
+                    "gate must be recorded before the config write"
+                );
+                let current = std::fs::read_to_string(&write_config_path)
+                    .expect("read config at write time");
+                assert!(
+                    current.contains("client-a"),
+                    "new config must not land before the gate: {current}"
+                );
+                std::fs::write(
+                    &write_config_path,
+                    "[trakt]\nclient_id = \"client-b\"\n",
+                )
+                .map_err(|e| e.to_string())
+            },
+        )
+        .await
+        .expect("gated write succeeds");
+        assert!(
+            std::fs::read_to_string(&config_path)
+                .expect("read config")
+                .contains("client-b")
+        );
+        assert!(!etlp_sync::trakt::token_file_usable_with(
+            &token_path,
+            "client-b",
+            true
+        ));
+
+        // Gate failure: the write closure never runs.
+        std::fs::remove_file(&gate_path).expect("remove gate");
+        let blocked_gate = block_legacy_token_gate(&token_path);
+        let wrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wrote_flag = Arc::clone(&wrote);
+        let err = super::write_config_after_trakt_gate(
+            &state,
+            cfg_dir.path(),
+            Some(&token_path),
+            &next,
+            || async move {
+                wrote_flag.store(true, Ordering::Release);
+                Ok(())
+            },
+        )
+        .await
+        .expect_err("gate failure must abort the config write");
+        assert!(!err.is_empty());
+        assert!(
+            !wrote.load(Ordering::Acquire),
+            "config write must not run when the gate fails"
+        );
+        std::fs::remove_dir(&blocked_gate).expect("unblock gate");
+
+        // Unknown baseline: the previous ID is a materialized
+        // guess, so no gate is attempted and the restored ID
+        // revives the token even with the gate path blocked.
+        super::record_trakt_unknown_baseline(cfg_dir.path(), "client-a")
+            .expect("record unknown baseline");
+        let blocked_gate = block_legacy_token_gate(&token_path);
+        let wrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wrote_flag = Arc::clone(&wrote);
+        super::write_config_after_trakt_gate(
+            &state,
+            cfg_dir.path(),
+            Some(&token_path),
+            &next,
+            || async move {
+                wrote_flag.store(true, Ordering::Release);
+                Ok(())
+            },
+        )
+        .await
+        .expect("unknown baseline restore is not gated");
+        assert!(wrote.load(Ordering::Acquire));
+        std::fs::remove_dir(&blocked_gate).expect("unblock gate");
+        assert!(
+            etlp_sync::trakt::token_file_usable_with(
+                &token_path,
+                "client-b",
+                true
+            ),
+            "restored minting ID must revive the legacy token"
+        );
+    }
+
+    #[test]
+    fn trakt_client_id_patch_next_custom_covers_null_clear() {
+        assert_eq!(
+            super::trakt_client_id_patch_next_custom(
+                &serde_json::Value::String("client-b".to_owned())
+            ),
+            Some("client-b")
+        );
+        assert_eq!(
+            super::trakt_client_id_patch_next_custom(&serde_json::Value::Null),
+            Some(""),
+            "Null removes the key: custom ID becomes empty"
+        );
+        assert_eq!(
+            super::trakt_client_id_patch_next_custom(&serde_json::json!(42)),
+            None,
+            "non-string scalars fail config validation before writing"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn update_script_temp_paths_are_unpredictable() {
+        let first = super::write_update_script("kiseki-update-", "#!/bin/sh\n")
+            .expect("write first script");
+        let second =
+            super::write_update_script("kiseki-update-", "#!/bin/sh\n")
+                .expect("write second script");
+        assert_ne!(first, second, "each script gets a random name");
+        for path in [&first, &second] {
+            assert!(path.is_file());
+            assert_eq!(path.extension().and_then(|e| e.to_str()), Some("sh"));
+            assert_ne!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some(
+                    format!("kiseki-update-{}.sh", std::process::id()).as_str()
+                ),
+                "script name must not be the predictable pid name"
+            );
+            assert_eq!(
+                std::fs::read_to_string(path).expect("read script"),
+                "#!/bin/sh\n"
+            );
+        }
+        let _ = std::fs::remove_file(&first);
+        let _ = std::fs::remove_file(&second);
+    }
+
+    #[test]
+    fn trakt_post_save_action_selects_expected_branch() {
+        use super::TraktPostSaveAction as Action;
+        assert_eq!(
+            super::trakt_post_save_action(Some("a"), "b", true),
+            Action::ExplicitChange
+        );
+        assert_eq!(
+            super::trakt_post_save_action(Some(""), "a", false),
+            Action::ExplicitChange
+        );
+        assert_eq!(
+            super::trakt_post_save_action(Some("a"), "a", true),
+            Action::Reconcile
+        );
+        assert_eq!(
+            super::trakt_post_save_action(None, "a", true),
+            Action::Reconcile
+        );
+        assert_eq!(
+            super::trakt_post_save_action(None, "a", false),
+            Action::RecordUnknownBaseline
+        );
+    }
+
+    #[test]
+    fn clear_client_secret_only_with_builtin_and_empty_custom_id() {
+        assert!(super::should_clear_trakt_client_secret("", true));
+        assert!(super::should_clear_trakt_client_secret("   ", true));
+        assert!(!super::should_clear_trakt_client_secret("abc", true));
+        assert!(!super::should_clear_trakt_client_secret("", false));
+    }
+
+    #[test]
+    fn bangumi_credentials_builder_requires_non_blank_token() {
+        let cfg = etlp_config::Config::with_defaults(std::path::PathBuf::from(
+            "config.toml",
+        ));
+        assert!(matches!(
+            super::build_bangumi_api_with_credentials(&cfg, "user", "   "),
+            Ok(None)
+        ));
+        assert!(matches!(
+            super::build_bangumi_api_with_credentials(&cfg, "user", "token"),
+            Ok(Some(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn reconcile_trakt_token_at_keeps_legacy_unbound_and_gates_changed_client_id()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token_path = dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        let state = super::GuiState::new_for_test();
+        let legacy = serde_json::json!({
+            "access_token": "acc",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "ref",
+            "created_at": 1
+        });
+        std::fs::write(
+            &token_path,
+            serde_json::to_string(&legacy).expect("json"),
+        )
+        .expect("write token");
+
+        let mut config =
+            etlp_config::Config::with_defaults(dir.path().join("config.toml"));
+        config.trakt.client_id = "client-a".to_owned();
+        super::reconcile_trakt_token_at(&state, &config, &token_path)
+            .await
+            .expect("keep legacy token unbound");
+        assert_eq!(
+            etlp_sync::trakt::token_client_id_at(&token_path),
+            None,
+            "no binding without refresh proof"
+        );
+        assert!(token_path.is_file());
+
+        let pending = super::TraktPendingAuth {
+            epoch: 0,
+            user_code: "ABCD-1234".to_owned(),
+            verification_url: "https://trakt.tv/activate".to_owned(),
+            activation_url: "https://trakt.tv/activate?code=ABCD-1234"
+                .to_owned(),
+            expires_at_ms: 10_000,
+        };
+        super::set_trakt_pending_auth(&state, 9, pending);
+        config.trakt.client_id = "client-b".to_owned();
+        super::reconcile_trakt_token_at(&state, &config, &token_path)
+            .await
+            .expect("gate token to previous client_id");
+        // Known in-process change: token stays unbound on disk but
+        // gated to client-a, so it cannot replay under client-b
+        // and revives if client-a is restored.
+        assert!(token_path.is_file());
+        assert!(dir.path().join(".trakt-legacy-token-gate.json").is_file());
+        assert!(super::active_trakt_pending_auth_at(&state, 9_999).is_none());
+    }
+
+    #[tokio::test]
+    async fn known_baseline_never_binds_legacy_token_without_custom_client_id()
+    {
+        // The known-source exception binds only under a custom ID.
+        // With no custom ID (built-in or none), a legacy token
+        // predates that app and must stay unbound/unauthorized
+        // rather than being adopted for it.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token_path = dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+        let legacy = serde_json::json!({
+            "access_token": "acc",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "ref",
+            "created_at": 1
+        });
+        std::fs::write(
+            &token_path,
+            serde_json::to_string(&legacy).expect("json"),
+        )
+        .expect("write token");
+        let state = super::GuiState::new_for_test();
+        let config =
+            etlp_config::Config::with_defaults(dir.path().join("config.toml"));
+        assert!(!config.trakt.using_custom_client_id());
+        super::reconcile_trakt_token_at(&state, &config, &token_path)
+            .await
+            .expect("preserve legacy token unbound");
+        assert!(token_path.is_file());
+        assert_eq!(etlp_sync::trakt::token_client_id_at(&token_path), None);
+    }
+
+    #[test]
+    fn trakt_pending_auth_is_guarded_by_epoch_expiry_and_cancel() {
+        let state = super::GuiState::new_for_test();
+        let info = super::TraktPendingAuth {
+            epoch: 0,
+            user_code: "ABCD-1234".to_owned(),
+            verification_url: "https://trakt.tv/activate".to_owned(),
+            activation_url: "https://trakt.tv/activate?code=ABCD-1234"
+                .to_owned(),
+            expires_at_ms: 10_000,
+        };
+
+        super::set_trakt_pending_auth(&state, 3, info.clone());
+        let active = super::active_trakt_pending_auth_at(&state, 9_999);
+        assert_eq!(
+            active.as_ref().map(|p| p.user_code.as_str()),
+            Some("ABCD-1234")
+        );
+
+        // Clearing with a stale epoch must leave the current session intact.
+        assert!(!super::clear_trakt_pending_auth_if_epoch(&state, 2));
+        assert!(super::active_trakt_pending_auth_at(&state, 9_999).is_some());
+
+        // Clearing with the matching epoch removes it.
+        assert!(super::clear_trakt_pending_auth_if_epoch(&state, 3));
+        assert!(super::active_trakt_pending_auth_at(&state, 9_999).is_none());
+
+        // Cancel clears active pending auth immediately.
+        super::set_trakt_pending_auth(&state, 4, info.clone());
+        let _ = super::cancel_trakt_device_auth_task(&state);
+        assert!(super::active_trakt_pending_auth_at(&state, 9_999).is_none());
+
+        // Expired pending auth returns None and cleans up the stored entry.
+        super::set_trakt_pending_auth(&state, 5, info);
+        assert!(super::active_trakt_pending_auth_at(&state, 10_000).is_none());
+        assert!(super::active_trakt_pending_auth_at(&state, 9_999).is_none());
     }
 
     #[tokio::test]
@@ -9796,6 +13784,67 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn bad_config_shape_fails_closed_instead_of_fresh_defaults() {
+        // A directory at the config path is present-but-invalid:
+        // neither the in-memory-defaults loader nor the
+        // materializing loader may run fresh defaults (Trakt
+        // enable_host = ".") over it, and nothing is published
+        // or sentinel-marked as if it were a new install.
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let data_dir = tempfile::tempdir().expect("data dir");
+        std::fs::create_dir(cfg_dir.path().join("config.toml"))
+            .expect("config directory");
+
+        let err = super::load_or_default_config(cfg_dir.path())
+            .expect_err("directory config must not load as defaults");
+        assert!(err.contains("config.toml"), "error names file: {err}");
+
+        let state = super::GuiState::new_for_test();
+        let err = super::load_or_create_config_with_state_at(
+            &state,
+            cfg_dir.path(),
+            data_dir.path(),
+        )
+        .await
+        .expect_err("directory config must not materialize defaults");
+        assert!(err.contains("config.toml"), "error names file: {err}");
+        assert!(cfg_dir.path().join("config.toml").is_dir());
+        assert!(
+            !super::trakt_unknown_baseline_path(cfg_dir.path()).exists(),
+            "invalid shape must not be sentinel-marked as a fresh install"
+        );
+
+        // Genuinely missing still gets fresh defaults: Trakt
+        // open for all hosts, Bangumi disabled.
+        let fresh_dir = tempfile::tempdir().expect("fresh dir");
+        let defaults = super::load_or_default_config(fresh_dir.path())
+            .expect("genuinely missing config loads defaults");
+        assert_eq!(defaults.trakt.enable_host, ".");
+        assert!(defaults.bangumi.enable_host.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_symlink_loop_fails_closed_instead_of_fresh_defaults() {
+        let cfg_dir = tempfile::tempdir().expect("cfg dir");
+        let other = cfg_dir.path().join("other.toml");
+        std::os::unix::fs::symlink(&other, cfg_dir.path().join("config.toml"))
+            .expect("loop link a");
+        std::os::unix::fs::symlink(cfg_dir.path().join("config.toml"), &other)
+            .expect("loop link b");
+        let err = super::load_or_default_config(cfg_dir.path())
+            .expect_err("symlink loop must not load as defaults");
+        assert!(err.contains("config.toml"), "error names file: {err}");
+        assert!(
+            std::fs::symlink_metadata(cfg_dir.path().join("config.toml"))
+                .expect("link meta")
+                .file_type()
+                .is_symlink(),
+            "loop link must stay intact"
+        );
+    }
+
     #[test]
     fn merge_bangumi_maps_preserves_invalid_existing_lines() {
         let existing = vec![
@@ -9851,7 +13900,7 @@ mod tests {
 
     #[test]
     fn recovery_and_kill_cleanup_are_one_shot() {
-        let state = super::GuiState::default();
+        let state = super::GuiState::new_for_test();
         assert!(state.claim_session_recovery());
         assert!(!state.claim_session_recovery());
         assert!(state.claim_kill_players_once());
@@ -9860,7 +13909,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_server_locked_preserves_app_state_for_reuse() {
-        let state = super::GuiState::default();
+        let state = super::GuiState::new_for_test();
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg =
             etlp_config::Config::with_defaults(dir.path().join("config.toml"));
@@ -10067,5 +14116,47 @@ mod tests {
             .is_ok()
         );
         assert_eq!(state.sync_history.lock().map(|b| b.len()).unwrap_or(0), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_read_and_atomic_write_reject_fifo_and_planted_tmp_link() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("kiseki.log");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo_read = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_lines_before(&fifo_read, 10, 2).is_err());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("log read blocked on FIFO"),
+            "FIFO log read must error"
+        );
+        // The old predictable `<name>.tmp` sibling: a planted
+        // symlink there must not redirect the stamp write.
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "precious").expect("write victim");
+        let stamp = dir.path().join("update-last-auto-check");
+        std::os::unix::fs::symlink(
+            &victim,
+            dir.path().join("update-last-auto-check.tmp"),
+        )
+        .expect("plant tmp symlink");
+        write_file_atomic(&stamp, "12345").expect("write stamp");
+        assert_eq!(
+            std::fs::read_to_string(&victim).expect("read victim"),
+            "precious",
+            "planted .tmp symlink was written through"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&stamp).expect("read stamp"),
+            "12345"
+        );
     }
 }

@@ -4,10 +4,53 @@
 //! a write fails with permission denied, so portable installs in protected
 //! directories can still clear logs/cache or save config after a UAC prompt.
 
+use std::io::Write as _;
 use std::path::Path;
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt as _;
+
+/// Stage `bytes` in an unpredictable temp file for an elevated copy.
+///
+/// The name is random and the file is created `O_EXCL` by
+/// `tempfile`, so a symlink pre-placed at a guessed
+/// `kiseki-…-{pid}.toml` path in the shared temp dir can never
+/// redirect the write onto its target (the old pid/counter names
+/// were guessable, and `write_config_str` deliberately follows
+/// symlinks for dotfiles setups). The returned [`tempfile::TempPath`]
+/// deletes the file on drop; the handle is already closed, so the
+/// elevated copy can read it on Windows.
+pub fn stage_temp_bytes(
+    prefix: &str,
+    suffix: &str,
+    bytes: &[u8],
+) -> Result<tempfile::TempPath, String> {
+    let mut tmp = tempfile::Builder::new()
+        .prefix(prefix)
+        .suffix(suffix)
+        .tempfile()
+        .map_err(|e| format!("create temp file: {e}"))?;
+    tmp.write_all(bytes)
+        .and_then(|()| tmp.as_file().sync_all())
+        .map_err(|e| format!("write temp file: {e}"))?;
+    Ok(tmp.into_temp_path())
+}
+
+/// Stage config text exactly as `etlp_config::write_config_str`
+/// would write it (BOM handling included), but into an
+/// unpredictable temp file instead of a guessed path. See
+/// [`stage_temp_bytes`] for why the path must not be guessable.
+pub fn stage_temp_config(
+    prefix: &str,
+    content: &str,
+) -> Result<tempfile::TempPath, String> {
+    let body = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut bytes = Vec::with_capacity(body.len() + 3);
+    #[cfg(target_os = "windows")]
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bytes.extend_from_slice(body.as_bytes());
+    stage_temp_bytes(prefix, ".toml", &bytes)
+}
 
 #[cfg(target_os = "windows")]
 fn quote_ps_string(value: &str) -> String {
@@ -85,19 +128,11 @@ pub fn create_dir_all(path: &Path) -> Result<(), String> {
 }
 
 pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    match std::fs::write(path, bytes) {
+    match etlp_core::write_regular_file(path, bytes) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            let tmp = std::env::temp_dir().join(format!(
-                "etlp-elevated-write-{}-{}",
-                std::process::id(),
-                chrono::Local::now().timestamp_millis()
-            ));
-            std::fs::write(&tmp, bytes)
-                .map_err(|e| format!("write temp file: {e}"))?;
-            let result = copy_file(&tmp, path);
-            let _ = std::fs::remove_file(&tmp);
-            result
+            let tmp = stage_temp_bytes("etlp-elevated-write-", "", bytes)?;
+            copy_file(&tmp, path)
         }
         Err(e) => Err(e.to_string()),
     }
@@ -175,4 +210,44 @@ pub fn copy_file(source: &Path, target: &Path) -> Result<(), String> {
 pub fn copy_file(source: &Path, target: &Path) -> Result<(), String> {
     let _ = (source, target);
     Err("elevation is only supported on Windows".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staged_temp_files_are_unpredictable_and_distinct() {
+        let a = stage_temp_config("kiseki-test-", "a = 1\n").expect("stage a");
+        let b = stage_temp_config("kiseki-test-", "a = 1\n").expect("stage b");
+        assert_ne!(a.as_os_str(), b.as_os_str());
+        for tmp in [&a, &b] {
+            let name = tmp
+                .file_name()
+                .expect("file name")
+                .to_string_lossy()
+                .into_owned();
+            assert!(name.starts_with("kiseki-test-"), "name: {name}");
+            assert!(name.ends_with(".toml"), "name: {name}");
+            // A regular file we created, never a symlink.
+            let meta = std::fs::symlink_metadata(tmp).expect("metadata");
+            assert!(meta.is_file() && !meta.file_type().is_symlink());
+        }
+        let body = std::fs::read(&a).expect("read staged");
+        let body = body.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(&body);
+        assert_eq!(body, b"a = 1\n");
+        // Dropping the TempPath removes the file.
+        let path = a.to_path_buf();
+        drop(a);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn staged_config_strips_leading_bom_like_write_config_str() {
+        let tmp = stage_temp_config("kiseki-test-", "\u{feff}a = 1\n")
+            .expect("stage");
+        let body = std::fs::read(&tmp).expect("read staged");
+        let body = body.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(&body);
+        assert_eq!(body, b"a = 1\n", "exactly one BOM, on Windows only");
+    }
 }

@@ -228,6 +228,22 @@ impl LogHandle {
 
 // ── init ──────────────────────────────────────────────────────────────────────
 
+/// Open the rotating log file, degrading to `None`
+/// (stdout-only) with an `eprintln` on failure; see [`init`].
+fn open_log_file(path: &Path, rotation: LogRotation) -> Option<SharedFile> {
+    match RotatingFile::open(path, rotation) {
+        Ok(file) => Some(Arc::new(Mutex::new(file))),
+        Err(e) => {
+            eprintln!(
+                "[kiseki] open log file {} failed: {e}; \
+                 continuing with stdout-only logging",
+                path.display()
+            );
+            None
+        }
+    }
+}
+
 /// Initialize global logging and return a [`LogHandle`] for runtime level
 /// changes.
 ///
@@ -239,20 +255,21 @@ impl LogHandle {
 ///
 /// Returns `Err` when the global subscriber is already set; callers that do not
 /// need runtime level changes may call `.ok()` and discard the handle.
+///
+/// A log file that cannot be opened (a FIFO or device at the
+/// path, a symlink to `/dev/null`, a read-only directory, …)
+/// does not fail init: file logging degrades to stdout-only
+/// with an `eprintln` naming the path and error. Returning
+/// `Err` here used to leave the process with no subscriber at
+/// all — GUI callers discard the error with `.ok()` — so every
+/// later log line vanished exactly when diagnostics mattered.
 pub fn init(
     masker: Masker,
     level: &str,
     log_file: Option<&Path>,
     rotation: LogRotation,
 ) -> Result<LogHandle, String> {
-    let file = match log_file {
-        Some(path) => Some(Arc::new(Mutex::new(
-            RotatingFile::open(path, rotation).map_err(|e| {
-                format!("open log file {}: {e}", path.display())
-            })?,
-        ))),
-        None => None,
-    };
+    let file = log_file.and_then(|path| open_log_file(path, rotation));
 
     let make_writer = MaskingMakeWriter {
         masker: masker.clone(),
@@ -304,6 +321,40 @@ mod tests {
     fn build_level_filter_warn_is_global() {
         let f = build_level_filter("warn");
         let _ = format!("{f:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unopenable_log_file_degrades_to_stdout_only() {
+        // A FIFO at the log path (or a symlink to /dev/null,
+        // the classic disable-logging trick) must degrade to
+        // stdout-only, never fail init and leave the process
+        // with no subscriber at all.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fifo = dir.path().join("etlp.log");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ =
+                tx.send(open_log_file(&fifo, LogRotation::default()).is_none());
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("open_log_file blocked on FIFO"),
+            "FIFO log path degrades to None"
+        );
+        assert!(
+            open_log_file(Path::new("/dev/null"), LogRotation::default())
+                .is_none(),
+            "device log path degrades to None"
+        );
+        // A normal path still opens.
+        let normal = dir.path().join("normal.log");
+        assert!(open_log_file(&normal, LogRotation::default()).is_some());
     }
 
     #[test]

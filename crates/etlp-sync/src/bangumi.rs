@@ -764,6 +764,66 @@ impl BangumiApi {
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
+    /// Verify the access token and that the authenticated account matches
+    /// `expected_user` (either the bgm.tv username or numeric UID).
+    ///
+    /// Uses [`crate::curl::read_status_only`] so the `/me` payload (which may
+    /// contain PII such as email) is never written to the log. Returns
+    /// `Ok(false)` when the token is valid but belongs to a different account.
+    ///
+    /// Recorded residual: no production caller today (only tests).
+    /// Retained as upstream shape so future ports stay a clean
+    /// three-way merge; deleting it is a deliberate
+    /// upstream-deviation decision, not an oversight.
+    pub async fn verify_token_for_user(
+        &self,
+        expected_user: &str,
+    ) -> Result<bool> {
+        let expected = expected_user.trim();
+        if expected.is_empty() {
+            return Ok(false);
+        }
+        debug!(
+            user = %self.username,
+            "bangumi: GET /me (verify token owner)"
+        );
+        // Local deviation: zero-retry budget, like `verify_token`.
+        let resp = crate::curl::send_logged_with_retries(
+            DOMAIN,
+            self.http
+                .get(self.url(PATH_ME))
+                .headers(self.auth_headers()),
+            V0_FALLBACK_MAX_RETRIES,
+        )
+        .await?;
+        let (status, body) =
+            crate::curl::read_status_only(DOMAIN, resp).await?;
+        let status_code = status.as_u16();
+        if status_code == 401 || status_code == 403 {
+            return Err(SyncError::Unauthorized);
+        }
+        if !(200..300).contains(&status_code) {
+            return Err(SyncError::Api {
+                status: status_code,
+                body,
+            });
+        }
+        let me: serde_json::Value =
+            serde_json::from_str(&body).map_err(SyncError::Json)?;
+        let username_matches = me
+            .get("username")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|name| name.trim().eq_ignore_ascii_case(expected));
+        let id_matches = match me.get("id") {
+            Some(serde_json::Value::Number(n)) => {
+                n.as_u64().is_some_and(|id| expected == id.to_string())
+            }
+            Some(serde_json::Value::String(s)) => s.trim() == expected,
+            _ => false,
+        };
+        Ok(username_matches || id_matches)
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}/{}", self.base_url.trim_end_matches('/'), path)
     }
@@ -3872,7 +3932,7 @@ impl SubjectCache {
     /// Old-format unscoped keys are dropped (see type docs).
     #[must_use]
     pub fn load(path: &Path) -> Self {
-        let mut cache: Self = std::fs::read_to_string(path)
+        let mut cache: Self = etlp_core::read_regular_file_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
@@ -3922,7 +3982,7 @@ impl SubjectCache {
             subject_id,
         );
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
+        etlp_core::write_regular_file(path, json.as_bytes())?;
         Ok(())
     }
 
@@ -3993,7 +4053,7 @@ impl BackfillCache {
     /// Load the cache from `path`, returning an empty cache on any error.
     #[must_use]
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
+        etlp_core::read_regular_file_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default()
@@ -4044,7 +4104,7 @@ impl BackfillCache {
             },
         );
         let json = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, json)?;
+        etlp_core::write_regular_file(path, json.as_bytes())?;
         Ok(())
     }
 }
@@ -5440,6 +5500,42 @@ mod tests {
 
         let api = make_api(&server).await;
         let err = api.verify_token().await.unwrap_err();
+        assert!(matches!(err, SyncError::Unauthorized));
+    }
+
+    #[tokio::test]
+    async fn verify_token_for_user_matches_username_or_uid() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/me"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({
+                    "id": 123456,
+                    "username": "TestUser",
+                    "nickname": "Display Name",
+                }),
+            ))
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        assert!(api.verify_token_for_user("testuser").await.unwrap());
+        assert!(api.verify_token_for_user("123456").await.unwrap());
+        assert!(!api.verify_token_for_user("other").await.unwrap());
+        assert!(!api.verify_token_for_user("  ").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn verify_token_for_user_maps_401_to_unauthorized() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/me"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+
+        let api = make_api(&server).await;
+        let err = api.verify_token_for_user("testuser").await.unwrap_err();
         assert!(matches!(err, SyncError::Unauthorized));
     }
 
@@ -11042,5 +11138,39 @@ mod tests {
         .unwrap();
         assert_eq!(outcome.subject_id, Some(100));
         assert!(!outcome.degraded);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subject_cache_fifo_path_loads_empty_and_insert_errors_fast() {
+        // Settlement runs serially: a FIFO at the cache path
+        // must neither wedge load nor insert.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bangumi_subjects.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut cache = SubjectCache::load(&path);
+            let inserted = cache.insert_scoped(
+                "emby",
+                "https",
+                "a.example:8096",
+                "user-1",
+                "99",
+                1,
+                1,
+                222,
+                &path,
+            );
+            let _ = tx.send(inserted.is_err());
+        });
+        let insert_failed = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("cache load/insert blocked on FIFO");
+        assert!(insert_failed, "insert to FIFO must error");
     }
 }

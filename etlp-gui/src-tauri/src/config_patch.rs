@@ -9,13 +9,14 @@ fn write_config_str(path: &Path, content: &str) -> Result<(), String> {
     match etlp_config::write_config_str(path, content) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            let tmp = std::env::temp_dir()
-                .join(format!("etlp-config-{}.toml", std::process::id()));
-            etlp_config::write_config_str(&tmp, content)
-                .map_err(|e| format!("write temp config: {e}"))?;
-            let result = crate::elevated_fs::copy_file(&tmp, path);
-            let _ = std::fs::remove_file(&tmp);
-            result.map_err(|e| format!("write config with elevation: {e}"))
+            // Unpredictable O_EXCL staging file: a symlink
+            // pre-placed at the old pid-derived name would have
+            // redirected the config write onto its target.
+            let tmp =
+                crate::elevated_fs::stage_temp_config("etlp-config-", content)
+                    .map_err(|e| format!("write temp config: {e}"))?;
+            crate::elevated_fs::copy_file(&tmp, path)
+                .map_err(|e| format!("write config with elevation: {e}"))
         }
         Err(e) => Err(format!("write config: {e}")),
     }
@@ -37,7 +38,11 @@ pub fn patch_field(
     // absent file starts from an empty document. `path.exists()` is
     // also false on permission errors, which would silently discard
     // every existing key and overwrite the file with just this patch.
-    let content = match std::fs::read_to_string(path) {
+    // Regular-file read (non-regular-file closure): patching runs
+    // under the config lock, so a FIFO at the config path must
+    // error here, not block the open forever. `NotFound` still
+    // means genuinely absent and starts from an empty document.
+    let content = match etlp_core::read_regular_file_to_string(path) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(format!("read config: {e}")),
@@ -167,6 +172,41 @@ fn json_to_toml_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn patch_fifo_config_errors_without_blocking() {
+        // Patching runs under the config lock: a FIFO at the
+        // config path must error promptly, never block the open
+        // until a writer appears, and must be left untouched.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo {}", path.display());
+
+        let patch_path = path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(patch_field(
+                &patch_path,
+                "emby",
+                "fullscreen",
+                &serde_json::Value::Bool(true),
+            ));
+        });
+        let err = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("patch blocked (FIFO read regression?)")
+            .expect_err("FIFO config must not be patched");
+        assert!(
+            err.contains("not a regular file"),
+            "unexpected error: {err}"
+        );
+        assert!(!path.is_file(), "FIFO must be left in place, not replaced");
+    }
 
     #[test]
     fn patch_creates_and_preserves() {

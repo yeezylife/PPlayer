@@ -2,6 +2,8 @@ import { zhCN } from "./zh-CN";
 
 export const ko: typeof zhCN = {
     ...zhCN,
+    ov_addr_copy_failed: "Failed to copy local address",
+    vp_filter_checking: "Checking…",
     ov_recent_sync: "최근 동기화",
     ov_recent_sync_clear: "지우기",
     ov_recent_sync_clear_failed: "Failed to clear recent sync history",
@@ -21,6 +23,8 @@ export const ko: typeof zhCN = {
     sys_sync_notify_mode: "동기화 결과 알림",
     sys_sync_notify_mode_desc:
         "Bangumi / Trakt 동기화 결과에 대한 데스크톱 알림 표시 여부를 제어합니다(세션당 최대 1개의 팝업으로 집계)",
+    sys_local_playback_history: "로컬 재생 기록",
+    sys_local_playback_history_desc: "동기화 결과가 없는 완료된 재생을 로컬 기록에 저장",
     sys_sync_notify_off: "끔",
     sys_sync_notify_failure_only: "실패 시에만",
     sys_sync_notify_all: "모든 결과",
@@ -231,7 +235,7 @@ export const ko: typeof zhCN = {
     sys_trakt_secret_placeholder: "선택 사항: 직접 등록한 앱의 Client Secret",
     sys_trakt_host: "호스트 활성화",
     sys_trakt_host_desc:
-        '쉼표로 구분된 호스트 키워드, 비우면 비활성화；예: emby.local, 192.168.1；"." 만 입력하면 전체 활성화',
+        "쉼표로 구분된 호스트 키워드, 비우면 비활성화；예: emby.local, 192.168.1",
     sys_trakt_host_placeholder: "예: localhost, 192.168., emby.example.com",
     sys_trakt_dup: "중복 표시 허용",
     sys_trakt_dup_desc:
@@ -248,7 +252,7 @@ export const ko: typeof zhCN = {
     sys_bangumi_enabled_desc: "끄면 시청 데이터가 Bangumi로 동기화되지 않습니다",
     sys_bangumi_host: "호스트 활성화",
     sys_bangumi_host_desc:
-        '쉼표로 구분된 호스트 키워드, 비우면 비활성화；예: emby.local, 192.168.1；"." 만 입력하면 전체 활성화',
+        "쉼표로 구분된 호스트 키워드, 비우면 비활성화；예: emby.local, 192.168.1",
     sys_bangumi_host_placeholder: "예: localhost, 192.168., emby.example.com",
     sys_bangumi_user: "사용자 이름 / UID",
     sys_bangumi_user_desc: "bgm.tv 사용자 이름 또는 bgm.tv/user/123456의 숫자",
@@ -287,6 +291,7 @@ export const ko: typeof zhCN = {
     map_import_url_placeholder: "https://example.com/bangumi_map.json",
     map_import_url_confirm: "가져오기",
     cfg_backup_busy: "백업 중…",
+    cfg_write_in_progress: "다른 설정 변경을 저장하는 중입니다. 잠시 후 다시 시도하세요",
     cfg_importing: "가져오는 중…",
     bgm_auto_mark_subject_watched: "자동 시청 완료 표시",
     bgm_auto_mark_subject_watched_desc:
@@ -524,7 +529,7 @@ export const ko: typeof zhCN = {
     sys_tmdb_key_placeholder: "",
 
     // ── Brand refresh (v7) — English fallback ────────────────────────────────
-    nav_top_overview: "Trail",
+    nav_top_overview: "홈",
     nav_top_play: "Play",
     nav_top_sync: "Sync",
     nav_top_logs: "Logs",
@@ -553,7 +558,7 @@ export const ko: typeof zhCN = {
     sys_motion_level: "Motion",
     sys_motion_level_desc:
         "Controls the logo orbit and view transitions; always follows the system reduced-motion setting",
-    sys_motion_level_flow10: "Standard (slow ambient orbit)",
+    sys_motion_level_flow10: "Standard (continuous orbit flow)",
     sys_motion_level_instant: "Only on start / stop",
     sys_motion_level_static: "Reduced (static)",
     sys_topbar_status: "Show port and uptime in the topbar",
@@ -577,6 +582,9 @@ export const ko: typeof zhCN = {
     ov_empty_waiting_title: "Waiting for your trail",
     ov_empty_waiting_sub:
         "Start playing on Emby or Jellyfin in your browser and sync records will quietly gather here.",
+    ov_home_facade_records_sub: "막이 내린 뒤, 이 순간은 머뭅니다.",
+    ov_home_timeline_lift: "Timeline 보기",
+    ov_home_curtain_pull: "다이얼 펼치기",
     ov_empty_ready_title: "Local bridge ready",
     ov_empty_ready_sub:
         "No sync service is enabled, so Kiseki simply hands browser playback to your local player.",
@@ -629,4 +637,45 @@ export const ko: typeof zhCN = {
     bgm_group_advanced: "Advanced",
     trakt_not_connected_title: "Trakt account not connected",
     trakt_not_connected_desc: "Sign in to sync your viewing history automatically",
+
+    // Phase 10 visual polish & modernized settings
+    sys_accent_color: "Accent Color",
+    sys_accent_color_desc:
+        "Monochrome ink by default, or pick any tint from the palette for active controls",
+    accent_mono: "Monochrome (default)",
+    accent_lavender: "Lavender",
+    accent_rose: "Rose",
+    accent_cobalt: "Cobalt",
+    accent_amber: "Amber",
+    accent_teal: "Teal",
+    accent_coral: "Coral",
+    accent_custom: "Custom color",
+    sync_host_scope: "Active Servers",
+    sync_host_scope_desc:
+        "Applies to all Emby / Jellyfin servers by default, or restrict to specific domains",
+    sync_host_scope_all: "All servers",
+    sync_host_scope_custom: "Specific domains",
+    tag_add_duplicate: "중복 항목은 건너뜁니다",
+    tag_add_invalid: "유효한 항목을 입력하세요",
+    tag_add_failed: "저장하지 못했습니다 — 입력이 유지됩니다. 다시 시도하세요",
+    sync_host_scope_wildcard:
+        "“.”는 모든 서버를 뜻하므로 여기에 추가할 수 없습니다. 위에서 “모든 서버”를 선택하거나 제거하세요",
+    trakt_queued: "대기 중: {action} — 현재 변경이 끝나면 실행됩니다",
+    trakt_queued_cancel: "대기 취소",
+    trakt_queued_dropped: "대기 중인 작업을 취소했습니다: {action}",
+    vp_filter_empty: "Not configured",
+    vp_filter_edit: "Edit rule",
+    unit_eps: "eps",
+    unit_items: "items",
+    unit_files: "files",
+    trakt_limit_hint:
+        "If Trakt says you hit the connected-apps limit, revoke an old app under Trakt Connected Apps and try again.",
+    ov_addr_copied: "Copied {addr}",
+    ov_copy_addr_tip: "Click to copy {addr}",
+    ov_dial_start_tip: "Click to start the local service",
+    ov_dial_stop_tip: "Click to stop the local service",
+    ov_node_open_tip: "Open in {server}",
+    ov_unmatched_short: "Unmatched",
+    ov_search_in_bgm: "Search “{title}” on Bangumi",
+    logs_latest: "↓ Latest",
 };

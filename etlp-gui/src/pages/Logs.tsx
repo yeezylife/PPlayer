@@ -746,7 +746,7 @@ export default function Logs({
                 <div className="log-toolbar-leading">
                     {lines.length > 0 && (
                         <span className="log-line-count">
-                            {lines.length} {t("logs_lines")}
+                            {lines.length} {t("logs_lines", { count: lines.length })}
                         </span>
                     )}
                     {!autoScroll && lines.length > 0 && (
@@ -770,7 +770,7 @@ export default function Logs({
                         <button
                             className="btn log-toolbar-btn"
                             onClick={handleResetMpvLog}
-                            title={t("logs_reset_mpv_title")}
+                            data-tip={t("logs_reset_mpv_title")}
                         >
                             {t("logs_reset_mpv")}
                         </button>
@@ -779,7 +779,7 @@ export default function Logs({
                         <button
                             className="btn log-toolbar-btn"
                             onClick={() => void handlePickMpvLog()}
-                            title={effectiveMpvPath ?? undefined}
+                            data-tip={effectiveMpvPath ?? undefined}
                         >
                             {t("logs_pick_mpv")}
                         </button>
@@ -790,15 +790,16 @@ export default function Logs({
                     >
                         {t("logs_open_folder")}
                     </button>
-                    <button
-                        className="btn log-toolbar-btn btn-with-icon"
-                        title={t("logs_diag_copy_tip")}
-                        disabled={copyingDiag}
-                        onClick={() => void handleCopyRecentDiagnostic()}
-                    >
-                        <CopyGlyph />
-                        <span>{t("logs_diag_copy")}</span>
-                    </button>
+                    <span className="tip-wrap" data-tip={t("logs_diag_copy_tip")}>
+                        <button
+                            className="btn log-toolbar-btn btn-with-icon"
+                            disabled={copyingDiag}
+                            onClick={() => void handleCopyRecentDiagnostic()}
+                        >
+                            <CopyGlyph />
+                            <span>{t("logs_diag_copy")}</span>
+                        </button>
+                    </span>
                     <input
                         className="input log-filter-input"
                         placeholder={t("logs_filter")}
@@ -807,7 +808,7 @@ export default function Logs({
                     />
                     <button
                         className={`btn log-toolbar-btn${anon ? " btn-ink" : ""}`}
-                        title={t("logs_anon_title")}
+                        data-tip={t("logs_anon_title")}
                         onClick={() => {
                             const next = !anon;
                             setAnon(next);

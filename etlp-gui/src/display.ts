@@ -19,6 +19,12 @@ export type UiStyle =
 /** Topbar primary navigation pill style. */
 export type NavStyle = "boxed" | "flat";
 
+/** Primary navigation shell: existing topbar or collapsible console sidebar. */
+export type NavLayout = "topbar" | "console";
+
+/** Platform target row layout in the timeline: flow compact or two fixed columns. */
+export type PlatformColumns = "compact" | "equal";
+
 /** Optional ambient background atmosphere (pure CSS, zero cost). */
 export type BgAtmos = "none" | "corners" | "mist";
 
@@ -66,6 +72,11 @@ const VALID_UI_STYLES: ReadonlySet<string> = new Set<UiStyle>([
 ]);
 
 const VALID_NAV_STYLES: ReadonlySet<string> = new Set<NavStyle>(["boxed", "flat"]);
+const VALID_NAV_LAYOUTS: ReadonlySet<string> = new Set<NavLayout>(["topbar", "console"]);
+const VALID_PLATFORM_COLUMNS: ReadonlySet<string> = new Set<PlatformColumns>([
+    "compact",
+    "equal",
+]);
 const VALID_BG_ATMOS: ReadonlySet<string> = new Set<BgAtmos>(["none", "corners", "mist"]);
 const VALID_MOTION_LEVELS: ReadonlySet<string> = new Set<MotionLevel>([
     "flow10",
@@ -129,6 +140,20 @@ function normalizeNavStyle(value: unknown): NavStyle {
         return value as NavStyle;
     }
     return "boxed";
+}
+
+function normalizeNavLayout(value: unknown): NavLayout {
+    if (typeof value === "string" && VALID_NAV_LAYOUTS.has(value)) {
+        return value as NavLayout;
+    }
+    return "topbar";
+}
+
+function normalizePlatformColumns(value: unknown): PlatformColumns {
+    if (typeof value === "string" && VALID_PLATFORM_COLUMNS.has(value)) {
+        return value as PlatformColumns;
+    }
+    return "compact";
 }
 
 function normalizeBgAtmos(value: unknown): BgAtmos {
@@ -243,8 +268,16 @@ export interface DisplaySettings {
     liveBackdropBlur: boolean;
     /** Topbar primary-navigation pill style (`boxed` capsule or `flat`). */
     navStyle: NavStyle;
+    /** Navigation shell: default topbar or the collapsible console sidebar. */
+    navLayout: NavLayout;
+    /** Whether the console sidebar is collapsed to the 64px icon rail. */
+    sidebarCollapsed: boolean;
     /** Optional ambient background atmosphere. */
     bgAtmos: BgAtmos;
+    /** Neutral air-depth ambience on the Home stage (default on). */
+    airDepth: boolean;
+    /** Timeline platform target rows: compact flow (default) or equal columns. */
+    platformColumns: PlatformColumns;
     /** Logo orbit / transition motion level. */
     motionLevel: MotionLevel;
     /** Show `127.0.0.1:{port} · {uptime}` + status dot beside the brand button. */
@@ -267,7 +300,11 @@ export function defaultDisplay(): DisplaySettings {
         materialBlur: 9,
         liveBackdropBlur: false,
         navStyle: "boxed",
+        navLayout: "topbar",
+        sidebarCollapsed: false,
         bgAtmos: "none",
+        airDepth: true,
+        platformColumns: "compact",
         motionLevel: "flow10",
         showTopbarStatus: false,
         centerNav: false,
@@ -318,7 +355,11 @@ export function normalizeDisplaySettings(value: unknown): DisplaySettings {
         materialBlur: clampNumber(parsed.materialBlur, 0, 18, 9),
         liveBackdropBlur: parsed.liveBackdropBlur === true,
         navStyle: normalizeNavStyle(parsed.navStyle),
+        navLayout: normalizeNavLayout(parsed.navLayout),
+        sidebarCollapsed: parsed.sidebarCollapsed === true,
         bgAtmos: normalizeBgAtmos(parsed.bgAtmos),
+        airDepth: parsed.airDepth !== false,
+        platformColumns: normalizePlatformColumns(parsed.platformColumns),
         motionLevel: normalizeMotionLevel(parsed.motionLevel),
         showTopbarStatus: parsed.showTopbarStatus === true,
         centerNav: false,
@@ -408,7 +449,13 @@ export function applyDisplay(s: DisplaySettings) {
     root.setAttribute("data-style", uiStyle);
     root.setAttribute("data-ui-style", uiStyle);
     root.setAttribute("data-nav", normalizeNavStyle(s.navStyle));
+    root.setAttribute("data-nav-layout", normalizeNavLayout(s.navLayout));
     root.setAttribute("data-bg", normalizeBgAtmos(s.bgAtmos));
+    root.setAttribute("data-air-depth", s.airDepth === false ? "off" : "on");
+    root.setAttribute(
+        "data-platform-columns",
+        normalizePlatformColumns(s.platformColumns),
+    );
     root.setAttribute("data-orbit", prefersReducedMotion() ? "static" : motionLevel);
     root.setAttribute("data-addr", s.showTopbarStatus === true ? "full" : "none");
     root.setAttribute("dir", isRTL(s.lang) ? "rtl" : "ltr");

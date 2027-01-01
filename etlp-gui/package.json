@@ -17,7 +17,7 @@
     "lint:fix": "eslint src --fix",
     "format": "prettier --write src",
     "format:check": "prettier --check src",
-    "test": "node --test src/logMask.test.ts src/pages/overviewSync.test.ts src/i18n/i18n.test.ts src/updateHelpers.test.ts src/frontendLogic.test.ts"
+    "test": "vitest run && node --test src/logMask.test.ts src/pages/overviewSync.test.ts src/i18n/i18n.test.ts src/updateHelpers.test.ts src/frontendLogic.test.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",
@@ -38,9 +38,11 @@
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.3",
     "globals": "^17.6.0",
+    "jsdom": "^31.3.0",
     "prettier": "^3.8.4",
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.61.1",
-    "vite": "^8.0.16"
+    "vite": "^8.0.16",
+    "vitest": "^5.1.2"
   }
 }

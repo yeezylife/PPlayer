@@ -19,7 +19,8 @@ export const ru: typeof zhCN = {
     ov_recent_sync_multi_bgm: "{count} записей Bangumi",
     ov_recent_sync_movie: "Фильм",
     ov_recent_sync_backfill_eps: "Дозаполнено {range}",
-    ov_recent_sync_plus_eps: "+{count} сер.",
+    ov_recent_sync_plus_eps: "Дозаполнено {count} сер.",
+    ov_recent_sync_plus_eps_one: "Дозаполнено {count} сер.",
     sys_notifications: "Уведомления",
     sys_sync_notify_mode: "Уведомления о результатах синхронизации",
     sys_sync_notify_mode_desc:
@@ -438,8 +439,9 @@ export const ru: typeof zhCN = {
     ov_update_completed: "Обновлено до {version}",
     ov_update_in_progress: "Обновление уже выполняется",
     sys_privacy: "Конфиденциальность",
-    sys_no_progress: "Отключить отчёт о прогрессе",
-    sys_no_progress_desc: "Не сообщать о прогрессе воспроизведения серверу Emby/Jellyfin",
+    sys_no_progress: "Отключить отчёт о прогрессе в реальном времени",
+    sys_no_progress_desc:
+        "Во время воспроизведения пульс-обновления прогресса не отправляются в Emby/Jellyfin; при выходе конечная позиция передаётся, если не достигнут порог завершения, иначе элемент отмечается как просмотренный",
     sys_brand_logo: "Показывать область бренда",
     sys_brand_logo_desc:
         "Скрывает название бренда рядом со значком Kiseki в верхней панели; сам значок остаётся кнопкой локального сервиса",
@@ -494,6 +496,7 @@ export const ru: typeof zhCN = {
     logs_no_mpv:
         "Журнал mpv не найден — нажмите «Выбрать журнал mpv», чтобы загрузить его",
     logs_lines: "строк",
+    logs_lines_one: "строка",
     logs_loading_older: "Загрузка более старых журналов…",
     logs_scroll_older: "Прокрутите вверх, чтобы загрузить более старые журналы",
     logs_open_folder: "Открыть папку журналов",
@@ -646,7 +649,9 @@ export const ru: typeof zhCN = {
     trakt_status_error: "Something went wrong during authorization",
 
     // Settings polish
-    field_reveal: "Show / hide",
+    field_show: "Show",
+    field_hide: "Hide",
+    close_label: "Close",
     tag_expand_more: "+{count} ▾",
     tag_collapse: "Collapse ▴",
     bgm_test_short: "Test",
@@ -684,8 +689,11 @@ export const ru: typeof zhCN = {
     vp_filter_empty: "Not configured",
     vp_filter_edit: "Edit rule",
     unit_eps: "eps",
+    unit_eps_one: "ep",
     unit_items: "items",
+    unit_items_one: "item",
     unit_files: "files",
+    unit_files_one: "file",
     trakt_limit_hint:
         "If Trakt says you hit the connected-apps limit, revoke an old app under Trakt Connected Apps and try again.",
     ov_addr_copied: "Copied {addr}",
@@ -696,4 +704,30 @@ export const ru: typeof zhCN = {
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",
+
+    // Navigation shell, timeline polish & appearance options
+    sys_nav_layout: "Расположение навигации",
+    sys_nav_layout_desc:
+        "По умолчанию верхняя панель или сворачиваемая боковая панель консоли",
+    sys_nav_layout_topbar: "Верхняя панель",
+    sys_nav_layout_console: "Консоль · сворачиваемая",
+    sys_platform_columns: "Колонки платформ",
+    sys_platform_columns_desc:
+        "По умолчанию компактный поток в строке или фиксированные колонки с выравниванием по Bangumi / Trakt",
+    sys_platform_columns_compact: "Компактный",
+    sys_platform_columns_equal: "Равные колонки",
+    sys_air_depth: "Глубина воздуха",
+    sys_air_depth_desc: "Нейтральный верхний блик и едва заметная нижняя атмосфера",
+    side_collapse: "Свернуть боковую панель",
+    side_expand: "Развернуть боковую панель",
+    ov_day_meta: "{date} · {count} элементов",
+    ov_day_meta_one: "{date} · {count} элемент",
+    ov_day_count: "{count} элементов",
+    ov_day_count_one: "{count} элемент",
+    ov_day_fail_count: "{count} с ошибкой",
+    ov_day_fail_jump_tip: "Перейти к сегодняшним неудачным записям",
+    ov_today_digest: "Сегодня",
+    ov_today_tick_failed: "Синхронизация не удалась",
+    ov_recent_sync_extra_items: "Дозаполнено {count} элементов",
+    ov_recent_sync_extra_items_one: "Дозаполнено {count} элемент",
 };

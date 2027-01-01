@@ -44,7 +44,8 @@ export const zhCN = {
     ov_recent_sync_multi_bgm: "命中 {count} 个 Bangumi 条目",
     ov_recent_sync_movie: "电影",
     ov_recent_sync_backfill_eps: "回补 {range}",
-    ov_recent_sync_plus_eps: "+{count} 集",
+    ov_recent_sync_plus_eps: "回补 {count} 集",
+    ov_recent_sync_plus_eps_one: "回补 {count} 集",
 
     // Toasts
     toast_started: "服务已在端口 {port} 启动",
@@ -400,8 +401,9 @@ export const zhCN = {
     ov_update_checksum_mismatch:
         "安装包完整性校验失败（SHA-256 不匹配），已取消安装，请重试",
     sys_privacy: "隐私",
-    sys_no_progress: "禁止上报播放进度",
-    sys_no_progress_desc: "开启后不向 Emby/Jellyfin 服务器发送播放进度",
+    sys_no_progress: "关闭实时进度上报",
+    sys_no_progress_desc:
+        "播放期间不向 Emby/Jellyfin 发送进度心跳；退出时未达完成阈值会补报最终进度，达到阈值则标记为已看",
     sys_brand_logo: "显示品牌区域",
     sys_brand_logo_desc:
         "关闭后隐藏顶栏 Kiseki 图标旁的品牌名称文字；图标本身仍是本地服务开关",
@@ -449,6 +451,7 @@ export const zhCN = {
     logs_empty: "等待日志输出…",
     logs_no_mpv: "未检测到 mpv 日志，点击「选择 mpv 日志」加载",
     logs_lines: "行",
+    logs_lines_one: "行",
     logs_loading_older: "正在加载更早的日志…",
     logs_scroll_older: "向上滚动加载更早的日志",
     logs_open_folder: "打开日志文件夹",
@@ -456,8 +459,7 @@ export const zhCN = {
     logs_reset_mpv: "恢复默认",
     logs_reset_mpv_title: "改回加载日志目录下的默认 mpv 日志",
     logs_anon: "匿名模式",
-    logs_anon_title:
-        "仅在界面上隐藏设备 ID、令牌、IP、用户 ID、URL 主机以及 Bangumi / Trakt 用户名，便于截图分享；不会改动日志文件，文件脱敏仍由「敏感文案」开关决定",
+    logs_anon_title: "仅界面隐藏敏感信息，不改日志文件",
 
     // About modal
     about_thanks: "鸣谢",
@@ -602,7 +604,9 @@ export const zhCN = {
     trakt_status_error: "授权过程中出现错误",
 
     // Settings polish
-    field_reveal: "显示 / 隐藏",
+    field_show: "显示",
+    field_hide: "隐藏",
+    close_label: "关闭",
     tag_expand_more: "+{count} ▾",
     tag_collapse: "收起 ▴",
     bgm_test_short: "测试",
@@ -638,18 +642,45 @@ export const zhCN = {
     vp_filter_empty: "未配置规则",
     vp_filter_edit: "展开编辑",
     unit_eps: "集",
+    unit_eps_one: "集",
     unit_items: "条",
+    unit_items_one: "条",
     unit_files: "份",
+    unit_files_one: "份",
     trakt_limit_hint:
         "若浏览器提示授权应用已达上限，请前往 Trakt「Connected Apps」清理旧授权后重新登录。",
     ov_addr_copied: "已复制 {addr}",
     ov_addr_copy_failed: "复制本地地址失败",
     ov_copy_addr_tip: "点击复制 {addr}",
-    ov_dial_start_tip: "点击启动本地服务",
-    ov_dial_stop_tip: "点击停止本地服务",
+    ov_dial_start_tip: "启动本地服务",
+    ov_dial_stop_tip: "停止本地服务",
     ov_node_open_tip: "点击前往 {server}",
     ov_unmatched_short: "未匹配",
     ov_search_in_bgm: "在 Bangumi 搜索「{title}」",
     logs_latest: "↓ 最新",
     vp_filter_checking: "正在校验…",
+
+    // Navigation shell, timeline polish & appearance options
+    sys_nav_layout: "导航形态",
+    sys_nav_layout_desc: "默认使用顶栏，或切换为可收起的仪表侧栏",
+    sys_nav_layout_topbar: "顶栏",
+    sys_nav_layout_console: "仪表·可收起",
+    sys_platform_columns: "平台列布局",
+    sys_platform_columns_desc: "默认紧凑行内排列，或按 Bangumi / Trakt 固定两列对齐",
+    sys_platform_columns_compact: "紧凑",
+    sys_platform_columns_equal: "等宽两列",
+    sys_air_depth: "空气纵深",
+    sys_air_depth_desc: "首页顶部微亮与底部淡雾，让留白更有层次",
+    side_collapse: "收起侧栏",
+    side_expand: "展开侧栏",
+    ov_day_meta: "{date} · {count} 条",
+    ov_day_meta_one: "{date} · {count} 条",
+    ov_day_count: "{count} 条",
+    ov_day_count_one: "{count} 条",
+    ov_day_fail_count: "{count} 条失败",
+    ov_day_fail_jump_tip: "跳到当天的失败记录",
+    ov_today_digest: "今日",
+    ov_today_tick_failed: "同步失败",
+    ov_recent_sync_extra_items: "回补 {count} 条",
+    ov_recent_sync_extra_items_one: "回补 {count} 条",
 };

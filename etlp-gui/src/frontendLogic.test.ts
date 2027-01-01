@@ -313,7 +313,7 @@ test("curtain reveal: own refresh finding records opens and consumes", () => {
             authoritative: true,
             now: 1_500,
         }),
-        { pending: null, transientOpen: true },
+        { pending: null, transientOpen: true, expired: false },
     );
 });
 
@@ -327,7 +327,7 @@ test("curtain reveal: own refresh empty/failed drops without opening", () => {
                 authoritative: true,
                 now: 1_500,
             }),
-            { pending: null, transientOpen: false },
+            { pending: null, transientOpen: false, expired: false },
         );
     }
 });
@@ -342,7 +342,7 @@ test("curtain reveal: unrelated empty/failed poll cannot cancel a pending reveal
                 authoritative: false,
                 now: 1_500,
             }),
-            { pending: PENDING, transientOpen: null },
+            { pending: PENDING, transientOpen: null, expired: false },
         );
     }
     // But any refresh finding records consumes it promptly.
@@ -354,7 +354,7 @@ test("curtain reveal: unrelated empty/failed poll cannot cancel a pending reveal
             authoritative: false,
             now: 1_500,
         }),
-        { pending: null, transientOpen: true },
+        { pending: null, transientOpen: true, expired: false },
     );
 });
 
@@ -367,7 +367,7 @@ test("curtain reveal: stale generation settlement is ignored", () => {
             authoritative: true,
             now: 1_500,
         }),
-        { pending: PENDING, transientOpen: null },
+        { pending: PENDING, transientOpen: null, expired: false },
     );
     assert.deepEqual(
         settlePendingCurtainReveal({
@@ -377,13 +377,16 @@ test("curtain reveal: stale generation settlement is ignored", () => {
             authoritative: true,
             now: 1_500,
         }),
-        { pending: null, transientOpen: null },
+        { pending: null, transientOpen: null, expired: false },
     );
 });
 
 test("curtain reveal: settlement past the TTL expires without opening", () => {
     const late = PENDING.issuedAt + CURTAIN_REVEAL_TTL_MS + 1;
     for (const outcome of ["records", "empty", "failed"] as const) {
+        // expired flags the caller to invalidate the generation, so
+        // the jump's own late refresh cannot revive the reveal the
+        // way a poll-consumed pending=null legitimately would.
         assert.deepEqual(
             settlePendingCurtainReveal({
                 pending: PENDING,
@@ -392,7 +395,7 @@ test("curtain reveal: settlement past the TTL expires without opening", () => {
                 authoritative: true,
                 now: late,
             }),
-            { pending: null, transientOpen: false },
+            { pending: null, transientOpen: false, expired: true },
         );
     }
     // Exactly at the TTL the reveal is still valid.
@@ -404,7 +407,7 @@ test("curtain reveal: settlement past the TTL expires without opening", () => {
             authoritative: true,
             now: PENDING.issuedAt + CURTAIN_REVEAL_TTL_MS,
         }),
-        { pending: null, transientOpen: true },
+        { pending: null, transientOpen: true, expired: false },
     );
 });
 
@@ -2918,7 +2921,10 @@ test("wiring: overview pills render through syncPillAction only", () => {
         new URL("./pages/Overview.tsx", import.meta.url),
         "utf8",
     );
-    assert.match(overview, /syncPillAction\(r\.platform, o\)/);
+    // Prettier wraps the call across lines at the deeper indent
+    // levels, so allow whitespace (and the trailing comma) between
+    // the arguments instead of pinning the single-line form.
+    assert.match(overview, /syncPillAction\(\s*r\.platform,\s*o,?\s*\)/);
     // No ungated outcome URL reaches a button or title anymore.
     assert.doesNotMatch(overview, /o\.url|entry\.url|entry\.searchUrl/);
 });
@@ -3014,7 +3020,7 @@ test("wiring: select popover layers below modals, inert press stops there", () =
     assert.ok(optionClick >= 0 && optionStop > optionClick && optionStop < pick);
 });
 
-test("wiring: superseded sync refresh reports known existence, not its stale page", () => {
+test("wiring: superseded sync refresh reports stale, not its stale list", () => {
     const overview = readFileSync(
         new URL("./pages/Overview.tsx", import.meta.url),
         "utf8",
@@ -3022,25 +3028,57 @@ test("wiring: superseded sync refresh reports known existence, not its stale pag
     const refresh = overview.indexOf("const refreshSyncs = useCallback(");
     assert.ok(refresh >= 0);
     const superseded = overview.indexOf(
-        "epoch !== syncsEpochRef.current || !syncsSeqRef.current.isCurrent(seq)",
+        'if (epoch !== syncsEpochRef.current) return "epoch-stale";',
         refresh,
     );
     const failure = overview.indexOf("} catch {", refresh);
     assert.ok(superseded > refresh && failure > superseded);
-    // Both superseded exits (success page and failure) report
-    // the currently known existence; only the current refresh
-    // reports what its own response saw.
+    // Seq-superseded exits (success list and failure) report
+    // "stale" so the jump waits out the newer refresh instead of
+    // settling authoritatively on it; an epoch move (history
+    // cleared underneath) reports "epoch-stale" distinctly.
+    // Only the current refresh reports what its own response saw
+    // ("ok"/"empty", or "error" on failure).
     const successSlice = overview.slice(superseded, failure);
-    assert.match(successSlice, /return recordsExistRef\.current;/);
-    assert.equal(successSlice.match(/return records\.length > 0;/g)?.length, 1);
+    assert.match(successSlice, /return "stale";/);
+    assert.equal(
+        successSlice.match(/return records\.length > 0 \? "ok" : "empty";/g)?.length,
+        1,
+    );
+    // The stale exit precedes any state/mirror write from the
+    // superseded response.
     assert.ok(
-        successSlice.indexOf("return recordsExistRef.current;") <
-            successSlice.indexOf("return records.length > 0;"),
+        successSlice.indexOf('return "stale";') <
+            successSlice.indexOf("recordsExistRef.current = records.length > 0;"),
     );
+    assert.ok(
+        successSlice.indexOf('return "stale";') <
+            successSlice.indexOf('return records.length > 0 ? "ok" : "empty";'),
+    );
+    const refreshEnd = overview.indexOf("}, [applyRevealSettlement]);", failure);
+    assert.ok(refreshEnd > failure);
+    const failureSlice = overview.slice(failure, refreshEnd);
+    // Superseded failure exits as "stale" before any reveal
+    // settlement; only the current refresh settles the pending
+    // reveal / transient override and reports "error".
     assert.match(
-        overview.slice(failure),
-        /if \(!syncsSeqRef\.current\.isCurrent\(seq\)\) return recordsExistRef\.current;/,
+        failureSlice,
+        /if \(!syncsSeqRef\.current\.isCurrent\(seq\)\) return "stale";/,
     );
+    assert.match(failureSlice, /return "epoch-stale";/);
+    // The jump waits out the superseding refresh on "stale"
+    // rather than consuming itself as an authoritative failure.
+    const jumpWait = overview.indexOf('while (refreshed === "stale")', refreshEnd);
+    assert.ok(jumpWait > refreshEnd);
+    assert.ok(
+        overview.indexOf("await latest;", jumpWait) > jumpWait,
+        "stale jump awaits the latest refresh",
+    );
+    assert.ok(
+        failureSlice.indexOf('return "stale";') <
+            failureSlice.indexOf("applyRevealSettlement("),
+    );
+    assert.match(failureSlice, /return "error";/);
 });
 
 test("wiring: abandoned moved curtain drags suppress the trailing click", () => {

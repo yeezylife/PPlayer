@@ -59,6 +59,13 @@ export interface CurtainRevealSettlement {
      * that must not cancel a reveal whose own refresh is in flight).
      */
     transientOpen: boolean | null;
+    /**
+     * True when the reveal expired past its TTL. The caller must
+     * invalidate the reveal generation: pending becoming null is
+     * otherwise indistinguishable from a poll having consumed the
+     * reveal, and the jump's own late refresh would revive it.
+     */
+    expired: boolean;
 }
 
 /**
@@ -80,18 +87,18 @@ export function settlePendingCurtainReveal(args: {
 }): CurtainRevealSettlement {
     const { pending, generation, outcome, authoritative, now } = args;
     if (!pending || pending.generation !== generation) {
-        return { pending, transientOpen: null };
+        return { pending, transientOpen: null, expired: false };
     }
     if (now - pending.issuedAt > CURTAIN_REVEAL_TTL_MS) {
-        return { pending: null, transientOpen: false };
+        return { pending: null, transientOpen: false, expired: true };
     }
     if (outcome === "records") {
-        return { pending: null, transientOpen: true };
+        return { pending: null, transientOpen: true, expired: false };
     }
     if (!authoritative) {
-        return { pending, transientOpen: null };
+        return { pending, transientOpen: null, expired: false };
     }
-    return { pending: null, transientOpen: false };
+    return { pending: null, transientOpen: false, expired: false };
 }
 
 /**

@@ -18,7 +18,8 @@ export const th: typeof zhCN = {
     ov_recent_sync_multi_bgm: "{count} รายการ Bangumi",
     ov_recent_sync_movie: "ภาพยนตร์",
     ov_recent_sync_backfill_eps: "ซิงค์ย้อนหลัง {range}",
-    ov_recent_sync_plus_eps: "+{count} ตอน",
+    ov_recent_sync_plus_eps: "ซิงค์ย้อนหลัง {count} ตอน",
+    ov_recent_sync_plus_eps_one: "ซิงค์ย้อนหลัง {count} ตอน",
     sys_notifications: "การแจ้งเตือน",
     sys_sync_notify_mode: "การแจ้งเตือนผลการซิงค์",
     sys_sync_notify_mode_desc:
@@ -426,8 +427,9 @@ export const th: typeof zhCN = {
     ov_update_completed: "อัปเดตเป็น {version} แล้ว",
     ov_update_in_progress: "การอัปเดตกำลังดำเนินอยู่แล้ว",
     sys_privacy: "ความเป็นส่วนตัว",
-    sys_no_progress: "ปิดใช้งานการรายงานความคืบหน้า",
-    sys_no_progress_desc: "ไม่รายงานความคืบหน้าการเล่นไปยังเซิร์ฟเวอร์ Emby/Jellyfin",
+    sys_no_progress: "ปิดการรายงานความคืบหน้าแบบเรียลไทม์",
+    sys_no_progress_desc:
+        "ไม่ส่ง heartbeat ความคืบหน้าไปยัง Emby/Jellyfin ระหว่างเล่น เมื่อออกจะรายงานตำแหน่งสุดท้ายหากยังไม่ถึงเกณฑ์เสร็จสิ้น มิฉะนั้นจะทำเครื่องหมายว่าดูแล้ว",
     sys_brand_logo: "แสดงพื้นที่แบรนด์",
     sys_brand_logo_desc:
         "เมื่อปิดจะซ่อนข้อความชื่อแบรนด์ข้างไอคอน Kiseki บนแถบด้านบน ไอคอนยังคงเป็นปุ่มเปิด-ปิดบริการภายในเครื่อง",
@@ -477,6 +479,7 @@ export const th: typeof zhCN = {
     logs_empty: "รอผลลัพธ์บันทึก…",
     logs_no_mpv: "ไม่พบบันทึก mpv — คลิก 'เลือกบันทึก mpv' เพื่อโหลด",
     logs_lines: "บรรทัด",
+    logs_lines_one: "บรรทัด",
     logs_loading_older: "กำลังโหลดบันทึกเก่า…",
     logs_scroll_older: "เลื่อนขึ้นเพื่อโหลดบันทึกเก่า",
     logs_open_folder: "เปิดโฟลเดอร์บันทึก",
@@ -629,7 +632,9 @@ export const th: typeof zhCN = {
     trakt_status_error: "Something went wrong during authorization",
 
     // Settings polish
-    field_reveal: "Show / hide",
+    field_show: "Show",
+    field_hide: "Hide",
+    close_label: "Close",
     tag_expand_more: "+{count} ▾",
     tag_collapse: "Collapse ▴",
     bgm_test_short: "Test",
@@ -667,8 +672,11 @@ export const th: typeof zhCN = {
     vp_filter_empty: "Not configured",
     vp_filter_edit: "Edit rule",
     unit_eps: "eps",
+    unit_eps_one: "ep",
     unit_items: "items",
+    unit_items_one: "item",
     unit_files: "files",
+    unit_files_one: "file",
     trakt_limit_hint:
         "If Trakt says you hit the connected-apps limit, revoke an old app under Trakt Connected Apps and try again.",
     ov_addr_copied: "Copied {addr}",
@@ -679,4 +687,29 @@ export const th: typeof zhCN = {
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",
+
+    // Navigation shell, timeline polish & appearance options
+    sys_nav_layout: "เลย์เอาต์การนำทาง",
+    sys_nav_layout_desc: "ค่าเริ่มต้นเป็นแถบด้านบน หรือแถบด้านข้างคอนโซลแบบพับได้",
+    sys_nav_layout_topbar: "แถบด้านบน",
+    sys_nav_layout_console: "คอนโซล · พับได้",
+    sys_platform_columns: "คอลัมน์แพลตฟอร์ม",
+    sys_platform_columns_desc:
+        "ค่าเริ่มต้นเป็นการไหลแบบกะทัดรัดในบรรทัด หรือคอลัมน์คงที่จัดเรียงตาม Bangumi / Trakt",
+    sys_platform_columns_compact: "กะทัดรัด",
+    sys_platform_columns_equal: "คอลัมน์เท่ากัน",
+    sys_air_depth: "ความลึกของอากาศ",
+    sys_air_depth_desc: "ไฮไลต์ด้านบนแบบกลาง ๆ และบรรยากาศด้านล่างจาง ๆ",
+    side_collapse: "ยุบแถบด้านข้าง",
+    side_expand: "ขยายแถบด้านข้าง",
+    ov_day_meta: "{date} · {count} รายการ",
+    ov_day_meta_one: "{date} · {count} รายการ",
+    ov_day_count: "{count} รายการ",
+    ov_day_count_one: "{count} รายการ",
+    ov_day_fail_count: "ล้มเหลว {count} รายการ",
+    ov_day_fail_jump_tip: "ไปยังรายการที่ล้มเหลวของวันนี้",
+    ov_today_digest: "วันนี้",
+    ov_today_tick_failed: "ซิงค์ล้มเหลว",
+    ov_recent_sync_extra_items: "ซิงค์ย้อนหลัง {count} รายการ",
+    ov_recent_sync_extra_items_one: "ซิงค์ย้อนหลัง {count} รายการ",
 };

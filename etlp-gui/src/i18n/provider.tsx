@@ -24,8 +24,8 @@ export function I18nProvider({
         };
     }, [lang]);
 
-    const t = useMemo(() => makeT(messages), [messages]);
     const locale = useMemo(() => resolveLocale(lang), [lang]);
+    const t = useMemo(() => makeT(messages, locale), [messages, locale]);
     return (
         <I18nContext.Provider value={t}>
             <LocaleContext.Provider value={locale}>{children}</LocaleContext.Provider>

@@ -1061,11 +1061,27 @@ body.platform-unknown .right-area {
    stays under the topbar (10), modals layer at 60+. */
 .viewport {
     flex: 1;
+    min-width: 0;
     overflow-y: auto;
     padding: 24px 30px 36px;
     position: relative;
     scrollbar-width: thin;
     scrollbar-color: var(--line-strong) transparent;
+}
+
+/* Keep the scroll gutter reserved on scrolling pages so centered 780px
+   content never shifts horizontally when the scrollbar appears/disappears. */
+.viewport:not(.viewport--home) {
+    scrollbar-gutter: stable;
+}
+
+/* Readability lift is always on for content areas (not a user toggle) —
+   never the topbar, sidebar or window controls (`.win-btn` / `.left-svc`
+   keep their original --text-3). It stays scoped to content by setting the
+   tokens on .viewport rather than :root. */
+:root[data-style="kiseki"] .viewport {
+    --text-3: color-mix(in srgb, var(--text-1) 62%, transparent);
+    --text-4: color-mix(in srgb, var(--text-1) 46%, transparent);
 }
 
 .canvas {
@@ -1115,17 +1131,96 @@ body.platform-unknown .right-area {
 
 .day-head {
     display: flex;
-    align-items: center;
+    align-items: baseline;
     justify-content: space-between;
-    /* Reserve tooltip height so the first row tooltip clears the date header. */
-    margin-bottom: 28px;
+    margin-bottom: 24px;
+}
+
+.day-heading {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    padding-inline-start: 68px;
+    min-width: 0;
 }
 
 .day-tag {
-    font-size: 11.5px;
-    font-weight: 500;
+    font-size: 20px;
+    font-weight: 600;
+    color: var(--text-1);
+    letter-spacing: -0.02em;
+    line-height: 1.15;
+}
+
+.day-date {
+    display: inline-flex;
+    align-items: baseline;
+    font: 500 11.5px / 1.3 var(--font-sans);
     color: var(--text-3);
-    padding-left: 68px;
+    letter-spacing: 0;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.day-fail-btn {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 5px;
+    border: none;
+    background: transparent;
+    padding: 0;
+    margin-left: 9px;
+    color: inherit;
+    font: inherit;
+    letter-spacing: inherit;
+    cursor: pointer;
+    border-radius: 4px;
+    transition: color 0.14s ease;
+}
+
+.day-fail-btn:hover {
+    color: var(--text-1);
+}
+
+.day-fail-btn:focus-visible {
+    outline: 1px solid var(--line-strong);
+    outline-offset: 2px;
+}
+
+.day-fail-diamond {
+    display: inline-block;
+    align-self: center;
+    width: 4px;
+    height: 4px;
+    border-radius: 1px;
+    background: var(--node-err);
+    transform: rotate(45deg);
+    flex-shrink: 0;
+}
+
+.day-rows {
+    position: relative;
+}
+
+/* Single warm-white faded trail from the first node to the last node of a day. */
+.trail-rail {
+    position: absolute;
+    inset-inline-start: 70px;
+    width: 1px;
+    transform: translateX(-50%);
+    pointer-events: none;
+    z-index: 0;
+    opacity: 0;
+    background: linear-gradient(
+        180deg,
+        rgba(238, 220, 224, 0.5) 0%,
+        rgba(238, 220, 224, 0.26) 45%,
+        rgba(238, 220, 224, 0.05) 100%
+    );
+}
+
+[dir="rtl"] .trail-rail {
+    transform: translateX(50%);
 }
 
 .tl-row {
@@ -1158,14 +1253,16 @@ body.platform-unknown .right-area {
     font-family: var(--font-mono);
     font-size: 11.5px;
     color: var(--text-3);
-    text-align: right;
+    text-align: end;
     padding-top: 2px;
     font-variant-numeric: tabular-nums;
     transition: color 0.16s ease;
 }
 
-.tl-row.has-link:has(.tl-node-btn:hover) .tl-time,
-.tl-row.has-link:has(.tl-node-btn:focus-visible) .tl-time {
+.tl-row:has(.tl-node-btn:hover) .tl-time,
+.tl-row:has(.tl-node-btn:focus-visible) .tl-time,
+.tl-row:has(.tl-node-wrap:hover) .tl-time,
+.tl-row:has(.tl-node-wrap:focus-visible) .tl-time {
     color: var(--text-1);
 }
 
@@ -1176,17 +1273,7 @@ body.platform-unknown .right-area {
     align-items: center;
 }
 
-/* 1px line spans from 4px below the current dot to 4px above the next one. */
-.tl-row:not(:last-child) .tl-axis::after {
-    content: "";
-    position: absolute;
-    left: 50%;
-    transform: translateX(-50%);
-    top: 19px;
-    bottom: -2px;
-    width: 1px;
-    background: var(--line);
-}
+/* Per-day trail line is drawn by `.trail-rail` (single warm-white fade). */
 
 /* 24×24 hit target centered on the 16px axis column (zero visual shift) */
 .tl-node-btn,
@@ -1210,13 +1297,16 @@ body.platform-unknown .right-area {
     border-radius: 50%;
 }
 
-.tl-node-btn:focus-visible {
+.tl-node-btn:focus-visible,
+.tl-node-wrap:focus-visible {
     outline: none;
     box-shadow: 0 0 0 1.5px var(--accent);
+    border-radius: 50%;
 }
 
 /* V5 unified single-tone semantic radial mist (zero blur, zero backdrop-filter) */
-.tl-node-btn::before {
+.tl-node-btn::before,
+.tl-node-wrap::before {
     content: "";
     position: absolute;
     inset: -5px;
@@ -1235,60 +1325,100 @@ body.platform-unknown .right-area {
         transform 0.22s var(--ease-out);
 }
 
-.tl-row.has-link .tl-node-btn:hover::before,
-.tl-row.has-link .tl-node-btn:focus-visible::before {
+.tl-node-btn:hover::before,
+.tl-node-btn:focus-visible::before,
+.tl-node-wrap:hover::before,
+.tl-node-wrap:focus-visible::before {
     opacity: 1;
     transform: scale(1.06);
 }
 
 .t-node {
-    width: 5.5px;
-    height: 5.5px;
+    width: 6.5px;
+    height: 6.5px;
     border-radius: 50%;
     flex-shrink: 0;
     background: var(--node-ok);
-    opacity: 0.88;
+    opacity: 1;
     position: relative;
     z-index: 1;
+    box-shadow:
+        0 0 0 3px rgba(var(--node-rgb), 0.12),
+        0 0 10px 1px rgba(var(--node-rgb), 0.3);
     transition:
         transform 0.2s var(--ease-out),
-        opacity 0.2s ease;
+        opacity 0.2s ease,
+        box-shadow 0.2s ease;
 }
 
 .t-node.local {
     background: var(--node-local);
-    opacity: 0.82;
+    opacity: 0.95;
 }
 
 .t-node.muted {
     background: var(--text-3);
-    opacity: 0.36;
+    opacity: 0.55;
+    box-shadow: 0 0 0 3px rgba(var(--node-rgb), 0.08);
 }
 
 .t-node.err {
-    width: 6px;
-    height: 6px;
+    width: 7px;
+    height: 7px;
     border-radius: 1px;
     transform: rotate(45deg);
     background: var(--node-err);
     opacity: 0.94;
 }
 
-.tl-row.has-link .tl-node-btn:hover .t-node:not(.err),
-.tl-row.has-link .tl-node-btn:focus-visible .t-node:not(.err) {
+.tl-node-btn:hover .t-node:not(.err),
+.tl-node-btn:focus-visible .t-node:not(.err),
+.tl-node-wrap:hover .t-node:not(.err),
+.tl-node-wrap:focus-visible .t-node:not(.err) {
     transform: scale(1.24);
     opacity: 1;
 }
 
-.tl-row.has-link .tl-node-btn:hover .t-node.err,
-.tl-row.has-link .tl-node-btn:focus-visible .t-node.err {
+.tl-node-btn:hover .t-node.err,
+.tl-node-btn:focus-visible .t-node.err,
+.tl-node-wrap:hover .t-node.err,
+.tl-node-wrap:focus-visible .t-node.err {
     transform: rotate(45deg) scale(1.22);
     opacity: 1;
 }
 
-/* Non-occluding hover/focus tooltip above the clickable row.
-   Rendered in a body portal with fixed coordinates so the scroll viewport
-   never clips it and the topbar stacking context cannot cover it. */
+/* Temporary 1.8s node flash after a tick/day-failure jump. */
+.tl-row.is-flash .t-node {
+    box-shadow:
+        0 0 0 3px rgba(var(--node-rgb), 0.22),
+        0 0 12px 2px rgba(var(--node-rgb), 0.45);
+}
+
+.tl-row.is-flash .t-node:not(.err) {
+    transform: scale(1.24);
+    opacity: 1;
+}
+
+.tl-row.is-flash .t-node.err {
+    transform: rotate(45deg) scale(1.22);
+    opacity: 1;
+}
+
+.tl-row.is-flash.has-link .tl-node-btn::before {
+    opacity: 1;
+    transform: scale(1.12);
+}
+
+.tl-row.is-flash .tl-time {
+    color: var(--text-1);
+}
+
+.tl-row.is-flash .tl-title {
+    color: var(--text-1);
+    text-shadow: 0 0 10px rgba(var(--node-rgb), 0.42);
+}
+
+/* Unified Kiseki tooltip layer (replaces OS native title tooltips). */
 @keyframes tipFadeIn {
     from {
         opacity: 0;
@@ -1300,19 +1430,20 @@ body.platform-unknown .right-area {
     }
 }
 
-.tl-tip {
+.k-tip {
     position: fixed;
     top: 0;
-    inset-inline-start: 78px;
-    z-index: 20;
+    left: 0;
+    z-index: 120;
     pointer-events: none;
-    white-space: nowrap;
-    max-width: calc(100vw - 86px);
+    white-space: pre-line;
+    max-width: 340px;
+    max-height: 50vh;
     overflow: hidden;
-    text-overflow: ellipsis;
-    padding: 3px 8px;
+    overflow-wrap: break-word;
+    padding: 5px 9px;
     border-radius: 5px;
-    font-size: 11px;
+    font: 500 11px / 1.55 var(--font-sans);
     color: var(--text-1);
     background: var(--bg-rail);
     background: color-mix(in srgb, var(--bg-rail) 88%, var(--text-1) 12%);
@@ -1323,10 +1454,20 @@ body.platform-unknown .right-area {
     animation: tipFadeIn 0.14s ease;
 }
 
+/* Wrapper that keeps a disabled control's tooltip hoverable. */
+.tip-wrap {
+    display: inline-flex;
+    align-items: center;
+}
+
+.tip-wrap > :disabled {
+    pointer-events: none;
+}
+
 .tl-main {
     min-width: 0;
-    padding-bottom: 18px;
-    margin-bottom: 14px;
+    padding-bottom: 20px;
+    margin-bottom: 16px;
     border-bottom: 1px solid var(--line-soft);
 }
 
@@ -1345,7 +1486,7 @@ body.platform-unknown .right-area {
     align-items: center;
     justify-content: space-between;
     gap: 10px;
-    margin-bottom: 6px;
+    margin-bottom: 7px;
     flex-wrap: wrap;
 }
 
@@ -1360,10 +1501,10 @@ body.platform-unknown .right-area {
 .tl-title {
     min-width: 0;
     overflow-wrap: anywhere;
-    font-size: 13.5px;
+    font-size: 16px;
     font-weight: 600;
     color: var(--text-1);
-    letter-spacing: -0.01em;
+    letter-spacing: -0.015em;
 }
 
 .tl-targets {
@@ -1373,15 +1514,70 @@ body.platform-unknown .right-area {
     gap: 8px 16px;
 }
 
+.tl-target-item {
+    display: contents;
+}
+
+/* Optional equal-width platform columns: Bangumi column 1, Trakt column 2. */
+.tl-targets.is-equal {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    column-gap: 16px;
+    row-gap: 8px;
+    align-items: center;
+}
+
+.tl-targets.is-equal .tl-target-item {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+}
+
+.tl-targets.is-equal .tcol-1 {
+    grid-column: 1;
+}
+
+.tl-targets.is-equal .tcol-2 {
+    grid-column: 2;
+}
+
+.tl-targets.is-equal > .t2-muted-note {
+    grid-column: 1 / -1;
+}
+
+.tl-targets.is-equal .t2-link {
+    display: flex;
+    min-width: 0;
+    max-width: 100%;
+}
+
+.tl-targets.is-equal .t2-text {
+    display: inline-flex;
+    align-items: center;
+    min-width: 0;
+    overflow: hidden;
+}
+
+.tl-targets.is-equal .t2-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.tl-targets.is-equal .unmatched-group {
+    min-width: 0;
+}
+
 /* Monochrome neutral episode chip (NEVER tinted by user accent) */
 .ep-chip {
     display: inline-flex;
     align-items: center;
-    height: 21px;
+    height: 22px;
     padding: 0 7px;
     border-radius: 5px;
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 11.5px;
     font-weight: 500;
     color: var(--text-1);
     background: var(--bg-active);
@@ -1393,11 +1589,13 @@ body.platform-unknown .right-area {
 .ep-compound {
     display: inline-flex;
     align-items: stretch;
-    height: 21px;
+    flex-shrink: 0;
+    height: 22px;
+    white-space: nowrap;
     border-radius: 5px;
     border: 1px solid var(--line);
     font-family: var(--font-mono);
-    font-size: 11px;
+    font-size: 11.5px;
     font-weight: 500;
     font-variant-numeric: tabular-nums;
 }
@@ -1409,21 +1607,29 @@ body.platform-unknown .right-area {
     background: var(--bg-active);
     color: var(--text-1);
     border-radius: 4px 0 0 4px;
+    white-space: nowrap;
 }
 
+/* Both halves of the pill share the same filled surface and primary text
+   color so the clickable backfill label does not look washed out or like a
+   hole next to the filled episode code. */
 .ep-c-right,
 .bf-standalone-btn {
     display: inline-flex;
     align-items: center;
     gap: 4px;
+    flex-shrink: 0;
     padding: 0 7px;
-    background: transparent;
-    color: var(--text-2);
+    background: var(--bg-active);
+    color: var(--text-1);
     border: none;
     border-left: 1px solid var(--line-strong);
-    font-family: var(--font-mono);
-    font-size: 11px;
+    font-family: var(--font-sans);
+    font-size: 11.5px;
     font-weight: 500;
+    line-height: 1.3;
+    letter-spacing: 0.01em;
+    white-space: nowrap;
     cursor: pointer;
     border-radius: 0 4px 4px 0;
     transition:
@@ -1432,9 +1638,15 @@ body.platform-unknown .right-area {
 }
 
 .bf-standalone-btn {
-    height: 21px;
+    height: 22px;
     border: 1px solid var(--line);
     border-radius: 5px;
+}
+/* CJK glyphs fill the em box, so at the same 11.5px as the mono episode
+   code they render ~10px tall vs the code's ~8px digits. 10px optically
+   matches the two halves (CJK ink ~9px) without shrinking standalone pills. */
+.ep-c-right {
+    font-size: 10px;
 }
 
 .ep-c-right:hover,
@@ -1474,8 +1686,8 @@ body.platform-unknown .right-area {
 }
 
 .chev-mini {
-    width: 10px;
-    height: 10px;
+    width: 8px;
+    height: 8px;
     opacity: 0.65;
     transition: transform 0.2s var(--ease-out);
 }
@@ -1554,7 +1766,7 @@ body.platform-unknown .right-area {
 }
 
 .t2-ep {
-    font: 500 11.5px var(--font-mono);
+    font: 500 12px var(--font-mono);
     color: var(--text-2);
     font-variant-numeric: tabular-nums;
 }
@@ -1696,10 +1908,12 @@ body.platform-unknown .right-area {
 }
 
 .bf-subrow {
-    display: flex;
+    display: grid;
+    grid-template-columns: minmax(0, 188px) minmax(0, 1fr);
     align-items: center;
-    justify-content: space-between;
-    gap: 16px;
+    column-gap: 16px;
+    width: fit-content;
+    max-width: 100%;
     padding: 4.5px 8px;
     margin-left: -8px;
     border-radius: 6px;
@@ -1725,7 +1939,9 @@ body.platform-unknown .right-area {
     color: var(--text-1);
 }
 
-.bf-subrow-dual {
+.bf-subrow.bf-subrow-dual {
+    display: flex;
+    align-items: center;
     padding: 0;
     cursor: default;
     gap: 6px;
@@ -1750,10 +1966,10 @@ body.platform-unknown .right-area {
 
 .bf-subrow-action {
     flex: 1;
-    display: flex;
+    display: grid;
+    grid-template-columns: minmax(0, 188px) minmax(0, 1fr);
     align-items: center;
-    justify-content: space-between;
-    gap: 16px;
+    column-gap: 16px;
     min-width: 0;
     padding: 4.5px 8px;
     border: none;
@@ -1790,18 +2006,24 @@ body.platform-unknown .right-area {
     min-width: 0;
 }
 
-.bf-subrow-name {
+.bf-subrow-name,
+.bf-subrow-plat {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     min-width: 0;
 }
 
+.bf-subrow-plat {
+    color: var(--text-2);
+}
+
 .bf-subrow-right {
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    flex-shrink: 0;
+    min-width: 0;
+    justify-self: start;
 }
 
 .bf-subrow-eps {
@@ -1826,7 +2048,7 @@ body.platform-unknown .right-area {
     align-items: center;
     justify-content: center;
     text-align: center;
-    gap: 10px;
+    gap: 11px;
     padding: 20px 0;
 }
 
@@ -1882,9 +2104,16 @@ body.platform-unknown .right-area {
     opacity: 0.42;
 }
 
-.dial-core-content {
+.dial-core-wrap {
     position: relative;
     z-index: 2;
+    width: 126px;
+    height: 126px;
+    border-radius: 50%;
+}
+
+.dial-core-content {
+    position: relative;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -1904,13 +2133,13 @@ body.platform-unknown .right-area {
 }
 
 .dial-kicker {
-    font: 500 9px / 1 var(--font-mono);
+    font: 500 9.5px / 1 var(--font-mono);
     color: var(--text-3);
     letter-spacing: 0.14em;
 }
 
 .dial-port-lg {
-    font: 600 12.5px / 1.25 var(--font-mono);
+    font: 600 13.5px / 1.25 var(--font-mono);
     color: var(--text-1);
     letter-spacing: 0.015em;
     font-variant-numeric: tabular-nums;
@@ -1932,31 +2161,35 @@ body.platform-unknown .right-area {
 }
 
 .dial-port-sub {
-    font: 500 10.5px / 1.2 var(--font-mono);
+    font: 500 11px / 1.2 var(--font-mono);
     color: var(--text-3);
     font-variant-numeric: tabular-nums;
     transition: color 0.14s ease;
 }
 
 .empty-title {
-    font-size: 15.5px;
+    font-size: 17px;
     font-weight: 600;
     color: var(--text-1);
-    letter-spacing: -0.015em;
+    letter-spacing: -0.02em;
 }
 
 .empty-sub {
-    font-size: 12.5px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 3.2em;
+    font-size: 13px;
     color: var(--text-2);
     max-width: 360px;
     line-height: 1.6;
 }
 
 .empty-arch-strip {
-    margin-top: 8px;
+    margin-top: 10px;
     display: inline-flex;
     align-items: center;
-    padding: 7px 18px;
+    padding: 8px 20px;
     border-top: 1px solid var(--line);
     border-bottom: 1px solid var(--line);
 }
@@ -1968,19 +2201,172 @@ body.platform-unknown .right-area {
 }
 
 .empty-arch-k {
-    font: 500 9.5px / 1 var(--font-mono);
+    font: 500 10px / 1 var(--font-mono);
     color: var(--text-3);
     letter-spacing: 0.1em;
 }
 
 .empty-arch-v {
-    font: 500 11.5px / 1.2 var(--font-mono);
+    font: 500 12px / 1.2 var(--font-mono);
     color: var(--text-1);
     font-variant-numeric: tabular-nums;
 }
 
+.empty-arch-v.is-stopped {
+    color: var(--text-2);
+    letter-spacing: 0.04em;
+}
+
+/* Fixed action row keeps dial/title/sub on the same y-axis across ready,
+   waiting, stopped, and remembered-facade states. */
+.empty-action-slot {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    min-height: 25px;
+    margin-top: 2px;
+}
+
 .empty-cta-btn {
     margin-top: 4px;
+}
+
+/* Quiet today digest: micro ticks on a 1px baseline inside the action slot. */
+.digest-row {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 9px;
+}
+
+.digest-label {
+    font: 500 12px / 1.3 var(--font-sans);
+    color: var(--text-3);
+    letter-spacing: 0;
+}
+
+.tick-track {
+    display: inline-flex;
+    align-items: flex-end;
+    height: 16px;
+    padding: 0 1px 1px;
+    border-bottom: 1px solid var(--line);
+}
+
+.dtick {
+    position: relative;
+    display: inline-flex;
+    align-items: flex-end;
+    justify-content: center;
+    width: 10px;
+    height: 16px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    cursor: pointer;
+    flex-shrink: 0;
+}
+
+/* Invisible vertical hit target: keep the original 10px tick pitch and extend
+   upward/downward so hovering/clicking near the bar snaps to its own tick
+   without overlapping adjacent cells or changing visual spacing. */
+.dtick::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: -6px;
+    bottom: -12px;
+}
+
+.tick-bar {
+    display: block;
+    width: 2px;
+    height: 5px;
+    border-radius: 0.5px;
+    background: var(--node-ok);
+    opacity: 0.88;
+    transform-origin: 50% 100%;
+    transition:
+        transform 0.16s var(--ease-out),
+        opacity 0.14s ease,
+        box-shadow 0.14s ease,
+        background 0.14s ease;
+}
+
+.dtick.local .tick-bar,
+.dtick.muted .tick-bar {
+    height: 4px;
+    background: var(--node-local);
+    opacity: 0.62;
+}
+
+.dtick.err .tick-bar {
+    width: 2px;
+    height: 8px;
+    background: var(--node-err);
+    opacity: 1;
+}
+
+.dtick:hover .tick-bar,
+.dtick:focus-visible .tick-bar {
+    opacity: 1;
+    transform: translateY(-2.5px) scaleY(1.4) scaleX(1.4);
+    box-shadow: 0 0 7px 1.5px rgba(var(--node-ok-rgb), 0.5);
+}
+
+.dtick.err:hover .tick-bar,
+.dtick.err:focus-visible .tick-bar {
+    transform: translateY(-2.5px) scaleY(1.2) scaleX(1.3);
+    box-shadow: 0 0 7px 1.5px rgba(var(--node-err-rgb), 0.55);
+}
+
+.dtick:active .tick-bar {
+    transform: translateY(-1px) scaleY(1.15);
+}
+
+.dtick:focus-visible {
+    outline: 1px solid var(--line-strong);
+    outline-offset: 1px;
+    border-radius: 3px;
+}
+
+.digest-count {
+    font: 500 11px / 1.2 var(--font-mono);
+    color: var(--text-3);
+    font-variant-numeric: tabular-nums;
+}
+
+.tick-more {
+    font: 500 10.5px / 1.2 var(--font-mono);
+    color: var(--text-4);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.digest-fail-btn {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 5px;
+    border: none;
+    background: transparent;
+    padding: 0;
+    margin-left: 2px;
+    color: var(--text-3);
+    font: 500 11.5px / 1.2 var(--font-sans);
+    cursor: pointer;
+    border-radius: 4px;
+    white-space: nowrap;
+    transition: color 0.14s ease;
+}
+
+.digest-fail-btn:hover {
+    color: var(--text-1);
+}
+
+.digest-fail-btn:focus-visible {
+    outline: 1px solid var(--line-strong);
+    outline-offset: 2px;
 }
 
 /* ── Home curtain stage: timeline underneath, D1 dial facade on top ─────── */
@@ -1990,6 +2376,70 @@ body.platform-unknown .right-area {
     flex: 1 1 auto;
     min-height: 0;
     overflow: hidden;
+}
+
+/* Air depth (default on, toggleable): neutral top lift + faint lavender/rose
+   bottom ambience behind content (never over text, so contrast is untouched).
+   The stage layer shows behind the transparent timeline; the curtain facade
+   repeats the same recipe behind its own content while closed. */
+.ov-curtain::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    transition: opacity 0.16s ease;
+}
+
+/* While the curtain moves, fade its facade recipe so the static stage recipe
+   behind it takes over seamlessly (no moving gradient seam at the hem). */
+.ov-stage.is-dragging .ov-curtain::before,
+.ov-stage.is-animating .ov-curtain::before {
+    opacity: 0;
+}
+
+.ov-curtain .empty-state {
+    z-index: 1;
+}
+
+:root[data-air-depth="on"][data-mode="dark"] .ov-stage,
+:root[data-air-depth="on"][data-mode="dark"] .ov-curtain::before {
+    background:
+        radial-gradient(
+            720px 460px at 50% -12%,
+            rgba(246, 244, 238, 0.06),
+            transparent 70%
+        ),
+        radial-gradient(
+            620px 440px at 90% 106%,
+            rgba(152, 128, 214, 0.05),
+            transparent 72%
+        ),
+        radial-gradient(
+            560px 400px at 6% 102%,
+            rgba(252, 231, 233, 0.035),
+            transparent 70%
+        );
+}
+
+:root[data-air-depth="on"][data-mode="light"] .ov-stage,
+:root[data-air-depth="on"][data-mode="light"] .ov-curtain::before {
+    background:
+        radial-gradient(
+            720px 460px at 50% -12%,
+            rgba(255, 255, 255, 0.55),
+            transparent 70%
+        ),
+        radial-gradient(
+            620px 440px at 90% 106%,
+            rgba(152, 128, 214, 0.045),
+            transparent 72%
+        ),
+        radial-gradient(
+            560px 400px at 6% 102%,
+            rgba(252, 231, 233, 0.06),
+            transparent 70%
+        );
 }
 
 .ov-trail {
@@ -2016,9 +2466,13 @@ body.platform-unknown .right-area {
     z-index: 2;
     background: var(--bg);
     touch-action: none;
-    cursor: grab;
+    cursor: default;
     transform: translate3d(0, 0, 0);
     overflow: hidden;
+    /* Size container for the short-window empty-state query. Kept on the
+       curtain (not .ov-stage) so the pull handle stays above the console
+       top mask in the viewport stacking context. */
+    container-type: size;
 }
 
 /* The curtain is opaque to hide the timeline, so repeat the app-level
@@ -2155,15 +2609,82 @@ body.platform-unknown .right-area {
     transform: scaleY(1.1);
 }
 
-/* D1 dial facade fills the curtain and pins the lift entry to the bottom. */
+/* D1 dial facade: relaxed, centered rhythm matching the approved demo.
+   The digest/CTA slot always occupies 25px so showing today's digest never
+   shifts the dial; the subtitle uses natural line height so title ->
+   subtitle -> UPTIME stay evenly spaced. The lift stays pinned near the
+   bottom and the facade above keeps enough clearance down to min window. */
 .ov-curtain .empty-state {
     position: relative;
     height: 100%;
     min-height: 0;
     padding: 18px 24px 24px;
+    gap: 10px;
+}
+
+.ov-curtain .dial-hero {
+    margin-bottom: 4px;
+}
+
+.ov-curtain .empty-title {
+    line-height: 1.3;
+}
+
+.ov-curtain .empty-sub {
+    min-height: 1.6em;
+}
+
+.ov-curtain .empty-arch-strip {
+    margin-top: 0;
+    padding: 8px 20px;
+}
+
+/* Pull the digest row closer to the UPTIME strip; both stay independently
+   centered so tick/count/failure growth never skews the strip above. */
+.ov-curtain .empty-action-slot {
+    margin-top: -6px;
+    min-height: 25px;
+}
+
+/* Never let a tight container squeeze the dial/title/subcopy: they keep their
+   intrinsic size; the container query below compresses spacing instead. */
+.ov-curtain .empty-state > * {
+    flex-shrink: 0;
+}
+
+@container (max-height: 580px) {
+    .ov-curtain .empty-state {
+        gap: 5px;
+        padding: 10px 24px 16px;
+    }
+
+    .ov-curtain .empty-arch-strip {
+        margin-top: 0;
+        padding: 5px 18px;
+    }
+
+    .ov-curtain .empty-action-slot {
+        margin-top: -1px;
+    }
+
+    .ov-curtain .dial-hero {
+        margin-bottom: 0;
+    }
+}
+
+.btn-text.dim.tl-clear-btn.btn-danger {
+    color: var(--err-text);
+}
+
+.btn-text.dim.tl-clear-btn.btn-danger:hover:not(:disabled) {
+    color: var(--err-text);
+    background: color-mix(in srgb, var(--node-err) 12%, transparent);
 }
 
 .curtain-lift {
+    /* Kept near the bottom edge below the centered facade; the facade above
+       reserves fixed slots so it never reaches this band even at short
+       heights. Swipe-up / click behavior remains the same. */
     position: absolute;
     left: 50%;
     bottom: 20px;
@@ -2177,8 +2698,25 @@ body.platform-unknown .right-area {
     border-radius: 8px;
     background: transparent;
     color: var(--text-2);
-    cursor: pointer;
+    cursor: grab;
     transition: color 0.16s ease;
+}
+
+/* Larger invisible pull-up hit area around the lift entry: extend upward as
+   far as the gap above the button allows, so hovering/grabbing just above the
+   label still starts the curtain drag without covering the today digest. */
+.curtain-lift::before {
+    content: "";
+    position: absolute;
+    left: -44px;
+    right: -44px;
+    bottom: -8px;
+    top: -4px;
+    border-radius: 12px;
+}
+
+.ov-stage.is-dragging .curtain-lift {
+    cursor: grabbing;
 }
 
 .curtain-lift-grip {
@@ -2200,7 +2738,7 @@ body.platform-unknown .right-area {
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    font: 500 12px / 1 var(--font-sans);
+    font: 500 12.5px / 1 var(--font-sans);
     letter-spacing: 0.01em;
 }
 
@@ -2246,6 +2784,419 @@ body.platform-unknown .right-area {
 .ov-stage.is-open .dial-spin-cw,
 .ov-stage.is-open .dial-spin-ccw {
     animation-play-state: paused;
+}
+
+/* ── Console sidebar (optional 204 ↔ 64 icon-rail shell) ───────────────── */
+
+.app.nav-console {
+    flex-direction: row;
+    --sidebar-w: 204px;
+}
+
+.app.nav-console.side-collapsed {
+    --sidebar-w: 64px;
+}
+
+.sidebar {
+    width: var(--sidebar-w);
+    flex-shrink: 0;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    background: var(--bg-rail);
+    border-right: 1px solid var(--line);
+    user-select: none;
+    position: relative;
+    z-index: 12;
+    overflow: hidden;
+    transition: width 0.22s var(--ease-out);
+}
+
+[dir="rtl"] .sidebar {
+    border-right: none;
+    border-left: 1px solid var(--line);
+}
+
+.side-top {
+    height: 74px;
+    padding: 12px 10px 6px;
+    overflow: hidden;
+    flex-shrink: 0;
+    transition: padding 0.22s var(--ease-out);
+}
+
+.side-top-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    height: 34px;
+}
+
+.side-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 0;
+    flex: 0 1 auto;
+    width: auto;
+    min-width: 0;
+    height: 34px;
+    padding: 4px 5px;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: transparent;
+    color: inherit;
+    cursor: pointer;
+    transition:
+        background 0.14s ease,
+        border-color 0.14s ease;
+}
+
+.side-brand:hover {
+    background: var(--bg-hover);
+    border-color: var(--line-soft);
+}
+
+.side-brand:focus-visible {
+    outline: 1px solid var(--line-strong);
+    outline-offset: 2px;
+}
+
+.side-brand-name {
+    display: inline-block;
+    margin-left: 8px;
+    max-width: 44px;
+    opacity: 1;
+    overflow: hidden;
+    font-size: 13.5px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--text-1);
+    white-space: nowrap;
+    transition:
+        max-width 0.22s var(--ease-out),
+        opacity 0.16s ease,
+        margin-left 0.22s var(--ease-out);
+}
+
+.side-toggle {
+    display: inline-flex;
+    width: 26px;
+    height: 26px;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-3);
+    cursor: pointer;
+    transition:
+        color 0.14s ease,
+        background 0.14s ease,
+        border-color 0.14s ease;
+}
+
+.side-toggle:hover {
+    color: var(--text-1);
+    background: var(--bg-hover);
+    border-color: var(--line-soft);
+}
+
+.side-toggle:focus-visible {
+    outline: 1px solid var(--line-strong);
+    outline-offset: 1px;
+}
+
+.side-toggle svg {
+    width: 15px;
+    height: 15px;
+    display: block;
+}
+
+.side-status {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 10px 6px 0;
+    height: 12px;
+    overflow: hidden;
+    white-space: nowrap;
+    font: 500 10px / 1.2 var(--font-mono);
+    letter-spacing: 0.08em;
+    color: var(--text-3);
+    transition: opacity 0.16s ease;
+}
+
+.side-status-dot {
+    width: 4.5px;
+    height: 4.5px;
+    border-radius: 50%;
+    background: var(--node-ok);
+    flex-shrink: 0;
+}
+
+.side-status.is-stopped .side-status-dot {
+    background: var(--text-4);
+}
+
+.side-status-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.side-nav {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 10px 10px 6px;
+}
+
+.side-tab {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 34px;
+    padding: 0 10px 0 12px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-2);
+    font: 500 13px / 1.2 var(--font-sans);
+    cursor: pointer;
+    text-align: start;
+    white-space: nowrap;
+    overflow: hidden;
+    transition:
+        color 0.15s ease,
+        background 0.14s ease,
+        gap 0.22s var(--ease-out);
+}
+
+.side-ico {
+    display: inline-flex;
+    width: 16px;
+    height: 16px;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+}
+
+.side-ico svg {
+    width: 16px;
+    height: 16px;
+    display: block;
+}
+
+.side-label {
+    display: inline-block;
+    max-width: 136px;
+    opacity: 1;
+    transform: translateX(0);
+    overflow: hidden;
+    white-space: nowrap;
+    transition:
+        max-width 0.22s var(--ease-out),
+        opacity 0.16s ease,
+        transform 0.22s var(--ease-out);
+}
+
+.side-tab:hover {
+    color: var(--text-1);
+    background: var(--bg-hover);
+}
+
+.side-tab.active {
+    color: var(--text-1);
+    font-weight: 600;
+}
+
+.side-tab.active::before {
+    content: "";
+    position: absolute;
+    inset-inline-start: 2px;
+    top: 50%;
+    width: 2px;
+    height: 12px;
+    border-radius: 1px;
+    background: var(--text-1);
+    transform: translateY(-50%);
+    opacity: 0.85;
+}
+
+.side-tab:focus-visible {
+    outline: 1px solid var(--line-strong);
+    outline-offset: 1px;
+}
+
+.side-foot {
+    display: flex;
+    margin-top: auto;
+    padding: 12px 16px 16px;
+    border-top: 1px solid var(--line-soft);
+    font: 500 10px / 1.2 var(--font-mono);
+    letter-spacing: 0.08em;
+    color: var(--text-3);
+    flex-direction: column;
+    gap: 5px;
+    white-space: nowrap;
+    overflow: hidden;
+    flex-shrink: 0;
+    transition:
+        opacity 0.16s ease,
+        visibility 0.16s ease;
+}
+
+.side-foot-v {
+    font-size: 11.5px;
+    color: var(--text-2);
+    letter-spacing: 0.02em;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.side-foot.is-hidden {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+}
+
+.sidebar.is-collapsed .side-top {
+    padding: 12px 0 0;
+}
+
+.sidebar.is-collapsed .side-top-row {
+    gap: 3px;
+}
+
+.sidebar.is-collapsed .side-brand {
+    flex: 0 0 auto;
+    padding: 4px;
+    justify-content: center;
+}
+
+.sidebar.is-collapsed .side-brand-name {
+    max-width: 0;
+    opacity: 0;
+    margin-left: 0;
+}
+
+.sidebar.is-collapsed .side-status {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+}
+
+.sidebar.is-collapsed .side-foot {
+    padding-left: 12px;
+    padding-right: 12px;
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+}
+
+.sidebar.is-collapsed .side-label {
+    max-width: 0;
+    opacity: 0;
+    transform: translateX(-6px);
+    pointer-events: none;
+}
+
+.sidebar.is-collapsed .side-tab {
+    gap: 0;
+}
+
+/* Compact floating window controls in sidebar mode (40×30, bottom unchanged). */
+.window-controls--compact {
+    position: absolute;
+    top: 0;
+    right: 0;
+    z-index: 30;
+    display: flex;
+    align-items: stretch;
+    height: 30px;
+}
+
+[dir="rtl"] .window-controls--compact {
+    right: auto;
+    left: 0;
+}
+
+.window-controls--compact .win-btn {
+    width: 40px;
+    height: 30px;
+}
+
+/* Sidebar mode: reserve the 52px top drag zone inside content (all platforms;
+   the 44px drag area above it stays clear of buttons and the curtain pull). */
+.app.nav-console .viewport:not(.viewport--home) {
+    padding-top: 52px;
+}
+
+/* Start the scroll box below the reserved titlebar strip instead of padding
+   inside it: scrolled rows clip naturally at the strip while the Home stage
+   atmosphere stays visible edge-to-edge behind the windows controls. */
+.app.nav-console .ov-trail {
+    top: 52px;
+    padding-top: 0;
+}
+
+/* Opaque top mask so scrolled page content cannot show through the
+   frameless drag/window-control strip in sidebar mode. Fixed over the
+   scroll container, sits below window controls (z 30) and the home curtain
+   pull (z 25 below). */
+.console-top-mask {
+    display: none;
+}
+
+.app.nav-console .console-top-mask {
+    display: block;
+    position: fixed;
+    top: 0;
+    left: var(--sidebar-w);
+    right: 0;
+    z-index: 20;
+    height: 52px;
+    background: var(--bg);
+    pointer-events: auto;
+    transition: left 0.22s var(--ease-out);
+}
+
+[dir="rtl"] .app.nav-console .console-top-mask {
+    left: 0;
+    right: var(--sidebar-w);
+}
+
+/* Home hides the opaque mask so the air-depth gradient reaches the top edge
+   (as in the approved prototype); the clipped .ov-trail above keeps scrolled
+   content out of the window-control strip. */
+.app.nav-console .viewport--home .console-top-mask {
+    display: none;
+}
+
+/* Console mode has no 50px topbar: keep the pull handle below the 52px
+   titlebar drag strip so the strip stays fully draggable. */
+.app.nav-console .curtain-pull {
+    z-index: 25;
+    top: 52px;
+}
+
+/* Mirror the topbar's sticky pattern (-24px for the 24px viewport padding):
+   the console viewport reserves 52px, so the bar needs top:-52px to stick at
+   the viewport top instead of 52px lower, which overlapped the first row. */
+.app.nav-console .subnav-bar {
+    top: -52px;
+    padding-top: 52px;
+    margin-top: -52px;
+}
+
+/* macOS keeps native traffic lights at the window's top-left; shift the
+   console sidebar content below them without changing the fixed header height. */
+body.platform-macos .app.nav-console .sidebar {
+    padding-top: 34px;
 }
 
 /* ── Persistent sticky sub-nav (never destroyed on sub-tab switch) ──────── */
@@ -2312,6 +3263,26 @@ body.platform-unknown .right-area {
 .subnav-tab.active {
     color: var(--text-1);
     font-weight: 600;
+}
+
+/* Reserve the active (600) width for every label so switching tabs can never
+   nudge neighbouring tabs horizontally while keeping the visual weight. */
+.subnav-tab-label {
+    display: inline-grid;
+}
+
+.subnav-tab-label > span,
+.subnav-tab-label::after {
+    grid-area: 1 / 1;
+    white-space: nowrap;
+}
+
+.subnav-tab-label::after {
+    content: attr(data-label);
+    font-weight: 600;
+    visibility: hidden;
+    pointer-events: none;
+    user-select: none;
 }
 
 /* ── Settings / flat rows & compact desktop controls ────────────────────── */
@@ -2770,7 +3741,7 @@ body.platform-unknown .right-area {
     border: 1px solid var(--line);
     background: var(--bg-input);
     color: var(--text-1);
-    font: 500 12px / 1 var(--font-sans);
+    font: 500 12px / 1.3 var(--font-sans);
     cursor: pointer;
     transition:
         border-color 0.14s ease,
@@ -2803,6 +3774,7 @@ body.platform-unknown .right-area {
 }
 
 .select-trigger-label {
+    line-height: 1.3;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -2923,7 +3895,6 @@ body.platform-unknown .right-area {
 }
 
 .seg-ctrl.disabled {
-    opacity: 0.45;
     pointer-events: none;
 }
 
@@ -3071,14 +4042,17 @@ body.platform-unknown .right-area {
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    min-width: 0;
-    max-width: 320px;
+    width: 72px;
+    min-width: 72px;
+    max-width: 72px;
+    flex: 0 0 72px;
     font-size: 11.5px;
     color: var(--text-2);
     white-space: nowrap;
 }
 
 .regex-status-pill > span:last-child {
+    flex: 1 1 auto;
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -4337,8 +5311,23 @@ body.platform-unknown .right-area {
 [data-orbit="static"] .k-shimmer-b,
 [data-orbit="static"] .tl-node-btn::before,
 [data-orbit="static"] .t-node,
-[data-orbit="static"] .tl-tip,
+[data-orbit="static"] .k-tip,
+[data-orbit="static"] .tip-wrap,
 [data-orbit="static"] .tl-time,
+[data-orbit="static"] .trail-rail,
+[data-orbit="static"] .day-fail-btn,
+[data-orbit="static"] .dtick .tick-bar,
+[data-orbit="static"] .sidebar,
+[data-orbit="static"] .side-top,
+[data-orbit="static"] .side-brand,
+[data-orbit="static"] .side-brand-name,
+[data-orbit="static"] .side-toggle,
+[data-orbit="static"] .side-tab,
+[data-orbit="static"] .side-label,
+[data-orbit="static"] .side-status,
+[data-orbit="static"] .side-foot,
+[data-orbit="static"] .tl-node-wrap::before,
+[data-orbit="static"] .digest-fail-btn,
 [data-orbit="static"] .dial-spin-cw,
 [data-orbit="static"] .dial-spin-ccw,
 [data-orbit="static"] .curtain-pull,
@@ -4393,7 +5382,7 @@ body.platform-unknown .right-area {
     .view-enter,
     .spin,
     .modal-overlay,
-    .tl-tip,
+    .k-tip,
     .toast,
     .update-progress-track.indeterminate .update-progress-fill {
         animation: none !important;
@@ -4412,8 +5401,22 @@ body.platform-unknown .right-area {
     .k-base-flow,
     .tl-node-btn::before,
     .t-node,
-    .tl-tip,
+    .k-tip,
     .tl-time,
+    .trail-rail,
+    .day-fail-btn,
+    .dtick .tick-bar,
+    .sidebar,
+    .side-top,
+    .side-brand,
+    .side-brand-name,
+    .side-toggle,
+    .side-tab,
+    .side-label,
+    .side-status,
+    .side-foot,
+    .tl-node-wrap::before,
+    .digest-fail-btn,
     .curtain-pull,
     .curtain-pull svg,
     .curtain-lift,

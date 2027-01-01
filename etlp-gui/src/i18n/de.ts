@@ -19,7 +19,8 @@ export const de: typeof zhCN = {
     ov_recent_sync_multi_bgm: "{count} Bangumi-Einträge",
     ov_recent_sync_movie: "Film",
     ov_recent_sync_backfill_eps: "Nachgeholt {range}",
-    ov_recent_sync_plus_eps: "+{count} Ep.",
+    ov_recent_sync_plus_eps: "Nachgeholt {count} Ep.",
+    ov_recent_sync_plus_eps_one: "Nachgeholt {count} Ep.",
     sys_notifications: "Benachrichtigungen",
     sys_sync_notify_mode: "Sync-Ergebnisbenachrichtigungen",
     sys_sync_notify_mode_desc:
@@ -446,9 +447,9 @@ export const de: typeof zhCN = {
     ov_update_completed: "Auf {version} aktualisiert",
     ov_update_in_progress: "Update läuft bereits",
     sys_privacy: "Datenschutz",
-    sys_no_progress: "Fortschrittsmeldung deaktivieren",
+    sys_no_progress: "Echtzeit-Fortschrittsmeldung deaktivieren",
     sys_no_progress_desc:
-        "Den Wiedergabefortschritt nicht an den Emby/Jellyfin-Server melden",
+        "Während der Wiedergabe keine Fortschritts-Heartbeats an Emby/Jellyfin; beim Beenden wird der endgültige Stand unterhalb der Abschlussschwelle gemeldet, andernfalls der Eintrag als gesehen markiert",
     sys_brand_logo: "Markenbereich anzeigen",
     sys_brand_logo_desc:
         "Blendet den Markennamen neben dem Kiseki-Symbol in der oberen Leiste aus; das Symbol selbst bleibt der Schalter für den lokalen Dienst",
@@ -502,6 +503,7 @@ export const de: typeof zhCN = {
     logs_no_mpv:
         "Kein mpv-Protokoll gefunden – klicken Sie auf „mpv-Protokoll wählen”, um eines zu laden",
     logs_lines: "Zeilen",
+    logs_lines_one: "Zeile",
     logs_loading_older: "Ältere Protokolle werden geladen…",
     logs_scroll_older: "Nach oben scrollen, um ältere Protokolle zu laden",
     logs_open_folder: "Protokollordner öffnen",
@@ -654,7 +656,9 @@ export const de: typeof zhCN = {
     trakt_status_error: "Something went wrong during authorization",
 
     // Settings polish
-    field_reveal: "Show / hide",
+    field_show: "Show",
+    field_hide: "Hide",
+    close_label: "Close",
     tag_expand_more: "+{count} ▾",
     tag_collapse: "Collapse ▴",
     bgm_test_short: "Test",
@@ -694,8 +698,11 @@ export const de: typeof zhCN = {
     vp_filter_empty: "Not configured",
     vp_filter_edit: "Edit rule",
     unit_eps: "eps",
+    unit_eps_one: "ep",
     unit_items: "items",
+    unit_items_one: "item",
     unit_files: "files",
+    unit_files_one: "file",
     trakt_limit_hint:
         "If Trakt says you hit the connected-apps limit, revoke an old app under Trakt Connected Apps and try again.",
     ov_addr_copied: "Copied {addr}",
@@ -706,4 +713,30 @@ export const de: typeof zhCN = {
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",
+
+    // Navigation shell, timeline polish & appearance options
+    sys_nav_layout: "Navigationslayout",
+    sys_nav_layout_desc:
+        "Standardmäßig obere Leiste oder einklappbare Konsolen-Seitenleiste",
+    sys_nav_layout_topbar: "Obere Leiste",
+    sys_nav_layout_console: "Konsole · einklappbar",
+    sys_platform_columns: "Plattformspalten",
+    sys_platform_columns_desc:
+        "Standardmäßig kompakter Fluss inline oder feste Spalten, ausgerichtet nach Bangumi / Trakt",
+    sys_platform_columns_compact: "Kompakt",
+    sys_platform_columns_equal: "Gleiche Spalten",
+    sys_air_depth: "Lufttiefe",
+    sys_air_depth_desc: "Neutrale Aufhellung oben und dezente Atmosphäre unten",
+    side_collapse: "Seitenleiste einklappen",
+    side_expand: "Seitenleiste ausklappen",
+    ov_day_meta: "{date} · {count} Einträge",
+    ov_day_meta_one: "{date} · {count} Eintrag",
+    ov_day_count: "{count} Einträge",
+    ov_day_count_one: "{count} Eintrag",
+    ov_day_fail_count: "{count} fehlgeschlagen",
+    ov_day_fail_jump_tip: "Zu den heutigen fehlgeschlagenen Einträgen springen",
+    ov_today_digest: "Heute",
+    ov_today_tick_failed: "Synchronisierung fehlgeschlagen",
+    ov_recent_sync_extra_items: "Nachgeholt {count} Einträge",
+    ov_recent_sync_extra_items_one: "Nachgeholt {count} Eintrag",
 };

@@ -225,8 +225,10 @@ pub struct DevSection {
     /// requests now present the fixed Tsukimi identity regardless of
     /// this setting (local 127.0.0.1 player-control clients excepted).
     pub user_agent: Option<String>,
-    /// When true, etlp will not report playback progress back to the
-    /// Emby / Jellyfin server (no `/Sessions/Playing/Progress` calls).
+    /// When true, skip realtime playback progress heartbeats to Emby/Jellyfin.
+    /// On player exit the final stop position is still reported (or the item
+    /// is marked played once the completion threshold is reached). Plex is
+    /// unaffected.
     pub disable_progress_report: bool,
     /// Playback completion threshold percentage (1–100, default 90).
     pub completion_percent: u32,
@@ -259,7 +261,14 @@ impl Default for DevSection {
             kill_process_at_start: true,
             proxy_http: None,
             proxy_https: None,
-            proxy_enabled: true,
+            // Upstream semantics accepted 2027-01-01: default off, so
+            // a hand-written config with proxy URLs but no
+            // `proxy_enabled` key flips to direct connections on
+            // upgrade. Sync then fails with the usual failure toast /
+            // history record, but nothing names the proxy switch as
+            // the cause; configs written by the GUI carry the key
+            // explicitly and are unaffected.
+            proxy_enabled: false,
             // Local deviation: true, not upstream false (see
             // DEFAULT_SKIP_CERTIFICATE_VERIFY); templates must agree.
             skip_certificate_verify: DEFAULT_SKIP_CERTIFICATE_VERIFY,
@@ -1450,6 +1459,16 @@ speed_dummy = 1.5
         assert!(cfg.bangumi.access_token.is_empty());
         assert!(cfg.bangumi.private);
         assert_eq!(cfg.bangumi.genres, "动画|anime");
+    }
+
+    #[test]
+    fn proxy_defaults_to_disabled() {
+        let defaults = DevSection::default();
+        assert!(!defaults.proxy_enabled);
+        let dir = tempdir().expect("tempdir");
+        write_config(dir.path(), "config.toml", "[emby]\nplayer = \"mpv\"\n");
+        let cfg = Config::load_from_dir(dir.path()).expect("load");
+        assert!(!cfg.dev.proxy_enabled);
     }
 
     #[test]

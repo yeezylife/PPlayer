@@ -18,7 +18,8 @@ export const sr: typeof zhCN = {
     ov_recent_sync_multi_bgm: "{count} Bangumi stavki",
     ov_recent_sync_movie: "Film",
     ov_recent_sync_backfill_eps: "Допуњено {range}",
-    ov_recent_sync_plus_eps: "+{count} ep.",
+    ov_recent_sync_plus_eps: "Допуњено {count} ep.",
+    ov_recent_sync_plus_eps_one: "Допуњено {count} ep.",
     sys_notifications: "Obaveštenja",
     sys_sync_notify_mode: "Obaveštenja o rezultatu sinhronizacije",
     sys_sync_notify_mode_desc:
@@ -431,8 +432,9 @@ export const sr: typeof zhCN = {
     ov_update_completed: "Ажурирано на {version}",
     ov_update_in_progress: "Ажурирање је већ у току",
     sys_privacy: "Приватност",
-    sys_no_progress: "Онемогући извештавање о напретку",
-    sys_no_progress_desc: "Не пријављуј напредак репродукције Emby/Jellyfin серверу",
+    sys_no_progress: "Онемогући извештавање о напретку у реалном времену",
+    sys_no_progress_desc:
+        "Током репродукције не шаљу се откуцаји напретка серверу Emby/Jellyfin; при излазу се пријављује коначна позиција ако је испод прага завршетка, у супротном се ставка означава као гледана",
     sys_brand_logo: "Прикажи област бренда",
     sys_brand_logo_desc:
         "Sakriva naziv brenda pored Kiseki ikone u gornjoj traci; sama ikona ostaje prekidač lokalne usluge",
@@ -485,6 +487,7 @@ export const sr: typeof zhCN = {
     logs_empty: "Чека се испис лога…",
     logs_no_mpv: "mpv лог није пронађен — кликните 'Изабери mpv лог' за учитавање",
     logs_lines: "редова",
+    logs_lines_one: "ред",
     logs_loading_older: "Учитавање старијих логова…",
     logs_scroll_older: "Померите нагоре за учитавање старијих логова",
     logs_open_folder: "Отвори фасциклу логова",
@@ -637,7 +640,9 @@ export const sr: typeof zhCN = {
     trakt_status_error: "Something went wrong during authorization",
 
     // Settings polish
-    field_reveal: "Show / hide",
+    field_show: "Show",
+    field_hide: "Hide",
+    close_label: "Close",
     tag_expand_more: "+{count} ▾",
     tag_collapse: "Collapse ▴",
     bgm_test_short: "Test",
@@ -675,8 +680,11 @@ export const sr: typeof zhCN = {
     vp_filter_empty: "Not configured",
     vp_filter_edit: "Edit rule",
     unit_eps: "eps",
+    unit_eps_one: "ep",
     unit_items: "items",
+    unit_items_one: "item",
     unit_files: "files",
+    unit_files_one: "file",
     trakt_limit_hint:
         "If Trakt says you hit the connected-apps limit, revoke an old app under Trakt Connected Apps and try again.",
     ov_addr_copied: "Copied {addr}",
@@ -687,4 +695,29 @@ export const sr: typeof zhCN = {
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",
+
+    // Navigation shell, timeline polish & appearance options
+    sys_nav_layout: "Распоред навигације",
+    sys_nav_layout_desc: "Подразумевано горња трака или склопива бочна трака конзоле",
+    sys_nav_layout_topbar: "Горња трака",
+    sys_nav_layout_console: "Конзола · склопива",
+    sys_platform_columns: "Колоне платформи",
+    sys_platform_columns_desc:
+        "Подразумевано компактан ток у реду или фиксне колоне поравнате по Bangumi / Trakt",
+    sys_platform_columns_compact: "Компактно",
+    sys_platform_columns_equal: "Једнаке колоне",
+    sys_air_depth: "Дубина ваздуха",
+    sys_air_depth_desc: "Неутралан горњи сјај и веома блага доња атмосфера",
+    side_collapse: "Скупи бочну траку",
+    side_expand: "Прошири бочну траку",
+    ov_day_meta: "{date} · {count} ставки",
+    ov_day_meta_one: "{date} · {count} ставка",
+    ov_day_count: "{count} ставки",
+    ov_day_count_one: "{count} ставка",
+    ov_day_fail_count: "{count} неуспелих",
+    ov_day_fail_jump_tip: "Пређи на данашње неуспеле записе",
+    ov_today_digest: "Данас",
+    ov_today_tick_failed: "Синхронизација није успела",
+    ov_recent_sync_extra_items: "Допуњено {count} ставки",
+    ov_recent_sync_extra_items_one: "Допуњена {count} ставка",
 };

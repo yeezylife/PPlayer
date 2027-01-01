@@ -104,7 +104,7 @@ impl HttpClientBuilder {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            proxy_enabled: true,
+            proxy_enabled: false,
             cert_verify: true,
             timeout: None,
             retry: DEFAULT_RETRY,

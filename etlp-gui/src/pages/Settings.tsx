@@ -782,7 +782,7 @@ function NumberRow({
     value: number;
     min?: number;
     max?: number;
-    unit?: string;
+    unit?: string | ((count: number) => string);
     disabled?: boolean;
     onCommit: (v: number) => void;
     /** Called when out-of-range input is corrected, so the caller can warn. */
@@ -794,6 +794,8 @@ function NumberRow({
         setPrevNumValue(value);
         setLocal(String(value));
     }
+    const shownCount = Number.isFinite(parseInt(local, 10)) ? parseInt(local, 10) : value;
+    const unitText = typeof unit === "function" ? unit(shownCount) : unit;
     return (
         <div className={`row${disabled ? " row-disabled" : ""}`}>
             <div className="row-label">
@@ -801,7 +803,7 @@ function NumberRow({
                 {desc && <div className="row-desc">{desc}</div>}
             </div>
             <div className="row-control">
-                <div className={`num-input-wrap${unit ? " has-unit" : ""}`}>
+                <div className={`num-input-wrap${unitText ? " has-unit" : ""}`}>
                     <input
                         className="input narrow num-input"
                         type="number"
@@ -832,7 +834,7 @@ function NumberRow({
                             if (e.key === "Enter") (e.target as HTMLInputElement).blur();
                         }}
                     />
-                    {unit && <span className="num-unit">{unit}</span>}
+                    {unitText && <span className="num-unit">{unitText}</span>}
                 </div>
             </div>
         </div>
@@ -889,7 +891,7 @@ function SegmentedRow({
     onChange: (v: string) => void;
 }) {
     return (
-        <div className="row">
+        <div className={`row${disabled ? " row-disabled" : ""}`}>
             <div className="row-label">
                 <div>{label}</div>
                 {desc && <div className="row-desc">{desc}</div>}
@@ -898,8 +900,8 @@ function SegmentedRow({
                 <SegmentedControl
                     value={value}
                     options={options}
-                    ariaLabel={label}
                     disabled={disabled}
+                    ariaLabel={label}
                     onChange={onChange}
                 />
             </div>
@@ -1649,7 +1651,7 @@ function TagListRow({
                 <button
                     type="button"
                     className="tag-remove"
-                    title={t("map_remove")}
+                    data-tip={t("map_remove")}
                     aria-label={`${t("map_remove")} ${tag}`}
                     disabled={mutationBusy}
                     onClick={() => runListMutation("remove", () => onRemove(i))}
@@ -1743,7 +1745,7 @@ function TagListRow({
                                 <button
                                     type="button"
                                     className="tag-add-btn"
-                                    title={t("add")}
+                                    data-tip={t("add")}
                                     aria-label={t("add")}
                                     disabled={mutationBusy}
                                     onClick={() => setAdding(true)}
@@ -1875,7 +1877,7 @@ function TextareaRow({
                     <div className="row-control">
                         <span
                             className={`regex-status-pill ${dotClass}`}
-                            title={summaryText}
+                            data-tip={summaryText}
                         >
                             <span className="regex-status-dot" aria-hidden="true" />
                             <span>{summaryText}</span>
@@ -2277,7 +2279,7 @@ function AccentColorRow({
                             key={preset.id}
                             type="button"
                             className={`accent-dot${preset.hex === "" ? " is-mono" : ""}${active ? " active" : ""}`}
-                            title={label}
+                            data-tip={label}
                             aria-label={label}
                             aria-pressed={active}
                             style={
@@ -2289,7 +2291,7 @@ function AccentColorRow({
                 })}
                 <label
                     className={`accent-dot accent-wheel${isCustom ? " active" : ""}`}
-                    title={t("accent_custom")}
+                    data-tip={t("accent_custom")}
                     style={isCustom ? { background: normalized } : undefined}
                 >
                     <input
@@ -2923,7 +2925,7 @@ function VersionPreferSection({ cfg, update }: { cfg: ConfigDto; update: UpdateF
                     desc={t("vp_max_eps_desc")}
                     value={cfg.item_limit}
                     min={0}
-                    unit={t("unit_eps")}
+                    unit={(count) => t("unit_eps", { count })}
                     onCommit={(v) => update("playlist", "item_limit", v)}
                 />
                 <TextareaRow
@@ -4041,12 +4043,47 @@ function SystemSection({
                     label={t("sys_nav_style")}
                     desc={t("sys_nav_style_desc")}
                     value={display.navStyle ?? "boxed"}
+                    disabled={(display.navLayout ?? "topbar") === "console"}
                     options={[
                         { value: "boxed", label: t("sys_nav_style_boxed") },
                         { value: "flat", label: t("sys_nav_style_flat") },
                     ]}
                     onChange={(v) =>
                         onDisplayChange({ navStyle: v as DisplaySettings["navStyle"] })
+                    }
+                />
+                <SegmentedRow
+                    label={t("sys_nav_layout")}
+                    desc={t("sys_nav_layout_desc")}
+                    value={display.navLayout ?? "topbar"}
+                    options={[
+                        { value: "topbar", label: t("sys_nav_layout_topbar") },
+                        { value: "console", label: t("sys_nav_layout_console") },
+                    ]}
+                    onChange={(v) =>
+                        onDisplayChange({
+                            navLayout: v as DisplaySettings["navLayout"],
+                        })
+                    }
+                />
+                <ToggleRow
+                    label={t("sys_air_depth")}
+                    desc={t("sys_air_depth_desc")}
+                    checked={display.airDepth ?? true}
+                    onChange={(v) => onDisplayChange({ airDepth: v })}
+                />
+                <SegmentedRow
+                    label={t("sys_platform_columns")}
+                    desc={t("sys_platform_columns_desc")}
+                    value={display.platformColumns ?? "compact"}
+                    options={[
+                        { value: "compact", label: t("sys_platform_columns_compact") },
+                        { value: "equal", label: t("sys_platform_columns_equal") },
+                    ]}
+                    onChange={(v) =>
+                        onDisplayChange({
+                            platformColumns: v as DisplaySettings["platformColumns"],
+                        })
                     }
                 />
                 <SegmentedRow
@@ -4081,6 +4118,7 @@ function SystemSection({
                     label={t("sys_topbar_status")}
                     desc={t("sys_topbar_status_desc")}
                     checked={display.showTopbarStatus ?? false}
+                    disabled={(display.navLayout ?? "topbar") === "console"}
                     onChange={(v) => onDisplayChange({ showTopbarStatus: v })}
                 />
                 <SelectRow
@@ -4303,6 +4341,8 @@ function SystemSection({
                             )}
                             <button
                                 className="update-result-close"
+                                data-tip={t("close_label")}
+                                aria-label={t("close_label")}
                                 onClick={() => setUpdateResult(null)}
                             >
                                 ×
@@ -4344,7 +4384,7 @@ function SystemSection({
                     value={cfg.log_max_files}
                     min={1}
                     max={LOG_MAX_FILES_MAX}
-                    unit={t("unit_files")}
+                    unit={(count) => t("unit_files", { count })}
                     onCommit={(v) => update("dev", "log_max_files", v)}
                     onClamp={(bound) => {
                         if (bound === "max") addToast(t("sys_log_max_files_capped"));
@@ -4654,8 +4694,8 @@ function BangumiTokenRow({
                         type="button"
                         className="token-reveal"
                         disabled={busy || testing}
-                        title={t("field_reveal")}
-                        aria-label={t("field_reveal")}
+                        data-tip={t(reveal ? "field_hide" : "field_show")}
+                        aria-label={t(reveal ? "field_hide" : "field_show")}
                         aria-pressed={reveal}
                         onClick={() => setReveal((v) => !v)}
                     >
@@ -4665,16 +4705,17 @@ function BangumiTokenRow({
                 <button type="button" className="btn" disabled={testing} onClick={onTest}>
                     {testing ? t("sync_testing") : t("bgm_test_short")}
                 </button>
-                <button
-                    type="button"
-                    className="btn btn-icon"
-                    title={t("sync_refresh")}
-                    aria-label={t("sync_refresh")}
-                    disabled={busy}
-                    onClick={onRefresh}
-                >
-                    <IconRefresh spinning={busy} />
-                </button>
+                <span className="tip-wrap" data-tip={t("sync_refresh")}>
+                    <button
+                        type="button"
+                        className="btn btn-icon"
+                        aria-label={t("sync_refresh")}
+                        disabled={busy}
+                        onClick={onRefresh}
+                    >
+                        <IconRefresh spinning={busy} />
+                    </button>
+                </span>
             </div>
         </div>
     );
@@ -5569,7 +5610,7 @@ function GroupedSubjectMap({
                                     {!isDefault && (
                                         <button
                                             className="map-group-delete"
-                                            title={t("map_group_delete")}
+                                            data-tip={t("map_group_delete")}
                                             disabled={writersDisabled}
                                             onClick={(e) => {
                                                 e.stopPropagation();
@@ -5619,7 +5660,8 @@ function GroupedSubjectMap({
                                                     </span>
                                                     <button
                                                         className="map-item-copy"
-                                                        title={t("map_copy")}
+                                                        data-tip={t("map_copy")}
+                                                        aria-label={t("map_copy")}
                                                         onClick={() =>
                                                             handleCopy(
                                                                 m,
@@ -5660,7 +5702,8 @@ function GroupedSubjectMap({
                                                     </button>
                                                     <button
                                                         className="map-item-remove"
-                                                        title={t("map_remove")}
+                                                        data-tip={t("map_remove")}
+                                                        aria-label={t("map_remove")}
                                                         disabled={writersDisabled}
                                                         onClick={() =>
                                                             handleRemove(groupName, m)
@@ -7280,15 +7323,19 @@ function TraktSection({
                                 </button>
                             </>
                         ) : (
-                            <button
-                                type="button"
-                                className="btn btn-ink"
-                                title={t("trakt_not_connected_desc")}
-                                disabled={starting || pendingQueue.includes("login")}
-                                onClick={() => void startLogin()}
+                            <span
+                                className="tip-wrap"
+                                data-tip={t("trakt_not_connected_desc")}
                             >
-                                {t("trakt_login")}
-                            </button>
+                                <button
+                                    type="button"
+                                    className="btn btn-ink"
+                                    disabled={starting || pendingQueue.includes("login")}
+                                    onClick={() => void startLogin()}
+                                >
+                                    {t("trakt_login")}
+                                </button>
+                            </span>
                         )}
                     </div>
                 </div>

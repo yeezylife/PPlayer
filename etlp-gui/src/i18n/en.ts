@@ -47,8 +47,9 @@ export const en: typeof zhCN = {
     ov_recent_sync_open_link_tip: "Open link",
     ov_recent_sync_multi_bgm: "{count} Bangumi subjects",
     ov_recent_sync_movie: "Movie",
-    ov_recent_sync_backfill_eps: "Backfilled {range}",
-    ov_recent_sync_plus_eps: "+{count} eps",
+    ov_recent_sync_backfill_eps: "Backfill {range}",
+    ov_recent_sync_plus_eps: "Backfill {count} eps",
+    ov_recent_sync_plus_eps_one: "Backfill {count} ep",
 
     // Toasts
     toast_started: "Service started on port {port}",
@@ -427,8 +428,9 @@ export const en: typeof zhCN = {
     ov_update_checksum_mismatch:
         "Update package checksum verification failed (SHA-256 mismatch). Installation cancelled; please retry.",
     sys_privacy: "Privacy",
-    sys_no_progress: "Disable Progress Reporting",
-    sys_no_progress_desc: "Do not report playback progress to the Emby/Jellyfin server",
+    sys_no_progress: "Disable Realtime Progress Reporting",
+    sys_no_progress_desc:
+        "No progress heartbeats to Emby/Jellyfin during playback; on exit the final position is reported if below the completion threshold, otherwise the item is marked as watched",
     sys_brand_logo: "Show Brand Header",
     sys_brand_logo_desc:
         "Hide the brand name text next to the Kiseki icon in the topbar; the icon itself stays the local-service toggle",
@@ -480,6 +482,7 @@ export const en: typeof zhCN = {
     logs_empty: "Waiting for log output…",
     logs_no_mpv: "No mpv log found — click “Choose mpv Log” to load one",
     logs_lines: "lines",
+    logs_lines_one: "line",
     logs_loading_older: "Loading older logs…",
     logs_scroll_older: "Scroll up to load older logs",
     logs_open_folder: "Open Log Folder",
@@ -632,7 +635,9 @@ export const en: typeof zhCN = {
     trakt_status_error: "Something went wrong during authorization",
 
     // Settings polish
-    field_reveal: "Show / hide",
+    field_show: "Show",
+    field_hide: "Hide",
+    close_label: "Close",
     tag_expand_more: "+{count} ▾",
     tag_collapse: "Collapse ▴",
     bgm_test_short: "Test",
@@ -670,8 +675,11 @@ export const en: typeof zhCN = {
     vp_filter_empty: "Not configured",
     vp_filter_edit: "Edit rule",
     unit_eps: "eps",
+    unit_eps_one: "ep",
     unit_items: "items",
+    unit_items_one: "item",
     unit_files: "files",
+    unit_files_one: "file",
     trakt_limit_hint:
         "If Trakt says you hit the connected-apps limit, revoke an old app under Trakt Connected Apps and try again.",
     ov_addr_copied: "Copied {addr}",
@@ -684,4 +692,30 @@ export const en: typeof zhCN = {
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",
     vp_filter_checking: "Checking…",
+
+    // Navigation shell, timeline polish & appearance options
+    sys_nav_layout: "Navigation Layout",
+    sys_nav_layout_desc:
+        "Use the topbar by default, or switch to a collapsible console sidebar",
+    sys_nav_layout_topbar: "Topbar",
+    sys_nav_layout_console: "Console · collapsible",
+    sys_platform_columns: "Platform Columns",
+    sys_platform_columns_desc:
+        "Compact inline flow by default, or fixed columns aligned by Bangumi / Trakt",
+    sys_platform_columns_compact: "Compact",
+    sys_platform_columns_equal: "Equal columns",
+    sys_air_depth: "Air Depth",
+    sys_air_depth_desc: "Subtle top light and soft bottom haze on Home for more depth",
+    side_collapse: "Collapse sidebar",
+    side_expand: "Expand sidebar",
+    ov_day_meta: "{date} · {count} items",
+    ov_day_meta_one: "{date} · {count} item",
+    ov_day_count: "{count} items",
+    ov_day_count_one: "{count} item",
+    ov_day_fail_count: "{count} failed",
+    ov_day_fail_jump_tip: "Jump to that day's failed records",
+    ov_today_digest: "Today",
+    ov_today_tick_failed: "Sync failed",
+    ov_recent_sync_extra_items: "Backfill {count} items",
+    ov_recent_sync_extra_items_one: "Backfill {count} item",
 };

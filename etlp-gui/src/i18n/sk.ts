@@ -18,7 +18,8 @@ export const sk: typeof zhCN = {
     ov_recent_sync_multi_bgm: "{count} položiek Bangumi",
     ov_recent_sync_movie: "Film",
     ov_recent_sync_backfill_eps: "Doplnené {range}",
-    ov_recent_sync_plus_eps: "+{count} ep.",
+    ov_recent_sync_plus_eps: "Doplnené {count} ep.",
+    ov_recent_sync_plus_eps_one: "Doplnené {count} ep.",
     sys_notifications: "Notifikácie",
     sys_sync_notify_mode: "Notifikácie výsledkov synchronizácie",
     sys_sync_notify_mode_desc:
@@ -437,8 +438,9 @@ export const sk: typeof zhCN = {
     ov_update_completed: "Aktualizované na {version}",
     ov_update_in_progress: "Aktualizácia už prebieha",
     sys_privacy: "Súkromie",
-    sys_no_progress: "Zakázať hlásenie priebehu",
-    sys_no_progress_desc: "Nehlásiť priebeh prehrávania serveru Emby/Jellyfin",
+    sys_no_progress: "Vypnúť hlásenie priebehu v reálnom čase",
+    sys_no_progress_desc:
+        "Počas prehrávania sa do Emby/Jellyfin neposielajú srdcové signály priebehu; pri ukončení sa nahlási konečná pozícia, ak je pod prahom dokončenia, inak sa položka označí ako videná",
     sys_brand_logo: "Zobraziť oblasť značky",
     sys_brand_logo_desc:
         "Skryje názov značky vedľa ikony Kiseki v hornej lište; samotná ikona zostáva prepínačom lokálnej služby",
@@ -493,6 +495,7 @@ export const sk: typeof zhCN = {
     logs_no_mpv:
         "Nenašiel sa žiadny záznam mpv — kliknite na „Vybrať záznam mpv” na načítanie",
     logs_lines: "riadkov",
+    logs_lines_one: "riadok",
     logs_loading_older: "Načítavajú sa staršie záznamy…",
     logs_scroll_older: "Posuňte nahor na načítanie starších záznamov",
     logs_open_folder: "Otvoriť priečinok záznamov",
@@ -645,7 +648,9 @@ export const sk: typeof zhCN = {
     trakt_status_error: "Something went wrong during authorization",
 
     // Settings polish
-    field_reveal: "Show / hide",
+    field_show: "Show",
+    field_hide: "Hide",
+    close_label: "Close",
     tag_expand_more: "+{count} ▾",
     tag_collapse: "Collapse ▴",
     bgm_test_short: "Test",
@@ -683,8 +688,11 @@ export const sk: typeof zhCN = {
     vp_filter_empty: "Not configured",
     vp_filter_edit: "Edit rule",
     unit_eps: "eps",
+    unit_eps_one: "ep",
     unit_items: "items",
+    unit_items_one: "item",
     unit_files: "files",
+    unit_files_one: "file",
     trakt_limit_hint:
         "If Trakt says you hit the connected-apps limit, revoke an old app under Trakt Connected Apps and try again.",
     ov_addr_copied: "Copied {addr}",
@@ -695,4 +703,29 @@ export const sk: typeof zhCN = {
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",
+
+    // Navigation shell, timeline polish & appearance options
+    sys_nav_layout: "Rozloženie navigácie",
+    sys_nav_layout_desc: "Predvolene horná lišta alebo sklopná bočná lišta konzoly",
+    sys_nav_layout_topbar: "Horná lišta",
+    sys_nav_layout_console: "Konzola · sklopná",
+    sys_platform_columns: "Stĺpce platforiem",
+    sys_platform_columns_desc:
+        "Predvolene kompaktné usporiadanie v riadku alebo pevné stĺpce zarovnané podľa Bangumi / Trakt",
+    sys_platform_columns_compact: "Kompaktné",
+    sys_platform_columns_equal: "Rovnaké stĺpce",
+    sys_air_depth: "Hĺbka vzduchu",
+    sys_air_depth_desc: "Neutrálne horné zvýraznenie a jemná spodná atmosféra",
+    side_collapse: "Zbaliť bočnú lištu",
+    side_expand: "Rozbaliť bočnú lištu",
+    ov_day_meta: "{date} · {count} položiek",
+    ov_day_meta_one: "{date} · {count} položka",
+    ov_day_count: "{count} položiek",
+    ov_day_count_one: "{count} položka",
+    ov_day_fail_count: "{count} zlyhaných",
+    ov_day_fail_jump_tip: "Prejsť na dnešné zlyhané záznamy",
+    ov_today_digest: "Dnes",
+    ov_today_tick_failed: "Synchronizácia zlyhala",
+    ov_recent_sync_extra_items: "Doplnených {count} položiek",
+    ov_recent_sync_extra_items_one: "Doplnená {count} položka",
 };

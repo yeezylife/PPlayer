@@ -19,7 +19,8 @@ export const it: typeof zhCN = {
     ov_recent_sync_multi_bgm: "{count} schede Bangumi",
     ov_recent_sync_movie: "Film",
     ov_recent_sync_backfill_eps: "Recuperati {range}",
-    ov_recent_sync_plus_eps: "+{count} ep.",
+    ov_recent_sync_plus_eps: "Recuperati {count} ep.",
+    ov_recent_sync_plus_eps_one: "Recuperato {count} ep.",
     sys_notifications: "Notifiche",
     sys_sync_notify_mode: "Notifiche dei risultati di sincronizzazione",
     sys_sync_notify_mode_desc:
@@ -441,9 +442,9 @@ export const it: typeof zhCN = {
     ov_update_completed: "Aggiornato a {version}",
     ov_update_in_progress: "Aggiornamento già in corso",
     sys_privacy: "Privacy",
-    sys_no_progress: "Disabilita segnalazione progresso",
+    sys_no_progress: "Disabilita segnalazione progresso in tempo reale",
     sys_no_progress_desc:
-        "Non segnalare il progresso di riproduzione al server Emby/Jellyfin",
+        "Nessun heartbeat di progresso verso Emby/Jellyfin durante la riproduzione; all'uscita viene segnalata la posizione finale se sotto la soglia di completamento, altrimenti l'elemento viene contrassegnato come visto",
     sys_brand_logo: "Mostra area del brand",
     sys_brand_logo_desc:
         "Nasconde il nome del marchio accanto all'icona Kiseki nella barra superiore; l'icona resta l'interruttore del servizio locale",
@@ -499,6 +500,7 @@ export const it: typeof zhCN = {
     logs_no_mpv:
         "Nessun log mpv trovato — fai clic su «Scegli log mpv» per caricarne uno",
     logs_lines: "righe",
+    logs_lines_one: "riga",
     logs_loading_older: "Caricamento log meno recenti…",
     logs_scroll_older: "Scorri verso l'alto per caricare i log meno recenti",
     logs_open_folder: "Apri cartella log",
@@ -651,7 +653,9 @@ export const it: typeof zhCN = {
     trakt_status_error: "Something went wrong during authorization",
 
     // Settings polish
-    field_reveal: "Show / hide",
+    field_show: "Show",
+    field_hide: "Hide",
+    close_label: "Close",
     tag_expand_more: "+{count} ▾",
     tag_collapse: "Collapse ▴",
     bgm_test_short: "Test",
@@ -689,8 +693,11 @@ export const it: typeof zhCN = {
     vp_filter_empty: "Not configured",
     vp_filter_edit: "Edit rule",
     unit_eps: "eps",
+    unit_eps_one: "ep",
     unit_items: "items",
+    unit_items_one: "item",
     unit_files: "files",
+    unit_files_one: "file",
     trakt_limit_hint:
         "If Trakt says you hit the connected-apps limit, revoke an old app under Trakt Connected Apps and try again.",
     ov_addr_copied: "Copied {addr}",
@@ -701,4 +708,30 @@ export const it: typeof zhCN = {
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",
+
+    // Navigation shell, timeline polish & appearance options
+    sys_nav_layout: "Layout di navigazione",
+    sys_nav_layout_desc:
+        "Barra superiore per impostazione predefinita, o barra laterale della console comprimibile",
+    sys_nav_layout_topbar: "Barra superiore",
+    sys_nav_layout_console: "Console · comprimibile",
+    sys_platform_columns: "Colonne piattaforma",
+    sys_platform_columns_desc:
+        "Flusso compatto in linea per impostazione predefinita, o colonne fisse allineate per Bangumi / Trakt",
+    sys_platform_columns_compact: "Compatto",
+    sys_platform_columns_equal: "Colonne uguali",
+    sys_air_depth: "Profondità dell'aria",
+    sys_air_depth_desc: "Luce superiore neutra e atmosfera inferiore tenue",
+    side_collapse: "Comprimi barra laterale",
+    side_expand: "Espandi barra laterale",
+    ov_day_meta: "{date} · {count} elementi",
+    ov_day_meta_one: "{date} · {count} elemento",
+    ov_day_count: "{count} elementi",
+    ov_day_count_one: "{count} elemento",
+    ov_day_fail_count: "{count} non riusciti",
+    ov_day_fail_jump_tip: "Vai ai record non riusciti di oggi",
+    ov_today_digest: "Oggi",
+    ov_today_tick_failed: "Sincronizzazione non riuscita",
+    ov_recent_sync_extra_items: "Recuperati {count} elementi",
+    ov_recent_sync_extra_items_one: "Recuperato {count} elemento",
 };

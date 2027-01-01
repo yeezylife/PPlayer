@@ -16,7 +16,8 @@ export const zhTW: typeof zhCN = {
     ov_recent_sync_multi_bgm: "命中 {count} 個 Bangumi 條目",
     ov_recent_sync_movie: "電影",
     ov_recent_sync_backfill_eps: "回補 {range}",
-    ov_recent_sync_plus_eps: "+{count} 集",
+    ov_recent_sync_plus_eps: "回補 {count} 集",
+    ov_recent_sync_plus_eps_one: "回補 {count} 集",
     sys_notifications: "通知",
     sys_sync_notify_mode: "同步結果通知",
     sys_sync_notify_mode_desc:
@@ -404,8 +405,9 @@ export const zhTW: typeof zhCN = {
     ov_update_checksum_mismatch:
         "安裝包完整性校驗失敗（SHA-256 不相符），已取消安裝，請重試",
     sys_privacy: "隱私",
-    sys_no_progress: "停用播放進度回報",
-    sys_no_progress_desc: "開啟後不向 Emby/Jellyfin 伺服器傳送播放進度",
+    sys_no_progress: "關閉即時進度回報",
+    sys_no_progress_desc:
+        "播放期間不向 Emby/Jellyfin 傳送進度心跳；退出時未達完成閾值會補報最終進度，達到閾值則標記為已看",
     sys_brand_logo: "顯示品牌區域",
     sys_brand_logo_desc:
         "關閉後隱藏頂欄 Kiseki 圖示旁的品牌名稱文字；圖示本身仍是本機服務開關",
@@ -453,6 +455,7 @@ export const zhTW: typeof zhCN = {
     logs_empty: "等待日誌輸出…",
     logs_no_mpv: "未偵測到 mpv 日誌，點擊「選擇 mpv 日誌」載入",
     logs_lines: "行",
+    logs_lines_one: "行",
     logs_loading_older: "正在載入更早的日誌…",
     logs_scroll_older: "向上捲動載入更早的日誌",
     logs_open_folder: "開啟日誌資料夾",
@@ -595,7 +598,9 @@ export const zhTW: typeof zhCN = {
     trakt_status_error: "授權過程中發生錯誤",
 
     // Settings polish
-    field_reveal: "顯示 / 隱藏",
+    field_show: "顯示",
+    field_hide: "隱藏",
+    close_label: "關閉",
     tag_expand_more: "+{count} ▾",
     tag_collapse: "收合 ▴",
     bgm_test_short: "測試",
@@ -631,8 +636,11 @@ export const zhTW: typeof zhCN = {
     vp_filter_empty: "未設定規則",
     vp_filter_edit: "展開編輯",
     unit_eps: "集",
+    unit_eps_one: "集",
     unit_items: "筆",
+    unit_items_one: "筆",
     unit_files: "份",
+    unit_files_one: "份",
     trakt_limit_hint:
         "若瀏覽器提示授權應用已達上限，請前往 Trakt「Connected Apps」清理舊授權後重新登入。",
     ov_addr_copied: "已複製 {addr}",
@@ -645,4 +653,28 @@ export const zhTW: typeof zhCN = {
     ov_search_in_bgm: "在 Bangumi 搜尋「{title}」",
     logs_latest: "↓ 最新",
     vp_filter_checking: "正在驗證…",
+
+    // Navigation shell, timeline polish & appearance options
+    sys_nav_layout: "導覽形態",
+    sys_nav_layout_desc: "預設使用頂欄，或切換為可收起的儀表側欄",
+    sys_nav_layout_topbar: "頂欄",
+    sys_nav_layout_console: "儀表·可收起",
+    sys_platform_columns: "平台欄佈局",
+    sys_platform_columns_desc: "預設緊湊行內排列，或依 Bangumi / Trakt 固定兩欄對齊",
+    sys_platform_columns_compact: "緊湊",
+    sys_platform_columns_equal: "等寬兩欄",
+    sys_air_depth: "空氣縱深",
+    sys_air_depth_desc: "首頁頂部微亮與底部淡霧，讓留白更有層次",
+    side_collapse: "收起側欄",
+    side_expand: "展開側欄",
+    ov_day_meta: "{date} · {count} 筆",
+    ov_day_meta_one: "{date} · {count} 筆",
+    ov_day_count: "{count} 筆",
+    ov_day_count_one: "{count} 筆",
+    ov_day_fail_count: "{count} 筆失敗",
+    ov_day_fail_jump_tip: "跳到當天的失敗記錄",
+    ov_today_digest: "今日",
+    ov_today_tick_failed: "同步失敗",
+    ov_recent_sync_extra_items: "回補 {count} 筆",
+    ov_recent_sync_extra_items_one: "回補 {count} 筆",
 };

@@ -18,7 +18,8 @@ export const ja: typeof zhCN = {
     ov_recent_sync_multi_bgm: "{count} 件の Bangumi 項目",
     ov_recent_sync_movie: "映画",
     ov_recent_sync_backfill_eps: "補完 {range}",
-    ov_recent_sync_plus_eps: "+{count} 話",
+    ov_recent_sync_plus_eps: "補完 {count} 話",
+    ov_recent_sync_plus_eps_one: "補完 {count} 話",
     sys_notifications: "通知",
     sys_sync_notify_mode: "同期結果の通知",
     sys_sync_notify_mode_desc:
@@ -429,8 +430,9 @@ export const ja: typeof zhCN = {
     ov_update_completed: "{version} に更新しました",
     ov_update_in_progress: "アップデートはすでに進行中です",
     sys_privacy: "プライバシー",
-    sys_no_progress: "進捗レポートを無効化",
-    sys_no_progress_desc: "Emby/Jellyfin サーバーに再生進捗を報告しません",
+    sys_no_progress: "リアルタイム進捗レポートを無効化",
+    sys_no_progress_desc:
+        "再生中は Emby/Jellyfin に進捗ハートビートを送信しません。終了時に完了しきい値未満なら最終位置を報告し、到達していれば視聴済みとして記録します",
     sys_brand_logo: "ブランド領域を表示",
     sys_brand_logo_desc:
         "オフにすると、トップバーの Kiseki アイコン横のブランド名テキストを隠します。アイコン自体はローカルサービスの切り替えボタンのままです",
@@ -482,6 +484,7 @@ export const ja: typeof zhCN = {
     logs_no_mpv:
         "mpv ログが見つかりません — 「mpv ログを選択」をクリックして読み込みます",
     logs_lines: "行",
+    logs_lines_one: "行",
     logs_loading_older: "古いログを読み込み中…",
     logs_scroll_older: "上にスクロールして古いログを読み込みます",
     logs_open_folder: "ログフォルダーを開く",
@@ -634,7 +637,9 @@ export const ja: typeof zhCN = {
     trakt_status_error: "認可処理でエラーが発生しました",
 
     // Settings polish
-    field_reveal: "表示 / 非表示",
+    field_show: "表示",
+    field_hide: "非表示",
+    close_label: "閉じる",
     tag_expand_more: "+{count} ▾",
     tag_collapse: "閉じる ▴",
     bgm_test_short: "テスト",
@@ -672,8 +677,11 @@ export const ja: typeof zhCN = {
     vp_filter_empty: "未設定",
     vp_filter_edit: "編集を開く",
     unit_eps: "話",
+    unit_eps_one: "話",
     unit_items: "件",
+    unit_items_one: "件",
     unit_files: "件",
+    unit_files_one: "件",
     trakt_limit_hint:
         "Trakt で連携アプリ上限に達した場合は、Trakt の Connected Apps から不要な連携を解除してやり直してください。",
     ov_addr_copied: "{addr} をコピーしました",
@@ -684,4 +692,29 @@ export const ja: typeof zhCN = {
     ov_unmatched_short: "未一致",
     ov_search_in_bgm: "Bangumi で「{title}」を検索",
     logs_latest: "↓ 最新",
+
+    // Navigation shell, timeline polish & appearance options
+    sys_nav_layout: "ナビゲーションの配置",
+    sys_nav_layout_desc: "既定ではトップバー、または折りたたみ式のコンソールサイドバー",
+    sys_nav_layout_topbar: "トップバー",
+    sys_nav_layout_console: "コンソール · 折りたたみ",
+    sys_platform_columns: "プラットフォーム列",
+    sys_platform_columns_desc:
+        "既定ではコンパクトなインライン配置、または Bangumi / Trakt で揃えた固定 2 列",
+    sys_platform_columns_compact: "コンパクト",
+    sys_platform_columns_equal: "等幅 2 列",
+    sys_air_depth: "空気の奥行き",
+    sys_air_depth_desc: "ニュートラルな上部のハイライトとごく淡い下部の雰囲気",
+    side_collapse: "サイドバーを折りたたむ",
+    side_expand: "サイドバーを展開",
+    ov_day_meta: "{date} · {count} 件",
+    ov_day_meta_one: "{date} · {count} 件",
+    ov_day_count: "{count} 件",
+    ov_day_count_one: "{count} 件",
+    ov_day_fail_count: "{count} 件失敗",
+    ov_day_fail_jump_tip: "今日の失敗レコードへジャンプ",
+    ov_today_digest: "今日",
+    ov_today_tick_failed: "同期に失敗",
+    ov_recent_sync_extra_items: "{count} 件を補完",
+    ov_recent_sync_extra_items_one: "{count} 件を補完",
 };

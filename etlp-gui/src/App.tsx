@@ -8,6 +8,7 @@ import {
     useMemo,
     useSyncExternalStore,
     type MouseEvent,
+    type ReactElement,
 } from "react";
 import { usePlatform } from "./hooks/usePlatform";
 import { useDocumentVisible } from "./hooks/useDocumentVisible";
@@ -28,6 +29,7 @@ import {
     type LogoAnim,
 } from "./components/KisekiLogo";
 import { BangumiIcon, TraktIcon } from "./components/PlatformIcons";
+import { TooltipLayer } from "./components/TooltipLayer";
 import {
     type DisplaySettings,
     loadDisplay,
@@ -49,8 +51,9 @@ import {
     tryAcquireSharedGate,
 } from "./pages/sharedGateLogic";
 import Logs from "./pages/Logs";
-import { formatUptimeShort } from "./uptime";
+import { formatUptimeWithSeconds } from "./uptime";
 import { mapUpdateError } from "./updateHelpers";
+import { armWindowDrag } from "./windowDrag";
 
 export type { ThemeMode, LangMode, DisplaySettings } from "./display";
 
@@ -188,7 +191,222 @@ function IconClose() {
     );
 }
 
-function WindowControls() {
+// Compact sidebar-mode window controls use the validated v0.4.0 fine-line
+// geometry (16-unit viewBox rendered at 10px, 1.4 stroke).
+function IconWinMinimize() {
+    return (
+        <svg
+            width="10"
+            height="10"
+            viewBox="0 0 16 16"
+            aria-hidden="true"
+            focusable="false"
+        >
+            <path d="M3 8h10" stroke="currentColor" strokeWidth="1.4" />
+        </svg>
+    );
+}
+
+function IconWinMaximize() {
+    return (
+        <svg
+            width="10"
+            height="10"
+            viewBox="0 0 16 16"
+            aria-hidden="true"
+            focusable="false"
+        >
+            <rect
+                x="3.5"
+                y="3.5"
+                width="9"
+                height="9"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.2"
+            />
+        </svg>
+    );
+}
+
+function IconWinClose() {
+    return (
+        <svg
+            width="10"
+            height="10"
+            viewBox="0 0 16 16"
+            aria-hidden="true"
+            focusable="false"
+        >
+            <path
+                d="M4 4l8 8M12 4l-8 8"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                strokeLinecap="round"
+            />
+        </svg>
+    );
+}
+
+function IconPanelLeft() {
+    return (
+        <svg
+            width="15"
+            height="15"
+            viewBox="0 0 16 16"
+            fill="none"
+            aria-hidden="true"
+            focusable="false"
+        >
+            <rect
+                x="2"
+                y="2.5"
+                width="12"
+                height="11"
+                rx="2"
+                stroke="currentColor"
+                strokeWidth="1.3"
+            />
+            <path d="M6 2.8v10.4" stroke="currentColor" strokeWidth="1.3" />
+        </svg>
+    );
+}
+
+// 16px linear navigation glyphs for the console sidebar.
+function IconNavOverview() {
+    return (
+        <svg
+            width="16"
+            height="16"
+            viewBox="0 0 16 16"
+            fill="none"
+            aria-hidden="true"
+            focusable="false"
+        >
+            <path
+                d="M2.6 7.1L8 2.6l5.4 4.5v5.6a.9.9 0 0 1-.9.9h-2.8V9.7H6.3v3.9H3.5a.9.9 0 0 1-.9-.9V7.1z"
+                stroke="currentColor"
+                strokeWidth="1.25"
+                strokeLinejoin="round"
+            />
+        </svg>
+    );
+}
+
+function IconNavPlay() {
+    return (
+        <svg
+            width="16"
+            height="16"
+            viewBox="0 0 16 16"
+            fill="none"
+            aria-hidden="true"
+            focusable="false"
+        >
+            <path
+                d="M5.1 3.4l7.4 4.6-7.4 4.6V3.4z"
+                stroke="currentColor"
+                strokeWidth="1.25"
+                strokeLinejoin="round"
+            />
+        </svg>
+    );
+}
+
+function IconNavSync() {
+    return (
+        <svg
+            width="16"
+            height="16"
+            viewBox="0 0 16 16"
+            fill="none"
+            aria-hidden="true"
+            focusable="false"
+        >
+            <path
+                d="M13 7.9a5.1 5.1 0 0 1-8.8 3.5M3 8.1a5.1 5.1 0 0 1 8.8-3.5"
+                stroke="currentColor"
+                strokeWidth="1.25"
+                strokeLinecap="round"
+            />
+            <path
+                d="M11.7 2.1v2.6H9.1M4.3 13.9v-2.6h2.6"
+                stroke="currentColor"
+                strokeWidth="1.25"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+            />
+        </svg>
+    );
+}
+
+function IconNavLogs() {
+    return (
+        <svg
+            width="16"
+            height="16"
+            viewBox="0 0 16 16"
+            fill="none"
+            aria-hidden="true"
+            focusable="false"
+        >
+            <rect
+                x="2.9"
+                y="2.3"
+                width="10.2"
+                height="11.4"
+                rx="2"
+                stroke="currentColor"
+                strokeWidth="1.25"
+            />
+            <path
+                d="M5.4 5.5h5.2M5.4 8h5.2M5.4 10.5h3.1"
+                stroke="currentColor"
+                strokeWidth="1.25"
+                strokeLinecap="round"
+            />
+        </svg>
+    );
+}
+
+function IconNavPrefs() {
+    return (
+        <svg
+            width="16"
+            height="16"
+            viewBox="0 0 16 16"
+            fill="none"
+            aria-hidden="true"
+            focusable="false"
+        >
+            <path
+                d="M4.3 2.6v3.8M4.3 9.6v3.8M8 2.6v1.9M8 7.3v6.1M11.7 2.6v5.5M11.7 11.1v2.3"
+                stroke="currentColor"
+                strokeWidth="1.25"
+                strokeLinecap="round"
+            />
+            <circle cx="4.3" cy="8" r="1.35" stroke="currentColor" strokeWidth="1.25" />
+            <circle cx="8" cy="5.9" r="1.35" stroke="currentColor" strokeWidth="1.25" />
+            <circle
+                cx="11.7"
+                cy="9.8"
+                r="1.35"
+                stroke="currentColor"
+                strokeWidth="1.25"
+            />
+        </svg>
+    );
+}
+
+const NAV_ICONS: Record<SectionId, () => ReactElement> = {
+    overview: IconNavOverview,
+    play: IconNavPlay,
+    sync: IconNavSync,
+    logs: IconNavLogs,
+    prefs: IconNavPrefs,
+};
+
+function WindowControls({ compact = false }: { compact?: boolean }) {
     const win = getCurrentWindow();
     const runWindowAction =
         (action: () => Promise<void>) => (event: MouseEvent<HTMLButtonElement>) => {
@@ -196,15 +414,15 @@ function WindowControls() {
             void action();
         };
 
-    return (
-        <div className="right-area" aria-label="Window controls">
+    const buttons = (
+        <>
             <button
                 type="button"
                 className="win-btn"
                 aria-label="Minimize"
                 onClick={runWindowAction(() => win.minimize())}
             >
-                <IconMinimize />
+                {compact ? <IconWinMinimize /> : <IconMinimize />}
             </button>
             <button
                 type="button"
@@ -212,7 +430,7 @@ function WindowControls() {
                 aria-label="Maximize or restore"
                 onClick={runWindowAction(() => win.toggleMaximize())}
             >
-                <IconMaximize />
+                {compact ? <IconWinMaximize /> : <IconMaximize />}
             </button>
             <button
                 type="button"
@@ -220,8 +438,24 @@ function WindowControls() {
                 aria-label="Close"
                 onClick={runWindowAction(() => win.close())}
             >
-                <IconClose />
+                {compact ? <IconWinClose /> : <IconClose />}
             </button>
+        </>
+    );
+
+    if (compact) {
+        return (
+            <div
+                className="window-controls window-controls--compact"
+                aria-label="Window controls"
+            >
+                {buttons}
+            </div>
+        );
+    }
+    return (
+        <div className="right-area" aria-label="Window controls">
+            {buttons}
         </div>
     );
 }
@@ -299,7 +533,8 @@ function AboutCard({
             <div className="about-links">
                 <button
                     className="about-link-btn"
-                    title="GitHub"
+                    data-tip="GitHub"
+                    aria-label="GitHub"
                     onClick={() =>
                         void openLink("https://github.com/PiliPili-Squad/Kiseki")
                     }
@@ -310,7 +545,8 @@ function AboutCard({
                 </button>
                 <button
                     className="about-link-btn"
-                    title="Greasy Fork (Tampermonkey)"
+                    data-tip="Greasy Fork (Tampermonkey)"
+                    aria-label="Greasy Fork (Tampermonkey)"
                     onClick={() =>
                         void openLink("https://greasyfork.org/scripts/613472-kiseki")
                     }
@@ -605,9 +841,53 @@ const TopbarStatus = memo(function TopbarStatus({
             <span className={`svc-dot${running ? "" : " off"}`} />
             <span>
                 {running
-                    ? `${addr} · ${formatUptimeShort(uptime)}`
+                    ? `${addr} · ${formatUptimeWithSeconds(uptime)}`
                     : `${addr} · ${t("ov_stopped")}`}
             </span>
+        </div>
+    );
+});
+
+/**
+ * Bottom sidebar readout (`UPTIME` + live seconds). Keeps its layout height
+ * even while hidden (offline or collapsed) so the sidebar never shifts; owns
+ * its own 1-second ticker so AppInner and the always-mounted Logs buffer never
+ * re-render on a second tick.
+ */
+const SidebarFoot = memo(function SidebarFoot({
+    running,
+    uptimeSecs,
+    visible,
+}: {
+    running: boolean;
+    uptimeSecs: number | null;
+    /** Whether the footer is shown (running + expanded + window visible). */
+    visible: boolean;
+}) {
+    const [uptime, setUptime] = useState(uptimeSecs ?? 0);
+
+    useEffect(() => {
+        if (!running || uptimeSecs == null) {
+            const reset = setTimeout(() => setUptime(0), 0);
+            return () => clearTimeout(reset);
+        }
+        if (!visible) return;
+        const anchoredAt = Date.now();
+        const sync = setTimeout(() => setUptime(uptimeSecs), 0);
+        const iv = setInterval(() => {
+            setUptime(uptimeSecs + Math.floor((Date.now() - anchoredAt) / 1000));
+        }, 1000);
+        return () => {
+            clearTimeout(sync);
+            clearInterval(iv);
+        };
+    }, [running, uptimeSecs, visible]);
+
+    const shown = running && visible;
+    return (
+        <div className={`side-foot${shown ? "" : " is-hidden"}`} aria-hidden={!shown}>
+            <span className="side-foot-k">UPTIME</span>
+            <span className="side-foot-v">{formatUptimeWithSeconds(uptime)}</span>
         </div>
     );
 });
@@ -626,6 +906,7 @@ interface AppInnerProps {
 function AppInner({ display, onDisplayChange }: AppInnerProps) {
     const t = useI18n();
     const platform = usePlatform();
+    const isWindows = platform === "windows";
     const documentVisible = useDocumentVisible();
     const initialNav = useMemo(() => loadNavState(), []);
     const [section, setSection] = useState<SectionId>(initialNav.section);
@@ -634,9 +915,8 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     const [showAbout, setShowAbout] = useState(false);
     const [mappingJump, setMappingJump] = useState<MappingJumpIntent | null>(null);
     const mappingJumpSeqRef = useRef(0);
-    // One-shot notification-click intent: Overview consumes it to reveal
-    // the timeline transiently (no remount, no curtain-pref overwrite).
-    const [pendingTimelineJump, setPendingTimelineJump] = useState(false);
+    const [timelineJump, setTimelineJump] = useState<{ seq: number } | null>(null);
+    const timelineJumpSeqRef = useRef(0);
     const [update, setUpdate] = useState<UpdateInfo | null>(null);
     const [downloadingUpdate, setDownloadingUpdate] = useState(false);
     const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(
@@ -662,6 +942,8 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     const viewportRef = useRef<HTMLElement>(null);
     const lastNavDragAtRef = useRef(0);
     const staticMotion = display.motionLevel === "static" || reducedMotion;
+    const isConsole = display.navLayout === "console";
+    const sidebarCollapsed = display.sidebarCollapsed === true;
 
     useEffect(() => {
         let mq: MediaQueryList | null = null;
@@ -763,10 +1045,7 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
 
     // The live per-second uptime lives inside `<TopbarStatus>` (and in the
     // Overview empty state), so `AppInner` and the kept-mounted `<Logs>` panel
-    // never re-render on a 1s tick. Here we only need a poll-accurate label for
-    // the brand-button hover tooltip.
-    const uptimeLabel = formatUptimeShort(status.uptime_secs ?? 0);
-    const serviceAddr = `127.0.0.1:${status.port}`;
+    // never re-render on a 1s tick.
 
     // Cold-start anti-flash guard: the first backend status load establishes
     // the baseline (no animation), only a subsequent user-driven change plays
@@ -829,11 +1108,9 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
         }
     }, [status.running, addToast, t]);
 
-    // The service status + address stay reachable on hover even when the
-    // optional topbar readout is turned off.
-    const brandTooltip = status.running
-        ? t("topbar_brand_running_tip", { addr: serviceAddr, uptime: uptimeLabel })
-        : `${t("topbar_brand_stopped_tip")} · ${serviceAddr}`;
+    // Keep the brand hover hint to the single action it performs; the address
+    // and uptime stay visible in the topbar/sidebar status readouts.
+    const brandTooltip = status.running ? t("ov_dial_stop_tip") : t("ov_dial_start_tip");
 
     // ── Startup update result ──────────────────────────────────────────────────
     // The scheduled startup check runs in the Rust backend (independent of this
@@ -1133,20 +1410,25 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
         if (id !== "sync") setMappingJump(null);
         // Leaving Overview drops an unconsumed notification intent so it
         // cannot fire stale on a later manual return.
-        if (id !== "overview") setPendingTimelineJump(false);
+        if (id !== "overview") setTimelineJump(null);
     }, []);
 
     const handleNotificationTimeline = useCallback(() => {
-        // Reveal the timeline for this visit only: do not remount Overview
-        // (state + fetches survive) and do not overwrite the persisted
-        // curtain preference.
+        // Reveal the timeline without remounting Overview (state +
+        // fetches survive); the seq intent is consumed by Overview
+        // once its curtain transition settles.
         handleSectionChange("overview");
-        setPendingTimelineJump(true);
+        const seq = ++timelineJumpSeqRef.current;
+        setTimelineJump({ seq });
     }, [handleSectionChange]);
 
-    const handleConsumeTimelineJump = useCallback(() => {
-        setPendingTimelineJump(false);
+    const handleConsumeTimelineJump = useCallback((seq: number) => {
+        setTimelineJump((prev) => (prev && prev.seq === seq ? null : prev));
     }, []);
+
+    const toggleSidebar = useCallback(() => {
+        onDisplayChange({ sidebarCollapsed: !sidebarCollapsed });
+    }, [onDisplayChange, sidebarCollapsed]);
 
     const handleSubChange = useCallback(
         (sub: string) => {
@@ -1272,6 +1554,7 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     }, [
         section,
         display.navStyle,
+        display.navLayout,
         display.uiStyle,
         display.fontSize,
         display.lang,
@@ -1283,9 +1566,14 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     }, [section, activeSub, display.uiStyle, display.fontSize, display.lang, syncSub]);
 
     useEffect(() => {
+        let raf = 0;
         const handler = () => {
-            syncNav();
-            syncSub();
+            if (raf !== 0) return;
+            raf = window.requestAnimationFrame(() => {
+                raf = 0;
+                syncNav();
+                syncSub();
+            });
         };
         const obs = new ResizeObserver(handler);
         if (navShellRef.current) obs.observe(navShellRef.current);
@@ -1297,58 +1585,109 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
         });
         return () => {
             cancelled = true;
+            if (raf !== 0) window.cancelAnimationFrame(raf);
             obs.disconnect();
             window.removeEventListener("resize", handler);
         };
-    }, [section, syncNav, syncSub]);
+    }, [section, display.navLayout, syncNav, syncSub]);
 
     // Unified single-channel topbar drag controller (replaces conflicting
-    // `data-tauri-drag-region` + `onMouseDown` double-triggers). Blank chrome
-    // drags immediately; primary nav tabs drag once pointer moves >= 4px.
+    // `data-tauri-drag-region` + `onMouseDown` double-triggers). Every drag
+    // surface arms on mousedown and starts the OS drag only after 4px of
+    // movement, so quick clicks / double-clicks never send a late
+    // `startDragging()` after the mouse button was already released.
     const handleTopbarMouseDown = useCallback((event: MouseEvent<HTMLElement>) => {
         if (event.button !== 0 || event.detail > 1) return;
         const target = event.target as HTMLElement | null;
         if (target?.closest(".win-btn, .window-controls, .brand-btn, a, input, select")) {
             return;
         }
-        if (target?.closest(".nav-shell")) {
-            const startX = event.clientX;
-            const startY = event.clientY;
-            const cleanup = () => {
-                window.removeEventListener("mousemove", onMove);
-                window.removeEventListener("mouseup", cleanup);
-                window.removeEventListener("blur", cleanup);
-            };
-            const onMove = (moveEvt: globalThis.MouseEvent) => {
-                if ((moveEvt.buttons & 1) === 0) {
-                    cleanup();
-                    return;
-                }
-                const dx = moveEvt.clientX - startX;
-                const dy = moveEvt.clientY - startY;
-                if (dx * dx + dy * dy >= 16) {
-                    lastNavDragAtRef.current = Date.now();
-                    cleanup();
-                    void getCurrentWindow().startDragging();
-                }
-            };
-            window.addEventListener("mousemove", onMove);
-            window.addEventListener("mouseup", cleanup);
-            window.addEventListener("blur", cleanup);
-            return;
-        }
-        void getCurrentWindow().startDragging();
+        const fromNav = Boolean(target?.closest(".nav-shell"));
+        armWindowDrag(event.clientX, event.clientY, () => {
+            if (fromNav) lastNavDragAtRef.current = Date.now();
+        });
     }, []);
 
+    // Unified sidebar drag controller: the brand/toggle buttons are excluded;
+    // blank chrome and nav rows arm the same threshold-based window drag so
+    // nav clicks still switch sections.
+    const handleSidebarMouseDown = useCallback((event: MouseEvent<HTMLElement>) => {
+        if (event.button !== 0 || event.detail > 1) return;
+        const target = event.target as HTMLElement | null;
+        if (target?.closest(".side-brand, .side-toggle, a, input, select")) return;
+        const fromNav = Boolean(target?.closest(".side-tab"));
+        armWindowDrag(event.clientX, event.clientY, () => {
+            if (fromNav) lastNavDragAtRef.current = Date.now();
+        });
+    }, []);
+
+    const handleSidebarDoubleClick = useCallback(
+        (event: MouseEvent<HTMLElement>) => {
+            // Only Windows drops the native decorations, so only
+            // there does chrome double-click toggle maximize —
+            // same guard as the topbar handler below.
+            if (!isWindows) return;
+            const target = event.target as HTMLElement | null;
+            if (target?.closest("button, a, input, select")) return;
+            void getCurrentWindow().toggleMaximize();
+        },
+        [isWindows],
+    );
+
+    // Sidebar-mode top drag strip implemented through viewport events instead
+    // of a blocking overlay. The whole top 52px of the main viewport is window
+    // drag chrome except for actual interactive targets (buttons, inputs and
+    // the visible curtain pull handle); in console mode the pull handle sits
+    // below this strip so it never reserves a dead zone inside the titlebar.
+    const isShellDragZone = useCallback(
+        (event: MouseEvent<HTMLElement>): boolean => {
+            if (display.navLayout !== "console") return false;
+            const rect = event.currentTarget.getBoundingClientRect();
+            const offsetY = event.clientY - rect.top;
+            if (offsetY > 52) return false;
+            const target = event.target as HTMLElement | null;
+            if (
+                target?.closest(
+                    "button, a, input, select, textarea, label, .curtain-pull",
+                )
+            ) {
+                return false;
+            }
+            return true;
+        },
+        [display.navLayout],
+    );
+
+    const handleMainChromeMouseDown = useCallback(
+        (event: MouseEvent<HTMLElement>) => {
+            if (event.button !== 0 || event.detail > 1) return;
+            if (!isShellDragZone(event)) return;
+            armWindowDrag(event.clientX, event.clientY);
+        },
+        [isShellDragZone],
+    );
+
+    const handleMainChromeDoubleClick = useCallback(
+        (event: MouseEvent<HTMLElement>) => {
+            if (!isWindows) return;
+            if (!isShellDragZone(event)) return;
+            void getCurrentWindow().toggleMaximize();
+        },
+        [isShellDragZone, isWindows],
+    );
+
     // ── Render ─────────────────────────────────────────────────────────────────
-    const isWindows = platform === "windows";
     const isHome = section === "overview";
 
     const appClass = [
         "app",
         windowFocused ? "window-focused" : "window-blurred",
         "static-material",
-    ].join(" ");
+        isConsole ? "nav-console" : "nav-topbar",
+        isConsole && sidebarCollapsed ? "side-collapsed" : "",
+    ]
+        .filter(Boolean)
+        .join(" ");
 
     const sectionSubTabs = section === "overview" ? null : SUB_TABS[section];
     const settingsLeaf = ((): SectionTab | null => {
@@ -1427,7 +1766,8 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
             </button>
             <button
                 className="update-banner-close"
-                title={t("ov_update_dismiss")}
+                data-tip={t("ov_update_dismiss")}
+                aria-label={t("ov_update_dismiss")}
                 onClick={dismissUpdate}
             >
                 <IconClose />
@@ -1443,93 +1783,201 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                 <div className="mist-top" />
             </div>
 
-            <header
-                className="topbar"
-                onMouseDown={handleTopbarMouseDown}
-                onDoubleClick={(event) => {
-                    if (!isWindows) return;
-                    const target = event.target as HTMLElement | null;
-                    if (
-                        target?.closest(
-                            "button, a, input, select, nav, .win-btn, .window-controls",
-                        )
-                    ) {
-                        return;
-                    }
-                    void getCurrentWindow().toggleMaximize();
-                }}
-            >
-                <div className="brand-area">
-                    <button
-                        type="button"
-                        className="brand-btn"
-                        onClick={() => void toggleService()}
-                        disabled={serverBusy}
-                        title={brandTooltip}
-                        aria-label={brandTooltip}
-                    >
-                        {customIconUrl ? (
-                            <span
-                                className={`k-logo-box brand-custom-icon${
-                                    status.running ? " is-running" : " is-stopped"
-                                }`}
-                            >
-                                <img src={customIconUrl} alt="" />
-                            </span>
-                        ) : (
-                            <KisekiLiveLogo
-                                running={status.running}
-                                anim={logoAnim}
-                                animKey={logoAnimKey}
-                            />
-                        )}
-                        {display.showBrandLogo && (
-                            <span className="brand-name">{brandName}</span>
-                        )}
-                    </button>
-
-                    <TopbarStatus
-                        running={status.running}
-                        port={status.port}
-                        uptimeSecs={status.uptime_secs}
-                        visible={documentVisible && Boolean(display.showTopbarStatus)}
-                    />
-                </div>
-
-                <nav className="nav-shell" ref={navShellRef} aria-label="Primary">
-                    <span className="nav-slider" ref={navSliderRef} />
-                    {TOP_TABS.map((tab) => (
+            {!isConsole && (
+                <header
+                    className="topbar"
+                    onMouseDown={handleTopbarMouseDown}
+                    onDoubleClick={(event) => {
+                        if (!isWindows) return;
+                        const target = event.target as HTMLElement | null;
+                        if (
+                            target?.closest(
+                                "button, a, input, select, nav, .win-btn, .window-controls",
+                            )
+                        ) {
+                            return;
+                        }
+                        void getCurrentWindow().toggleMaximize();
+                    }}
+                >
+                    <div className="brand-area">
                         <button
-                            key={tab.id}
                             type="button"
-                            className={`nav-tab${section === tab.id ? " is-active-tab active" : ""}`}
-                            onClick={() => {
-                                if (Date.now() - lastNavDragAtRef.current < 300) {
-                                    return;
-                                }
-                                handleSectionChange(tab.id);
-                            }}
+                            className="brand-btn"
+                            onClick={() => void toggleService()}
+                            disabled={serverBusy}
+                            data-tip={brandTooltip}
+                            aria-label={brandTooltip}
                         >
-                            {t(tab.labelKey)}
+                            {customIconUrl ? (
+                                <span
+                                    className={`k-logo-box brand-custom-icon${
+                                        status.running ? " is-running" : " is-stopped"
+                                    }`}
+                                >
+                                    <img src={customIconUrl} alt="" />
+                                </span>
+                            ) : (
+                                <KisekiLiveLogo
+                                    running={status.running}
+                                    anim={logoAnim}
+                                    animKey={logoAnimKey}
+                                />
+                            )}
+                            {display.showBrandLogo && (
+                                <span className="brand-name">{brandName}</span>
+                            )}
                         </button>
-                    ))}
-                </nav>
 
-                {isWindows && <WindowControls />}
-                {!isWindows && <div className="right-area" aria-hidden="true" />}
-            </header>
+                        <TopbarStatus
+                            running={status.running}
+                            port={status.port}
+                            uptimeSecs={status.uptime_secs}
+                            visible={documentVisible && Boolean(display.showTopbarStatus)}
+                        />
+                    </div>
+
+                    <nav className="nav-shell" ref={navShellRef} aria-label="Primary">
+                        <span className="nav-slider" ref={navSliderRef} />
+                        {TOP_TABS.map((tab) => (
+                            <button
+                                key={tab.id}
+                                type="button"
+                                className={`nav-tab${section === tab.id ? " is-active-tab active" : ""}`}
+                                onClick={() => {
+                                    if (Date.now() - lastNavDragAtRef.current < 300) {
+                                        return;
+                                    }
+                                    handleSectionChange(tab.id);
+                                }}
+                            >
+                                {t(tab.labelKey)}
+                            </button>
+                        ))}
+                    </nav>
+
+                    {isWindows && <WindowControls />}
+                    {!isWindows && <div className="right-area" aria-hidden="true" />}
+                </header>
+            )}
+
+            {isConsole && (
+                <aside
+                    className={`sidebar${sidebarCollapsed ? " is-collapsed" : ""}`}
+                    onMouseDown={handleSidebarMouseDown}
+                    onDoubleClick={handleSidebarDoubleClick}
+                >
+                    <div className="side-top">
+                        <div className="side-top-row">
+                            <button
+                                type="button"
+                                className="side-brand"
+                                onClick={() => void toggleService()}
+                                disabled={serverBusy}
+                                data-tip={brandTooltip}
+                                data-tip-placement={
+                                    sidebarCollapsed ? "right" : undefined
+                                }
+                                aria-label={brandTooltip}
+                            >
+                                {customIconUrl ? (
+                                    <span
+                                        className={`k-logo-box brand-custom-icon${
+                                            status.running ? " is-running" : " is-stopped"
+                                        }`}
+                                    >
+                                        <img src={customIconUrl} alt="" />
+                                    </span>
+                                ) : (
+                                    <KisekiLiveLogo
+                                        running={status.running}
+                                        anim={logoAnim}
+                                        animKey={logoAnimKey}
+                                    />
+                                )}
+                                {display.showBrandLogo && (
+                                    <span className="side-brand-name">{brandName}</span>
+                                )}
+                            </button>
+                            <button
+                                type="button"
+                                className="side-toggle"
+                                onClick={toggleSidebar}
+                                aria-label={
+                                    sidebarCollapsed
+                                        ? t("side_expand")
+                                        : t("side_collapse")
+                                }
+                                aria-expanded={!sidebarCollapsed}
+                            >
+                                <IconPanelLeft />
+                            </button>
+                        </div>
+                        <div
+                            className={`side-status${status.running ? "" : " is-stopped"}`}
+                        >
+                            <span className="side-status-dot" aria-hidden="true" />
+                            <span className="side-status-text">
+                                {status.running ? `LISTEN · :${status.port}` : "OFFLINE"}
+                            </span>
+                        </div>
+                    </div>
+
+                    <nav className="side-nav" aria-label="Primary">
+                        {TOP_TABS.map((tab) => {
+                            const Icon = NAV_ICONS[tab.id];
+                            const label = t(tab.labelKey);
+                            return (
+                                <button
+                                    key={tab.id}
+                                    type="button"
+                                    className={`side-tab${
+                                        section === tab.id ? " active" : ""
+                                    }`}
+                                    data-tip={sidebarCollapsed ? label : undefined}
+                                    data-tip-placement={
+                                        sidebarCollapsed ? "right" : undefined
+                                    }
+                                    aria-label={label}
+                                    aria-current={section === tab.id ? "page" : undefined}
+                                    onClick={() => {
+                                        if (Date.now() - lastNavDragAtRef.current < 300) {
+                                            return;
+                                        }
+                                        handleSectionChange(tab.id);
+                                    }}
+                                >
+                                    <span className="side-ico" aria-hidden="true">
+                                        <Icon />
+                                    </span>
+                                    <span className="side-label">{label}</span>
+                                </button>
+                            );
+                        })}
+                    </nav>
+
+                    <SidebarFoot
+                        running={status.running}
+                        uptimeSecs={status.uptime_secs}
+                        visible={documentVisible && !sidebarCollapsed}
+                    />
+                </aside>
+            )}
+
+            {isWindows && isConsole && <WindowControls compact />}
 
             <main
                 className={`viewport${isHome ? " viewport--home" : ""}`}
                 ref={viewportRef}
+                onMouseDown={handleMainChromeMouseDown}
+                onDoubleClick={handleMainChromeDoubleClick}
             >
+                {isConsole && <div className="console-top-mask" aria-hidden="true" />}
                 <div className={`canvas${isHome ? " canvas--home" : ""}`}>
                     {updateBanner}
 
                     {section === "overview" && (
                         <Overview
-                            pendingTimelineJump={pendingTimelineJump}
-                            onConsumeTimelineJump={handleConsumeTimelineJump}
                             addToast={addToast}
                             status={status}
                             staticMotion={staticMotion}
@@ -1537,6 +1985,9 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                             onOpenSync={handleOpenBangumiSync}
                             onToggleService={toggleService}
                             serviceBusy={serverBusy}
+                            pendingTimelineJump={timelineJump}
+                            onConsumeTimelineJump={handleConsumeTimelineJump}
+                            platformColumns={display.platformColumns}
                         />
                     )}
 
@@ -1568,7 +2019,12 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                                                     className="subnav-plat-icon"
                                                 />
                                             )}
-                                            <span>{t(tab.labelKey)}</span>
+                                            <span
+                                                className="subnav-tab-label"
+                                                data-label={t(tab.labelKey)}
+                                            >
+                                                <span>{t(tab.labelKey)}</span>
+                                            </span>
                                         </button>
                                     ))}
                                     <span
@@ -1626,6 +2082,8 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                     onClose={() => setShowAbout(false)}
                 />
             )}
+
+            <TooltipLayer />
         </div>
     );
 }

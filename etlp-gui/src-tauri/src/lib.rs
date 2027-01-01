@@ -205,41 +205,51 @@ fn build_tray_menu(
         .build()
 }
 
+/// Pre-rendered 32px Kiseki icon used as the notification icon source.
+/// Windows displays toast attribution icons at about 16px; feeding the 32px
+/// source keeps that scaling at 2:1 instead of the 128px app icon's 8:1.
 #[cfg(any(target_os = "windows", test))]
-const EMBEDDED_APP_ICON_PNG: &[u8] =
-    include_bytes!("../../public/app-icon.png");
+const EMBEDDED_NOTIFICATION_ICON_PNG: &[u8] =
+    include_bytes!("../icons/32x32.png");
+
+/// Previous 128px app icon source, retained only to recreate legacy toast icon
+/// file names so Windows notification caches that still point at a deleted
+/// pre-32px file find the refreshed icon again.
+#[cfg(any(target_os = "windows", test))]
+const LEGACY_APP_ICON_PNG: &[u8] = include_bytes!("../../public/app-icon.png");
 
 /// Width of the low-alpha white rim added to the dedicated notification icon.
 #[cfg(any(target_os = "windows", test))]
-const TOAST_ICON_BORDER_PX: u32 = 8;
+const TOAST_ICON_BORDER_PX: u32 = 2;
+
+/// Legacy 128px icon rim width used by earlier builds.
+#[cfg(any(target_os = "windows", test))]
+const LEGACY_TOAST_ICON_BORDER_PX: u32 = 8;
 
 #[cfg(any(target_os = "windows", test))]
 fn toast_icon_border_px(width: u32, height: u32) -> u32 {
     TOAST_ICON_BORDER_PX.min(width / 8).min(height / 8)
 }
 
-/// Build the dedicated notification icon from the bundled app icon.
-///
-/// Windows 11 inspects border-pixel brightness (without accounting for alpha)
-/// and auto-inverts dark toast attribution icons. Painting a near-invisible
-/// alpha-1 white rim prevents that heuristic without adding a visible frame,
-/// while keeping `app-icon.png` untouched for the app/taskbar icons.
 #[cfg(any(target_os = "windows", test))]
-fn build_notification_icon_png() -> Result<Vec<u8>, Box<dyn std::error::Error>>
-{
+fn build_icon_png_with_rim(
+    source_png: &[u8],
+    rim_px: u32,
+    rim_alpha: u8,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     use image::ImageEncoder as _;
 
-    const BORDER_RGBA: [u8; 4] = [255, 255, 255, 1];
     let mut icon = image::load_from_memory_with_format(
-        EMBEDDED_APP_ICON_PNG,
+        source_png,
         image::ImageFormat::Png,
     )?
     .to_rgba8();
     let (width, height) = icon.dimensions();
-    let border = toast_icon_border_px(width, height);
+    let border = rim_px.min(width / 8).min(height / 8);
     if border > 0 {
         let right_start = width.saturating_sub(border);
         let bottom_start = height.saturating_sub(border);
+        let border_rgba = [255u8, 255, 255, rim_alpha];
         for y in 0..height {
             for x in 0..width {
                 if x < border
@@ -247,7 +257,7 @@ fn build_notification_icon_png() -> Result<Vec<u8>, Box<dyn std::error::Error>>
                     || x >= right_start
                     || y >= bottom_start
                 {
-                    icon.put_pixel(x, y, image::Rgba(BORDER_RGBA));
+                    icon.put_pixel(x, y, image::Rgba(border_rgba));
                 }
             }
         }
@@ -263,17 +273,104 @@ fn build_notification_icon_png() -> Result<Vec<u8>, Box<dyn std::error::Error>>
     Ok(out)
 }
 
-/// Materialize the low-alpha-rim Kiseki toast icon under a content-hashed name.
+/// Build the dedicated notification icon from the pre-rendered 32px icon.
 ///
-/// A versioned name is required on Windows: the notification platform caches
-/// the AUMID icon by `IconUri`, so hashing the generated toast icon bytes
-/// forces a fresh path whenever the artwork or rim changes.
+/// Windows 11 inspects border-pixel brightness (without accounting for alpha)
+/// and auto-inverts dark toast attribution icons. Painting a near-invisible
+/// alpha-1 white rim prevents that heuristic without adding a visible frame,
+/// while keeping the bundled app/taskbar icons untouched.
+#[cfg(any(target_os = "windows", test))]
+fn build_notification_icon_png() -> Result<Vec<u8>, Box<dyn std::error::Error>>
+{
+    build_icon_png_with_rim(
+        EMBEDDED_NOTIFICATION_ICON_PNG,
+        toast_icon_border_px(32, 32),
+        1,
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn icon_hash_suffix(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(bytes);
+    let mut suffix = String::with_capacity(16);
+    for byte in digest.iter().take(8) {
+        use std::fmt::Write as _;
+        let _ = write!(suffix, "{byte:02x}");
+    }
+    suffix
+}
+
+/// Recreate the pre-32px content-hashed file names so Windows notification
+/// icon caches pointing at the previously materialized files resolve again.
+#[cfg(any(target_os = "windows", test))]
+fn legacy_notification_icon_file_names() -> Vec<String> {
+    let names = [1u8, 255u8];
+    let mut out = Vec::new();
+    for alpha in names {
+        if let Ok(bytes) = build_icon_png_with_rim(
+            LEGACY_APP_ICON_PNG,
+            LEGACY_TOAST_ICON_BORDER_PX,
+            alpha,
+        ) {
+            out.push(format!("toast_icon_{}.png", icon_hash_suffix(&bytes)));
+        }
+    }
+    out
+}
+
+/// Overwrite every historical notification icon alias with the latest bytes so
+/// Windows caches that resolved a previous `IconUri` path keep showing the
+/// fresh icon instead of a missing file.
+#[cfg(any(target_os = "windows", test))]
+fn refresh_notification_icon_aliases(
+    dir: &std::path::Path,
+    current_name: &str,
+    icon_bytes: &[u8],
+) {
+    let write_alias = |path: &std::path::Path| {
+        // Local deviation: regular-file primitive, so a FIFO/device
+        // planted at an alias path fails fast instead of blocking.
+        if let Err(e) = etlp_core::write_regular_file(path, icon_bytes) {
+            tracing::warn!(
+                "failed to refresh notification icon alias at {}: {e}",
+                path.display()
+            );
+        }
+    };
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let is_legacy_family = name_str == "app_icon.png"
+                || ((name_str.starts_with("toast_icon_")
+                    || name_str.starts_with("app_icon_"))
+                    && name_str.ends_with(".png"));
+            if name_str != current_name && is_legacy_family {
+                write_alias(&entry.path());
+            }
+        }
+    }
+    for legacy_name in legacy_notification_icon_file_names() {
+        if legacy_name != current_name {
+            write_alias(&dir.join(legacy_name));
+        }
+    }
+}
+
+/// Materialize the low-alpha-rim Kiseki toast icon under a content-hashed name
+/// and refresh every historical alias with the same bytes.
+///
+/// A versioned name forces Windows to notice artwork changes, while refreshing
+/// historical aliases keeps notification caches that still remember an older
+/// `IconUri` path from rendering a missing-file placeholder.
 #[cfg(any(target_os = "windows", test))]
 fn materialize_notification_icon(
     dir: &std::path::Path,
 ) -> Option<std::path::PathBuf> {
-    use sha2::{Digest, Sha256};
-
     let icon_bytes = match build_notification_icon_png() {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -281,17 +378,11 @@ fn materialize_notification_icon(
             return None;
         }
     };
-    let digest = Sha256::digest(&icon_bytes);
-    let mut suffix = String::with_capacity(16);
-    for byte in digest.iter().take(8) {
-        use std::fmt::Write as _;
-        let _ = write!(suffix, "{byte:02x}");
-    }
+    let suffix = icon_hash_suffix(&icon_bytes);
     let file_name = format!("toast_icon_{suffix}.png");
     let path = dir.join(&file_name);
-    if !path.exists()
-        && let Err(e) = std::fs::create_dir_all(dir)
-            .and_then(|()| etlp_core::write_regular_file(&path, &icon_bytes))
+    if let Err(e) = std::fs::create_dir_all(dir)
+        .and_then(|()| etlp_core::write_regular_file(&path, &icon_bytes))
     {
         tracing::warn!(
             "failed to materialize notification icon at {}: {e}",
@@ -299,32 +390,8 @@ fn materialize_notification_icon(
         );
         return None;
     }
+    refresh_notification_icon_aliases(dir, &file_name, &icon_bytes);
     Some(path)
-}
-
-/// Best-effort removal of content-hashed toast icons other than `keep_file_name`.
-///
-/// Runs only after `register_hkcu_aumid` succeeds so the previous AUMID
-/// `IconUri` target stays valid when registry registration fails.
-#[cfg(any(target_os = "windows", test))]
-fn cleanup_stale_notification_icons(
-    dir: &std::path::Path,
-    keep_file_name: &str,
-) {
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if name_str != keep_file_name
-                && name_str.starts_with("toast_icon_")
-                && name_str.ends_with(".png")
-            {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
 }
 
 /// On Windows, lazily ensure `HKCU\Software\Classes\AppUserModelId\{identifier}`
@@ -352,22 +419,10 @@ fn ensure_windows_aumid(app: &tauri::AppHandle) {
         let icon_uri = icon_path
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned());
-        match register_hkcu_aumid(identifier, display_name, icon_uri.as_deref())
+        if let Err(e) =
+            register_hkcu_aumid(identifier, display_name, icon_uri.as_deref())
         {
-            Ok(()) => {
-                if let (Some(dir), Some(file_name)) = (
-                    data_dir.as_deref(),
-                    icon_path
-                        .as_deref()
-                        .and_then(|path| path.file_name())
-                        .and_then(|name| name.to_str()),
-                ) {
-                    cleanup_stale_notification_icons(dir, file_name);
-                }
-            }
-            Err(e) => {
-                tracing::warn!("windows AUMID registration failed: {e}");
-            }
+            tracing::warn!("windows AUMID registration failed: {e}");
         }
     });
 }
@@ -3139,6 +3194,7 @@ pub fn run() {
             commands::stop_server,
             commands::restart_server,
             commands::get_server_status,
+            commands::start_window_drag,
             commands::get_config,
             commands::update_config_field,
             commands::reload_config,
@@ -3931,26 +3987,61 @@ mod autostart_migration_tests {
     }
 
     #[test]
-    fn notification_icon_uses_low_alpha_rim_and_content_hash_name() {
+    fn notification_icon_uses_low_alpha_rim_and_refreshes_aliases() {
         let dir = tempfile::tempdir().expect("tempdir");
         let stale = dir.path().join("toast_icon_0000000000000000.png");
+        let legacy_app = dir.path().join("app_icon_0000000000000000.png");
+        let legacy_plain = dir.path().join("app_icon.png");
         let unrelated = dir.path().join("other.png");
         std::fs::write(&stale, b"stale").expect("write stale icon");
+        std::fs::write(&legacy_app, b"old app icon")
+            .expect("write legacy app icon");
+        std::fs::write(&legacy_plain, b"old plain app icon")
+            .expect("write legacy plain app icon");
         std::fs::write(&unrelated, b"keep").expect("write unrelated file");
         let first = super::materialize_notification_icon(dir.path())
             .expect("icon should materialize in tempdir");
-        assert!(
-            stale.exists(),
-            "stale icons must stay valid until AUMID registration succeeds"
-        );
         let name = first
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or_default()
             .to_owned();
-        super::cleanup_stale_notification_icons(dir.path(), &name);
-        assert!(!stale.exists(), "stale toast_icon_*.png must be cleaned up");
-        assert!(unrelated.exists(), "unrelated files must be preserved");
+        assert_eq!(
+            std::fs::read(&stale).expect("read refreshed alias"),
+            std::fs::read(&first).expect("read icon"),
+            "existing toast icon aliases must be refreshed in place"
+        );
+        assert_eq!(
+            std::fs::read(&legacy_app).expect("read refreshed legacy app icon"),
+            std::fs::read(&first).expect("read icon"),
+            "legacy app_icon_* aliases must be refreshed in place"
+        );
+        assert_eq!(
+            std::fs::read(&legacy_plain)
+                .expect("read refreshed plain app icon"),
+            std::fs::read(&first).expect("read icon"),
+            "legacy v0.4 app_icon.png alias must be refreshed in place"
+        );
+        assert_eq!(
+            std::fs::read(&unrelated).expect("read unrelated"),
+            b"keep",
+            "unrelated files must be preserved"
+        );
+        let legacy_names = super::legacy_notification_icon_file_names();
+        assert_eq!(legacy_names.len(), 2);
+        for legacy in &legacy_names {
+            assert_ne!(legacy, &name);
+            let legacy_path = dir.path().join(legacy);
+            assert!(
+                legacy_path.is_file(),
+                "deleted legacy cache target {legacy} must be recreated"
+            );
+            assert_eq!(
+                std::fs::read(&legacy_path).expect("read legacy alias"),
+                std::fs::read(&first).expect("read icon"),
+                "recreated legacy toast icons must contain the latest icon"
+            );
+        }
         assert!(
             name.starts_with("toast_icon_") && name.ends_with(".png"),
             "unexpected icon file name: {name}"
@@ -3961,25 +4052,27 @@ mod autostart_migration_tests {
             "notification icon must use a versioned path so Windows refreshes cached AUMID icons"
         );
         let bytes = std::fs::read(&first).expect("read icon");
-        let app_icon = include_bytes!("../../public/app-icon.png").as_slice();
+        let source_icon = include_bytes!("../icons/32x32.png").as_slice();
         assert_ne!(
             bytes.as_slice(),
-            app_icon,
+            source_icon,
             "toast icon must be a dedicated bright-rimmed variant"
         );
         let (rgba, width, height) =
             super::decode_png_icon(&bytes).expect("decode toast icon");
-        let (app_rgba, app_width, app_height) =
-            super::decode_png_icon(app_icon).expect("decode app icon");
-        assert_eq!((width, height), (app_width, app_height));
+        let (source_rgba, source_width, source_height) =
+            super::decode_png_icon(source_icon)
+                .expect("decode 32px source icon");
+        assert_eq!((width, height), (source_width, source_height));
+        assert_eq!((width, height), (32, 32));
         let border = super::toast_icon_border_px(width, height);
         assert_eq!(border, super::TOAST_ICON_BORDER_PX);
         let mut border_pixels = 0usize;
-        for (idx, (toast_pixel, app_pixel)) in rgba
+        for (idx, (toast_pixel, source_pixel)) in rgba
             .as_chunks::<4>()
             .0
             .iter()
-            .zip(app_rgba.as_chunks::<4>().0.iter())
+            .zip(source_rgba.as_chunks::<4>().0.iter())
             .enumerate()
         {
             let x = (idx as u32) % width;
@@ -3997,7 +4090,7 @@ mod autostart_migration_tests {
                 border_pixels += 1;
             } else {
                 assert_eq!(
-                    toast_pixel, app_pixel,
+                    toast_pixel, source_pixel,
                     "interior artwork must stay unchanged at ({x}, {y})"
                 );
             }

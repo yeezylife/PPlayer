@@ -18,7 +18,8 @@ export const id: typeof zhCN = {
     ov_recent_sync_multi_bgm: "{count} entri Bangumi",
     ov_recent_sync_movie: "Film",
     ov_recent_sync_backfill_eps: "Diisi ulang {range}",
-    ov_recent_sync_plus_eps: "+{count} ep.",
+    ov_recent_sync_plus_eps: "Diisi ulang {count} ep.",
+    ov_recent_sync_plus_eps_one: "Diisi ulang {count} ep.",
     sys_notifications: "Notifikasi",
     sys_sync_notify_mode: "Notifikasi Hasil Sinkronisasi",
     sys_sync_notify_mode_desc:
@@ -435,8 +436,9 @@ export const id: typeof zhCN = {
     ov_update_completed: "Diperbarui ke {version}",
     ov_update_in_progress: "Pembaruan sudah berlangsung",
     sys_privacy: "Privasi",
-    sys_no_progress: "Nonaktifkan Pelaporan Kemajuan",
-    sys_no_progress_desc: "Jangan laporkan kemajuan pemutaran ke server Emby/Jellyfin",
+    sys_no_progress: "Nonaktifkan Pelaporan Kemajuan Real-time",
+    sys_no_progress_desc:
+        "Tidak ada heartbeat kemajuan ke Emby/Jellyfin selama pemutaran; saat keluar posisi akhir dilaporkan bila di bawah ambang selesai, jika tidak item ditandai sebagai ditonton",
     sys_brand_logo: "Tampilkan Area Merek",
     sys_brand_logo_desc:
         "Menyembunyikan teks nama merek di samping ikon Kiseki pada bilah atas; ikonnya sendiri tetap tombol layanan lokal",
@@ -489,6 +491,7 @@ export const id: typeof zhCN = {
     logs_empty: "Menunggu output log…",
     logs_no_mpv: "Log mpv tidak ditemukan — klik 'Pilih Log mpv' untuk memuat",
     logs_lines: "baris",
+    logs_lines_one: "baris",
     logs_loading_older: "Memuat log yang lebih lama…",
     logs_scroll_older: "Gulir ke atas untuk memuat log yang lebih lama",
     logs_open_folder: "Buka Folder Log",
@@ -641,7 +644,9 @@ export const id: typeof zhCN = {
     trakt_status_error: "Something went wrong during authorization",
 
     // Settings polish
-    field_reveal: "Show / hide",
+    field_show: "Show",
+    field_hide: "Hide",
+    close_label: "Close",
     tag_expand_more: "+{count} ▾",
     tag_collapse: "Collapse ▴",
     bgm_test_short: "Test",
@@ -679,8 +684,11 @@ export const id: typeof zhCN = {
     vp_filter_empty: "Not configured",
     vp_filter_edit: "Edit rule",
     unit_eps: "eps",
+    unit_eps_one: "ep",
     unit_items: "items",
+    unit_items_one: "item",
     unit_files: "files",
+    unit_files_one: "file",
     trakt_limit_hint:
         "If Trakt says you hit the connected-apps limit, revoke an old app under Trakt Connected Apps and try again.",
     ov_addr_copied: "Copied {addr}",
@@ -691,4 +699,30 @@ export const id: typeof zhCN = {
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",
+
+    // Navigation shell, timeline polish & appearance options
+    sys_nav_layout: "Tata Letak Navigasi",
+    sys_nav_layout_desc:
+        "Bilah atas secara bawaan, atau bilah samping konsol yang dapat diciutkan",
+    sys_nav_layout_topbar: "Bilah atas",
+    sys_nav_layout_console: "Konsol · dapat diciutkan",
+    sys_platform_columns: "Kolom Platform",
+    sys_platform_columns_desc:
+        "Alur sebaris ringkas secara bawaan, atau kolom tetap sejajar menurut Bangumi / Trakt",
+    sys_platform_columns_compact: "Ringkas",
+    sys_platform_columns_equal: "Kolom sama lebar",
+    sys_air_depth: "Kedalaman Udara",
+    sys_air_depth_desc: "Sorotan atas netral dan suasana bawah samar",
+    side_collapse: "Ciutkan bilah samping",
+    side_expand: "Bentangkan bilah samping",
+    ov_day_meta: "{date} · {count} item",
+    ov_day_meta_one: "{date} · {count} item",
+    ov_day_count: "{count} item",
+    ov_day_count_one: "{count} item",
+    ov_day_fail_count: "{count} gagal",
+    ov_day_fail_jump_tip: "Loncat ke catatan gagal hari ini",
+    ov_today_digest: "Hari ini",
+    ov_today_tick_failed: "Sinkronisasi gagal",
+    ov_recent_sync_extra_items: "Diisi ulang {count} item",
+    ov_recent_sync_extra_items_one: "Diisi ulang {count} item",
 };

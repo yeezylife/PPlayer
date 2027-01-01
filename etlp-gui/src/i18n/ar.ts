@@ -18,7 +18,8 @@ export const ar: typeof zhCN = {
     ov_recent_sync_multi_bgm: "{count} عناصر Bangumi",
     ov_recent_sync_movie: "فيلم",
     ov_recent_sync_backfill_eps: "مزامنة السجل {range}",
-    ov_recent_sync_plus_eps: "+{count} حلقات",
+    ov_recent_sync_plus_eps: "مزامنة السجل {count} حلقة",
+    ov_recent_sync_plus_eps_one: "مزامنة السجل {count} حلقة",
     sys_notifications: "الإشعارات",
     sys_sync_notify_mode: "إشعارات نتائج المزامنة",
     sys_sync_notify_mode_desc:
@@ -427,8 +428,9 @@ export const ar: typeof zhCN = {
     ov_update_completed: "تم التحديث إلى {version}",
     ov_update_in_progress: "التحديث جارٍ بالفعل",
     sys_privacy: "الخصوصية",
-    sys_no_progress: "تعطيل تقرير التقدّم",
-    sys_no_progress_desc: "عدم إبلاغ خادم Emby/Jellyfin بتقدّم التشغيل",
+    sys_no_progress: "تعطيل تقرير التقدّم في الوقت الفعلي",
+    sys_no_progress_desc:
+        "لا تُرسل نبضات التقدّم إلى Emby/Jellyfin أثناء التشغيل؛ عند الخروج يُبلَّغ عن الموضع النهائي إن كان دون حد الاكتمال، وإلا فتُعلَّم العناصر كمشاهدة",
     sys_brand_logo: "إظهار منطقة العلامة",
     sys_brand_logo_desc:
         "عند الإيقاف يُخفي اسم العلامة بجوار أيقونة Kiseki في الشريط العلوي، وتبقى الأيقونة نفسها زر تشغيل الخدمة المحلية",
@@ -478,6 +480,7 @@ export const ar: typeof zhCN = {
     logs_empty: "بانتظار مخرجات السجل…",
     logs_no_mpv: "لم يُعثر على سجل mpv — انقر «اختيار سجل mpv» لتحميل واحد",
     logs_lines: "أسطر",
+    logs_lines_one: "سطر",
     logs_loading_older: "جارٍ تحميل السجلات الأقدم…",
     logs_scroll_older: "مرّر لأعلى لتحميل السجلات الأقدم",
     logs_open_folder: "فتح مجلد السجلات",
@@ -630,7 +633,9 @@ export const ar: typeof zhCN = {
     trakt_status_error: "Something went wrong during authorization",
 
     // Settings polish
-    field_reveal: "Show / hide",
+    field_show: "Show",
+    field_hide: "Hide",
+    close_label: "Close",
     tag_expand_more: "+{count} ▾",
     tag_collapse: "Collapse ▴",
     bgm_test_short: "Test",
@@ -668,8 +673,11 @@ export const ar: typeof zhCN = {
     vp_filter_empty: "Not configured",
     vp_filter_edit: "Edit rule",
     unit_eps: "eps",
+    unit_eps_one: "ep",
     unit_items: "items",
+    unit_items_one: "item",
     unit_files: "files",
+    unit_files_one: "file",
     trakt_limit_hint:
         "If Trakt says you hit the connected-apps limit, revoke an old app under Trakt Connected Apps and try again.",
     ov_addr_copied: "Copied {addr}",
@@ -680,4 +688,29 @@ export const ar: typeof zhCN = {
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",
+
+    // Navigation shell, timeline polish & appearance options
+    sys_nav_layout: "تخطيط التنقل",
+    sys_nav_layout_desc: "الشريط العلوي افتراضيًا، أو شريط جانبي للوحة تحكم قابل للطي",
+    sys_nav_layout_topbar: "الشريط العلوي",
+    sys_nav_layout_console: "لوحة التحكم · قابلة للطي",
+    sys_platform_columns: "أعمدة المنصات",
+    sys_platform_columns_desc:
+        "تدفق مضغوط داخل السطر افتراضيًا، أو أعمدة ثابتة مصطفّة حسب Bangumi / Trakt",
+    sys_platform_columns_compact: "مضغوط",
+    sys_platform_columns_equal: "أعمدة متساوية",
+    sys_air_depth: "العمق الهوائي",
+    sys_air_depth_desc: "إبراز محايد في الأعلى وأجواء خفيفة جدًا في الأسفل",
+    side_collapse: "طي الشريط الجانبي",
+    side_expand: "توسيع الشريط الجانبي",
+    ov_day_meta: "{date} · {count} عناصر",
+    ov_day_meta_one: "{date} · {count} عنصر",
+    ov_day_count: "{count} عناصر",
+    ov_day_count_one: "{count} عنصر",
+    ov_day_fail_count: "فشل {count}",
+    ov_day_fail_jump_tip: "الانتقال إلى سجلات اليوم الفاشلة",
+    ov_today_digest: "اليوم",
+    ov_today_tick_failed: "فشلت المزامنة",
+    ov_recent_sync_extra_items: "استكمال {count} عنصر",
+    ov_recent_sync_extra_items_one: "استكمال {count} عنصر",
 };

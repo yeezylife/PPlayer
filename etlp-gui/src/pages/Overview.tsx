@@ -9,7 +9,6 @@ import {
     type MouseEvent as ReactMouseEvent,
     type PointerEvent as ReactPointerEvent,
 } from "react";
-import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useI18n, useLocale } from "../i18n";
@@ -88,6 +87,13 @@ interface SyncPlatformResult {
     outcome: SyncOutcome;
 }
 
+/** Local midnight in Unix milliseconds, matching the backend day cutoff. */
+function startOfTodayMs(): number {
+    const d = new Date();
+    d.setHours(0, 0, 0, 0);
+    return d.getTime();
+}
+
 interface PlaybackMeta {
     server: string;
     item_id?: string | null;
@@ -130,12 +136,11 @@ interface SyncConfigFlags {
     trakt_token_present?: boolean;
 }
 
-const BGM_SEARCH_PREFIX = "https://bgm.tv/subject_search/";
-
 // Local deviation from upstream: the backend caps the JSONL sync
 // history list at the 20 most recent records (SYNC_HISTORY_MAX);
 // there is no pagination / load-more.
-const HOME_CURTAIN_KEY = "kiseki-home-curtain";
+export const HOME_CURTAIN_KEY = "kiseki-home-curtain";
+const MAX_TODAY_TICKS = 30;
 const CURTAIN_PULL_TRIGGER_HEIGHT = 24;
 const CURTAIN_PULL_TRIGGER_HALF_WIDTH = 36;
 
@@ -233,15 +238,74 @@ function recordAllAlreadyWatched(rec: SyncRecord): boolean {
     return syncSubtitleKind(rec) === "already";
 }
 
-function decodeSearchUrl(url: string): string {
-    if (!url.startsWith(BGM_SEARCH_PREFIX)) return url;
+function isLocalOnlyRecord(rec: SyncRecord): boolean {
+    const actionable = rec.results.filter((r) => r.outcome.kind !== "no_op");
+    return actionable.length === 0 && rec.playback != null;
+}
+
+/** Records that render a row in the timeline (actionable sync or local-only). */
+function isTimelineRecord(rec: SyncRecord): boolean {
+    const actionable = rec.results.filter((r) => r.outcome.kind !== "no_op");
+    return actionable.length > 0 || (actionable.length === 0 && rec.playback != null);
+}
+
+/**
+ * Resolve the display name for a platform target row and whether it duplicates
+ * the main title (trimmed equality; empty/legacy-season titles count as dupes).
+ */
+function resolvePlatformTitle(
+    mainTitle: string,
+    platformTitle: string | null | undefined,
+    platform: SyncPlatform,
+    seasonLabel: string | null | undefined,
+): { name: string; dupe: boolean } {
+    const trimmed = (platformTitle ?? "").trim();
+    const name =
+        platform === "bangumi"
+            ? trimmed || mainTitle
+            : cleanTraktTitle(trimmed || mainTitle, seasonLabel);
+    const dupe = trimmed.length === 0 || name.trim() === mainTitle.trim();
+    return { name, dupe };
+}
+
+/** Prefix a Trakt episode range with the record's season (`S1` + `E1–E3`). */
+function withSeasonPrefix(range: string, seasonLabel: string | null | undefined): string {
+    const trimmed = range.trim();
+    const season = seasonLabel?.trim() ?? "";
+    if (!trimmed || !season) return trimmed;
+    if (/^S\d+/i.test(trimmed)) return trimmed;
+    return `${season}${trimmed}`;
+}
+
+/** Locale-aware short date used in the day annotation (`12月31日`). */
+function formatDayDate(ts: number, locale: string): string {
+    const date = new Date(ts);
     try {
-        return (
-            BGM_SEARCH_PREFIX + decodeURIComponent(url.slice(BGM_SEARCH_PREFIX.length))
-        );
+        const sameYear = date.getFullYear() === new Date().getFullYear();
+        return new Intl.DateTimeFormat(locale, {
+            ...(sameYear ? {} : { year: "numeric" }),
+            month: "long",
+            day: "numeric",
+        }).format(date);
     } catch {
-        return url;
+        return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
     }
+}
+
+/** Record-level visual tone shared by the timeline node and today ticks. */
+function recordTone(rec: SyncRecord): "local" | "err" | "muted" | "ok" {
+    if (isLocalOnlyRecord(rec)) return "local";
+    if (recordHasFailure(rec)) return "err";
+    if (recordAllAlreadyWatched(rec)) return "muted";
+    return "ok";
+}
+
+/** Single-line episode summary shown in tooltips (`S1 E4`). */
+function recordEpisodeLabel(rec: SyncRecord, movieLabel: string): string {
+    if (rec.is_movie) return movieLabel;
+    const watched = rec.watched_summary?.trim() || "";
+    if (rec.season_label && watched) return `${rec.season_label} ${watched}`;
+    return rec.season_label || watched;
 }
 
 /** Pick the primary watched Bangumi item when multiple subjects exist. */
@@ -340,9 +404,9 @@ function ChevronGlyph() {
     return (
         <svg
             className="chev-mini"
-            width="10"
-            height="10"
-            viewBox="0 0 12 12"
+            width="8"
+            height="8"
+            viewBox="2 3 8 7"
             fill="none"
             aria-hidden="true"
         >
@@ -358,9 +422,6 @@ function ChevronGlyph() {
 }
 
 interface Props {
-    /** One-shot notification-click intent to reveal the timeline. */
-    pendingTimelineJump?: boolean;
-    onConsumeTimelineJump?: () => void;
     addToast: (msg: string, err?: boolean) => void;
     status: ServerStatus;
     staticMotion?: boolean;
@@ -368,6 +429,11 @@ interface Props {
     onOpenSync: () => void;
     onToggleService?: () => void;
     serviceBusy?: boolean;
+    /** One-shot notification jump intent; consumed via `onConsumeTimelineJump`. */
+    pendingTimelineJump?: { seq: number } | null;
+    onConsumeTimelineJump?: (seq: number) => void;
+    /** Platform target rows: compact flow (default) or equal fixed columns. */
+    platformColumns?: "compact" | "equal";
 }
 
 /**
@@ -377,9 +443,11 @@ interface Props {
 function ServiceUptimeStrip({
     uptimeSecs,
     visible,
+    stopped,
 }: {
     uptimeSecs: number | null;
     visible: boolean;
+    stopped: boolean;
 }) {
     const [uptime, setUptime] = useState(uptimeSecs ?? 0);
 
@@ -400,12 +468,20 @@ function ServiceUptimeStrip({
         };
     }, [uptimeSecs, visible]);
 
-    if (uptimeSecs == null) return null;
+    if (!stopped && uptimeSecs == null) return null;
     return (
         <div className="empty-arch-strip">
             <div className="empty-arch-cell">
-                <span className="empty-arch-k">UPTIME</span>
-                <span className="empty-arch-v">{formatUptimeWithSeconds(uptime)}</span>
+                {stopped ? (
+                    <span className="empty-arch-v is-stopped">OFFLINE</span>
+                ) : (
+                    <>
+                        <span className="empty-arch-k">UPTIME</span>
+                        <span className="empty-arch-v">
+                            {formatUptimeWithSeconds(uptime)}
+                        </span>
+                    </>
+                )}
             </div>
         </div>
     );
@@ -415,6 +491,8 @@ interface DrawerEntry {
     key: string;
     platform: SyncPlatform;
     name: string;
+    /** Platform title equals the main title (hidden in the drawer row). */
+    dupe: boolean;
     eps: string;
     kind: "ok" | "partial" | "failed";
     badge?: string;
@@ -423,112 +501,86 @@ interface DrawerEntry {
     pill: SyncPillAction;
 }
 
-interface TimelineTipAnchor {
-    row: HTMLDivElement;
-    primary: string;
-}
-
 /**
- * Fixed-position timeline tooltip rendered in a body portal. Measured against
- * the row and its scroll viewport so it stays above the row without being
- * clipped or entering the topbar; hidden when the row is out of view or has
- * insufficient space above it. Uses logical inline coordinates for RTL.
+ * Single-tone warm-white trail rail spanning from a day group's first node to
+ * its last node. Re-measures while the backfill drawer animates open/closed so
+ * the line length always tracks the real node positions.
  */
-function TimelineTooltip({
-    anchor,
-    primary,
+function DayRail({
+    expanded,
+    staticMotion,
+    active,
 }: {
-    anchor: HTMLDivElement;
-    primary: string;
+    expanded: Record<number, boolean>;
+    staticMotion: boolean;
+    active: boolean;
 }) {
-    const tipRef = useRef<HTMLDivElement>(null);
-    const [coords, setCoords] = useState<{
-        anchor: HTMLDivElement;
-        top: number;
-        start: number;
-        maxWidth: number;
-    } | null>(null);
+    const railRef = useRef<HTMLSpanElement>(null);
 
     useLayoutEffect(() => {
+        const rail = railRef.current;
+        const container = rail?.parentElement;
+        if (!rail || !container || !active) return;
+
+        let raf = 0;
+
         const measure = () => {
-            const tip = tipRef.current;
-            if (!tip || !anchor.isConnected) {
-                setCoords(null);
+            const nodes = container.querySelectorAll<HTMLElement>(
+                ".tl-axis .tl-node-btn, .tl-axis .tl-node-wrap",
+            );
+            if (nodes.length === 0) {
+                rail.style.opacity = "0";
                 return;
             }
-            const rowRect = anchor.getBoundingClientRect();
-            const viewport =
-                anchor.closest<HTMLElement>(".ov-trail") ??
-                anchor.closest<HTMLElement>(".viewport");
-            const bounds = viewport
-                ? viewport.getBoundingClientRect()
-                : { top: 0, bottom: window.innerHeight };
-            const tipHeight = tip.getBoundingClientRect().height;
-            const top = rowRect.top - 2 - tipHeight;
-            if (
-                rowRect.bottom <= bounds.top ||
-                rowRect.top >= bounds.bottom ||
-                top < bounds.top
-            ) {
-                setCoords(null);
-                return;
-            }
-            const rtl = window.getComputedStyle(anchor).direction === "rtl";
-            const start = rtl
-                ? window.innerWidth - rowRect.right + 78
-                : rowRect.left + 78;
-            const maxWidth = Math.min(
-                Math.max(40, rowRect.width - 86),
-                Math.max(40, window.innerWidth - 16),
-            );
-            setCoords((prev) =>
-                prev &&
-                prev.anchor === anchor &&
-                prev.top === top &&
-                prev.start === start &&
-                prev.maxWidth === maxWidth
-                    ? prev
-                    : { anchor, top, start, maxWidth },
-            );
+            const containerRect = container.getBoundingClientRect();
+            const first = nodes[0].getBoundingClientRect();
+            const last = nodes[nodes.length - 1].getBoundingClientRect();
+            const top = first.top + first.height / 2 - containerRect.top;
+            const bottom = last.top + last.height / 2 - containerRect.top;
+            const height = Math.max(0, bottom - top);
+            rail.style.top = `${top}px`;
+            rail.style.height = `${height}px`;
+            rail.style.opacity = height > 0.5 ? "1" : "0";
         };
-        const scroller = anchor.closest<HTMLElement>(".ov-trail");
+
         measure();
+
+        let ro: ResizeObserver | null = null;
+        if (typeof ResizeObserver !== "undefined") {
+            ro = new ResizeObserver(measure);
+            ro.observe(container);
+        }
         window.addEventListener("resize", measure);
-        window.addEventListener("scroll", measure, true);
-        scroller?.addEventListener("scroll", measure, { passive: true });
-        return () => {
-            window.removeEventListener("resize", measure);
-            window.removeEventListener("scroll", measure, true);
-            scroller?.removeEventListener("scroll", measure);
-        };
-    }, [anchor]);
 
-    const placed = coords && coords.anchor === anchor ? coords : null;
-
-    return createPortal(
-        <div
-            ref={tipRef}
-            className="tl-tip"
-            aria-hidden="true"
-            style={
-                placed
-                    ? {
-                          top: placed.top,
-                          insetInlineStart: placed.start,
-                          maxWidth: placed.maxWidth,
-                      }
-                    : { top: 0, insetInlineStart: 0, visibility: "hidden" }
+        // Track the drawer's grid-template-rows transition frame by frame.
+        const start = performance.now();
+        const tick = () => {
+            measure();
+            if (performance.now() - start < 320) {
+                raf = window.requestAnimationFrame(tick);
             }
-        >
-            <span>{primary}</span>
-        </div>,
-        document.body,
-    );
+        };
+        if (
+            typeof window.requestAnimationFrame === "function" &&
+            !staticMotion &&
+            !prefersReducedMotion()
+        ) {
+            raf = window.requestAnimationFrame(tick);
+        }
+
+        return () => {
+            if (typeof window.cancelAnimationFrame === "function") {
+                window.cancelAnimationFrame(raf);
+            }
+            ro?.disconnect();
+            window.removeEventListener("resize", measure);
+        };
+    }, [expanded, staticMotion, active]);
+
+    return <span ref={railRef} className="trail-rail" aria-hidden="true" />;
 }
 
 export default function Overview({
-    pendingTimelineJump = false,
-    onConsumeTimelineJump,
     addToast,
     status,
     staticMotion = false,
@@ -536,29 +588,42 @@ export default function Overview({
     onOpenSync,
     onToggleService,
     serviceBusy = false,
+    pendingTimelineJump = null,
+    onConsumeTimelineJump,
+    platformColumns = "compact",
 }: Props) {
     const t = useI18n();
     const locale = useLocale();
     const documentVisible = useDocumentVisible();
     const [recentSyncs, setRecentSyncs] = useState<SyncRecord[]>([]);
+    const [todayCutoff, setTodayCutoff] = useState<number>(() => startOfTodayMs());
     const [syncConfigured, setSyncConfigured] = useState(false);
     // False until the first config + recent-sync fetch has settled, so the
     // empty state never flashes "本地桥接已就绪" before the data arrives.
     const [initialLoaded, setInitialLoaded] = useState(false);
     const [expanded, setExpanded] = useState<Record<number, boolean>>({});
     const [copyingId, setCopyingId] = useState<number | null>(null);
-    const [hoverTip, setHoverTip] = useState<TimelineTipAnchor | null>(null);
-    const [focusTip, setFocusTip] = useState<TimelineTipAnchor | null>(null);
-    const activeTip = hoverTip ?? focusTip;
+    const [flashId, setFlashId] = useState<number | null>(null);
+    const [confirmClearSyncs, setConfirmClearSyncs] = useState(false);
     const syncsEpochRef = useRef(0);
     // Latest refresh wins: overlapping refreshes (5s poll, manual,
     // notification click) resolve out of order, and an older
     // response landing last must not overwrite the newer list.
     const syncsSeqRef = useRef(createLatestRequestGuard());
+    // Promise of the most recently started refreshSyncs, so a
+    // caller superseded by a newer refresh can wait out that
+    // refresh instead of settling on its own stale result.
+    const syncsLatestRefreshRef = useRef<Promise<
+        "ok" | "empty" | "error" | "stale" | "epoch-stale"
+    > | null>(null);
+    const confirmClearTimerRef = useRef<number | undefined>(undefined);
     const syncsSigRef = useRef("");
     const lastConfigErrorRef = useRef<string | null>(null);
     const [curtainPref, setCurtainPref] = useState<CurtainPref>(() => readCurtainPref());
-    // Notification-click override for this visit only; never persisted.
+    // Local deviation from upstream: a notification jump reveals the
+    // timeline for this visit only (transient override), never
+    // rewriting the persisted curtain preference. Any manual toggle
+    // clears the override and persists as usual.
     const [curtainTransientOpen, setCurtainTransientOpen] = useState(false);
     const [curtainDragging, setCurtainDragging] = useState(false);
     const [curtainAnimating, setCurtainAnimating] = useState(false);
@@ -574,24 +639,6 @@ export default function Overview({
     const blockClickTimerRef = useRef<number | null>(null);
     const upDragRef = useRef<UpDragState | null>(null);
     const downDragRef = useRef<DownDragState | null>(null);
-    // Notification reveal waiting for its refresh to confirm records.
-    // The transient override itself is only set once records are known
-    // to exist, so a failed/empty refresh can never leave an override
-    // behind to fire on a later first record. Generation guards
-    // settlements from superseded clicks; manual toggles and clearing
-    // history invalidate the pending reveal outright.
-    const pendingRevealRef = useRef<PendingCurtainReveal | null>(null);
-    const revealGenRef = useRef(0);
-    const invalidatePendingReveal = useCallback(() => {
-        revealGenRef.current += 1;
-        pendingRevealRef.current = null;
-    }, []);
-    const applyRevealSettlement = useCallback((settled: CurtainRevealSettlement) => {
-        pendingRevealRef.current = settled.pending;
-        if (settled.transientOpen !== null) {
-            setCurtainTransientOpen(settled.transientOpen);
-        }
-    }, []);
     const activeDragPointerId = useCallback(
         () => upDragRef.current?.pid ?? downDragRef.current?.pid ?? null,
         [],
@@ -607,12 +654,64 @@ export default function Overview({
     const prevOpenRef = useRef<boolean | null>(null);
     const firstCurtainApplyRef = useRef(true);
     const pendingFocusRef = useRef<"trail" | "lift" | "core" | null>(null);
+    const flashTimerRef = useRef<number | null>(null);
+    const failCycleRef = useRef<Record<string, number>>({});
+    const jumpDoneSeqRef = useRef(0);
+    const jumpRunningRef = useRef<number | null>(null);
+    const jumpTimerRef = useRef<number | null>(null);
+    const consumeJumpRef = useRef(onConsumeTimelineJump);
+    // Notification reveal waiting for its refresh to confirm records.
+    // The transient override is only set once records are known to
+    // exist; generation guards settlements from superseded clicks,
+    // and manual toggles / clearing history invalidate the pending
+    // reveal outright (the jump effect re-checks the generation
+    // after its refresh, so a manual close mid-flight wins).
+    const pendingRevealRef = useRef<PendingCurtainReveal | null>(null);
+    const revealGenRef = useRef(0);
+    // Seq of a jump whose layout-settle gate has been released
+    // early: a manual toggle, a poll consuming the reveal, or TTL
+    // expiry supersedes the jump while its intent is still
+    // unconsumed, and the layout effect must settle to the new
+    // open state immediately instead of waiting for the jump's
+    // refresh to land (class/inert flip at once; the transform
+    // must not lag behind them).
+    const releasedJumpSeqRef = useRef(0);
+    const releaseJumpGate = useCallback(() => {
+        if (jumpRunningRef.current !== null) {
+            releasedJumpSeqRef.current = jumpRunningRef.current;
+        }
+    }, []);
+    const invalidatePendingReveal = useCallback(() => {
+        revealGenRef.current += 1;
+        pendingRevealRef.current = null;
+        releaseJumpGate();
+    }, [releaseJumpGate]);
+    const applyRevealSettlement = useCallback(
+        (settled: CurtainRevealSettlement) => {
+            pendingRevealRef.current = settled.pending;
+            if (settled.expired) {
+                // Pending null from expiry must not read as
+                // poll-consumed: bump the generation so the jump's
+                // own late refresh finishes without reopening.
+                revealGenRef.current += 1;
+                releaseJumpGate();
+            } else if (settled.pending === null && settled.transientOpen === true) {
+                // A poll consumed the reveal and opened the
+                // curtain; let the layout effect settle now.
+                releaseJumpGate();
+            }
+            if (settled.transientOpen !== null) {
+                setCurtainTransientOpen(settled.transientOpen);
+            }
+        },
+        [releaseJumpGate],
+    );
+
+    useEffect(() => {
+        consumeJumpRef.current = onConsumeTimelineJump;
+    }, [onConsumeTimelineJump]);
 
     const recordsExist = recentSyncs.length > 0;
-    const recordsExistRef = useRef(recordsExist);
-    useEffect(() => {
-        recordsExistRef.current = recordsExist;
-    }, [recordsExist]);
     const isOpen = isCurtainOpen({
         initialLoaded,
         recordsExist,
@@ -630,6 +729,10 @@ export default function Overview({
     useLayoutEffect(() => {
         isOpenRef.current = isOpen;
     }, [isOpen]);
+    const recordsExistRef = useRef(recordsExist);
+    useEffect(() => {
+        recordsExistRef.current = recordsExist;
+    }, [recordsExist]);
 
     const clearAnimTimer = useCallback(() => {
         if (animTimerRef.current !== null) {
@@ -750,6 +853,15 @@ export default function Overview({
 
     useLayoutEffect(() => {
         if (!initialLoaded) return;
+        // A pending notification jump owns the first settle (and animation).
+        // Never let the saved preference drag the curtain back mid-flight.
+        if (
+            pendingTimelineJump &&
+            pendingTimelineJump.seq > jumpDoneSeqRef.current &&
+            pendingTimelineJump.seq !== releasedJumpSeqRef.current
+        ) {
+            return;
+        }
         const first = firstCurtainApplyRef.current;
         const target = isOpen ? 1 : 0;
         if (first) {
@@ -757,9 +869,9 @@ export default function Overview({
             settleCurtain(target, false);
             return;
         }
-        const shouldAnimate = Math.abs(progressRef.current - target) > 0.001;
-        settleCurtain(target, shouldAnimate);
-    }, [initialLoaded, isOpen, recordsExist, settleCurtain]);
+        if (Math.abs(progressRef.current - target) <= 0.001) return;
+        settleCurtain(target, true);
+    }, [initialLoaded, isOpen, recordsExist, settleCurtain, pendingTimelineJump]);
 
     useEffect(() => {
         return () => {
@@ -771,30 +883,100 @@ export default function Overview({
                 window.clearTimeout(blockClickTimerRef.current);
                 blockClickTimerRef.current = null;
             }
+            if (flashTimerRef.current !== null) {
+                window.clearTimeout(flashTimerRef.current);
+                flashTimerRef.current = null;
+            }
             document.body.style.userSelect = "";
         };
     }, []);
 
-    const showHoverTip = useCallback((row: HTMLDivElement, primary: string) => {
-        setHoverTip({ row, primary });
+    const scrollTrailToTop = useCallback(() => {
+        const trail = trailRef.current;
+        if (!trail) return;
+        if (typeof trail.scrollTo === "function") {
+            trail.scrollTo({ top: 0, behavior: "auto" });
+        } else {
+            trail.scrollTop = 0;
+        }
     }, []);
 
-    const hideHoverTip = useCallback((row: HTMLDivElement) => {
-        setHoverTip((prev) => (prev?.row === row ? null : prev));
-    }, []);
+    /** Scroll a rendered record row into view and flash its node for 1.8s. */
+    const revealRecord = useCallback(
+        (recordId: number) => {
+            const trail = trailRef.current;
+            if (!trail) return;
+            const row = trail.querySelector<HTMLElement>(
+                `[data-record-id="${recordId}"]`,
+            );
+            if (!row) {
+                scrollTrailToTop();
+                return;
+            }
+            const trailRect = trail.getBoundingClientRect();
+            const rowRect = row.getBoundingClientRect();
+            const targetTop =
+                trail.scrollTop +
+                (rowRect.top - trailRect.top) -
+                trailRect.height / 2 +
+                rowRect.height / 2;
+            const behavior = staticMotion || prefersReducedMotion() ? "auto" : "smooth";
+            const top = Math.max(0, targetTop);
+            if (typeof trail.scrollTo === "function") {
+                trail.scrollTo({ top, behavior });
+            } else {
+                trail.scrollTop = top;
+            }
+            setFlashId(recordId);
+            if (flashTimerRef.current !== null) {
+                window.clearTimeout(flashTimerRef.current);
+            }
+            flashTimerRef.current = window.setTimeout(() => {
+                flashTimerRef.current = null;
+                setFlashId(null);
+            }, 1800);
+        },
+        [scrollTrailToTop, staticMotion],
+    );
 
-    const showFocusTip = useCallback((row: HTMLDivElement, primary: string) => {
-        setFocusTip({ row, primary });
-    }, []);
+    /** Ensure the timeline is visible (opening the curtain if needed), then jump. */
+    const jumpToRecord = useCallback(
+        (recordId: number) => {
+            if (!isOpen) {
+                if (!recordsExist) {
+                    scrollTrailToTop();
+                    return;
+                }
+                try {
+                    localStorage.setItem(HOME_CURTAIN_KEY, "open");
+                } catch {
+                    /* ignore */
+                }
+                invalidatePendingReveal();
+                setCurtainTransientOpen(false);
+                setShowPull(false);
+                setCurtainPref("open");
+                window.setTimeout(() => revealRecord(recordId), 0);
+                return;
+            }
+            revealRecord(recordId);
+        },
+        [isOpen, recordsExist, revealRecord, scrollTrailToTop, invalidatePendingReveal],
+    );
 
-    const hideFocusTip = useCallback((row: HTMLDivElement) => {
-        setFocusTip((prev) => (prev?.row === row ? null : prev));
-    }, []);
-
-    const clearRowTips = useCallback(() => {
-        setHoverTip(null);
-        setFocusTip(null);
-    }, []);
+    /** Cycle through a day's failure rows (wraps when multiple). */
+    const jumpToDayFailure = useCallback(
+        (groupKey: string, failures: SyncRecord[]) => {
+            if (failures.length === 0) {
+                scrollTrailToTop();
+                return;
+            }
+            const idx = (failCycleRef.current[groupKey] ?? 0) % failures.length;
+            failCycleRef.current[groupKey] = (idx + 1) % failures.length;
+            jumpToRecord(failures[idx].id);
+        },
+        [jumpToRecord, scrollTrailToTop],
+    );
 
     const handleStageClickCapture = useCallback((e: ReactMouseEvent<HTMLDivElement>) => {
         if (!blockClickRef.current) return;
@@ -849,9 +1031,14 @@ export default function Overview({
                 e.clientY >= pullRect.top &&
                 e.clientY <= pullRect.bottom;
             const dx = e.clientX - (rect.left + rect.width / 2);
+            // Layout top, not the transformed rect: the hidden handle is
+            // offset by translateY(-4px), which would otherwise flip showPull
+            // at the 4px boundary on every pointer move.
+            const pullTop = rect.top + (pullRef.current?.offsetTop ?? 0);
             const nearTop =
                 overPull ||
-                (e.clientY - rect.top <= CURTAIN_PULL_TRIGGER_HEIGHT &&
+                (e.clientY >= pullTop &&
+                    e.clientY - pullTop <= CURTAIN_PULL_TRIGGER_HEIGHT &&
                     Math.abs(dx) <= CURTAIN_PULL_TRIGGER_HALF_WIDTH);
             setShowPull((prev) => (prev === nearTop ? prev : nearTop));
         },
@@ -865,6 +1052,11 @@ export default function Overview({
     const requestCurtain = useCallback(
         (nextOpen: boolean, focusTarget: "trail" | "lift" | "core" | null) => {
             if (nextOpen && !recordsExist) return;
+            // A manual toggle supersedes a pending notification
+            // reveal even when it settles on the current state:
+            // closing by hand must not be undone when the jump's
+            // refresh lands.
+            invalidatePendingReveal();
             if (nextOpen === isOpen) return;
             try {
                 localStorage.setItem(HOME_CURTAIN_KEY, nextOpen ? "open" : "closed");
@@ -872,13 +1064,11 @@ export default function Overview({
                 /* ignore */
             }
             if (focusTarget) pendingFocusRef.current = focusTarget;
-            if (!nextOpen) clearRowTips();
             setShowPull(false);
-            invalidatePendingReveal();
             setCurtainTransientOpen(false);
             setCurtainPref(nextOpen ? "open" : "closed");
         },
-        [recordsExist, isOpen, clearRowTips, invalidatePendingReveal],
+        [recordsExist, isOpen, invalidatePendingReveal],
     );
 
     const handleLiftClick = useCallback(() => {
@@ -927,6 +1117,9 @@ export default function Overview({
     const handleCurtainPointerDown = useCallback(
         (e: ReactPointerEvent<HTMLElement>) => {
             if (clearZombieDragForPointerDown(e)) return;
+            // Only the visible "View timeline" lift control starts a curtain
+            // pull. The dial, ticks and blank curtain stay click-only so a
+            // slight pointer move can never be mistaken for an upward drag.
             if (
                 !canStartCurtainDrag({
                     activePointerId: activeDragPointerId(),
@@ -935,7 +1128,8 @@ export default function Overview({
                 }) ||
                 !recordsExist ||
                 isOpen ||
-                curtainAnimating
+                curtainAnimating ||
+                !liftRef.current?.contains(e.target as Node)
             ) {
                 return;
             }
@@ -945,7 +1139,7 @@ export default function Overview({
                 lastY: e.clientY,
                 lastT: performance.now(),
                 moved: false,
-                fromLift: liftRef.current?.contains(e.target as Node) ?? false,
+                fromLift: true,
                 pid: e.pointerId,
                 captureEl: null,
             };
@@ -967,8 +1161,8 @@ export default function Overview({
             focusTarget: "trail" | "lift" | "core",
             persist: boolean,
         ) => {
-            // Any manual drag finish supersedes a pending reveal, even
-            // one that settles back to the current state.
+            // Any manual drag finish supersedes a pending reveal,
+            // even one that settles back to the current state.
             invalidatePendingReveal();
             if (nextOpen !== isOpen) {
                 if (persist) {
@@ -982,7 +1176,6 @@ export default function Overview({
                     }
                 }
                 pendingFocusRef.current = focusTarget;
-                if (!nextOpen) clearRowTips();
                 setShowPull(false);
                 setCurtainTransientOpen(false);
                 setCurtainPref(nextOpen ? "open" : "closed");
@@ -1227,11 +1420,10 @@ export default function Overview({
         settleCurtain,
         setCurtainProgress,
         clearAnimTimer,
-        clearRowTips,
         suppressNextClick,
-        invalidatePendingReveal,
         releaseDragCapture,
         cancelCurtainDrags,
+        invalidatePendingReveal,
     ]);
 
     useEffect(() => {
@@ -1307,94 +1499,248 @@ export default function Overview({
         }
     }, [addToast]);
 
-    const refreshSyncs = useCallback(async (): Promise<boolean> => {
+    const refreshSyncs = useCallback((): Promise<
+        "ok" | "empty" | "error" | "stale" | "epoch-stale"
+    > => {
         const epoch = syncsEpochRef.current;
         const seq = syncsSeqRef.current.next();
-        try {
-            const records = await invoke<SyncRecord[]>("get_recent_syncs");
-            // Superseded (a newer refresh started, or history was
-            // cleared): discard without touching state or the
-            // pending reveal — the newer refresh applies and
-            // settles it. The boolean reports the currently known
-            // existence, never this stale response: reporting
-            // what it saw would let a notification click's
-            // settlement raise the transient override over a
-            // newer poll's empty list (or a just-cleared history),
-            // stranding it to fire on a later first record. This
-            // mirrors the superseded-failure return below.
-            if (epoch !== syncsEpochRef.current || !syncsSeqRef.current.isCurrent(seq))
-                return recordsExistRef.current;
-            // Synchronous mirror: settlements racing this refresh must
-            // not read a pre-render recordsExist.
-            recordsExistRef.current = records.length > 0;
-            if (records.length === 0) {
-                // Nothing to reveal: a transient notification override
-                // must not linger and fire on a later first record. A
-                // pending reveal is only expired here, not dropped —
-                // its own refresh may still find the just-synced record.
-                setCurtainTransientOpen(false);
+        const promise = (async (): Promise<
+            "ok" | "empty" | "error" | "stale" | "epoch-stale"
+        > => {
+            try {
+                // Local deviation from upstream: JSONL history capped at
+                // the 20 most recent records — one unpaginated read, no
+                // page/total/today aggregate from the backend. Latest
+                // refresh wins: overlapping refreshes (5s poll, manual,
+                // notification click) resolve out of order, and an older
+                // response landing last must not overwrite the newer list
+                // (or report its stale existence to the jump settlement).
+                const records = await invoke<SyncRecord[]>("get_recent_syncs");
+                // Epoch moved: history was cleared under this refresh.
+                // Distinct from seq supersession — there is no newer
+                // refresh whose result the caller could wait for, and
+                // the pre-clear snapshot must not be applied.
+                if (epoch !== syncsEpochRef.current) return "epoch-stale";
+                if (!syncsSeqRef.current.isCurrent(seq)) return "stale";
+                setTodayCutoff(startOfTodayMs());
+                // Synchronous mirror: settlements racing this refresh must
+                // not read a pre-render recordsExist.
+                recordsExistRef.current = records.length > 0;
+                if (records.length === 0) {
+                    // Nothing to reveal: a transient notification override
+                    // must not linger and fire on a later first record. A
+                    // pending reveal is only expired here, not dropped —
+                    // its own refresh may still find the just-synced record.
+                    setCurtainTransientOpen(false);
+                    const pending = pendingRevealRef.current;
+                    if (pending) {
+                        applyRevealSettlement(
+                            settlePendingCurtainReveal({
+                                pending,
+                                generation: pending.generation,
+                                outcome: "empty",
+                                authoritative: false,
+                                now: performance.now(),
+                            }),
+                        );
+                    }
+                } else if (pendingRevealRef.current) {
+                    // Any refresh finding records (initial load, poll) may
+                    // consume a pending notification reveal promptly.
+                    const pending = pendingRevealRef.current;
+                    applyRevealSettlement(
+                        settlePendingCurtainReveal({
+                            pending,
+                            generation: pending.generation,
+                            outcome: "records",
+                            authoritative: false,
+                            now: performance.now(),
+                        }),
+                    );
+                }
+                // 5s polling returns the same list most of the time; skip the
+                // state update entirely so `dayGroups` is not recomputed.
+                const sig = syncRecordsSignature(records);
+                if (sig !== syncsSigRef.current) {
+                    syncsSigRef.current = sig;
+                    setRecentSyncs(records);
+                }
+                return records.length > 0 ? "ok" : "empty";
+            } catch {
+                if (epoch !== syncsEpochRef.current) return "epoch-stale";
+                // A superseded refresh failing must not expire the pending
+                // reveal or clear the transient override the newer
+                // refresh is about to settle.
+                if (!syncsSeqRef.current.isCurrent(seq)) return "stale";
                 const pending = pendingRevealRef.current;
                 if (pending) {
                     applyRevealSettlement(
                         settlePendingCurtainReveal({
                             pending,
                             generation: pending.generation,
-                            outcome: "empty",
+                            outcome: "failed",
                             authoritative: false,
                             now: performance.now(),
                         }),
                     );
                 }
-            } else if (pendingRevealRef.current) {
-                // Any refresh finding records (initial load, poll) may
-                // consume a pending notification reveal promptly.
-                const pending = pendingRevealRef.current;
-                applyRevealSettlement(
-                    settlePendingCurtainReveal({
-                        pending,
-                        generation: pending.generation,
-                        outcome: "records",
-                        authoritative: false,
-                        now: performance.now(),
-                    }),
+                setCurtainTransientOpen((prev) =>
+                    transientOpenAfterRefreshFailure(prev, recordsExistRef.current),
                 );
+                return "error";
             }
-            // 5s polling returns the same list most of the time; skip the
-            // state update entirely so `dayGroups` is not recomputed.
-            const sig = syncRecordsSignature(records);
-            if (sig !== syncsSigRef.current) {
-                syncsSigRef.current = sig;
-                clearRowTips();
-                setRecentSyncs(records);
+        })();
+        syncsLatestRefreshRef.current = promise;
+        return promise;
+    }, [applyRevealSettlement]);
+
+    // One-shot notification jump: reveal the timeline with the real curtain
+    // transition even when Overview was already mounted on the dial with a
+    // saved `closed` preference. Waits for a fresh `refreshSyncs()` so newly
+    // written records are present before opening; static/reduced motion skips
+    // the animation. Consumes the intent only after the transition completes.
+    // Local deviation: the reveal is transient (this visit only) and
+    // never rewrites the persisted preference; a manual toggle or
+    // clearing history while the refresh is in flight invalidates the
+    // pending reveal and wins over the jump.
+    useEffect(() => {
+        if (!initialLoaded) return;
+        const jump = pendingTimelineJump;
+        if (!jump) return;
+        if (jump.seq <= jumpDoneSeqRef.current) return;
+        if (jumpRunningRef.current === jump.seq) return;
+        jumpRunningRef.current = jump.seq;
+        const generation = ++revealGenRef.current;
+        pendingRevealRef.current = { generation, issuedAt: performance.now() };
+        let cancelled = false;
+        let timer: number | null = null;
+
+        const finish = () => {
+            if (cancelled) return;
+            if (jumpRunningRef.current === jump.seq) jumpRunningRef.current = null;
+            jumpDoneSeqRef.current = jump.seq;
+            consumeJumpRef.current?.(jump.seq);
+        };
+
+        const run = async () => {
+            let refreshed = await refreshSyncs();
+            // Superseded by a newer refresh (the 5s poll overlapping
+            // the click): "stale" is not an authoritative empty/
+            // failure — settling on it would consume the jump
+            // before the poll reads the just-written record, and
+            // the poll finding it afterwards would only update the
+            // list without revealing. Wait out the latest refresh
+            // (which itself may be superseded in turn) and settle
+            // on its outcome; the pending reveal's TTL still
+            // applies at settlement below.
+            while (refreshed === "stale") {
+                if (cancelled) return;
+                if (generation !== revealGenRef.current) break;
+                const latest = syncsLatestRefreshRef.current;
+                if (!latest) break;
+                const next = await latest;
+                if (next === "stale" && syncsLatestRefreshRef.current === latest) {
+                    // Superseded without a successor (seq invalidated
+                    // outside a refresh): fall back below.
+                    refreshed = next;
+                    break;
+                }
+                refreshed = next;
             }
-            return records.length > 0;
-        } catch {
-            // A superseded refresh failing must not expire the
-            // pending reveal or clear the transient override the
-            // newer refresh is about to settle.
-            if (!syncsSeqRef.current.isCurrent(seq)) return recordsExistRef.current;
-            // Failed refresh: expire a stale pending reveal and clear a
-            // transient override that has no records to reveal, so
-            // neither can fire on a later first record. An override
-            // already revealing on-screen records stays for this visit.
+            if (cancelled) return;
+            if (refreshed === "epoch-stale") {
+                // History was cleared under the jump's refresh; the
+                // clear wins and the pre-clear snapshot must not
+                // reopen the timeline.
+                finish();
+                return;
+            }
+            if (generation !== revealGenRef.current) {
+                // Manual toggle / history clear superseded this jump
+                // while its refresh was in flight; consume the intent
+                // without reopening over the user's action.
+                finish();
+                return;
+            }
+            // Errors and epoch races are not proof of an empty history: fall
+            // back to the already loaded records so a notification click can
+            // never close an open timeline or drop its jump on a transient IPC
+            // failure. Only a confirmed empty refresh keeps the dial.
+            const hasRecords =
+                refreshed === "ok"
+                    ? true
+                    : refreshed === "empty"
+                      ? false
+                      : recordsExistRef.current;
+            // Authoritative settlement: only this jump's own refresh
+            // may drop the reveal on empty/failure or expire it past
+            // its TTL. A concurrent poll may already have consumed
+            // it (pending null, transient already open).
             const pending = pendingRevealRef.current;
             if (pending) {
-                applyRevealSettlement(
-                    settlePendingCurtainReveal({
-                        pending,
-                        generation: pending.generation,
-                        outcome: "failed",
-                        authoritative: false,
-                        now: performance.now(),
-                    }),
-                );
+                const settled = settlePendingCurtainReveal({
+                    pending,
+                    generation,
+                    outcome: hasRecords
+                        ? "records"
+                        : refreshed === "empty"
+                          ? "empty"
+                          : "failed",
+                    authoritative: true,
+                    now: performance.now(),
+                });
+                applyRevealSettlement(settled);
+                if (settled.transientOpen === false) {
+                    settleCurtain(0, false);
+                    finish();
+                    return;
+                }
             }
-            setCurtainTransientOpen((prev) =>
-                transientOpenAfterRefreshFailure(prev, recordsExistRef.current),
-            );
-            return false;
-        }
-    }, [clearRowTips, applyRevealSettlement]);
+            if (!hasRecords) {
+                setCurtainTransientOpen(false);
+                settleCurtain(0, false);
+                finish();
+                return;
+            }
+            const wasOpen = isOpenRef.current && progressRef.current > 0.999;
+            const animated = !wasOpen && !staticMotion && !prefersReducedMotion();
+            firstCurtainApplyRef.current = false;
+            setCurtainTransientOpen(true);
+            if (wasOpen) {
+                settleCurtain(1, false);
+                scrollTrailToTop();
+                finish();
+                return;
+            }
+            settleCurtain(1, animated);
+            window.setTimeout(scrollTrailToTop, 0);
+            if (animated) {
+                timer = window.setTimeout(() => {
+                    timer = null;
+                    jumpTimerRef.current = null;
+                    finish();
+                }, 460);
+                jumpTimerRef.current = timer;
+            } else {
+                finish();
+            }
+        };
+        void run();
+        return () => {
+            cancelled = true;
+            if (timer !== null) window.clearTimeout(timer);
+            if (jumpTimerRef.current === timer) jumpTimerRef.current = null;
+            if (jumpRunningRef.current === jump.seq) jumpRunningRef.current = null;
+        };
+    }, [
+        initialLoaded,
+        pendingTimelineJump,
+        refreshSyncs,
+        settleCurtain,
+        scrollTrailToTop,
+        staticMotion,
+        applyRevealSettlement,
+    ]);
 
     useEffect(() => {
         if (!documentVisible) return;
@@ -1417,78 +1763,55 @@ export default function Overview({
         };
     }, [documentVisible, refreshConfig, refreshSyncs]);
 
-    // Notification click: reveal the timeline for this visit without
-    // remounting or overwriting the persisted curtain preference. With
-    // records already on screen, open now and refresh behind. Otherwise
-    // register a pending reveal and let this click's own refresh settle
-    // it — records reveal, empty/failure drops it — so no stale
-    // override can fire on a later first record. This also covers a
-    // click before the initial load lands: isCurtainOpen gates on
-    // initialLoaded, and any refresh finding records consumes the
-    // pending reveal promptly.
+    const resetConfirmClearSyncs = useCallback(() => {
+        window.clearTimeout(confirmClearTimerRef.current);
+        confirmClearTimerRef.current = undefined;
+        setConfirmClearSyncs(false);
+    }, []);
     useEffect(() => {
-        if (!pendingTimelineJump) return;
-        const id = window.setTimeout(() => {
-            onConsumeTimelineJump?.();
-            void refreshConfig();
-            const generation = ++revealGenRef.current;
-            if (recordsExistRef.current) {
-                pendingRevealRef.current = null;
-                setCurtainTransientOpen(true);
-                void refreshSyncs();
-                return;
-            }
-            pendingRevealRef.current = {
-                generation,
-                issuedAt: performance.now(),
-            };
-            void refreshSyncs().then((hasRecords) => {
-                // Records landing via a concurrent refresh count too: a
-                // failed redundant refresh must not deny the reveal
-                // when records are already known to exist.
-                applyRevealSettlement(
-                    settlePendingCurtainReveal({
-                        pending: pendingRevealRef.current,
-                        generation,
-                        outcome:
-                            hasRecords || recordsExistRef.current ? "records" : "failed",
-                        authoritative: true,
-                        now: performance.now(),
-                    }),
-                );
-            });
-        }, 0);
-        // Cleanup only cancels an unfired timeout. Consuming the jump
-        // re-runs this effect, and that must not cancel the reveal
-        // settlement above; stale settlements are generation-guarded,
-        // manual toggles/clearing invalidate the pending reveal, and
-        // unmount discards this instance's state and refs (App also
-        // drops an unconsumed intent when leaving Overview).
-        return () => window.clearTimeout(id);
-    }, [
-        pendingTimelineJump,
-        onConsumeTimelineJump,
-        refreshConfig,
-        refreshSyncs,
-        applyRevealSettlement,
-    ]);
+        return () => {
+            window.clearTimeout(confirmClearTimerRef.current);
+        };
+    }, []);
 
     const handleClearSyncs = useCallback(async () => {
         syncsEpochRef.current += 1;
         syncsSeqRef.current.invalidate();
+        // Initiating the clear cancels any pending notification
+        // reveal deterministically, not only on success: the
+        // jump's refresh is about to land epoch-stale and consume
+        // its intent, and a reveal left behind would be consumed
+        // by the next poll finding records (e.g. after this clear
+        // fails), opening the curtain late over the user's clear.
+        invalidatePendingReveal();
         try {
             await invoke("clear_recent_syncs");
             syncsEpochRef.current += 1;
             syncsSigRef.current = "";
             recordsExistRef.current = false;
-            clearRowTips();
             invalidatePendingReveal();
             setCurtainTransientOpen(false);
             setRecentSyncs([]);
+            setTodayCutoff(startOfTodayMs());
+            resetConfirmClearSyncs();
         } catch (e) {
             addToast(`${t("ov_recent_sync_clear_failed")}: ${String(e)}`, true);
         }
-    }, [addToast, t, clearRowTips, invalidatePendingReveal]);
+    }, [addToast, resetConfirmClearSyncs, t, invalidatePendingReveal]);
+
+    const handleClearSyncsClick = useCallback(() => {
+        if (!confirmClearSyncs) {
+            setConfirmClearSyncs(true);
+            window.clearTimeout(confirmClearTimerRef.current);
+            confirmClearTimerRef.current = window.setTimeout(() => {
+                confirmClearTimerRef.current = undefined;
+                setConfirmClearSyncs(false);
+            }, 3000);
+            return;
+        }
+        resetConfirmClearSyncs();
+        void handleClearSyncs();
+    }, [confirmClearSyncs, handleClearSyncs, resetConfirmClearSyncs]);
 
     // Local deviation from upstream: only open https:// sync URLs (see
     // isOpenableSyncUrl); refuse anything else instead of handing it to
@@ -1527,31 +1850,79 @@ export default function Overview({
         [addToast, copyingId, t],
     );
 
+    const visibleRecords = useMemo(
+        () => recentSyncs.filter(isTimelineRecord),
+        [recentSyncs],
+    );
+
     const dayGroups = useMemo(() => {
-        const today = new Date();
-        const yesterday = new Date(
-            today.getFullYear(),
-            today.getMonth(),
-            today.getDate() - 1,
-        );
-        const groups: { key: string; label: string; records: SyncRecord[] }[] = [];
-        for (const rec of recentSyncs) {
+        const today = new Date(todayCutoff);
+        const yesterday = new Date(todayCutoff - 24 * 60 * 60 * 1000);
+        const groups: {
+            key: string;
+            label: string;
+            dateLabel: string;
+            relative: boolean;
+            records: SyncRecord[];
+        }[] = [];
+        for (const rec of visibleRecords) {
             const key = dayKey(rec.timestamp_ms);
             const when = new Date(rec.timestamp_ms);
             let last = groups[groups.length - 1];
             if (!last || last.key !== key) {
-                const label = isSameDay(when, today)
+                const isToday = isSameDay(when, today);
+                const isYesterday = isSameDay(when, yesterday);
+                const dateLabel = formatDayDate(rec.timestamp_ms, locale);
+                const label = isToday
                     ? t("ov_day_today")
-                    : isSameDay(when, yesterday)
+                    : isYesterday
                       ? t("ov_day_yesterday")
-                      : `${when.getFullYear()}-${pad2(when.getMonth() + 1)}-${pad2(when.getDate())}`;
-                last = { key, label, records: [] };
+                      : dateLabel;
+                last = {
+                    key,
+                    label,
+                    dateLabel,
+                    relative: isToday || isYesterday,
+                    records: [],
+                };
                 groups.push(last);
             }
             last.records.push(rec);
         }
         return groups;
-    }, [recentSyncs, t]);
+    }, [visibleRecords, todayCutoff, t, locale]);
+
+    const todayRecords = useMemo(() => {
+        const today = new Date(todayCutoff);
+        return visibleRecords.filter((rec) =>
+            isSameDay(new Date(rec.timestamp_ms), today),
+        );
+    }, [visibleRecords, todayCutoff]);
+    // Keep the quiet digest bounded: show the newest ticks and summarize the
+    // rest as "+N" so a busy day cannot push the count/failure jump off-row.
+    // Local deviation: the JSONL list holds at most 20 records, so today's
+    // total is simply today's visible records (no backend day aggregate).
+    const digestTodayTotal = todayRecords.length;
+    const todayTickRecords = todayRecords.slice(0, MAX_TODAY_TICKS);
+    const hiddenTodayTicks = Math.max(0, digestTodayTotal - todayTickRecords.length);
+
+    const todayFailures = useMemo(
+        () => todayRecords.filter(recordHasFailure),
+        [todayRecords],
+    );
+
+    const handleTodayTickClick = useCallback(
+        (rec: SyncRecord) => {
+            // Failed ticks cycle through today's failed rows (same cycle state
+            // as the day-header failure segment); other ticks jump to the row.
+            if (todayFailures.some((item) => item.id === rec.id)) {
+                jumpToDayFailure(dayKey(Date.now()), todayFailures);
+                return;
+            }
+            jumpToRecord(rec.id);
+        },
+        [jumpToDayFailure, jumpToRecord, todayFailures],
+    );
 
     if (!initialLoaded) {
         return <div className="ov-stage" aria-hidden="true" />;
@@ -1636,43 +2007,111 @@ export default function Overview({
                         strokeWidth="1"
                     />
                 </svg>
-                <button
-                    ref={dialCoreRef}
-                    type="button"
-                    className="dial-core-content"
-                    title={dialTip}
-                    aria-label={dialTip}
-                    disabled={serviceBusy}
-                    onClick={() => void onToggleService?.()}
-                >
-                    <span className="dial-kicker">
-                        {status.running ? "LISTEN" : "OFFLINE"}
-                    </span>
-                    <span className="dial-port-lg">127.0.0.1</span>
-                    <span className="dial-prism-line" aria-hidden="true" />
-                    <span className="dial-port-sub">:{status.port}</span>
-                </button>
+                <span className="tip-wrap dial-core-wrap" data-tip={dialTip}>
+                    <button
+                        ref={dialCoreRef}
+                        type="button"
+                        className="dial-core-content"
+                        aria-label={dialTip}
+                        disabled={serviceBusy}
+                        onClick={() => void onToggleService?.()}
+                    >
+                        <span className="dial-kicker">
+                            {status.running ? "LISTEN" : "OFFLINE"}
+                        </span>
+                        <span className="dial-port-lg">127.0.0.1</span>
+                        <span className="dial-prism-line" aria-hidden="true" />
+                        <span className="dial-port-sub">:{status.port}</span>
+                    </button>
+                </span>
             </div>
 
             <div className="empty-title">{title}</div>
             <div className="empty-sub">{sub}</div>
-            {status.running && (
-                <>
-                    <ServiceUptimeStrip
-                        uptimeSecs={status.uptime_secs}
-                        visible={documentVisible && !staticMotion && !isOpen}
-                    />
-                    {!recordsExist && !syncConfigured && (
-                        <button
-                            type="button"
-                            className="btn-text empty-cta-btn"
-                            onClick={onOpenSync}
-                        >
-                            {t("ov_empty_ready_cta")}
-                        </button>
-                    )}
-                </>
-            )}
+            <ServiceUptimeStrip
+                uptimeSecs={status.running ? status.uptime_secs : null}
+                visible={documentVisible && !staticMotion && !isOpen && status.running}
+                stopped={!status.running}
+            />
+            <div className="empty-action-slot">
+                {status.running && todayRecords.length > 0 ? (
+                    <div className="digest-row">
+                        <span className="digest-label">{t("ov_today_digest")}</span>
+                        <span className="tick-track">
+                            {todayTickRecords.map((rec) => {
+                                const tone = recordTone(rec);
+                                const baseTitle = rec.series_title?.trim() || rec.title;
+                                const ep = recordEpisodeLabel(
+                                    rec,
+                                    t("ov_recent_sync_movie"),
+                                );
+                                const clock = formatClock(rec.timestamp_ms);
+                                const failed = tone === "err";
+                                const tickTip = [
+                                    clock,
+                                    [baseTitle, ep].filter(Boolean).join(" · "),
+                                    failed ? t("ov_today_tick_failed") : "",
+                                ]
+                                    .filter(Boolean)
+                                    .join("\n");
+                                const tickAria = [
+                                    clock,
+                                    baseTitle,
+                                    ep,
+                                    failed ? t("ov_today_tick_failed") : "",
+                                ]
+                                    .filter(Boolean)
+                                    .join(" · ");
+                                return (
+                                    <button
+                                        key={rec.id}
+                                        type="button"
+                                        className={`dtick ${tone}`}
+                                        data-tip={tickTip}
+                                        aria-label={tickAria}
+                                        onClick={() => handleTodayTickClick(rec)}
+                                    >
+                                        <span className="tick-bar" aria-hidden="true" />
+                                    </button>
+                                );
+                            })}
+                        </span>
+                        {hiddenTodayTicks > 0 && (
+                            <span className="tick-more" aria-hidden="true">
+                                +{hiddenTodayTicks}
+                            </span>
+                        )}
+                        <span className="digest-count">
+                            {t("ov_day_count", { count: digestTodayTotal })}
+                        </span>
+                        {todayFailures.length > 0 && (
+                            <button
+                                type="button"
+                                className="digest-fail-btn"
+                                data-tip={t("ov_day_fail_jump_tip")}
+                                onClick={() =>
+                                    jumpToDayFailure(dayKey(Date.now()), todayFailures)
+                                }
+                            >
+                                <span className="day-fail-diamond" aria-hidden="true" />
+                                <span>
+                                    {t("ov_day_fail_count", {
+                                        count: todayFailures.length,
+                                    })}
+                                </span>
+                            </button>
+                        )}
+                    </div>
+                ) : status.running && !recordsExist && !syncConfigured ? (
+                    <button
+                        type="button"
+                        className="btn-text empty-cta-btn"
+                        onClick={onOpenSync}
+                    >
+                        {t("ov_empty_ready_cta")}
+                    </button>
+                ) : null}
+            </div>
             {recordsExist && (
                 <button
                     ref={liftRef}
@@ -1718,1018 +2157,1228 @@ export default function Overview({
             >
                 <div className="canvas">
                     <div className="view-enter">
-                        {dayGroups.map((group, groupIdx) => (
-                            <div className="day-block" key={group.key}>
-                                <div className="day-head">
-                                    <span className="day-tag">{group.label}</span>
-                                    {groupIdx === 0 && (
-                                        <button
-                                            type="button"
-                                            className="btn-text dim"
-                                            onClick={() => void handleClearSyncs()}
-                                        >
-                                            {t("ov_recent_sync_clear")}
-                                        </button>
-                                    )}
-                                </div>
-
-                                {group.records.map((rec) => {
-                                    const actionable = rec.results.filter(
-                                        (r) => r.outcome.kind !== "no_op",
-                                    );
-                                    const isLocalOnly =
-                                        actionable.length === 0 && rec.playback != null;
-                                    if (actionable.length === 0 && !isLocalOnly)
-                                        return null;
-
-                                    const hasFail = !isLocalOnly && recordHasFailure(rec);
-                                    const allAlready =
-                                        !isLocalOnly && recordAllAlreadyWatched(rec);
-                                    const nodeClass = isLocalOnly
-                                        ? "local"
-                                        : hasFail
-                                          ? "err"
-                                          : allAlready
-                                            ? "muted"
-                                            : "";
-                                    const rowToneClass = isLocalOnly
-                                        ? "is-local"
-                                        : hasFail
-                                          ? "is-err"
-                                          : allAlready
-                                            ? "is-muted"
-                                            : "is-ok";
-
-                                    const baseTitle =
-                                        rec.series_title?.trim() || rec.title;
-                                    const clock = formatClock(rec.timestamp_ms);
-                                    const watchedToken = rec.is_movie
-                                        ? t("ov_recent_sync_movie")
-                                        : displayEpisodeToken(
-                                              rec.watched_summary?.trim() || "",
-                                              t,
-                                          );
-                                    const epChip = rec.is_movie
-                                        ? watchedToken
-                                        : rec.season_label && watchedToken
-                                          ? `${rec.season_label} ${watchedToken}`
-                                          : rec.season_label || watchedToken;
-
-                                    const webUrl = rec.playback?.web_url?.trim() || null;
-                                    // Local deviation: https-only, matching
-                                    // handleOpenUrl's isOpenableSyncUrl guard.
-                                    const hasLink =
-                                        webUrl !== null && isOpenableSyncUrl(webUrl);
-                                    const srvName = rec.playback
-                                        ? serverDisplayName(rec.playback.server)
-                                        : "";
-                                    const tipPrimary = [baseTitle, epChip, clock, srvName]
-                                        .filter(Boolean)
-                                        .join(" · ");
-                                    const jumpAriaLabel = hasLink
-                                        ? `${tipPrimary} · ${t("ov_node_open_tip", { server: srvName })}`
-                                        : undefined;
-
-                                    // Pick the primary watched Bangumi item for the main row;
-                                    // remaining Bangumi items + all backfilled items go to the
-                                    // R1 expandable drawer.
-                                    const bgmActionable = actionable.filter(
-                                        (r) => r.platform === "bangumi",
-                                    );
-                                    const primaryBgmIdx =
-                                        pickPrimaryBangumiIndex(bgmActionable);
-                                    const primaryBgm =
-                                        bgmActionable[primaryBgmIdx] ?? null;
-                                    const extraBgm = bgmActionable.filter(
-                                        (_, idx) => idx !== primaryBgmIdx,
-                                    );
-                                    const inline = actionable.filter(
-                                        (r) =>
-                                            r.platform !== "bangumi" || r === primaryBgm,
-                                    );
-
-                                    // Build R1 drawer entries (every backfilled platform entry +
-                                    // every extra Bangumi subject, preserving full error states).
-                                    const drawerEntries: DrawerEntry[] = [];
-                                    const addResultToDrawer = (
-                                        r: SyncPlatformResult,
-                                        key: string,
-                                        isExtra: boolean,
-                                    ) => {
-                                        const o = r.outcome;
-                                        if (o.kind === "no_op") return;
-                                        const pill = syncPillAction(r.platform, o);
-                                        if (o.kind === "failed") {
-                                            if (!isExtra) return;
-                                            const loc = localizeSyncReason(
-                                                o.reason,
-                                                locale,
-                                            );
-                                            drawerEntries.push({
-                                                key,
-                                                platform: r.platform,
-                                                name: o.target_title || baseTitle,
-                                                eps: "",
-                                                kind: "failed",
-                                                badge: pill.hasMapping
-                                                    ? t("ov_unmatched_short")
-                                                    : shortErrorBadge(loc),
-                                                tip: loc,
-                                                pill,
-                                            });
-                                            return;
-                                        }
-                                        if (o.kind === "already_watched") {
-                                            if (!isExtra) return;
-                                            drawerEntries.push({
-                                                key,
-                                                platform: r.platform,
-                                                name: o.target_title || baseTitle,
-                                                eps: rec.is_movie
-                                                    ? ""
-                                                    : o.episodes_summary ||
-                                                      t("ov_recent_sync_already"),
-                                                kind: "ok",
-                                                pill,
-                                            });
-                                            return;
-                                        }
-                                        const hasBf =
-                                            o.backfill_count > 0 ||
-                                            Boolean(o.backfill_summary?.trim());
-                                        if (!isExtra && !hasBf) return;
-                                        const rawBf = o.backfill_summary?.trim();
-                                        const epsText = rec.is_movie
-                                            ? ""
-                                            : rawBf
-                                              ? `+${rawBf}`
-                                              : o.backfill_count > 0
-                                                ? t("ov_recent_sync_plus_eps", {
-                                                      count: String(o.backfill_count),
-                                                  })
-                                                : o.episodes_summary || "";
-                                        const traktTitle = cleanTraktTitle(
-                                            o.target_title?.trim() || baseTitle,
-                                            rec.season_label,
-                                        );
-                                        const name =
-                                            r.platform === "bangumi"
-                                                ? o.target_title || baseTitle
-                                                : rec.season_label
-                                                  ? `${traktTitle} · ${rec.season_label}`
-                                                  : traktTitle;
-                                        const locReason =
-                                            o.kind === "partial"
-                                                ? localizeSyncReason(o.reason, locale)
-                                                : undefined;
-                                        drawerEntries.push({
-                                            key,
-                                            platform: r.platform,
-                                            name,
-                                            eps: epsText,
-                                            kind: o.kind === "partial" ? "partial" : "ok",
-                                            badge:
-                                                o.kind === "partial"
-                                                    ? t("ov_recent_sync_partial")
-                                                    : undefined,
-                                            tip: locReason,
-                                            pill,
-                                        });
-                                    };
-
-                                    if (primaryBgm) {
-                                        addResultToDrawer(
-                                            primaryBgm,
-                                            `${rec.id}-bf-bgm-main`,
-                                            false,
-                                        );
-                                    }
-                                    extraBgm.forEach((r, idx) =>
-                                        addResultToDrawer(
-                                            r,
-                                            `${rec.id}-bf-bgm-${idx}`,
-                                            true,
-                                        ),
-                                    );
-                                    actionable
-                                        .filter((r) => r.platform === "trakt")
-                                        .forEach((r, idx) =>
-                                            addResultToDrawer(
-                                                r,
-                                                `${rec.id}-bf-trakt-${idx}`,
-                                                false,
-                                            ),
-                                        );
-
-                                    const showBackfillPill =
-                                        !isLocalOnly &&
-                                        (rec.backfill_count > 0 || extraBgm.length > 0);
-                                    const drawerHasIssue = drawerEntries.some(
-                                        (e) =>
-                                            e.kind === "partial" || e.kind === "failed",
-                                    );
-                                    const backfillLabel =
-                                        rec.backfill_count > 0
-                                            ? t("ov_recent_sync_plus_eps", {
-                                                  count: String(rec.backfill_count),
-                                              })
-                                            : t("ov_target_backfill_items", {
-                                                  count: String(extraBgm.length),
-                                              });
-                                    const backfillHoverTip = drawerEntries
-                                        .slice(0, 6)
-                                        .map((e) =>
-                                            e.eps
-                                                ? `${platformLabel(e.platform)}: ${e.name} ${e.eps}`
-                                                : `${platformLabel(e.platform)}: ${e.name} (${e.badge ?? ""})`,
-                                        )
-                                        .join("\n");
-
-                                    const diagEligible =
-                                        !isLocalOnly && rec.bangumi_diagnostic != null;
-                                    const expandedNow = expanded[rec.id] === true;
-
-                                    return (
-                                        <div
-                                            className={`tl-row hover-host ${rowToneClass}${
-                                                hasLink ? " has-link" : ""
-                                            }${isLocalOnly ? " is-local-only" : ""}`}
-                                            key={rec.id}
-                                            tabIndex={hasLink ? undefined : 0}
-                                            onFocus={
-                                                hasLink
-                                                    ? undefined
-                                                    : (e) => {
-                                                          if (
-                                                              !e.currentTarget.matches(
-                                                                  ":focus-visible",
-                                                              )
-                                                          ) {
-                                                              return;
-                                                          }
-                                                          showFocusTip(
-                                                              e.currentTarget,
-                                                              tipPrimary,
-                                                          );
-                                                      }
-                                            }
-                                            onBlur={
-                                                hasLink
-                                                    ? undefined
-                                                    : (e) => {
-                                                          const row = e.currentTarget;
-                                                          const next =
-                                                              e.relatedTarget as Node | null;
-                                                          if (
-                                                              !next ||
-                                                              !row.contains(next)
-                                                          ) {
-                                                              hideFocusTip(row);
-                                                          }
-                                                      }
-                                            }
-                                        >
-                                            <div className="tl-time">{clock}</div>
-                                            <div className="tl-axis">
-                                                {hasLink ? (
+                        {dayGroups.map((group, groupIdx) => {
+                            const groupFailures = group.records.filter(recordHasFailure);
+                            return (
+                                <div className="day-block" key={group.key}>
+                                    <div className="day-head">
+                                        <div className="day-heading">
+                                            <span className="day-tag">{group.label}</span>
+                                            <span className="day-date">
+                                                {group.relative
+                                                    ? t("ov_day_meta", {
+                                                          date: group.dateLabel,
+                                                          count: group.records.length,
+                                                      })
+                                                    : t("ov_day_count", {
+                                                          count: group.records.length,
+                                                      })}
+                                                {groupFailures.length > 0 && (
                                                     <button
                                                         type="button"
-                                                        className="tl-node-btn"
-                                                        aria-label={jumpAriaLabel}
-                                                        onMouseEnter={(e) => {
-                                                            const row =
-                                                                e.currentTarget.closest<HTMLDivElement>(
-                                                                    ".tl-row",
-                                                                );
-                                                            if (row) {
-                                                                showHoverTip(
-                                                                    row,
-                                                                    tipPrimary,
-                                                                );
-                                                            }
-                                                        }}
-                                                        onMouseLeave={(e) => {
-                                                            const row =
-                                                                e.currentTarget.closest<HTMLDivElement>(
-                                                                    ".tl-row",
-                                                                );
-                                                            if (row) hideHoverTip(row);
-                                                        }}
-                                                        onFocus={(e) => {
-                                                            if (
-                                                                !e.currentTarget.matches(
-                                                                    ":focus-visible",
-                                                                )
-                                                            ) {
-                                                                return;
-                                                            }
-                                                            const row =
-                                                                e.currentTarget.closest<HTMLDivElement>(
-                                                                    ".tl-row",
-                                                                );
-                                                            if (row) {
-                                                                showFocusTip(
-                                                                    row,
-                                                                    tipPrimary,
-                                                                );
-                                                            }
-                                                        }}
-                                                        onBlur={(e) => {
-                                                            const row =
-                                                                e.currentTarget.closest<HTMLDivElement>(
-                                                                    ".tl-row",
-                                                                );
-                                                            if (row) hideFocusTip(row);
-                                                        }}
+                                                        className="day-fail-btn"
+                                                        data-tip={t(
+                                                            "ov_day_fail_jump_tip",
+                                                        )}
                                                         onClick={() =>
-                                                            void handleOpenUrl(webUrl)
+                                                            jumpToDayFailure(
+                                                                group.key,
+                                                                groupFailures,
+                                                            )
                                                         }
                                                     >
                                                         <span
-                                                            className={`t-node ${nodeClass}`}
+                                                            className="day-fail-diamond"
+                                                            aria-hidden="true"
                                                         />
-                                                    </button>
-                                                ) : (
-                                                    <span className="tl-node-wrap">
-                                                        <span
-                                                            className={`t-node ${nodeClass}`}
-                                                        />
-                                                    </span>
-                                                )}
-                                            </div>
-                                            <div className="tl-main">
-                                                <div className="tl-top">
-                                                    <div className="tl-title-wrap">
-                                                        <span className="tl-title">
-                                                            {baseTitle}
+                                                        <span>
+                                                            {t("ov_day_fail_count", {
+                                                                count: groupFailures.length,
+                                                            })}
                                                         </span>
-                                                        {epChip && showBackfillPill ? (
-                                                            <span className="ep-compound">
-                                                                <span className="ep-c-left">
-                                                                    {epChip}
-                                                                </span>
-                                                                <button
-                                                                    type="button"
-                                                                    className={`ep-c-right${expandedNow ? " open" : ""}`}
-                                                                    title={
-                                                                        backfillHoverTip ||
-                                                                        backfillLabel
-                                                                    }
-                                                                    aria-expanded={
-                                                                        expandedNow
-                                                                    }
-                                                                    onClick={() =>
-                                                                        setExpanded(
-                                                                            (prev) => ({
-                                                                                ...prev,
-                                                                                [rec.id]:
-                                                                                    !prev[
-                                                                                        rec
-                                                                                            .id
-                                                                                    ],
-                                                                            }),
-                                                                        )
-                                                                    }
-                                                                >
-                                                                    {drawerHasIssue && (
-                                                                        <span
-                                                                            className="bf-err-dot"
-                                                                            aria-hidden="true"
-                                                                        />
-                                                                    )}
-                                                                    <span>
-                                                                        {backfillLabel}
-                                                                    </span>
-                                                                    {drawerEntries.length >
-                                                                        0 && (
-                                                                        <ChevronGlyph />
-                                                                    )}
-                                                                </button>
-                                                            </span>
+                                                    </button>
+                                                )}
+                                            </span>
+                                        </div>
+                                        {groupIdx === 0 && (
+                                            <button
+                                                type="button"
+                                                className={`btn-text dim tl-clear-btn${
+                                                    confirmClearSyncs ? " btn-danger" : ""
+                                                }`}
+                                                onClick={handleClearSyncsClick}
+                                                onBlur={() => {
+                                                    if (confirmClearSyncs) {
+                                                        resetConfirmClearSyncs();
+                                                    }
+                                                }}
+                                            >
+                                                {confirmClearSyncs
+                                                    ? t("logs_clear_confirm")
+                                                    : t("ov_recent_sync_clear")}
+                                            </button>
+                                        )}
+                                    </div>
+
+                                    <div className="day-rows">
+                                        <DayRail
+                                            expanded={expanded}
+                                            staticMotion={staticMotion}
+                                            active={isOpen || curtainDragging}
+                                        />
+                                        {group.records.map((rec) => {
+                                            const tone = recordTone(rec);
+                                            const isLocalOnly = tone === "local";
+                                            const hasFail = tone === "err";
+                                            const allAlready = tone === "muted";
+                                            const nodeClass = tone === "ok" ? "" : tone;
+                                            const rowToneClass = isLocalOnly
+                                                ? "is-local"
+                                                : hasFail
+                                                  ? "is-err"
+                                                  : allAlready
+                                                    ? "is-muted"
+                                                    : "is-ok";
+                                            const actionable = rec.results.filter(
+                                                (r) => r.outcome.kind !== "no_op",
+                                            );
+
+                                            const baseTitle =
+                                                rec.series_title?.trim() || rec.title;
+                                            const clock = formatClock(rec.timestamp_ms);
+                                            const watchedToken = rec.is_movie
+                                                ? t("ov_recent_sync_movie")
+                                                : displayEpisodeToken(
+                                                      rec.watched_summary?.trim() || "",
+                                                      t,
+                                                  );
+                                            const epChip = rec.is_movie
+                                                ? watchedToken
+                                                : rec.season_label && watchedToken
+                                                  ? `${rec.season_label} ${watchedToken}`
+                                                  : rec.season_label || watchedToken;
+
+                                            const webUrl =
+                                                rec.playback?.web_url?.trim() || null;
+                                            // Local deviation: https-only, matching
+                                            // handleOpenUrl's isOpenableSyncUrl guard.
+                                            const hasLink =
+                                                webUrl !== null &&
+                                                isOpenableSyncUrl(webUrl);
+                                            const srvName = rec.playback
+                                                ? serverDisplayName(rec.playback.server)
+                                                : "";
+                                            const tipPrimary = [
+                                                baseTitle,
+                                                epChip,
+                                                clock,
+                                                srvName,
+                                            ]
+                                                .filter(Boolean)
+                                                .join(" · ");
+                                            const jumpAriaLabel = hasLink
+                                                ? `${tipPrimary} · ${t(
+                                                      "ov_node_open_tip",
+                                                      { server: srvName },
+                                                  )}`
+                                                : undefined;
+
+                                            // Pick the primary watched Bangumi item for the main row;
+                                            // remaining Bangumi items + all backfilled items go to the
+                                            // R1 expandable drawer.
+                                            const bgmActionable = actionable.filter(
+                                                (r) => r.platform === "bangumi",
+                                            );
+                                            const primaryBgmIdx =
+                                                pickPrimaryBangumiIndex(bgmActionable);
+                                            const primaryBgm =
+                                                bgmActionable[primaryBgmIdx] ?? null;
+                                            const extraBgm = bgmActionable.filter(
+                                                (_, idx) => idx !== primaryBgmIdx,
+                                            );
+                                            const inline = actionable.filter(
+                                                (r) =>
+                                                    r.platform !== "bangumi" ||
+                                                    r === primaryBgm,
+                                            );
+
+                                            // Build R1 drawer entries (every backfilled platform entry +
+                                            // every extra Bangumi subject, preserving full error states).
+                                            const drawerEntries: DrawerEntry[] = [];
+                                            const addResultToDrawer = (
+                                                r: SyncPlatformResult,
+                                                key: string,
+                                                isExtra: boolean,
+                                            ) => {
+                                                const o = r.outcome;
+                                                if (o.kind === "no_op") return;
+                                                const pill = syncPillAction(
+                                                    r.platform,
+                                                    o,
+                                                );
+                                                if (o.kind === "failed") {
+                                                    if (!isExtra) return;
+                                                    const loc = localizeSyncReason(
+                                                        o.reason,
+                                                        locale,
+                                                    );
+                                                    const resolved = resolvePlatformTitle(
+                                                        baseTitle,
+                                                        o.target_title,
+                                                        r.platform,
+                                                        rec.season_label,
+                                                    );
+                                                    drawerEntries.push({
+                                                        key,
+                                                        platform: r.platform,
+                                                        name: resolved.name,
+                                                        dupe: resolved.dupe,
+                                                        eps: "",
+                                                        kind: "failed",
+                                                        badge: pill.hasMapping
+                                                            ? t("ov_unmatched_short")
+                                                            : shortErrorBadge(loc),
+                                                        tip: loc,
+                                                        pill,
+                                                    });
+                                                    return;
+                                                }
+                                                if (o.kind === "already_watched") {
+                                                    if (!isExtra) return;
+                                                    const resolved = resolvePlatformTitle(
+                                                        baseTitle,
+                                                        o.target_title,
+                                                        r.platform,
+                                                        rec.season_label,
+                                                    );
+                                                    drawerEntries.push({
+                                                        key,
+                                                        platform: r.platform,
+                                                        name: resolved.name,
+                                                        dupe: resolved.dupe,
+                                                        eps: rec.is_movie
+                                                            ? ""
+                                                            : o.episodes_summary ||
+                                                              t("ov_recent_sync_already"),
+                                                        kind: "ok",
+                                                        pill,
+                                                    });
+                                                    return;
+                                                }
+                                                const hasBf =
+                                                    o.backfill_count > 0 ||
+                                                    Boolean(o.backfill_summary?.trim());
+                                                if (!isExtra && !hasBf) return;
+                                                const rawBf =
+                                                    o.backfill_summary?.trim() ?? "";
+                                                const range =
+                                                    r.platform === "trakt"
+                                                        ? withSeasonPrefix(
+                                                              rawBf,
+                                                              rec.season_label,
+                                                          )
+                                                        : rawBf;
+                                                const epsText = rec.is_movie
+                                                    ? ""
+                                                    : range
+                                                      ? t("ov_recent_sync_backfill_eps", {
+                                                            range,
+                                                        })
+                                                      : o.backfill_count > 0
+                                                        ? t("ov_recent_sync_plus_eps", {
+                                                              count: String(
+                                                                  o.backfill_count,
+                                                              ),
+                                                          })
+                                                        : o.episodes_summary || "";
+                                                const resolved = resolvePlatformTitle(
+                                                    baseTitle,
+                                                    o.target_title,
+                                                    r.platform,
+                                                    rec.season_label,
+                                                );
+                                                const locReason =
+                                                    o.kind === "partial"
+                                                        ? localizeSyncReason(
+                                                              o.reason,
+                                                              locale,
+                                                          )
+                                                        : undefined;
+                                                drawerEntries.push({
+                                                    key,
+                                                    platform: r.platform,
+                                                    name: resolved.name,
+                                                    dupe: resolved.dupe,
+                                                    eps: epsText,
+                                                    kind:
+                                                        o.kind === "partial"
+                                                            ? "partial"
+                                                            : "ok",
+                                                    badge:
+                                                        o.kind === "partial"
+                                                            ? t("ov_recent_sync_partial")
+                                                            : undefined,
+                                                    tip: locReason,
+                                                    pill,
+                                                });
+                                            };
+
+                                            if (primaryBgm) {
+                                                addResultToDrawer(
+                                                    primaryBgm,
+                                                    `${rec.id}-bf-bgm-main`,
+                                                    false,
+                                                );
+                                            }
+                                            extraBgm.forEach((r, idx) =>
+                                                addResultToDrawer(
+                                                    r,
+                                                    `${rec.id}-bf-bgm-${idx}`,
+                                                    true,
+                                                ),
+                                            );
+                                            actionable
+                                                .filter((r) => r.platform === "trakt")
+                                                .forEach((r, idx) =>
+                                                    addResultToDrawer(
+                                                        r,
+                                                        `${rec.id}-bf-trakt-${idx}`,
+                                                        false,
+                                                    ),
+                                                );
+
+                                            const showBackfillPill =
+                                                !isLocalOnly &&
+                                                (rec.backfill_count > 0 ||
+                                                    extraBgm.length > 0);
+                                            const drawerHasIssue = drawerEntries.some(
+                                                (e) =>
+                                                    e.kind === "partial" ||
+                                                    e.kind === "failed",
+                                            );
+                                            const backfillLabel =
+                                                rec.backfill_count > 0
+                                                    ? t("ov_recent_sync_plus_eps", {
+                                                          count: String(
+                                                              rec.backfill_count,
+                                                          ),
+                                                      })
+                                                    : t("ov_recent_sync_extra_items", {
+                                                          count: String(extraBgm.length),
+                                                      });
+                                            const backfillHoverRows = drawerEntries.slice(
+                                                0,
+                                                6,
+                                            );
+                                            const hiddenBackfillCount =
+                                                drawerEntries.length -
+                                                backfillHoverRows.length;
+                                            const backfillHoverTip =
+                                                (backfillHoverRows
+                                                    .map((e) =>
+                                                        e.eps
+                                                            ? `${platformLabel(e.platform)}: ${e.name} ${e.eps}`
+                                                            : `${platformLabel(e.platform)}: ${e.name}${
+                                                                  e.badge
+                                                                      ? ` (${e.badge})`
+                                                                      : ""
+                                                              }`,
+                                                    )
+                                                    .join("\n") || backfillLabel) +
+                                                (hiddenBackfillCount > 0
+                                                    ? `\n… +${hiddenBackfillCount}`
+                                                    : "");
+
+                                            const diagEligible =
+                                                !isLocalOnly &&
+                                                rec.bangumi_diagnostic != null;
+                                            const expandedNow = expanded[rec.id] === true;
+
+                                            return (
+                                                <div
+                                                    className={`tl-row hover-host ${rowToneClass}${
+                                                        hasLink ? " has-link" : ""
+                                                    }${isLocalOnly ? " is-local-only" : ""}${
+                                                        flashId === rec.id
+                                                            ? " is-flash"
+                                                            : ""
+                                                    }`}
+                                                    key={rec.id}
+                                                    data-record-id={rec.id}
+                                                >
+                                                    <div className="tl-time">{clock}</div>
+                                                    <div className="tl-axis">
+                                                        {hasLink ? (
+                                                            <button
+                                                                type="button"
+                                                                className="tl-node-btn"
+                                                                data-tip={tipPrimary}
+                                                                aria-label={jumpAriaLabel}
+                                                                onClick={() =>
+                                                                    void handleOpenUrl(
+                                                                        webUrl,
+                                                                    )
+                                                                }
+                                                            >
+                                                                <span
+                                                                    className={`t-node ${nodeClass}`}
+                                                                />
+                                                            </button>
                                                         ) : (
-                                                            <>
-                                                                {epChip && (
-                                                                    <span className="ep-chip">
-                                                                        {epChip}
-                                                                    </span>
-                                                                )}
-                                                                {showBackfillPill && (
-                                                                    <button
-                                                                        type="button"
-                                                                        className={`bf-standalone-btn${expandedNow ? " open" : ""}`}
-                                                                        title={
-                                                                            backfillHoverTip ||
-                                                                            backfillLabel
-                                                                        }
-                                                                        aria-expanded={
-                                                                            expandedNow
-                                                                        }
-                                                                        onClick={() =>
-                                                                            setExpanded(
-                                                                                (
-                                                                                    prev,
-                                                                                ) => ({
-                                                                                    ...prev,
-                                                                                    [rec.id]:
-                                                                                        !prev[
-                                                                                            rec
-                                                                                                .id
-                                                                                        ],
-                                                                                }),
-                                                                            )
-                                                                        }
-                                                                    >
-                                                                        {drawerHasIssue && (
-                                                                            <span
-                                                                                className="bf-err-dot"
-                                                                                aria-hidden="true"
-                                                                            />
-                                                                        )}
-                                                                        <span>
-                                                                            {
-                                                                                backfillLabel
-                                                                            }
-                                                                        </span>
-                                                                        {drawerEntries.length >
-                                                                            0 && (
-                                                                            <ChevronGlyph />
-                                                                        )}
-                                                                    </button>
-                                                                )}
-                                                            </>
+                                                            <span
+                                                                className="tl-node-wrap"
+                                                                tabIndex={0}
+                                                                role="img"
+                                                                aria-label={tipPrimary}
+                                                                data-tip={tipPrimary}
+                                                            >
+                                                                <span
+                                                                    className={`t-node ${nodeClass}`}
+                                                                />
+                                                            </span>
                                                         )}
                                                     </div>
-                                                    {diagEligible && (
-                                                        <button
-                                                            type="button"
-                                                            className="btn-text hover-diag"
-                                                            title={t("ov_diag_copy_tip")}
-                                                            onClick={() =>
-                                                                void handleCopyDiagnostic(
-                                                                    rec.id,
-                                                                )
-                                                            }
-                                                        >
-                                                            <CopyGlyph />
-                                                            {t("ov_diag_copy")}
-                                                        </button>
-                                                    )}
-                                                </div>
-
-                                                {!isLocalOnly && (
-                                                    <div className="tl-targets">
-                                                        {inline.map((r, idx) => {
-                                                            const pLabel = platformLabel(
-                                                                r.platform,
-                                                            );
-                                                            const pIcon =
-                                                                r.platform ===
-                                                                "bangumi" ? (
-                                                                    <BangumiIcon
-                                                                        size={14}
-                                                                        className="plat-icon"
-                                                                    />
-                                                                ) : (
-                                                                    <TraktIcon
-                                                                        size={14}
-                                                                        className="plat-icon"
-                                                                    />
-                                                                );
-                                                            const key = `${rec.id}-t-${r.platform}-${idx}`;
-                                                            const o = r.outcome;
-                                                            if (o.kind === "no_op")
-                                                                return null;
-
-                                                            // Failed outcome: unmatched integrates search into
-                                                            // Bangumi pill and mapping jump into `未匹配` tag.
-                                                            if (o.kind === "failed") {
-                                                                const localizedReason =
-                                                                    localizeSyncReason(
-                                                                        o.reason,
-                                                                        locale,
-                                                                    );
-                                                                // Link/mapping halves come from the unit-tested
-                                                                // helper: only https URLs render as buttons, a
-                                                                // dead subject/search URL falls through to the
-                                                                // other half, and the mapping jump survives
-                                                                // beside a static pill when neither links.
-                                                                const pill =
-                                                                    syncPillAction(
-                                                                        r.platform,
-                                                                        o,
-                                                                    );
-                                                                const linkUrl =
-                                                                    pill.linkUrl;
-                                                                const pillTitle =
-                                                                    linkUrl === null
-                                                                        ? undefined
-                                                                        : pill.linkIsSearch
-                                                                          ? pill.hasMapping
-                                                                              ? `${t("ov_search_in_bgm", { title: baseTitle })}\n${decodeSearchUrl(linkUrl)}`
-                                                                              : decodeSearchUrl(
-                                                                                    linkUrl,
+                                                    <div className="tl-main">
+                                                        <div className="tl-top">
+                                                            <div className="tl-title-wrap">
+                                                                <span className="tl-title">
+                                                                    {baseTitle}
+                                                                </span>
+                                                                {epChip &&
+                                                                showBackfillPill ? (
+                                                                    <span className="ep-compound">
+                                                                        <span className="ep-c-left">
+                                                                            {epChip}
+                                                                        </span>
+                                                                        <button
+                                                                            type="button"
+                                                                            className={`ep-c-right${expandedNow ? " open" : ""}`}
+                                                                            data-tip={
+                                                                                backfillHoverTip ||
+                                                                                backfillLabel
+                                                                            }
+                                                                            aria-expanded={
+                                                                                expandedNow
+                                                                            }
+                                                                            onClick={() =>
+                                                                                setExpanded(
+                                                                                    (
+                                                                                        prev,
+                                                                                    ) => ({
+                                                                                        ...prev,
+                                                                                        [rec.id]:
+                                                                                            !prev[
+                                                                                                rec
+                                                                                                    .id
+                                                                                            ],
+                                                                                    }),
                                                                                 )
-                                                                          : pill.hasMapping
-                                                                            ? linkUrl
-                                                                            : decodeSearchUrl(
-                                                                                  linkUrl,
-                                                                              );
-                                                                const pillEl = linkUrl ? (
-                                                                    <button
-                                                                        type="button"
-                                                                        className="cap-search-btn"
-                                                                        title={pillTitle}
-                                                                        onClick={() =>
-                                                                            void handleOpenUrl(
-                                                                                linkUrl,
-                                                                            )
-                                                                        }
-                                                                    >
-                                                                        {pIcon}
-                                                                        <span>
-                                                                            {pLabel}
-                                                                        </span>
-                                                                        {pill.linkIsSearch &&
-                                                                            pill.hasMapping && (
-                                                                                <SearchGlyph />
-                                                                            )}
-                                                                    </button>
-                                                                ) : (
-                                                                    <span className="mini-cap">
-                                                                        {pIcon}
-                                                                        <span>
-                                                                            {pLabel}
-                                                                        </span>
-                                                                    </span>
-                                                                );
-                                                                if (pill.hasMapping) {
-                                                                    return (
-                                                                        <span
-                                                                            key={key}
-                                                                            className="unmatched-group"
+                                                                            }
                                                                         >
-                                                                            {pillEl}
+                                                                            {drawerHasIssue && (
+                                                                                <span
+                                                                                    className="bf-err-dot"
+                                                                                    aria-hidden="true"
+                                                                                />
+                                                                            )}
+                                                                            <span>
+                                                                                {
+                                                                                    backfillLabel
+                                                                                }
+                                                                            </span>
+                                                                            {drawerEntries.length >
+                                                                                0 && (
+                                                                                <ChevronGlyph />
+                                                                            )}
+                                                                        </button>
+                                                                    </span>
+                                                                ) : (
+                                                                    <>
+                                                                        {epChip && (
+                                                                            <span className="ep-chip">
+                                                                                {epChip}
+                                                                            </span>
+                                                                        )}
+                                                                        {showBackfillPill && (
                                                                             <button
                                                                                 type="button"
-                                                                                className="warn-btn"
-                                                                                title={t(
-                                                                                    "ov_recent_sync_open_mapping_tip",
-                                                                                )}
+                                                                                className={`bf-standalone-btn${expandedNow ? " open" : ""}`}
+                                                                                data-tip={
+                                                                                    backfillHoverTip ||
+                                                                                    backfillLabel
+                                                                                }
+                                                                                aria-expanded={
+                                                                                    expandedNow
+                                                                                }
                                                                                 onClick={() =>
-                                                                                    onOpenBangumiMapping(
-                                                                                        pill.mappingHint,
+                                                                                    setExpanded(
+                                                                                        (
+                                                                                            prev,
+                                                                                        ) => ({
+                                                                                            ...prev,
+                                                                                            [rec.id]:
+                                                                                                !prev[
+                                                                                                    rec
+                                                                                                        .id
+                                                                                                ],
+                                                                                        }),
                                                                                     )
                                                                                 }
                                                                             >
-                                                                                {t(
-                                                                                    "ov_unmatched_short",
+                                                                                {drawerHasIssue && (
+                                                                                    <span
+                                                                                        className="bf-err-dot"
+                                                                                        aria-hidden="true"
+                                                                                    />
+                                                                                )}
+                                                                                <span>
+                                                                                    {
+                                                                                        backfillLabel
+                                                                                    }
+                                                                                </span>
+                                                                                {drawerEntries.length >
+                                                                                    0 && (
+                                                                                    <ChevronGlyph />
                                                                                 )}
                                                                             </button>
-                                                                        </span>
-                                                                    );
-                                                                }
-                                                                return (
-                                                                    <span
-                                                                        key={key}
-                                                                        className="unmatched-group"
-                                                                    >
-                                                                        {pillEl}
-                                                                        <span
-                                                                            className="bf-badge-err"
-                                                                            title={
-                                                                                localizedReason
-                                                                            }
-                                                                        >
-                                                                            {shortErrorBadge(
-                                                                                localizedReason,
-                                                                            )}
-                                                                        </span>
-                                                                    </span>
-                                                                );
-                                                            }
-
-                                                            const targetName =
-                                                                r.platform === "bangumi"
-                                                                    ? o.target_title ||
-                                                                      baseTitle
-                                                                    : cleanTraktTitle(
-                                                                          o.target_title?.trim() ||
-                                                                              baseTitle,
-                                                                          rec.season_label,
-                                                                      );
-                                                            const epToken = rec.is_movie
-                                                                ? ""
-                                                                : r.platform === "bangumi"
-                                                                  ? o.current_summary?.trim() ||
-                                                                    ""
-                                                                  : formatTraktEpisode(
-                                                                        rec,
-                                                                        o.current_summary ||
-                                                                            "",
-                                                                    );
-                                                            const alreadyNote =
-                                                                o.kind ===
-                                                                "already_watched"
-                                                                    ? t(
-                                                                          "ov_recent_sync_already",
-                                                                      )
-                                                                    : "";
-                                                            const partialReason =
-                                                                o.kind === "partial"
-                                                                    ? localizeSyncReason(
-                                                                          o.reason,
-                                                                          locale,
-                                                                      )
-                                                                    : "";
-
-                                                            const inner = (
-                                                                <>
-                                                                    <span className="mini-cap">
-                                                                        {pIcon}
-                                                                        <span>
-                                                                            {pLabel}
-                                                                        </span>
-                                                                    </span>
-                                                                    <span className="t2-text">
-                                                                        {targetName}
-                                                                        {epToken && (
-                                                                            <>
-                                                                                <span className="t2-sep">
-                                                                                    ·
-                                                                                </span>
-                                                                                <span className="t2-ep">
-                                                                                    {
-                                                                                        epToken
-                                                                                    }
-                                                                                </span>
-                                                                            </>
                                                                         )}
-                                                                        {alreadyNote && (
-                                                                            <>
-                                                                                <span className="t2-sep">
-                                                                                    ·
-                                                                                </span>
-                                                                                <span className="t2-muted-note">
-                                                                                    {
-                                                                                        alreadyNote
-                                                                                    }
-                                                                                </span>
-                                                                            </>
-                                                                        )}
-                                                                    </span>
-                                                                </>
-                                                            );
-
-                                                            const mainLinkUrl =
-                                                                syncPillAction(
-                                                                    r.platform,
-                                                                    o,
-                                                                ).linkUrl;
-                                                            const mainEl = mainLinkUrl ? (
+                                                                    </>
+                                                                )}
+                                                            </div>
+                                                            {diagEligible && (
                                                                 <button
                                                                     type="button"
-                                                                    className={`t2-link${
-                                                                        o.kind ===
-                                                                        "already_watched"
-                                                                            ? " muted"
-                                                                            : ""
-                                                                    }`}
-                                                                    title={
-                                                                        r.platform ===
-                                                                            "bangumi" &&
-                                                                        mainLinkUrl.startsWith(
-                                                                            BGM_SEARCH_PREFIX,
-                                                                        )
-                                                                            ? decodeSearchUrl(
-                                                                                  mainLinkUrl,
+                                                                    className="btn-text hover-diag"
+                                                                    data-tip={
+                                                                        copyingId ===
+                                                                        rec.id
+                                                                            ? t(
+                                                                                  "ov_diag_copied",
                                                                               )
-                                                                            : mainLinkUrl
+                                                                            : t(
+                                                                                  "ov_diag_copy_tip",
+                                                                              )
                                                                     }
                                                                     onClick={() =>
-                                                                        void handleOpenUrl(
-                                                                            mainLinkUrl,
+                                                                        void handleCopyDiagnostic(
+                                                                            rec.id,
                                                                         )
                                                                     }
                                                                 >
-                                                                    {inner}
+                                                                    <CopyGlyph />
+                                                                    {t("ov_diag_copy")}
                                                                 </button>
-                                                            ) : (
-                                                                <span
-                                                                    className={`t2-link is-static${
+                                                            )}
+                                                        </div>
+
+                                                        {!isLocalOnly && (
+                                                            <div
+                                                                className={`tl-targets${
+                                                                    platformColumns ===
+                                                                    "equal"
+                                                                        ? " is-equal"
+                                                                        : ""
+                                                                }`}
+                                                            >
+                                                                {inline.map((r, idx) => {
+                                                                    const pLabel =
+                                                                        platformLabel(
+                                                                            r.platform,
+                                                                        );
+                                                                    const pIcon =
+                                                                        r.platform ===
+                                                                        "bangumi" ? (
+                                                                            <BangumiIcon
+                                                                                size={14}
+                                                                                className="plat-icon"
+                                                                            />
+                                                                        ) : (
+                                                                            <TraktIcon
+                                                                                size={14}
+                                                                                className="plat-icon"
+                                                                            />
+                                                                        );
+                                                                    const key = `${rec.id}-t-${r.platform}-${idx}`;
+                                                                    const colClass =
+                                                                        r.platform ===
+                                                                        "bangumi"
+                                                                            ? "tcol-1"
+                                                                            : "tcol-2";
+                                                                    const o = r.outcome;
+                                                                    if (
+                                                                        o.kind === "no_op"
+                                                                    )
+                                                                        return null;
+
+                                                                    // Failed outcome: unmatched integrates search into
+                                                                    // Bangumi pill and mapping jump into `未匹配` tag.
+                                                                    if (
                                                                         o.kind ===
-                                                                        "already_watched"
-                                                                            ? " muted"
-                                                                            : ""
-                                                                    }`}
-                                                                >
-                                                                    {inner}
-                                                                </span>
-                                                            );
-
-                                                            if (o.kind === "partial") {
-                                                                return (
-                                                                    <span
-                                                                        key={key}
-                                                                        className="unmatched-group"
-                                                                    >
-                                                                        {mainEl}
-                                                                        <span
-                                                                            className="bf-badge-warn"
-                                                                            title={
-                                                                                partialReason
-                                                                            }
-                                                                        >
-                                                                            {t(
-                                                                                "ov_recent_sync_partial",
-                                                                            )}
-                                                                        </span>
-                                                                    </span>
-                                                                );
-                                                            }
-                                                            return (
-                                                                <span
-                                                                    key={key}
-                                                                    style={{
-                                                                        display:
-                                                                            "contents",
-                                                                    }}
-                                                                >
-                                                                    {mainEl}
-                                                                </span>
-                                                            );
-                                                        })}
-                                                    </div>
-                                                )}
-
-                                                {!isLocalOnly &&
-                                                    drawerEntries.length > 0 && (
-                                                        // Collapsed is only
-                                                        // CSS-hidden (0fr /
-                                                        // opacity), so inert +
-                                                        // aria-hidden keep the
-                                                        // drawer's buttons out
-                                                        // of the Tab order and
-                                                        // assistive tech, like
-                                                        // the curtain/trail
-                                                        // sides. Without this,
-                                                        // Tab could focus an
-                                                        // invisible button and
-                                                        // Enter would open
-                                                        // its URL.
-                                                        <div
-                                                            className={`bf-collapse${
-                                                                expandedNow ? " open" : ""
-                                                            }`}
-                                                            aria-hidden={!expandedNow}
-                                                            inert={!expandedNow}
-                                                        >
-                                                            <div className="bf-collapse-inner">
-                                                                <div className="bf-drawer">
-                                                                    {drawerEntries.map(
-                                                                        (entry) => {
-                                                                            const smIcon =
-                                                                                entry.platform ===
-                                                                                "bangumi" ? (
-                                                                                    <BangumiIcon
-                                                                                        size={
-                                                                                            13
-                                                                                        }
-                                                                                        className="plat-icon-sm"
-                                                                                    />
-                                                                                ) : (
-                                                                                    <TraktIcon
-                                                                                        size={
-                                                                                            13
-                                                                                        }
-                                                                                        className="plat-icon-sm"
-                                                                                    />
-                                                                                );
-                                                                            const entryLinkUrl =
-                                                                                entry.pill
-                                                                                    .linkUrl;
-                                                                            const mainAction =
-                                                                                entryLinkUrl
-                                                                                    ? {
-                                                                                          label: entry.name,
-                                                                                          onClick:
-                                                                                              () =>
-                                                                                                  void handleOpenUrl(
-                                                                                                      entryLinkUrl,
-                                                                                                  ),
-                                                                                      }
-                                                                                    : null;
-                                                                            const mappingAction =
-                                                                                entry.pill
-                                                                                    .hasMapping
-                                                                                    ? {
-                                                                                          label: t(
-                                                                                              "ov_unmatched_short",
-                                                                                          ),
-                                                                                          onClick:
-                                                                                              () =>
-                                                                                                  onOpenBangumiMapping(
-                                                                                                      entry
-                                                                                                          .pill
-                                                                                                          .mappingHint,
-                                                                                                  ),
-                                                                                      }
-                                                                                    : null;
-                                                                            const rowLabel =
-                                                                                [
-                                                                                    platformLabel(
-                                                                                        entry.platform,
-                                                                                    ),
-                                                                                    entry.name,
-                                                                                    entry.badge,
-                                                                                    entry.eps,
-                                                                                ]
-                                                                                    .filter(
-                                                                                        Boolean,
-                                                                                    )
-                                                                                    .join(
-                                                                                        " ",
-                                                                                    );
-                                                                            const rowBody =
-                                                                                (
-                                                                                    <>
-                                                                                        <span className="bf-subrow-left">
-                                                                                            {
-                                                                                                smIcon
-                                                                                            }
-                                                                                            <span className="sr-only">
-                                                                                                {platformLabel(
-                                                                                                    entry.platform,
-                                                                                                )}
-                                                                                            </span>
-                                                                                            <span className="bf-subrow-name">
+                                                                        "failed"
+                                                                    ) {
+                                                                        const localizedReason =
+                                                                            localizeSyncReason(
+                                                                                o.reason,
+                                                                                locale,
+                                                                            );
+                                                                        // Link/mapping halves come from the unit-tested
+                                                                        // helper: only https URLs render as buttons, a
+                                                                        // dead subject/search URL falls through to the
+                                                                        // other half, and the mapping jump survives
+                                                                        // beside a static pill when neither links.
+                                                                        const pill =
+                                                                            syncPillAction(
+                                                                                r.platform,
+                                                                                o,
+                                                                            );
+                                                                        if (
+                                                                            pill.hasMapping
+                                                                        ) {
+                                                                            const pillLinkUrl =
+                                                                                pill.linkUrl;
+                                                                            const searchTip =
+                                                                                pill.linkIsSearch
+                                                                                    ? t(
+                                                                                          "ov_search_in_bgm",
+                                                                                          {
+                                                                                              title: baseTitle,
+                                                                                          },
+                                                                                      )
+                                                                                    : undefined;
+                                                                            return (
+                                                                                <span
+                                                                                    key={
+                                                                                        key
+                                                                                    }
+                                                                                    className={`tl-target-item ${colClass}`}
+                                                                                >
+                                                                                    <span className="unmatched-group">
+                                                                                        {pill.linkIsSearch &&
+                                                                                        pillLinkUrl ? (
+                                                                                            <button
+                                                                                                type="button"
+                                                                                                className="cap-search-btn"
+                                                                                                data-tip={
+                                                                                                    searchTip
+                                                                                                }
+                                                                                                onClick={() =>
+                                                                                                    void handleOpenUrl(
+                                                                                                        pillLinkUrl,
+                                                                                                    )
+                                                                                                }
+                                                                                            >
                                                                                                 {
-                                                                                                    entry.name
+                                                                                                    pIcon
+                                                                                                }
+                                                                                                <span>
+                                                                                                    {
+                                                                                                        pLabel
+                                                                                                    }
+                                                                                                </span>
+                                                                                                <SearchGlyph />
+                                                                                            </button>
+                                                                                        ) : pillLinkUrl ? (
+                                                                                            <button
+                                                                                                type="button"
+                                                                                                className="cap-search-btn"
+                                                                                                data-tip={t(
+                                                                                                    "ov_node_open_tip",
+                                                                                                    {
+                                                                                                        server: pLabel,
+                                                                                                    },
+                                                                                                )}
+                                                                                                onClick={() =>
+                                                                                                    void handleOpenUrl(
+                                                                                                        pillLinkUrl,
+                                                                                                    )
+                                                                                                }
+                                                                                            >
+                                                                                                {
+                                                                                                    pIcon
+                                                                                                }
+                                                                                                <span>
+                                                                                                    {
+                                                                                                        pLabel
+                                                                                                    }
+                                                                                                </span>
+                                                                                            </button>
+                                                                                        ) : (
+                                                                                            <span className="mini-cap">
+                                                                                                {
+                                                                                                    pIcon
+                                                                                                }
+                                                                                                <span>
+                                                                                                    {
+                                                                                                        pLabel
+                                                                                                    }
+                                                                                                </span>
+                                                                                            </span>
+                                                                                        )}
+                                                                                        <button
+                                                                                            type="button"
+                                                                                            className="warn-btn"
+                                                                                            data-tip={t(
+                                                                                                "ov_recent_sync_open_mapping_tip",
+                                                                                            )}
+                                                                                            onClick={() =>
+                                                                                                onOpenBangumiMapping(
+                                                                                                    pill.mappingHint,
+                                                                                                )
+                                                                                            }
+                                                                                        >
+                                                                                            {t(
+                                                                                                "ov_unmatched_short",
+                                                                                            )}
+                                                                                        </button>
+                                                                                    </span>
+                                                                                </span>
+                                                                            );
+                                                                        }
+                                                                        const linkTarget =
+                                                                            pill.linkUrl;
+                                                                        return (
+                                                                            <span
+                                                                                key={key}
+                                                                                className={`tl-target-item ${colClass}`}
+                                                                            >
+                                                                                <span className="unmatched-group">
+                                                                                    {linkTarget ? (
+                                                                                        <button
+                                                                                            type="button"
+                                                                                            className="cap-search-btn"
+                                                                                            data-tip={t(
+                                                                                                "ov_node_open_tip",
+                                                                                                {
+                                                                                                    server: pLabel,
+                                                                                                },
+                                                                                            )}
+                                                                                            onClick={() =>
+                                                                                                void handleOpenUrl(
+                                                                                                    linkTarget,
+                                                                                                )
+                                                                                            }
+                                                                                        >
+                                                                                            {
+                                                                                                pIcon
+                                                                                            }
+                                                                                            <span>
+                                                                                                {
+                                                                                                    pLabel
+                                                                                                }
+                                                                                            </span>
+                                                                                        </button>
+                                                                                    ) : (
+                                                                                        <span className="mini-cap">
+                                                                                            {
+                                                                                                pIcon
+                                                                                            }
+                                                                                            <span>
+                                                                                                {
+                                                                                                    pLabel
                                                                                                 }
                                                                                             </span>
                                                                                         </span>
-                                                                                        <span className="bf-subrow-right">
-                                                                                            {entry.badge &&
-                                                                                                !(
-                                                                                                    mainAction &&
-                                                                                                    mappingAction
-                                                                                                ) && (
-                                                                                                    <span
-                                                                                                        className={
-                                                                                                            entry.kind ===
-                                                                                                            "failed"
-                                                                                                                ? "bf-badge-err"
-                                                                                                                : "bf-badge-warn"
-                                                                                                        }
-                                                                                                        title={
-                                                                                                            entry.tip
-                                                                                                        }
-                                                                                                    >
-                                                                                                        {
-                                                                                                            entry.badge
-                                                                                                        }
-                                                                                                    </span>
-                                                                                                )}
-                                                                                            {entry.eps && (
-                                                                                                <span className="bf-subrow-eps">
-                                                                                                    {
-                                                                                                        entry.eps
-                                                                                                    }
-                                                                                                </span>
-                                                                                            )}
-                                                                                        </span>
-                                                                                    </>
-                                                                                );
-                                                                            if (
-                                                                                !mainAction &&
-                                                                                !mappingAction
-                                                                            ) {
-                                                                                return (
+                                                                                    )}
                                                                                     <span
-                                                                                        key={
-                                                                                            entry.key
-                                                                                        }
-                                                                                        className="bf-subrow is-static"
-                                                                                        title={
-                                                                                            entry.tip
+                                                                                        className="bf-badge-err"
+                                                                                        data-tip={
+                                                                                            localizedReason
                                                                                         }
                                                                                     >
+                                                                                        {shortErrorBadge(
+                                                                                            localizedReason,
+                                                                                        )}
+                                                                                    </span>
+                                                                                </span>
+                                                                            </span>
+                                                                        );
+                                                                    }
+
+                                                                    const resolvedTitle =
+                                                                        resolvePlatformTitle(
+                                                                            baseTitle,
+                                                                            o.target_title,
+                                                                            r.platform,
+                                                                            rec.season_label,
+                                                                        );
+                                                                    const targetName =
+                                                                        resolvedTitle.name;
+                                                                    const titleDupe =
+                                                                        resolvedTitle.dupe;
+                                                                    const epToken =
+                                                                        rec.is_movie
+                                                                            ? ""
+                                                                            : r.platform ===
+                                                                                "bangumi"
+                                                                              ? o.current_summary?.trim() ||
+                                                                                ""
+                                                                              : formatTraktEpisode(
+                                                                                    rec,
+                                                                                    o.current_summary ||
+                                                                                        "",
+                                                                                );
+                                                                    const alreadyNote =
+                                                                        o.kind ===
+                                                                        "already_watched"
+                                                                            ? t(
+                                                                                  "ov_recent_sync_already",
+                                                                              )
+                                                                            : "";
+                                                                    const partialReason =
+                                                                        o.kind ===
+                                                                        "partial"
+                                                                            ? localizeSyncReason(
+                                                                                  o.reason,
+                                                                                  locale,
+                                                                              )
+                                                                            : "";
+                                                                    const targetTip = [
+                                                                        pLabel,
+                                                                        titleDupe
+                                                                            ? ""
+                                                                            : targetName,
+                                                                        epToken,
+                                                                        alreadyNote,
+                                                                        partialReason,
+                                                                    ]
+                                                                        .filter(Boolean)
+                                                                        .join(" · ");
+
+                                                                    const inner = (
+                                                                        <>
+                                                                            <span className="mini-cap">
+                                                                                {pIcon}
+                                                                                <span>
+                                                                                    {
+                                                                                        pLabel
+                                                                                    }
+                                                                                </span>
+                                                                            </span>
+                                                                            <span
+                                                                                className={`t2-text${
+                                                                                    titleDupe
+                                                                                        ? " is-dupe"
+                                                                                        : ""
+                                                                                }`}
+                                                                            >
+                                                                                {!titleDupe && (
+                                                                                    <>
+                                                                                        <span className="t2-name">
+                                                                                            {
+                                                                                                targetName
+                                                                                            }
+                                                                                        </span>
+                                                                                        {epToken && (
+                                                                                            <span className="t2-sep">
+                                                                                                ·
+                                                                                            </span>
+                                                                                        )}
+                                                                                    </>
+                                                                                )}
+                                                                                {epToken && (
+                                                                                    <span className="t2-ep">
                                                                                         {
-                                                                                            rowBody
+                                                                                            epToken
                                                                                         }
                                                                                     </span>
-                                                                                );
-                                                                            }
-                                                                            if (
-                                                                                mainAction &&
-                                                                                mappingAction
-                                                                            ) {
-                                                                                return (
+                                                                                )}
+                                                                                {alreadyNote && (
+                                                                                    <>
+                                                                                        {(epToken ||
+                                                                                            !titleDupe) && (
+                                                                                            <span className="t2-sep">
+                                                                                                ·
+                                                                                            </span>
+                                                                                        )}
+                                                                                        <span className="t2-muted-note">
+                                                                                            {
+                                                                                                alreadyNote
+                                                                                            }
+                                                                                        </span>
+                                                                                    </>
+                                                                                )}
+                                                                            </span>
+                                                                        </>
+                                                                    );
+
+                                                                    const mainLinkUrl =
+                                                                        syncPillAction(
+                                                                            r.platform,
+                                                                            o,
+                                                                        ).linkUrl;
+                                                                    const mainEl =
+                                                                        mainLinkUrl ? (
+                                                                            <button
+                                                                                type="button"
+                                                                                className={`t2-link${
+                                                                                    o.kind ===
+                                                                                    "already_watched"
+                                                                                        ? " muted"
+                                                                                        : ""
+                                                                                }`}
+                                                                                data-tip={
+                                                                                    targetTip
+                                                                                }
+                                                                                onClick={() =>
+                                                                                    void handleOpenUrl(
+                                                                                        mainLinkUrl,
+                                                                                    )
+                                                                                }
+                                                                            >
+                                                                                {inner}
+                                                                            </button>
+                                                                        ) : (
+                                                                            <span
+                                                                                className={`t2-link is-static${
+                                                                                    o.kind ===
+                                                                                    "already_watched"
+                                                                                        ? " muted"
+                                                                                        : ""
+                                                                                }`}
+                                                                                data-tip={
+                                                                                    targetTip
+                                                                                }
+                                                                            >
+                                                                                {inner}
+                                                                            </span>
+                                                                        );
+
+                                                                    if (
+                                                                        o.kind ===
+                                                                        "partial"
+                                                                    ) {
+                                                                        return (
+                                                                            <span
+                                                                                key={key}
+                                                                                className={`tl-target-item ${colClass}`}
+                                                                            >
+                                                                                <span className="unmatched-group">
+                                                                                    {
+                                                                                        mainEl
+                                                                                    }
                                                                                     <span
-                                                                                        key={
-                                                                                            entry.key
-                                                                                        }
-                                                                                        className="bf-subrow bf-subrow-dual"
-                                                                                        title={
-                                                                                            entry.tip ||
-                                                                                            (entry
-                                                                                                .pill
-                                                                                                .linkIsSearch &&
-                                                                                            entryLinkUrl
-                                                                                                ? decodeSearchUrl(
-                                                                                                      entryLinkUrl,
-                                                                                                  )
-                                                                                                : undefined)
+                                                                                        className="bf-badge-warn"
+                                                                                        data-tip={
+                                                                                            partialReason
                                                                                         }
                                                                                     >
+                                                                                        {t(
+                                                                                            "ov_recent_sync_partial",
+                                                                                        )}
+                                                                                    </span>
+                                                                                </span>
+                                                                            </span>
+                                                                        );
+                                                                    }
+                                                                    return (
+                                                                        <span
+                                                                            key={key}
+                                                                            className={`tl-target-item ${colClass}`}
+                                                                        >
+                                                                            {mainEl}
+                                                                        </span>
+                                                                    );
+                                                                })}
+                                                            </div>
+                                                        )}
+
+                                                        {!isLocalOnly &&
+                                                            drawerEntries.length > 0 && (
+                                                                <div
+                                                                    className={`bf-collapse${
+                                                                        expandedNow
+                                                                            ? " open"
+                                                                            : ""
+                                                                    }`}
+                                                                    aria-hidden={
+                                                                        !expandedNow
+                                                                    }
+                                                                    inert={!expandedNow}
+                                                                >
+                                                                    <div className="bf-collapse-inner">
+                                                                        <div className="bf-drawer">
+                                                                            {drawerEntries.map(
+                                                                                (
+                                                                                    entry,
+                                                                                ) => {
+                                                                                    const smIcon =
+                                                                                        entry.platform ===
+                                                                                        "bangumi" ? (
+                                                                                            <BangumiIcon
+                                                                                                size={
+                                                                                                    13
+                                                                                                }
+                                                                                                className="plat-icon-sm"
+                                                                                            />
+                                                                                        ) : (
+                                                                                            <TraktIcon
+                                                                                                size={
+                                                                                                    13
+                                                                                                }
+                                                                                                className="plat-icon-sm"
+                                                                                            />
+                                                                                        );
+                                                                                    const entryLinkUrl =
+                                                                                        entry
+                                                                                            .pill
+                                                                                            .linkUrl;
+                                                                                    const mainAction =
+                                                                                        entryLinkUrl
+                                                                                            ? {
+                                                                                                  label: entry.name,
+                                                                                                  onClick:
+                                                                                                      () =>
+                                                                                                          void handleOpenUrl(
+                                                                                                              entryLinkUrl,
+                                                                                                          ),
+                                                                                              }
+                                                                                            : null;
+                                                                                    const mappingAction =
+                                                                                        entry
+                                                                                            .pill
+                                                                                            .hasMapping
+                                                                                            ? {
+                                                                                                  label: t(
+                                                                                                      "ov_unmatched_short",
+                                                                                                  ),
+                                                                                                  onClick:
+                                                                                                      () =>
+                                                                                                          onOpenBangumiMapping(
+                                                                                                              entry
+                                                                                                                  .pill
+                                                                                                                  .mappingHint,
+                                                                                                          ),
+                                                                                              }
+                                                                                            : null;
+                                                                                    const rowLabel =
+                                                                                        [
+                                                                                            platformLabel(
+                                                                                                entry.platform,
+                                                                                            ),
+                                                                                            entry.name,
+                                                                                            entry.badge,
+                                                                                            entry.eps,
+                                                                                        ]
+                                                                                            .filter(
+                                                                                                Boolean,
+                                                                                            )
+                                                                                            .join(
+                                                                                                " ",
+                                                                                            );
+                                                                                    const rowBody =
+                                                                                        (
+                                                                                            <>
+                                                                                                <span className="bf-subrow-left">
+                                                                                                    {
+                                                                                                        smIcon
+                                                                                                    }
+                                                                                                    {!entry.dupe && (
+                                                                                                        <span className="sr-only">
+                                                                                                            {platformLabel(
+                                                                                                                entry.platform,
+                                                                                                            )}
+                                                                                                        </span>
+                                                                                                    )}
+                                                                                                    {entry.dupe ? (
+                                                                                                        <span className="bf-subrow-plat">
+                                                                                                            {platformLabel(
+                                                                                                                entry.platform,
+                                                                                                            )}
+                                                                                                        </span>
+                                                                                                    ) : (
+                                                                                                        <span className="bf-subrow-name">
+                                                                                                            {
+                                                                                                                entry.name
+                                                                                                            }
+                                                                                                        </span>
+                                                                                                    )}
+                                                                                                </span>
+                                                                                                <span className="bf-subrow-right">
+                                                                                                    {entry.badge &&
+                                                                                                        !(
+                                                                                                            mainAction &&
+                                                                                                            mappingAction
+                                                                                                        ) && (
+                                                                                                            <span
+                                                                                                                className={
+                                                                                                                    entry.kind ===
+                                                                                                                    "failed"
+                                                                                                                        ? "bf-badge-err"
+                                                                                                                        : "bf-badge-warn"
+                                                                                                                }
+                                                                                                                data-tip={
+                                                                                                                    entry.tip ||
+                                                                                                                    undefined
+                                                                                                                }
+                                                                                                            >
+                                                                                                                {
+                                                                                                                    entry.badge
+                                                                                                                }
+                                                                                                            </span>
+                                                                                                        )}
+                                                                                                    {entry.eps && (
+                                                                                                        <span className="bf-subrow-eps">
+                                                                                                            {
+                                                                                                                entry.eps
+                                                                                                            }
+                                                                                                        </span>
+                                                                                                    )}
+                                                                                                </span>
+                                                                                            </>
+                                                                                        );
+                                                                                    if (
+                                                                                        !mainAction &&
+                                                                                        !mappingAction
+                                                                                    ) {
+                                                                                        return (
+                                                                                            <span
+                                                                                                key={
+                                                                                                    entry.key
+                                                                                                }
+                                                                                                className="bf-subrow is-static"
+                                                                                                tabIndex={
+                                                                                                    0
+                                                                                                }
+                                                                                                data-tip={
+                                                                                                    entry.tip ||
+                                                                                                    rowLabel
+                                                                                                }
+                                                                                            >
+                                                                                                {
+                                                                                                    rowBody
+                                                                                                }
+                                                                                            </span>
+                                                                                        );
+                                                                                    }
+                                                                                    if (
+                                                                                        mainAction &&
+                                                                                        mappingAction
+                                                                                    ) {
+                                                                                        return (
+                                                                                            <span
+                                                                                                key={
+                                                                                                    entry.key
+                                                                                                }
+                                                                                                className="bf-subrow bf-subrow-dual"
+                                                                                                data-tip={
+                                                                                                    entry.tip ||
+                                                                                                    (entryLinkUrl
+                                                                                                        ? entry
+                                                                                                              .pill
+                                                                                                              .linkIsSearch
+                                                                                                            ? t(
+                                                                                                                  "ov_search_in_bgm",
+                                                                                                                  {
+                                                                                                                      title: entry.name,
+                                                                                                                  },
+                                                                                                              )
+                                                                                                            : t(
+                                                                                                                  "ov_node_open_tip",
+                                                                                                                  {
+                                                                                                                      server: platformLabel(
+                                                                                                                          entry.platform,
+                                                                                                                      ),
+                                                                                                                  },
+                                                                                                              )
+                                                                                                        : rowLabel)
+                                                                                                }
+                                                                                            >
+                                                                                                <button
+                                                                                                    type="button"
+                                                                                                    className="bf-subrow-action"
+                                                                                                    aria-label={
+                                                                                                        rowLabel
+                                                                                                    }
+                                                                                                    onClick={
+                                                                                                        mainAction.onClick
+                                                                                                    }
+                                                                                                >
+                                                                                                    {
+                                                                                                        rowBody
+                                                                                                    }
+                                                                                                </button>
+                                                                                                <button
+                                                                                                    type="button"
+                                                                                                    className="bf-badge-err bf-subrow-map"
+                                                                                                    aria-label={`${platformLabel(
+                                                                                                        entry.platform,
+                                                                                                    )} ${t(
+                                                                                                        "ov_recent_sync_open_mapping_tip",
+                                                                                                    )}`}
+                                                                                                    onClick={
+                                                                                                        mappingAction.onClick
+                                                                                                    }
+                                                                                                >
+                                                                                                    {
+                                                                                                        mappingAction.label
+                                                                                                    }
+                                                                                                </button>
+                                                                                            </span>
+                                                                                        );
+                                                                                    }
+                                                                                    const action =
+                                                                                        mainAction ??
+                                                                                        mappingAction;
+                                                                                    if (
+                                                                                        !action
+                                                                                    ) {
+                                                                                        return null;
+                                                                                    }
+                                                                                    return (
                                                                                         <button
+                                                                                            key={
+                                                                                                entry.key
+                                                                                            }
                                                                                             type="button"
-                                                                                            className="bf-subrow-action"
+                                                                                            className="bf-subrow"
+                                                                                            data-tip={
+                                                                                                entry.tip ||
+                                                                                                (entryLinkUrl
+                                                                                                    ? entry
+                                                                                                          .pill
+                                                                                                          .linkIsSearch
+                                                                                                        ? t(
+                                                                                                              "ov_search_in_bgm",
+                                                                                                              {
+                                                                                                                  title: entry.name,
+                                                                                                              },
+                                                                                                          )
+                                                                                                        : t(
+                                                                                                              "ov_node_open_tip",
+                                                                                                              {
+                                                                                                                  server: platformLabel(
+                                                                                                                      entry.platform,
+                                                                                                                  ),
+                                                                                                              },
+                                                                                                          )
+                                                                                                    : rowLabel)
+                                                                                            }
                                                                                             aria-label={
                                                                                                 rowLabel
                                                                                             }
                                                                                             onClick={
-                                                                                                mainAction.onClick
+                                                                                                action.onClick
                                                                                             }
                                                                                         >
                                                                                             {
                                                                                                 rowBody
                                                                                             }
                                                                                         </button>
-                                                                                        <button
-                                                                                            type="button"
-                                                                                            className="bf-badge-err bf-subrow-map"
-                                                                                            aria-label={`${platformLabel(
-                                                                                                entry.platform,
-                                                                                            )} ${t(
-                                                                                                "ov_recent_sync_open_mapping_tip",
-                                                                                            )}`}
-                                                                                            onClick={
-                                                                                                mappingAction.onClick
-                                                                                            }
-                                                                                        >
-                                                                                            {
-                                                                                                mappingAction.label
-                                                                                            }
-                                                                                        </button>
-                                                                                    </span>
-                                                                                );
-                                                                            }
-                                                                            const action =
-                                                                                mainAction ??
-                                                                                mappingAction;
-                                                                            if (!action) {
-                                                                                return null;
-                                                                            }
-                                                                            return (
-                                                                                <button
-                                                                                    key={
-                                                                                        entry.key
-                                                                                    }
-                                                                                    type="button"
-                                                                                    className="bf-subrow"
-                                                                                    title={
-                                                                                        entry.tip ||
-                                                                                        (entryLinkUrl
-                                                                                            ? entry
-                                                                                                  .pill
-                                                                                                  .linkIsSearch
-                                                                                                ? decodeSearchUrl(
-                                                                                                      entryLinkUrl,
-                                                                                                  )
-                                                                                                : entryLinkUrl
-                                                                                            : undefined)
-                                                                                    }
-                                                                                    aria-label={
-                                                                                        rowLabel
-                                                                                    }
-                                                                                    onClick={
-                                                                                        action.onClick
-                                                                                    }
-                                                                                >
-                                                                                    {
-                                                                                        rowBody
-                                                                                    }
-                                                                                </button>
-                                                                            );
-                                                                        },
-                                                                    )}
+                                                                                    );
+                                                                                },
+                                                                            )}
+                                                                        </div>
+                                                                    </div>
                                                                 </div>
-                                                            </div>
-                                                        </div>
-                                                    )}
-                                            </div>
-                                        </div>
-                                    );
-                                })}
-                            </div>
-                        ))}
-
-                        {activeTip && (
-                            <TimelineTooltip
-                                anchor={activeTip.row}
-                                primary={activeTip.primary}
-                            />
-                        )}
+                                                            )}
+                                                    </div>
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+                            );
+                        })}
                     </div>
                 </div>
             </section>
@@ -2739,7 +3388,6 @@ export default function Overview({
                 type="button"
                 className="curtain-pull"
                 aria-label={t("ov_home_curtain_pull")}
-                title={t("ov_home_curtain_pull")}
                 aria-hidden={!isOpen || !recordsExist}
                 disabled={!isOpen || !recordsExist}
                 tabIndex={isOpen && recordsExist ? undefined : -1}

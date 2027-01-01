@@ -18,7 +18,8 @@ export const he: typeof zhCN = {
     ov_recent_sync_multi_bgm: "{count} רשומות Bangumi",
     ov_recent_sync_movie: "סרט",
     ov_recent_sync_backfill_eps: "הושלמו {range}",
-    ov_recent_sync_plus_eps: "+{count} פרקים",
+    ov_recent_sync_plus_eps: "הושלמו {count} פרקים",
+    ov_recent_sync_plus_eps_one: "הושלם {count} פרק",
     sys_notifications: "התראות",
     sys_sync_notify_mode: "התראות תוצאת סנכרון",
     sys_sync_notify_mode_desc:
@@ -419,8 +420,9 @@ export const he: typeof zhCN = {
     ov_update_completed: "עודכן ל-{version}",
     ov_update_in_progress: "עדכון כבר מתבצע",
     sys_privacy: "פרטיות",
-    sys_no_progress: "בטל דיווח התקדמות",
-    sys_no_progress_desc: "אל תדווח על התקדמות הפעלה לשרת Emby/Jellyfin",
+    sys_no_progress: "בטל דיווח התקדמות בזמן אמת",
+    sys_no_progress_desc:
+        "לא נשלחות פעימות התקדמות ל-Emby/Jellyfin בזמן הניגון; ביציאה נדווח המיקום הסופי אם הוא מתחת לסף ההשלמה, אחרת הפריט מסומן כנצפה",
     sys_brand_logo: "הצג אזור מותג",
     sys_brand_logo_desc:
         "כאשר כבוי, שם המותג שלצד סמל Kiseki בסרגל העליון מוסתר; הסמל עצמו נשאר מתג השירות המקומי",
@@ -469,6 +471,7 @@ export const he: typeof zhCN = {
     logs_empty: "ממתין לפלט יומן…",
     logs_no_mpv: "יומן mpv לא נמצא — לחץ 'בחר יומן mpv' לטעינה",
     logs_lines: "שורות",
+    logs_lines_one: "שורה",
     logs_loading_older: "טוען יומנים ישנים יותר…",
     logs_scroll_older: "גלול למעלה לטעינת יומנים ישנים יותר",
     logs_open_folder: "פתח תיקיית יומנים",
@@ -620,7 +623,9 @@ export const he: typeof zhCN = {
     trakt_status_error: "Something went wrong during authorization",
 
     // Settings polish
-    field_reveal: "Show / hide",
+    field_show: "Show",
+    field_hide: "Hide",
+    close_label: "Close",
     tag_expand_more: "+{count} ▾",
     tag_collapse: "Collapse ▴",
     bgm_test_short: "Test",
@@ -658,8 +663,11 @@ export const he: typeof zhCN = {
     vp_filter_empty: "Not configured",
     vp_filter_edit: "Edit rule",
     unit_eps: "eps",
+    unit_eps_one: "ep",
     unit_items: "items",
+    unit_items_one: "item",
     unit_files: "files",
+    unit_files_one: "file",
     trakt_limit_hint:
         "If Trakt says you hit the connected-apps limit, revoke an old app under Trakt Connected Apps and try again.",
     ov_addr_copied: "Copied {addr}",
@@ -670,4 +678,29 @@ export const he: typeof zhCN = {
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",
+
+    // Navigation shell, timeline polish & appearance options
+    sys_nav_layout: "פריסת הניווט",
+    sys_nav_layout_desc: "סרגל עליון כברירת מחדל, או סרגל צד של מסוף מתקפל",
+    sys_nav_layout_topbar: "סרגל עליון",
+    sys_nav_layout_console: "מסוף · מתקפל",
+    sys_platform_columns: "עמודות פלטפורמה",
+    sys_platform_columns_desc:
+        "זרימה קומפקטית בשורה כברירת מחדל, או עמודות קבועות לפי Bangumi / Trakt",
+    sys_platform_columns_compact: "קומפקטי",
+    sys_platform_columns_equal: "עמודות שוות",
+    sys_air_depth: "עומק אווירי",
+    sys_air_depth_desc: "היילייט עליון ניטרלי ואווירה תחתונה עדינה",
+    side_collapse: "כווץ סרגל צד",
+    side_expand: "הרחב סרגל צד",
+    ov_day_meta: "{date} · {count} פריטים",
+    ov_day_meta_one: "{date} · {count} פריט",
+    ov_day_count: "{count} פריטים",
+    ov_day_count_one: "{count} פריט",
+    ov_day_fail_count: "{count} נכשלו",
+    ov_day_fail_jump_tip: "קפוץ לרשומות הכושלות של היום",
+    ov_today_digest: "היום",
+    ov_today_tick_failed: "הסנכרון נכשל",
+    ov_recent_sync_extra_items: "הושלמו {count} פריטים",
+    ov_recent_sync_extra_items_one: "הושלם {count} פריט",
 };

@@ -18,7 +18,8 @@ export const ko: typeof zhCN = {
     ov_recent_sync_multi_bgm: "Bangumi 항목 {count}개",
     ov_recent_sync_movie: "영화",
     ov_recent_sync_backfill_eps: "보충 {range}",
-    ov_recent_sync_plus_eps: "+{count}화",
+    ov_recent_sync_plus_eps: "보충 {count}화",
+    ov_recent_sync_plus_eps_one: "보충 {count}화",
     sys_notifications: "알림",
     sys_sync_notify_mode: "동기화 결과 알림",
     sys_sync_notify_mode_desc:
@@ -424,8 +425,9 @@ export const ko: typeof zhCN = {
     ov_update_completed: "{version}(으)로 업데이트했습니다",
     ov_update_in_progress: "업데이트가 이미 진행 중입니다",
     sys_privacy: "개인정보",
-    sys_no_progress: "진행률 보고 비활성화",
-    sys_no_progress_desc: "Emby/Jellyfin 서버에 재생 진행률을 보고하지 않습니다",
+    sys_no_progress: "실시간 진행률 보고 비활성화",
+    sys_no_progress_desc:
+        "재생 중 Emby/Jellyfin에 진행률 하트비트를 보내지 않습니다. 종료 시 완료 기준 미만이면 최종 위치를 보고하고, 기준에 도달하면 시청 완료로 표시합니다",
     sys_brand_logo: "브랜드 영역 표시",
     sys_brand_logo_desc:
         "끄면 상단 바의 Kiseki 아이콘 옆 브랜드 이름 텍스트를 숨깁니다. 아이콘 자체는 로컬 서비스 토글 버튼입니다",
@@ -476,6 +478,7 @@ export const ko: typeof zhCN = {
     logs_empty: "로그 출력을 기다리는 중…",
     logs_no_mpv: 'mpv 로그를 찾을 수 없습니다 — "mpv 로그 선택"을 클릭하여 불러오세요',
     logs_lines: "줄",
+    logs_lines_one: "줄",
     logs_loading_older: "이전 로그를 불러오는 중…",
     logs_scroll_older: "위로 스크롤하여 이전 로그를 불러오세요",
     logs_open_folder: "로그 폴더 열기",
@@ -628,7 +631,9 @@ export const ko: typeof zhCN = {
     trakt_status_error: "Something went wrong during authorization",
 
     // Settings polish
-    field_reveal: "Show / hide",
+    field_show: "Show",
+    field_hide: "Hide",
+    close_label: "Close",
     tag_expand_more: "+{count} ▾",
     tag_collapse: "Collapse ▴",
     bgm_test_short: "Test",
@@ -666,8 +671,11 @@ export const ko: typeof zhCN = {
     vp_filter_empty: "Not configured",
     vp_filter_edit: "Edit rule",
     unit_eps: "eps",
+    unit_eps_one: "ep",
     unit_items: "items",
+    unit_items_one: "item",
     unit_files: "files",
+    unit_files_one: "file",
     trakt_limit_hint:
         "If Trakt says you hit the connected-apps limit, revoke an old app under Trakt Connected Apps and try again.",
     ov_addr_copied: "Copied {addr}",
@@ -678,4 +686,29 @@ export const ko: typeof zhCN = {
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",
+
+    // Navigation shell, timeline polish & appearance options
+    sys_nav_layout: "내비게이션 레이아웃",
+    sys_nav_layout_desc: "기본은 상단 바, 또는 접을 수 있는 콘솔 사이드바",
+    sys_nav_layout_topbar: "상단 바",
+    sys_nav_layout_console: "콘솔 · 접기 가능",
+    sys_platform_columns: "플랫폼 열",
+    sys_platform_columns_desc:
+        "기본은 촘촘한 인라인 배치, 또는 Bangumi / Trakt 기준으로 정렬된 고정 열",
+    sys_platform_columns_compact: "컴팩트",
+    sys_platform_columns_equal: "동일 너비 열",
+    sys_air_depth: "공기 깊이",
+    sys_air_depth_desc: "중립적인 상단 강조와 은은한 하단 분위기",
+    side_collapse: "사이드바 접기",
+    side_expand: "사이드바 펼치기",
+    ov_day_meta: "{date} · {count}개 항목",
+    ov_day_meta_one: "{date} · {count}개 항목",
+    ov_day_count: "{count}개 항목",
+    ov_day_count_one: "{count}개 항목",
+    ov_day_fail_count: "{count}개 실패",
+    ov_day_fail_jump_tip: "오늘의 실패 기록으로 이동",
+    ov_today_digest: "오늘",
+    ov_today_tick_failed: "동기화 실패",
+    ov_recent_sync_extra_items: "{count}개 항목 보충",
+    ov_recent_sync_extra_items_one: "{count}개 항목 보충",
 };

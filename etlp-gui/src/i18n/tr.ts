@@ -18,7 +18,8 @@ export const tr: typeof zhCN = {
     ov_recent_sync_multi_bgm: "{count} Bangumi kaydı",
     ov_recent_sync_movie: "Film",
     ov_recent_sync_backfill_eps: "Tamamlanan {range}",
-    ov_recent_sync_plus_eps: "+{count} böl.",
+    ov_recent_sync_plus_eps: "Tamamlanan {count} böl.",
+    ov_recent_sync_plus_eps_one: "Tamamlanan {count} böl.",
     sys_notifications: "Bildirimler",
     sys_sync_notify_mode: "Eşitleme Sonucu Bildirimleri",
     sys_sync_notify_mode_desc:
@@ -432,8 +433,9 @@ export const tr: typeof zhCN = {
     ov_update_completed: "{version} sürümüne güncellendi",
     ov_update_in_progress: "Güncelleme zaten devam ediyor",
     sys_privacy: "Gizlilik",
-    sys_no_progress: "İlerleme Raporlamayı Devre Dışı Bırak",
-    sys_no_progress_desc: "Oynatma ilerlemesini Emby/Jellyfin sunucusuna bildirme",
+    sys_no_progress: "Gerçek Zamanlı İlerleme Raporlamayı Kapat",
+    sys_no_progress_desc:
+        "Oynatma sırasında Emby/Jellyfin'e ilerleme sinyali gönderilmez; çıkışta tamamlanma eşiğinin altındaysa son konum bildirilir, aksi halde öğe izlendi olarak işaretlenir",
     sys_brand_logo: "Marka alanını göster",
     sys_brand_logo_desc:
         "Üst çubuktaki Kiseki simgesinin yanındaki marka adı metnini gizler; simgenin kendisi yerel hizmet düğmesi olarak kalır",
@@ -485,6 +487,7 @@ export const tr: typeof zhCN = {
     logs_empty: "Günlük çıktısı bekleniyor…",
     logs_no_mpv: "mpv günlüğü bulunamadı — yüklemek için 'mpv Günlüğü Seç'e tıklayın",
     logs_lines: "satır",
+    logs_lines_one: "satır",
     logs_loading_older: "Eski günlükler yükleniyor…",
     logs_scroll_older: "Eski günlükleri yüklemek için yukarı kaydırın",
     logs_open_folder: "Günlük Klasörünü Aç",
@@ -637,7 +640,9 @@ export const tr: typeof zhCN = {
     trakt_status_error: "Something went wrong during authorization",
 
     // Settings polish
-    field_reveal: "Show / hide",
+    field_show: "Show",
+    field_hide: "Hide",
+    close_label: "Close",
     tag_expand_more: "+{count} ▾",
     tag_collapse: "Collapse ▴",
     bgm_test_short: "Test",
@@ -675,8 +680,11 @@ export const tr: typeof zhCN = {
     vp_filter_empty: "Not configured",
     vp_filter_edit: "Edit rule",
     unit_eps: "eps",
+    unit_eps_one: "ep",
     unit_items: "items",
+    unit_items_one: "item",
     unit_files: "files",
+    unit_files_one: "file",
     trakt_limit_hint:
         "If Trakt says you hit the connected-apps limit, revoke an old app under Trakt Connected Apps and try again.",
     ov_addr_copied: "Copied {addr}",
@@ -687,4 +695,30 @@ export const tr: typeof zhCN = {
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",
+
+    // Navigation shell, timeline polish & appearance options
+    sys_nav_layout: "Gezinme Yerleşimi",
+    sys_nav_layout_desc:
+        "Varsayılan olarak üst çubuk veya daraltılabilir konsol kenar çubuğu",
+    sys_nav_layout_topbar: "Üst çubuk",
+    sys_nav_layout_console: "Konsol · daraltılabilir",
+    sys_platform_columns: "Platform Sütunları",
+    sys_platform_columns_desc:
+        "Varsayılan olarak kompakt satır içi akış veya Bangumi / Trakt'a göre hizalanmış sabit sütunlar",
+    sys_platform_columns_compact: "Kompakt",
+    sys_platform_columns_equal: "Eşit sütunlar",
+    sys_air_depth: "Hava Derinliği",
+    sys_air_depth_desc: "Nötr üst vurgu ve hafif alt atmosfer",
+    side_collapse: "Kenar çubuğunu daralt",
+    side_expand: "Kenar çubuğunu genişlet",
+    ov_day_meta: "{date} · {count} öğe",
+    ov_day_meta_one: "{date} · {count} öğe",
+    ov_day_count: "{count} öğe",
+    ov_day_count_one: "{count} öğe",
+    ov_day_fail_count: "{count} başarısız",
+    ov_day_fail_jump_tip: "Bugünün başarısız kayıtlarına atla",
+    ov_today_digest: "Bugün",
+    ov_today_tick_failed: "Senkronizasyon başarısız",
+    ov_recent_sync_extra_items: "Tamamlanan {count} öğe",
+    ov_recent_sync_extra_items_one: "Tamamlanan {count} öğe",
 };

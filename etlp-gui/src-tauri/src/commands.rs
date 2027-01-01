@@ -63,6 +63,32 @@ fn err_icon_too_small(width: u32, height: u32) -> String {
     format!("ICON_TOO_SMALL:{width}x{height}")
 }
 
+/// Start a native window move from a JS drag gesture.
+///
+/// Tauri's `startDragging()` dispatches asynchronously; a quick click can
+/// release the left button before the move loop begins, leaving tao's Windows
+/// `dragging` state latched or sticking the window to the cursor (tao
+/// #1470/#1472). This command runs in the IPC handler and re-checks the live
+/// button state immediately before delegating to Tauri's native drag path, so
+/// a press that already released is ignored while a held drag starts normally.
+#[tauri::command]
+pub fn start_window_drag(window: tauri::WebviewWindow) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_LBUTTON,
+        };
+
+        let pressed = unsafe {
+            (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
+        };
+        if !pressed {
+            return Ok(());
+        }
+    }
+    window.start_dragging().map_err(|e| e.to_string())
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CustomIconInfo {
     pub data_url: String,
@@ -232,7 +258,8 @@ fn truncate_log_file_with_diagnostics(
 // Portable, `%LOCALAPPDATA%\kiseki` installed — always persisted, with
 // the in-memory / Overview list capped at the newest
 // [`SYNC_HISTORY_MAX`] records. There are no `[gui]` persistence or
-// retention controls and no paged Overview API. The store mutex is the
+// retention controls. The store
+// mutex is the
 // disk lock: appends and clears hold it across the in-memory update
 // (lock order always store → history), so a clear can never be
 // overtaken by an in-flight batch resurrecting records in either place.

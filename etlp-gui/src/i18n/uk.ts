@@ -19,7 +19,8 @@ export const uk: typeof zhCN = {
     ov_recent_sync_multi_bgm: "{count} записів Bangumi",
     ov_recent_sync_movie: "Фільм",
     ov_recent_sync_backfill_eps: "Доповнено {range}",
-    ov_recent_sync_plus_eps: "+{count} сер.",
+    ov_recent_sync_plus_eps: "Доповнено {count} сер.",
+    ov_recent_sync_plus_eps_one: "Доповнено {count} сер.",
     sys_notifications: "Сповіщення",
     sys_sync_notify_mode: "Сповіщення про результати синхронізації",
     sys_sync_notify_mode_desc:
@@ -437,8 +438,9 @@ export const uk: typeof zhCN = {
     ov_update_completed: "Оновлено до {version}",
     ov_update_in_progress: "Оновлення вже виконується",
     sys_privacy: "Конфіденційність",
-    sys_no_progress: "Вимкнути звіт про прогрес",
-    sys_no_progress_desc: "Не повідомляти про прогрес відтворення серверу Emby/Jellyfin",
+    sys_no_progress: "Вимкнути звіт про прогрес у реальному часі",
+    sys_no_progress_desc:
+        "Під час відтворення прогрес-оновлення не надсилаються до Emby/Jellyfin; під час виходу звітується кінцева позиція, якщо не досягнуто порогу завершення, інакше елемент позначається як переглянутий",
     sys_brand_logo: "Показувати область бренду",
     sys_brand_logo_desc:
         "Приховує назву бренду поруч зі значком Kiseki у верхній панелі; сам значок залишається кнопкою локального сервісу",
@@ -492,6 +494,7 @@ export const uk: typeof zhCN = {
     logs_no_mpv:
         "Журнал mpv не знайдено — натисніть «Вибрати журнал mpv», щоб завантажити",
     logs_lines: "рядків",
+    logs_lines_one: "рядок",
     logs_loading_older: "Завантаження старіших журналів…",
     logs_scroll_older: "Прокрутіть угору, щоб завантажити старіші журнали",
     logs_open_folder: "Відкрити теку журналів",
@@ -644,7 +647,9 @@ export const uk: typeof zhCN = {
     trakt_status_error: "Something went wrong during authorization",
 
     // Settings polish
-    field_reveal: "Show / hide",
+    field_show: "Show",
+    field_hide: "Hide",
+    close_label: "Close",
     tag_expand_more: "+{count} ▾",
     tag_collapse: "Collapse ▴",
     bgm_test_short: "Test",
@@ -682,8 +687,11 @@ export const uk: typeof zhCN = {
     vp_filter_empty: "Not configured",
     vp_filter_edit: "Edit rule",
     unit_eps: "eps",
+    unit_eps_one: "ep",
     unit_items: "items",
+    unit_items_one: "item",
     unit_files: "files",
+    unit_files_one: "file",
     trakt_limit_hint:
         "If Trakt says you hit the connected-apps limit, revoke an old app under Trakt Connected Apps and try again.",
     ov_addr_copied: "Copied {addr}",
@@ -694,4 +702,30 @@ export const uk: typeof zhCN = {
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",
+
+    // Navigation shell, timeline polish & appearance options
+    sys_nav_layout: "Розташування навігації",
+    sys_nav_layout_desc:
+        "За замовчуванням верхня панель або згортувана бічна панель консолі",
+    sys_nav_layout_topbar: "Верхня панель",
+    sys_nav_layout_console: "Консоль · згортувана",
+    sys_platform_columns: "Колонки платформ",
+    sys_platform_columns_desc:
+        "За замовчуванням компактний потік у рядку або фіксовані колонки з вирівнюванням за Bangumi / Trakt",
+    sys_platform_columns_compact: "Компактний",
+    sys_platform_columns_equal: "Рівні колонки",
+    sys_air_depth: "Глибина повітря",
+    sys_air_depth_desc: "Нейтральний верхній блиск і ледь помітна нижня атмосфера",
+    side_collapse: "Згорнути бічну панель",
+    side_expand: "Розгорнути бічну панель",
+    ov_day_meta: "{date} · {count} елементів",
+    ov_day_meta_one: "{date} · {count} елемент",
+    ov_day_count: "{count} елементів",
+    ov_day_count_one: "{count} елемент",
+    ov_day_fail_count: "{count} з помилкою",
+    ov_day_fail_jump_tip: "Перейти до сьогоднішніх невдалих записів",
+    ov_today_digest: "Сьогодні",
+    ov_today_tick_failed: "Синхронізація не вдалася",
+    ov_recent_sync_extra_items: "Доповнено {count} елементів",
+    ov_recent_sync_extra_items_one: "Доповнено {count} елемент",
 };

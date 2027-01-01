@@ -19,7 +19,8 @@ export const fr: typeof zhCN = {
     ov_recent_sync_multi_bgm: "{count} fiches Bangumi",
     ov_recent_sync_movie: "Film",
     ov_recent_sync_backfill_eps: "Complété {range}",
-    ov_recent_sync_plus_eps: "+{count} ép.",
+    ov_recent_sync_plus_eps: "Complété {count} ép.",
+    ov_recent_sync_plus_eps_one: "Complété {count} ép.",
     sys_notifications: "Notifications",
     sys_sync_notify_mode: "Notifications de résultat de synchronisation",
     sys_sync_notify_mode_desc:
@@ -450,9 +451,9 @@ export const fr: typeof zhCN = {
     ov_update_completed: "Mis à jour vers {version}",
     ov_update_in_progress: "Mise à jour déjà en cours",
     sys_privacy: "Confidentialité",
-    sys_no_progress: "Désactiver le rapport de progression",
+    sys_no_progress: "Désactiver le rapport de progression en temps réel",
     sys_no_progress_desc:
-        "Ne pas signaler la progression de lecture au serveur Emby/Jellyfin",
+        "Aucun heartbeat de progression vers Emby/Jellyfin pendant la lecture ; à la sortie, la position finale est signalée sous le seuil de complétion, sinon l’élément est marqué comme vu",
     sys_brand_logo: "Afficher l’en-tête de marque",
     sys_brand_logo_desc:
         "Masque le nom de marque à côté de l'icône Kiseki dans la barre supérieure ; l'icône reste le bouton du service local",
@@ -508,6 +509,7 @@ export const fr: typeof zhCN = {
     logs_no_mpv:
         "Aucun journal mpv trouvé — cliquez sur « Choisir le journal mpv » pour en charger un",
     logs_lines: "lignes",
+    logs_lines_one: "ligne",
     logs_loading_older: "Chargement des journaux plus anciens…",
     logs_scroll_older:
         "Faites défiler vers le haut pour charger les journaux plus anciens",
@@ -662,7 +664,9 @@ export const fr: typeof zhCN = {
     trakt_status_error: "Something went wrong during authorization",
 
     // Settings polish
-    field_reveal: "Show / hide",
+    field_show: "Show",
+    field_hide: "Hide",
+    close_label: "Close",
     tag_expand_more: "+{count} ▾",
     tag_collapse: "Collapse ▴",
     bgm_test_short: "Test",
@@ -701,8 +705,11 @@ export const fr: typeof zhCN = {
     vp_filter_empty: "Not configured",
     vp_filter_edit: "Edit rule",
     unit_eps: "eps",
+    unit_eps_one: "ep",
     unit_items: "items",
+    unit_items_one: "item",
     unit_files: "files",
+    unit_files_one: "file",
     trakt_limit_hint:
         "If Trakt says you hit the connected-apps limit, revoke an old app under Trakt Connected Apps and try again.",
     ov_addr_copied: "Copied {addr}",
@@ -713,4 +720,30 @@ export const fr: typeof zhCN = {
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",
+
+    // Navigation shell, timeline polish & appearance options
+    sys_nav_layout: "Disposition de la navigation",
+    sys_nav_layout_desc:
+        "Barre supérieure par défaut, ou barre latérale de console repliable",
+    sys_nav_layout_topbar: "Barre supérieure",
+    sys_nav_layout_console: "Console · repliable",
+    sys_platform_columns: "Colonnes de plateforme",
+    sys_platform_columns_desc:
+        "Flux compact en ligne par défaut, ou colonnes fixes alignées par Bangumi / Trakt",
+    sys_platform_columns_compact: "Compact",
+    sys_platform_columns_equal: "Colonnes égales",
+    sys_air_depth: "Profondeur de l'air",
+    sys_air_depth_desc: "Reflet supérieur neutre et ambiance inférieure très légère",
+    side_collapse: "Replier la barre latérale",
+    side_expand: "Déplier la barre latérale",
+    ov_day_meta: "{date} · {count} éléments",
+    ov_day_meta_one: "{date} · {count} élément",
+    ov_day_count: "{count} éléments",
+    ov_day_count_one: "{count} élément",
+    ov_day_fail_count: "{count} en échec",
+    ov_day_fail_jump_tip: "Aller aux échecs du jour",
+    ov_today_digest: "Aujourd'hui",
+    ov_today_tick_failed: "Échec de la synchronisation",
+    ov_recent_sync_extra_items: "Rattrapé {count} éléments",
+    ov_recent_sync_extra_items_one: "Rattrapé {count} élément",
 };

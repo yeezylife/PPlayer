@@ -19,7 +19,8 @@ export const es: typeof zhCN = {
     ov_recent_sync_multi_bgm: "{count} fichas de Bangumi",
     ov_recent_sync_movie: "Película",
     ov_recent_sync_backfill_eps: "Rellenado {range}",
-    ov_recent_sync_plus_eps: "+{count} ep.",
+    ov_recent_sync_plus_eps: "Rellenado {count} ep.",
+    ov_recent_sync_plus_eps_one: "Rellenado {count} ep.",
     sys_notifications: "Notificaciones",
     sys_sync_notify_mode: "Notificaciones de resultados de sincronización",
     sys_sync_notify_mode_desc:
@@ -445,9 +446,9 @@ export const es: typeof zhCN = {
     ov_update_completed: "Actualizado a {version}",
     ov_update_in_progress: "La actualización ya está en curso",
     sys_privacy: "Privacidad",
-    sys_no_progress: "Desactivar informe de progreso",
+    sys_no_progress: "Desactivar informe de progreso en tiempo real",
     sys_no_progress_desc:
-        "No informar del progreso de reproducción al servidor Emby/Jellyfin",
+        "Sin latidos de progreso a Emby/Jellyfin durante la reproducción; al salir se informa la posición final si no se alcanza el umbral de finalización; de lo contrario, el elemento se marca como visto",
     sys_brand_logo: "Mostrar área de marca",
     sys_brand_logo_desc:
         "Oculta el nombre de marca junto al icono de Kiseki en la barra superior; el icono sigue siendo el interruptor del servicio local",
@@ -503,6 +504,7 @@ export const es: typeof zhCN = {
     logs_no_mpv:
         "No se encontró ningún registro de mpv: haz clic en «Elegir registro de mpv» para cargar uno",
     logs_lines: "líneas",
+    logs_lines_one: "línea",
     logs_loading_older: "Cargando registros más antiguos…",
     logs_scroll_older: "Desplázate hacia arriba para cargar registros más antiguos",
     logs_open_folder: "Abrir carpeta de registros",
@@ -656,7 +658,9 @@ export const es: typeof zhCN = {
     trakt_status_error: "Something went wrong during authorization",
 
     // Settings polish
-    field_reveal: "Show / hide",
+    field_show: "Show",
+    field_hide: "Hide",
+    close_label: "Close",
     tag_expand_more: "+{count} ▾",
     tag_collapse: "Collapse ▴",
     bgm_test_short: "Test",
@@ -694,8 +698,11 @@ export const es: typeof zhCN = {
     vp_filter_empty: "Not configured",
     vp_filter_edit: "Edit rule",
     unit_eps: "eps",
+    unit_eps_one: "ep",
     unit_items: "items",
+    unit_items_one: "item",
     unit_files: "files",
+    unit_files_one: "file",
     trakt_limit_hint:
         "If Trakt says you hit the connected-apps limit, revoke an old app under Trakt Connected Apps and try again.",
     ov_addr_copied: "Copied {addr}",
@@ -706,4 +713,30 @@ export const es: typeof zhCN = {
     ov_unmatched_short: "Unmatched",
     ov_search_in_bgm: "Search “{title}” on Bangumi",
     logs_latest: "↓ Latest",
+
+    // Navigation shell, timeline polish & appearance options
+    sys_nav_layout: "Diseño de navegación",
+    sys_nav_layout_desc:
+        "Barra superior por defecto, o barra lateral de consola plegable",
+    sys_nav_layout_topbar: "Barra superior",
+    sys_nav_layout_console: "Consola · plegable",
+    sys_platform_columns: "Columnas de plataforma",
+    sys_platform_columns_desc:
+        "Flujo compacto en línea por defecto, o columnas fijas alineadas por Bangumi / Trakt",
+    sys_platform_columns_compact: "Compacto",
+    sys_platform_columns_equal: "Columnas iguales",
+    sys_air_depth: "Profundidad aérea",
+    sys_air_depth_desc: "Brillo superior neutro y ambiente inferior tenue",
+    side_collapse: "Contraer barra lateral",
+    side_expand: "Expandir barra lateral",
+    ov_day_meta: "{date} · {count} elementos",
+    ov_day_meta_one: "{date} · {count} elemento",
+    ov_day_count: "{count} elementos",
+    ov_day_count_one: "{count} elemento",
+    ov_day_fail_count: "{count} fallidos",
+    ov_day_fail_jump_tip: "Ir a los registros fallidos de hoy",
+    ov_today_digest: "Hoy",
+    ov_today_tick_failed: "Error de sincronización",
+    ov_recent_sync_extra_items: "Rellenados {count} elementos",
+    ov_recent_sync_extra_items_one: "Rellenado {count} elemento",
 };

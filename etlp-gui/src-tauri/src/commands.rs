@@ -7202,6 +7202,7 @@ async fn check_nightly_update_with(
     }
 }
 
+#[derive(Debug)]
 struct DownloadTarget {
     filename: String,
     url: String,

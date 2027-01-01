@@ -2232,7 +2232,7 @@ fn write_window_state(app: &tauri::AppHandle, state: &WindowState) {
     let Ok(body) = serde_json::to_string_pretty(state) else {
         return;
     };
-    if let Err(e) = etlp_core::write_regular_file(path, body.as_bytes()) {
+    if let Err(e) = etlp_core::write_regular_file(&path, body.as_bytes()) {
         eprintln!("[kiseki] write window state: {e}");
     }
 }
@@ -2266,7 +2266,7 @@ pub(crate) fn write_server_state(app: &tauri::AppHandle, running: bool) {
     }
     let state = ServerState { running };
     if let Ok(body) = serde_json::to_string_pretty(&state)
-        && let Err(e) = etlp_core::write_regular_file(path, body.as_bytes())
+        && let Err(e) = etlp_core::write_regular_file(&path, body.as_bytes())
     {
         eprintln!("[kiseki] write server state: {e}");
     }

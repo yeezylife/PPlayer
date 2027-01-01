@@ -8141,21 +8141,79 @@ mod tests {
     }
 
     #[test]
-    fn page_renders_at_90_percent_zoom() {
-        // The page bakes in the 90% size instead of relying on
-        // a per-site browser zoom. Viewport units and the
-        // context menu's fixed offsets do not scale with zoom,
-        // so they divide by .9; pin both halves so neither is
-        // dropped alone.
+    fn page_zoom_scales_from_90_percent_baseline() {
+        // The page bakes in the 90% size at 1920x1080 instead
+        // of relying on a per-site browser zoom, and scales
+        // that zoom up on larger viewports so the layout
+        // density (column count) stays at the 1080p design
+        // while posters/text grow to fill. Viewport units
+        // and the context menu's fixed offsets do not scale
+        // with zoom, so they divide by --page-zoom; pin the
+        // formula, its pre-stylesheet first application, the
+        // resize re-application and both compensation halves
+        // so none is dropped alone.
         assert!(PAGE_HTML.contains("--page-zoom:.9;"));
         assert!(PAGE_HTML.contains("html { zoom:var(--page-zoom); }"));
         assert!(PAGE_HTML.contains("calc(100dvh/var(--page-zoom))"));
         assert!(PAGE_HTML.contains("menu.offsetWidth * PAGE_ZOOM"));
+        assert!(PAGE_HTML.contains("function applyPageZoom()"));
+        // Whitespace-insensitive pins for the multi-token
+        // wiring, so reformatting page.html does not break
+        // this test while dropping a piece still does.
+        // Also drop "window." so bare-global and window.*
+        // spellings of the same wiring both match.
+        let squashed: String = PAGE_HTML
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .replace("window.", "");
+        let contains_code = |needle: &str| {
+            squashed.contains(
+                &needle
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>(),
+            )
+        };
+        assert!(contains_code(
+            "Math.min(innerWidth / 1920, innerHeight / 1080)"
+        ));
+        assert!(contains_code("CSS.supports(\"zoom\", \".9\")"));
+        // The resize handler must re-apply the zoom and only
+        // take the formula value where CSS zoom is supported
+        // (else PAGE_ZOOM desyncs from the unscaled layout).
+        // It must coalesce resize events into one apply per
+        // animation frame, not write --page-zoom per event.
+        // Locate the handler by content, not by exact text.
+        // Take chars, not bytes: a fixed byte window could
+        // land inside a multi-byte character if a non-ASCII
+        // comment is ever added near the handler, panicking
+        // instead of failing the assertion.
+        let handler = PAGE_HTML
+            .match_indices("addEventListener(\"resize\"")
+            .map(|(i, _)| PAGE_HTML[i..].chars().take(400).collect::<String>())
+            .find(|w| w.contains("applyPageZoom()"))
+            .expect("resize handler re-applying page zoom");
+        let handler: String =
+            handler.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(handler.contains("PAGE_ZOOM_SUPPORTED"));
+        assert!(handler.contains("PAGE_ZOOM="));
+        assert!(handler.contains("requestAnimationFrame("));
+        // The zoom script must define and apply the zoom
+        // before the stylesheet so the first paint is not
+        // at the .9 fallback.
+        let zoom_def = PAGE_HTML.find("function applyPageZoom()").unwrap();
+        let zoom_call = PAGE_HTML.find("applyPageZoom();").unwrap();
+        let style = PAGE_HTML.find("<style>").unwrap();
+        assert!(zoom_def < zoom_call && zoom_call < style);
         // Media queries cannot use var() and compare against
         // the unzoomed window width, so the breakpoints
-        // multiply by the literal zoom; pin all four so
-        // changing --page-zoom without updating a breakpoint
-        // fails here instead of silently drifting.
+        // multiply by the literal .9. That stays exact while
+        // the zoom is .9, and the zoom only exceeds .9 when
+        // both dimensions exceed 1920x1080, where the layout
+        // is at least 1920/.9 wide and no narrow breakpoint
+        // can match; pin all four so changing the baseline
+        // zoom without re-checking a breakpoint fails here.
         for bp in [1240, 1080, 1024, 760] {
             assert!(
                 PAGE_HTML

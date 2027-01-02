@@ -180,7 +180,7 @@ export const ja: typeof zhCN = {
     sys_autostart_desc: "ログイン後に自動でアプリを起動します",
     sys_silent_start: "サイレント起動",
     sys_silent_start_desc:
-        "メインウィンドウを表示せずトレイに隠して起動します（ログイン時起動と併用すると静かです）",
+        "ログイン自動起動時のみトレイに隠して起動します。手動起動時は常にメインウィンドウを表示します",
     sys_service: "Local Service",
     sys_listen_port: "Listen Port",
     sys_listen_port_desc:
@@ -549,8 +549,8 @@ export const ja: typeof zhCN = {
     sub_trakt: "Trakt",
     sub_logs_app: "Kiseki ログ",
     sub_logs_mpv: "mpv ログ",
-    sub_prefs_system: "システムと外観",
-    sub_prefs_network: "ネットワークとパス",
+    sub_prefs_system: "システム",
+    sub_prefs_network: "ネットワークとダウンロード",
     sub_prefs_config: "設定ファイル",
     topbar_brand_running_tip:
         "クリックでローカルサービスを停止（{addr} · 稼働 {uptime}）",
@@ -565,12 +565,14 @@ export const ja: typeof zhCN = {
     sys_bg_atmos_none: "すっきり（標準）",
     sys_bg_atmos_corners: "四隅の淡いかすみ",
     sys_bg_atmos_mist: "上部のぼかしミスト",
-    sys_motion_level: "モーション",
+    sys_motion_level: "アニメーション",
     sys_motion_level_desc:
-        "ロゴの軌道と画面切り替えの動きを制御します。OS の「視差効果を減らす」設定に常に従います",
-    sys_motion_level_flow10: "標準（オービット旋流）",
-    sys_motion_level_instant: "起動・停止の瞬間のみ",
-    sys_motion_level_static: "控えめ（静止）",
+        "ロゴの起動・停止アニメーション、ダイヤル、画面遷移を制御します（システムの視差効果を減らす設定に連動）",
+    sys_motion_level_flow10: "標準",
+    sys_motion_level_static: "視差効果を減らす（静止）",
+    sys_pause_dial_on_blur: "非アクティブ時にダイヤルを一時停止",
+    sys_pause_dial_on_blur_desc:
+        "他のアプリに切り替えている間はホームのリング回転を停止して負荷を下げます（最小化時は常に停止）",
     sys_topbar_status: "トップバーにポートと稼働時間を表示",
     sys_topbar_status_desc:
         "Kiseki アイコンの横にアドレスと稼働時間を表示します。オフでもマウスを載せれば確認できます",
@@ -695,9 +697,10 @@ export const ja: typeof zhCN = {
 
     // Navigation shell, timeline polish & appearance options
     sys_nav_layout: "ナビゲーションの配置",
-    sys_nav_layout_desc: "既定ではトップバー、または折りたたみ式のコンソールサイドバー",
+    sys_nav_layout_desc:
+        "既定ではトップバーを使用し、折りたたみ可能なサイドバーに切り替えられます",
     sys_nav_layout_topbar: "トップバー",
-    sys_nav_layout_console: "コンソール · 折りたたみ",
+    sys_nav_layout_console: "サイドバー",
     sys_platform_columns: "プラットフォーム列",
     sys_platform_columns_desc:
         "既定ではコンパクトなインライン配置、または Bangumi / Trakt で揃えた固定 2 列",
@@ -717,4 +720,30 @@ export const ja: typeof zhCN = {
     ov_today_tick_failed: "同期に失敗",
     ov_recent_sync_extra_items: "{count} 件を補完",
     ov_recent_sync_extra_items_one: "{count} 件を補完",
+
+    // Settings IA & unified proxy
+    sub_prefs_appearance: "外観",
+    sub_sync_records: "履歴と通知",
+    sub_logs_settings: "ログ設定",
+    pl_playlist: "プレイリスト",
+    app_group_theme: "テーマと配色",
+    app_group_layout: "ナビゲーションとレイアウト",
+    app_group_display: "表示とタイポグラフィ",
+    app_group_motion: "雰囲気とモーション",
+    net_proxy_address: "プロキシアドレス",
+    net_proxy_address_desc:
+        "HTTP/HTTPS リクエストと mpv に適用されます。http://、https://、または host:port（既定 http://）に対応（SOCKS5 非対応）。空欄で無効",
+    net_proxy_err_scheme:
+        "{scheme}:// プロキシは非対応です。http:// または https:// を使用してください",
+    net_proxy_err_invalid:
+        "プロキシアドレスが無効です（例: 127.0.0.1:7890 または http://127.0.0.1:7890）",
+    net_proxy_https_notice:
+        "https:// はプロキシサーバー自体への TLS 接続を意味します（ローカルプロキシは通常 http://）。mpv の https:// プロキシ対応は限定的です",
+    net_proxy_legacy_split_notice:
+        "従来の HTTP/HTTPS 個別プロキシ設定が有効です。Enter または「統一して保存」で統合できます",
+    net_proxy_unify_save: "統一して保存",
+    net_proxy_legacy_single_notice:
+        "Only one legacy proxy field is set: API requests use it only for that protocol, but mpv already uses it for all media (including HTTP and private-network targets, with no bypass). Press Enter or click Unify & Save to apply it to both HTTP and HTTPS",
+    sys_silent_start_disabled_desc:
+        "先に自動起動を有効にしてください。サイレント起動は自動起動時のみ有効で、手動起動時はメインウィンドウが表示されます",
 };

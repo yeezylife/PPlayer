@@ -477,6 +477,43 @@ fn exe_file_name_lower(path: &str) -> String {
         .to_lowercase()
 }
 
+/// Normalize a configured proxy address for mpv's `--http-proxy`, or
+/// `None` when no proxy should be passed (blank, or a scheme mpv does
+/// not support there).
+///
+/// Adoption validation (`etlp_config::normalize_proxy_input`) accepts
+/// hand-edited forms — surrounding whitespace, an uppercase scheme, a
+/// bare `host:port`, a trailing `/`, an empty string — but discards
+/// the normalized value, and the reqwest consumers re-normalize on
+/// their own (trim, empty-filter, `Url::parse` scheme folding). mpv
+/// is the one consumer that cannot: it must apply the same
+/// normalization here or a proxy that validates and works for API
+/// requests silently does not reach the player (`HTTP://…` skipped
+/// as an unknown scheme, `""` becoming `--http-proxy=http://`).
+/// Only the scheme is folded; the authority (host case, userinfo) is
+/// passed through verbatim.
+fn mpv_http_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let candidate = match trimmed.split_once("://") {
+        Some((scheme, rest)) => {
+            let scheme = scheme.to_ascii_lowercase();
+            if (scheme != "http" && scheme != "https") || rest.is_empty() {
+                return None;
+            }
+            format!("{scheme}://{rest}")
+        }
+        None => format!("http://{trimmed}"),
+    };
+    let candidate = candidate.strip_suffix('/').unwrap_or(&candidate);
+    // A bare `/` (rejected by adoption validation, but never emit a
+    // hostless proxy URL if one reaches here) leaves no authority.
+    let authority = candidate.split_once("://").map(|(_, rest)| rest)?;
+    (!authority.is_empty()).then(|| candidate.to_owned())
+}
+
 /// Build the mpv argument list (without the executable path itself).
 ///
 /// Pure function — easy to unit-test without spawning a process.
@@ -534,28 +571,18 @@ pub fn build_args(args: &LaunchArgs, ipc: &IpcPath) -> Vec<String> {
     if !args.mount_disk_mode
         && let Some(proxy) = &args.http_proxy
     {
-        let scheme = proxy
-            .split("://")
-            .next()
-            .filter(|_| proxy.contains("://"))
-            .unwrap_or("http");
-        match scheme {
-            "http" | "https" => {
-                let proxy_url = if proxy.contains("://") {
-                    proxy.clone()
-                } else {
-                    format!("http://{proxy}")
-                };
+        match mpv_http_proxy_url(proxy) {
+            Some(proxy_url) => {
                 tracing::debug!(proxy = %proxy_url, "mpv: --http-proxy set");
                 cmd.push(format!("--http-proxy={proxy_url}"));
             }
-            other => {
+            None if !proxy.trim().is_empty() => {
                 tracing::debug!(
-                    scheme = %other,
                     proxy = %proxy,
                     "mpv: proxy scheme not supported by --http-proxy, skipping"
                 );
             }
+            None => {}
         }
     }
 
@@ -1981,6 +2008,81 @@ mod tests {
         let cmd = build_args(&args, &ipc);
         let flat = cmd.join(" ");
         assert!(!flat.contains("--http-proxy"));
+    }
+
+    #[test]
+    fn mpv_http_proxy_url_normalizes_hand_edited_forms() {
+        // Every form adoption validation accepts must reach mpv in
+        // the same normalized shape the reqwest consumers derive;
+        // each row discriminates one normalization step.
+        for (raw, expected) in [
+            ("http://127.0.0.1:8080", Some("http://127.0.0.1:8080")),
+            // Scheme case folding (was: skipped as unknown scheme).
+            ("HTTP://127.0.0.1:8080", Some("http://127.0.0.1:8080")),
+            ("HtTpS://proxy.local:8443", Some("https://proxy.local:8443")),
+            // Surrounding whitespace (was: skipped / trailing space
+            // embedded in the argument).
+            ("  http://127.0.0.1:8080  ", Some("http://127.0.0.1:8080")),
+            ("\t127.0.0.1:8080 ", Some("http://127.0.0.1:8080")),
+            // Trailing slash, as normalize_proxy_input strips it.
+            ("http://127.0.0.1:8080/", Some("http://127.0.0.1:8080")),
+            ("127.0.0.1:8080/", Some("http://127.0.0.1:8080")),
+            // Authority passes through verbatim (host case, userinfo).
+            (
+                "HTTP://User:Pass@Proxy.Local:8080",
+                Some("http://User:Pass@Proxy.Local:8080"),
+            ),
+            (
+                "user:pass@127.0.0.1:8080",
+                Some("http://user:pass@127.0.0.1:8080"),
+            ),
+            // Blank means no proxy (was: `--http-proxy=http://`).
+            ("", None),
+            ("   ", None),
+            // Unsupported schemes stay skipped, any casing.
+            ("socks5://127.0.0.1:1080", None),
+            ("SOCKS5://127.0.0.1:1080", None),
+            // Hostless shapes never emit a proxy URL.
+            ("http://", None),
+            ("/", None),
+        ] {
+            assert_eq!(
+                mpv_http_proxy_url(raw).as_deref(),
+                expected,
+                "raw: {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_args_proxy_hand_edited_forms_reach_mpv() {
+        let ipc = IpcPath::generate();
+        for (raw, expected) in [
+            (
+                "HTTP://127.0.0.1:8080",
+                Some("--http-proxy=http://127.0.0.1:8080"),
+            ),
+            (
+                " 127.0.0.1:8080 ",
+                Some("--http-proxy=http://127.0.0.1:8080"),
+            ),
+            ("", None),
+            ("   ", None),
+        ] {
+            let mut args = default_launch();
+            args.http_proxy = Some(raw.into());
+            let cmd = build_args(&args, &ipc);
+            match expected {
+                Some(flag) => assert!(
+                    cmd.iter().any(|s| s == flag),
+                    "raw {raw:?}: {cmd:?}"
+                ),
+                None => assert!(
+                    !cmd.iter().any(|s| s.starts_with("--http-proxy")),
+                    "raw {raw:?}: {cmd:?}"
+                ),
+            }
+        }
     }
 
     #[test]

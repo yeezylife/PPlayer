@@ -185,7 +185,7 @@ export const sk: typeof zhCN = {
     sys_autostart_desc: "Automaticky spustiť aplikáciu po prihlásení",
     sys_silent_start: "Tiché spustenie",
     sys_silent_start_desc:
-        "Spustiť skryté v paneli úloh bez zobrazenia hlavného okna (tichšie spolu so spustením pri prihlásení)",
+        "Spustiť skryté v lište len pri automatickom spustení; manuálne spustenie vždy zobrazí hlavné okno",
     sys_service: "Local Service",
     sys_listen_port: "Listen Port",
     sys_listen_port_desc:
@@ -555,13 +555,13 @@ export const sk: typeof zhCN = {
     nav_top_logs: "Logs",
     nav_top_prefs: "Prefs",
     sub_player: "Player",
-    sub_version_prefer: "Version & Subtitles",
+    sub_version_prefer: "Verzia a titulky",
     sub_bangumi: "Bangumi",
     sub_trakt: "Trakt",
     sub_logs_app: "Kiseki Log",
     sub_logs_mpv: "mpv Log",
-    sub_prefs_system: "System & Appearance",
-    sub_prefs_network: "Network & Paths",
+    sub_prefs_system: "Systém",
+    sub_prefs_network: "Sieť a sťahovanie",
     sub_prefs_config: "Config File",
     topbar_brand_running_tip: "Click to stop the local service ({addr} · up {uptime})",
     topbar_brand_stopped_tip: "Click to start the local service",
@@ -577,10 +577,12 @@ export const sk: typeof zhCN = {
     sys_bg_atmos_mist: "Blurred top mist",
     sys_motion_level: "Motion",
     sys_motion_level_desc:
-        "Controls the logo orbit and view transitions; always follows the system reduced-motion setting",
-    sys_motion_level_flow10: "Standard (continuous orbit flow)",
-    sys_motion_level_instant: "Only on start / stop",
+        "Controls logo transitions, dial rotation, and view animations; follows system reduced motion",
+    sys_motion_level_flow10: "Standard",
     sys_motion_level_static: "Reduced (static)",
+    sys_pause_dial_on_blur: "Pause dial when unfocused",
+    sys_pause_dial_on_blur_desc:
+        "Pause the home dial rings while another app has focus to reduce overhead. Turn off to keep spinning when visible (always paused when minimized).",
     sys_topbar_status: "Show port and uptime in the topbar",
     sys_topbar_status_desc:
         "Shows the local address and uptime next to the Kiseki icon; when off they stay in the hover tooltip",
@@ -706,9 +708,10 @@ export const sk: typeof zhCN = {
 
     // Navigation shell, timeline polish & appearance options
     sys_nav_layout: "Rozloženie navigácie",
-    sys_nav_layout_desc: "Predvolene horná lišta alebo sklopná bočná lišta konzoly",
+    sys_nav_layout_desc:
+        "Predvolene horná lišta alebo prepnutie na zbaliteľný bočný panel",
     sys_nav_layout_topbar: "Horná lišta",
-    sys_nav_layout_console: "Konzola · sklopná",
+    sys_nav_layout_console: "Bočný panel",
     sys_platform_columns: "Stĺpce platforiem",
     sys_platform_columns_desc:
         "Predvolene kompaktné usporiadanie v riadku alebo pevné stĺpce zarovnané podľa Bangumi / Trakt",
@@ -728,4 +731,30 @@ export const sk: typeof zhCN = {
     ov_today_tick_failed: "Synchronizácia zlyhala",
     ov_recent_sync_extra_items: "Doplnených {count} položiek",
     ov_recent_sync_extra_items_one: "Doplnená {count} položka",
+
+    // Settings IA & unified proxy
+    sub_prefs_appearance: "Vzhľad",
+    sub_sync_records: "Záznamy a upozornenia",
+    sub_logs_settings: "Nastavenia denníka",
+    pl_playlist: "Zoznam skladieb",
+    app_group_theme: "Motív a farby",
+    app_group_layout: "Navigácia a rozloženie",
+    app_group_display: "Zobrazenie a písmo",
+    app_group_motion: "Atmosféra a pohyb",
+    net_proxy_address: "Adresa proxy",
+    net_proxy_address_desc:
+        "Platí pre požiadavky HTTP/HTTPS aj mpv. Podporuje http://, https:// alebo host:port (predvolene http://); SOCKS5 nie je podporovaný. Prázdne vypne",
+    net_proxy_err_scheme:
+        "Protokol proxy {scheme}:// nie je podporovaný — použite http:// alebo https://",
+    net_proxy_err_invalid:
+        "Neplatná adresa proxy — zadajte napr. 127.0.0.1:7890 alebo http://127.0.0.1:7890",
+    net_proxy_https_notice:
+        "https:// znamená TLS priamo k proxy serveru (lokálne proxy zvyčajne používajú http://) a mpv má obmedzenú podporu pre https:// proxy",
+    net_proxy_legacy_split_notice:
+        "Stále platia staršie oddelené hodnoty HTTP/HTTPS proxy; stlačte Enter alebo Zjednotiť a uložiť",
+    net_proxy_unify_save: "Zjednotiť a uložiť",
+    net_proxy_legacy_single_notice:
+        "Only one legacy proxy field is set: API requests use it only for that protocol, but mpv already uses it for all media (including HTTP and private-network targets, with no bypass). Press Enter or click Unify & Save to apply it to both HTTP and HTTPS",
+    sys_silent_start_disabled_desc:
+        "Najprv zapnite automatické spustenie — tichý štart platí len pri prihlásení; manuálne spustenie vždy otvorí hlavné okno",
 };

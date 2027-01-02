@@ -436,8 +436,17 @@ body.platform-macos .app {
     border-radius: 10px;
 }
 
-.app.window-blurred {
-    filter: saturate(0.97) brightness(0.985);
+/* Unfocused window veil: brightness(0.985) rendered as a single neutral black
+   overlay instead of a full-window `filter` (which would force an offscreen
+   filter surface while blurred). Black at 1.5% multiplies every RGB channel by
+   0.985 exactly like brightness(0.985), so the background hue does not shift. */
+.app.window-blurred::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 901;
+    background: rgba(0, 0, 0, 0.015);
 }
 
 /* Optional background atmosphere (pure CSS, zero watermark lines) */
@@ -483,20 +492,21 @@ body.platform-macos .app {
     top: -120px;
     left: 50%;
     transform: translateX(-50%);
-    width: 660px;
-    height: 190px;
-    background: linear-gradient(
-        90deg,
-        rgba(103, 191, 164, 0.2),
-        rgba(252, 231, 233, 0.14),
-        rgba(152, 128, 214, 0.22)
+    width: 860px;
+    height: 300px;
+    background: radial-gradient(
+        ellipse 48% 52% at 50% 42%,
+        rgba(103, 191, 164, 0.16) 0%,
+        rgba(252, 231, 233, 0.11) 36%,
+        rgba(152, 128, 214, 0.13) 62%,
+        transparent 100%
     );
-    filter: blur(78px);
-    opacity: 0.36;
+    opacity: 0.48;
+    pointer-events: none;
 }
 
 [data-mode="light"] .mist-top {
-    opacity: 0.22;
+    opacity: 0.3;
 }
 
 [data-bg="mist"] .mist-top {
@@ -617,11 +627,34 @@ body.platform-macos .topbar {
     flex-shrink: 0;
 }
 
-.k-logo-box svg {
+.k-logo-content {
+    position: relative;
+    width: 24px;
+    height: 24px;
+    transform-origin: center center;
+}
+
+.k-logo-img {
     width: 24px;
     height: 24px;
     display: block;
-    border-radius: 6px;
+    transition:
+        opacity 0.32s ease,
+        filter 0.32s ease;
+}
+
+.k-logo-overlay {
+    position: absolute;
+    inset: 0;
+    width: 24px;
+    height: 24px;
+    display: block;
+    pointer-events: none;
+}
+
+.k-logo-static {
+    display: block;
+    flex-shrink: 0;
 }
 
 /* User-picked brand icon in the topbar, same box as the built-in logo;
@@ -696,6 +729,7 @@ body.platform-macos .topbar {
     }
 }
 
+/* Percentage offsets match the original 1024-unit SVG viewBox tremor on a 24px box. */
 @keyframes offlineShake {
     0% {
         transform: translate3d(0, 0, 0);
@@ -704,16 +738,16 @@ body.platform-macos .topbar {
         transform: translate3d(0, 0, 0);
     }
     32% {
-        transform: translate3d(-18px, 0, 0);
+        transform: translate3d(-1.76%, 0, 0);
     }
     44% {
-        transform: translate3d(14px, 0, 0);
+        transform: translate3d(1.37%, 0, 0);
     }
     56% {
-        transform: translate3d(-8px, 0, 0);
+        transform: translate3d(-0.78%, 0, 0);
     }
     68% {
-        transform: translate3d(4px, 0, 0);
+        transform: translate3d(0.39%, 0, 0);
     }
     80% {
         transform: translate3d(0, 0, 0);
@@ -794,25 +828,6 @@ body.platform-macos .topbar {
     }
 }
 
-/* R1b staggered continuous full-orbit gradient rotation (5.4s CW vs 7.1s CCW) */
-@keyframes orbitGradSpinA {
-    from {
-        transform: rotate(0deg);
-    }
-    to {
-        transform: rotate(360deg);
-    }
-}
-
-@keyframes orbitGradSpinB {
-    from {
-        transform: rotate(95deg);
-    }
-    to {
-        transform: rotate(-265deg);
-    }
-}
-
 .k-orbits-wrap {
     transform-origin: 512px 512px;
 }
@@ -839,70 +854,20 @@ body.platform-macos .topbar {
     transition: opacity 0.3s ease;
 }
 
-.k-base-g {
-    transition:
-        opacity 0.32s ease,
-        filter 0.32s ease;
-}
-
-.k-base-static,
-.k-base-flow {
-    transition: opacity 0.32s ease;
-}
-
-.k-base-flow {
-    opacity: 0;
-}
-
-.k-flow-rot-a,
-.k-flow-rot-b {
-    transform-origin: 0px 0px;
-}
-
 .k-logo-box.just-started .k-shimmer-a {
-    filter: drop-shadow(0 0 6px rgba(140, 226, 198, 0.65));
     animation: orbitFlowA 1150ms cubic-bezier(0.32, 0.08, 0.2, 1) forwards;
 }
 
 .k-logo-box.just-started .k-shimmer-b {
-    filter: drop-shadow(0 0 6px rgba(184, 163, 235, 0.65));
     animation: orbitFlowB 1150ms 70ms cubic-bezier(0.32, 0.08, 0.2, 1) forwards;
 }
 
 .k-logo-box.just-started .k-star-g {
-    filter: drop-shadow(0 0 8px rgba(252, 231, 233, 0.6));
     animation: starIgnite 920ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
-/* R1b natural staggered full-orbit gradient rotation (standard motion only) */
-[data-orbit="flow10"] .k-logo-box.is-running:not(.just-started) .k-base-static {
-    opacity: 0;
-}
-
-[data-orbit="flow10"] .k-logo-box.is-running:not(.just-started) .k-base-flow {
-    opacity: 1;
-}
-
-[data-orbit="flow10"] .k-logo-box.is-running:not(.just-started) .k-flow-rot-a {
-    animation: orbitGradSpinA 5.4s linear infinite;
-}
-
-[data-orbit="flow10"] .k-logo-box.is-running:not(.just-started) .k-flow-rot-b {
-    animation: orbitGradSpinB 7.1s linear infinite;
-}
-
-/* Static motion keeps the canonical static base and hides rotating/beam layers. */
-[data-orbit="static"] .k-base-static {
-    opacity: 1 !important;
-}
-
-[data-orbit="static"] .k-base-flow,
-[data-orbit="static"] .k-shimmer-a,
-[data-orbit="static"] .k-shimmer-b {
-    opacity: 0 !important;
-}
-
-.k-logo-box.is-stopped .k-base-g {
+/* Dim only the icon bitmap itself so the outer micro-red status halo stays crisp. */
+.k-logo-box.is-stopped .k-logo-img {
     opacity: 0.36;
     filter: saturate(0.28);
 }
@@ -921,7 +886,8 @@ body.platform-macos .topbar {
     pointer-events: none;
 }
 
-.k-logo-box.just-stopped .k-orbits-wrap {
+/* Shake the wrapper holding both the static PNG and overlay so they never tear. */
+.k-logo-box.just-stopped .k-logo-content {
     animation: offlineShake 950ms cubic-bezier(0.36, 0.07, 0.19, 0.97) forwards;
 }
 
@@ -939,6 +905,10 @@ body.platform-macos .topbar {
 
 .k-logo-box.just-stopped .k-star-g {
     animation: starFizzle 1250ms ease-out forwards;
+}
+
+[data-orbit="static"] .k-logo-overlay {
+    display: none !important;
 }
 
 /* ── Centered primary nav with GPU sliding pill ─────────────────────────── */
@@ -2062,7 +2032,7 @@ body.platform-unknown .right-area {
     margin-bottom: 4px;
 }
 
-.dial-ring-svg {
+.dial-layer {
     position: absolute;
     inset: 0;
     width: 248px;
@@ -2089,18 +2059,31 @@ body.platform-unknown .right-area {
 }
 
 .dial-spin-cw {
-    transform-origin: 124px 124px;
+    transform-origin: center center;
     animation: kisekiDialCW 34s linear infinite;
 }
 
 .dial-spin-ccw {
-    transform-origin: 124px 124px;
+    transform-origin: center center;
     animation: kisekiDialCCW 54s linear infinite;
+}
+
+/* Promote each spinning ring to its own compositor layer only while actively spinning. */
+.ov-stage.is-closed .dial-hero.is-spinning .dial-spin-cw,
+.ov-stage.is-closed .dial-hero.is-spinning .dial-spin-ccw {
+    will-change: transform;
+}
+
+.dial-hero.is-paused .dial-spin-cw,
+.dial-hero.is-paused .dial-spin-ccw {
+    animation-play-state: paused;
+    will-change: auto;
 }
 
 .dial-hero.is-stopped .dial-spin-cw,
 .dial-hero.is-stopped .dial-spin-ccw {
     animation-play-state: paused;
+    will-change: auto;
     opacity: 0.42;
 }
 
@@ -2452,6 +2435,7 @@ body.platform-unknown .right-area {
     overscroll-behavior: contain;
     scrollbar-width: thin;
     scrollbar-color: var(--line-strong) transparent;
+    scrollbar-gutter: stable;
     outline: none;
 }
 
@@ -2612,18 +2596,56 @@ body.platform-unknown .right-area {
 /* D1 dial facade: relaxed, centered rhythm matching the approved demo.
    The digest/CTA slot always occupies 25px so showing today's digest never
    shifts the dial; the subtitle uses natural line height so title ->
-   subtitle -> UPTIME stay evenly spaced. The lift stays pinned near the
-   bottom and the facade above keeps enough clearance down to min window. */
+   subtitle -> UPTIME stay evenly spaced. Spacing and dial size interpolate
+   continuously across 370px..580px container height via clamp()/cqh so live
+   resizing never snaps (covering 680x500 + update banner + 2-line copy),
+   while >=580px stays locked at original values. */
 .ov-curtain .empty-state {
     position: relative;
     height: 100%;
     min-height: 0;
     padding: 18px 24px 24px;
+    padding: clamp(10px, calc(10px + (100cqh - 370px) * 0.0381), 18px) 24px
+        clamp(24px, calc(60px - (100cqh - 500px) * 0.45), 60px);
     gap: 10px;
+    gap: clamp(4px, calc(4px + (100cqh - 370px) * 0.0286), 10px);
 }
 
 .ov-curtain .dial-hero {
     margin-bottom: 4px;
+    margin-bottom: clamp(0px, calc((100cqh - 370px) * 0.0191), 4px);
+}
+
+.ov-curtain .dial-hero,
+.ov-curtain .dial-layer {
+    width: clamp(168px, calc(168px + (100cqh - 370px) * 0.381), 248px);
+    height: clamp(168px, calc(168px + (100cqh - 370px) * 0.381), 248px);
+}
+
+.ov-curtain .dial-core-wrap,
+.ov-curtain .dial-core-content {
+    width: clamp(86px, calc(86px + (100cqh - 370px) * 0.1905), 126px);
+    height: clamp(86px, calc(86px + (100cqh - 370px) * 0.1905), 126px);
+}
+
+.ov-curtain .dial-core-content {
+    gap: clamp(3px, calc(3px + (100cqh - 370px) * 0.0143), 6px);
+}
+
+.ov-curtain .dial-kicker {
+    font-size: clamp(8px, calc(8px + (100cqh - 370px) * 0.0072), 9.5px);
+}
+
+.ov-curtain .dial-port-lg {
+    font-size: clamp(11px, calc(11px + (100cqh - 370px) * 0.012), 13.5px);
+}
+
+.ov-curtain .dial-prism-line {
+    width: clamp(26px, calc(26px + (100cqh - 370px) * 0.0381), 34px);
+}
+
+.ov-curtain .dial-port-sub {
+    font-size: clamp(9.5px, calc(9.5px + (100cqh - 370px) * 0.0072), 11px);
 }
 
 .ov-curtain .empty-title {
@@ -2637,38 +2659,85 @@ body.platform-unknown .right-area {
 .ov-curtain .empty-arch-strip {
     margin-top: 0;
     padding: 8px 20px;
+    padding: clamp(4px, calc(4px + (100cqh - 370px) * 0.0191), 8px)
+        clamp(16px, calc(16px + (100cqh - 370px) * 0.0191), 20px);
 }
 
 /* Pull the digest row closer to the UPTIME strip; both stay independently
    centered so tick/count/failure growth never skews the strip above. */
 .ov-curtain .empty-action-slot {
     margin-top: -6px;
+    margin-top: clamp(-6px, calc(-1px - (100cqh - 370px) * 0.0239), -1px);
     min-height: 25px;
 }
 
 /* Never let a tight container squeeze the dial/title/subcopy: they keep their
-   intrinsic size; the container query below compresses spacing instead. */
+   intrinsic size; the fluid rules above compress scale and spacing instead. */
 .ov-curtain .empty-state > * {
     flex-shrink: 0;
 }
 
-@container (max-height: 580px) {
-    .ov-curtain .empty-state {
-        gap: 5px;
-        padding: 10px 24px 16px;
-    }
+.ov-curtain .curtain-lift {
+    bottom: 20px;
+    bottom: clamp(10px, calc(10px + (100cqh - 370px) * 0.0477), 20px);
+}
 
-    .ov-curtain .empty-arch-strip {
-        margin-top: 0;
-        padding: 5px 18px;
-    }
+/* Fallback for older WebViews without cqh (e.g. macOS 12 WKWebView). */
+@supports not (height: 1cqh) {
+    /* 520px container + 50px topbar + ~59px update banner ≈ 629px. */
+    @media (max-height: 640px) {
+        .ov-curtain .empty-state {
+            gap: 4px;
+            padding: 10px 24px 60px;
+        }
 
-    .ov-curtain .empty-action-slot {
-        margin-top: -1px;
-    }
+        .ov-curtain .dial-hero {
+            margin-bottom: 0;
+        }
 
-    .ov-curtain .dial-hero {
-        margin-bottom: 0;
+        .ov-curtain .dial-hero,
+        .ov-curtain .dial-layer {
+            width: 168px;
+            height: 168px;
+        }
+
+        .ov-curtain .dial-core-wrap,
+        .ov-curtain .dial-core-content {
+            width: 86px;
+            height: 86px;
+        }
+
+        .ov-curtain .dial-core-content {
+            gap: 3px;
+        }
+
+        .ov-curtain .dial-kicker {
+            font-size: 8px;
+        }
+
+        .ov-curtain .dial-port-lg {
+            font-size: 11px;
+        }
+
+        .ov-curtain .dial-prism-line {
+            width: 26px;
+        }
+
+        .ov-curtain .dial-port-sub {
+            font-size: 9.5px;
+        }
+
+        .ov-curtain .empty-arch-strip {
+            padding: 4px 16px;
+        }
+
+        .ov-curtain .empty-action-slot {
+            margin-top: -1px;
+        }
+
+        .ov-curtain .curtain-lift {
+            bottom: 10px;
+        }
     }
 }
 
@@ -2780,10 +2849,11 @@ body.platform-unknown .right-area {
     display: none;
 }
 
-/* Pause the covered dial animations while the timeline layer is showing. */
+/* Pause the covered dial animations and release compositor hints while open. */
 .ov-stage.is-open .dial-spin-cw,
 .ov-stage.is-open .dial-spin-ccw {
     animation-play-state: paused;
+    will-change: auto;
 }
 
 /* ── Console sidebar (optional 204 ↔ 64 icon-rail shell) ───────────────── */
@@ -2818,8 +2888,8 @@ body.platform-unknown .right-area {
 }
 
 .side-top {
-    height: 74px;
-    padding: 12px 10px 6px;
+    height: 54px;
+    padding: 10px 10px 10px;
     overflow: hidden;
     flex-shrink: 0;
     transition: padding 0.22s var(--ease-out);
@@ -2914,39 +2984,6 @@ body.platform-unknown .right-area {
     display: block;
 }
 
-.side-status {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    margin: 10px 6px 0;
-    height: 12px;
-    overflow: hidden;
-    white-space: nowrap;
-    font: 500 10px / 1.2 var(--font-mono);
-    letter-spacing: 0.08em;
-    color: var(--text-3);
-    transition: opacity 0.16s ease;
-}
-
-.side-status-dot {
-    width: 4.5px;
-    height: 4.5px;
-    border-radius: 50%;
-    background: var(--node-ok);
-    flex-shrink: 0;
-}
-
-.side-status.is-stopped .side-status-dot {
-    background: var(--text-4);
-}
-
-.side-status-text {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-}
-
 .side-nav {
     display: flex;
     flex-direction: column;
@@ -3034,14 +3071,13 @@ body.platform-unknown .right-area {
 
 .side-foot {
     display: flex;
+    flex-direction: row;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
     margin-top: auto;
-    padding: 12px 16px 16px;
+    padding: 12px 14px 16px;
     border-top: 1px solid var(--line-soft);
-    font: 500 10px / 1.2 var(--font-mono);
-    letter-spacing: 0.08em;
-    color: var(--text-3);
-    flex-direction: column;
-    gap: 5px;
     white-space: nowrap;
     overflow: hidden;
     flex-shrink: 0;
@@ -3050,12 +3086,73 @@ body.platform-unknown .right-area {
         visibility 0.16s ease;
 }
 
+.side-foot-col {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+}
+
+.side-foot-col.is-listen {
+    flex: 0 1 auto;
+}
+
+.side-foot-col.is-uptime {
+    flex: 1 1 auto;
+    align-items: flex-end;
+    text-align: end;
+    transition:
+        opacity 0.16s ease,
+        visibility 0.16s ease;
+}
+
+.side-foot-col.is-uptime.is-hidden {
+    opacity: 0;
+    visibility: hidden;
+    pointer-events: none;
+}
+
+.side-foot-k {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 100%;
+    font: 500 10px / 1.2 var(--font-mono);
+    letter-spacing: 0.08em;
+    color: var(--text-3);
+    white-space: nowrap;
+    overflow: hidden;
+}
+
+.side-foot-k-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.side-foot-dot {
+    width: 4.5px;
+    height: 4.5px;
+    border-radius: 50%;
+    background: var(--node-ok);
+    flex-shrink: 0;
+    transition: background 0.16s ease;
+}
+
+.side-foot.is-offline .side-foot-dot {
+    background: var(--text-4);
+}
+
 .side-foot-v {
-    font-size: 11.5px;
+    max-width: 100%;
+    font: 500 11px / 1.25 var(--font-mono);
     color: var(--text-2);
-    letter-spacing: 0.02em;
+    letter-spacing: 0.01em;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 .side-foot.is-hidden {
@@ -3065,7 +3162,7 @@ body.platform-unknown .right-area {
 }
 
 .sidebar.is-collapsed .side-top {
-    padding: 12px 0 0;
+    padding: 10px 0 10px;
 }
 
 .sidebar.is-collapsed .side-top-row {
@@ -3084,15 +3181,9 @@ body.platform-unknown .right-area {
     margin-left: 0;
 }
 
-.sidebar.is-collapsed .side-status {
-    opacity: 0;
-    visibility: hidden;
-    pointer-events: none;
-}
-
 .sidebar.is-collapsed .side-foot {
-    padding-left: 12px;
-    padding-right: 12px;
+    padding-left: 10px;
+    padding-right: 10px;
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
@@ -3553,7 +3644,8 @@ body.platform-macos .app.nav-console .sidebar {
     height: 32px;
     padding: 0 11px;
     min-width: 0;
-    width: 190px;
+    width: 230px;
+    max-width: 100%;
     border-radius: 6px;
     background: transparent;
 }
@@ -3592,6 +3684,13 @@ body.platform-macos .app.nav-console .sidebar {
 .input.code {
     font-family: var(--font-mono);
     font-size: 11.5px;
+}
+
+/* Keep placeholder hints in the UI sans face so mono inputs fit short hints
+   comfortably without awkward truncation. */
+.input.code::placeholder {
+    font-family: var(--font-sans);
+    font-size: 12px;
 }
 
 .input.error {
@@ -3874,12 +3973,6 @@ body.platform-macos .app.nav-console .sidebar {
 .select-check {
     flex-shrink: 0;
     color: var(--accent);
-}
-
-.proxy-scheme-select {
-    min-width: 92px;
-    width: 96px;
-    flex-shrink: 0;
 }
 
 /* Segmented control (2–3 option enums) */
@@ -4439,15 +4532,61 @@ body.platform-macos .app.nav-console .sidebar {
     background: var(--bg-hover);
 }
 
-/* Proxy row */
-.proxy-input {
-    display: flex;
-    align-items: center;
-    gap: 6px;
+/* Unified proxy row & temporary setting-row highlight */
+.row.is-highlight {
+    background: var(--bg-hover);
+    box-shadow: inset 2px 0 0 var(--accent);
+    border-radius: 6px;
+    padding-inline: 10px;
+    margin-inline: -10px;
+    transition:
+        background 0.25s ease,
+        box-shadow 0.25s ease;
 }
 
-.proxy-input .input {
-    width: 170px;
+[dir="rtl"] .row.is-highlight {
+    box-shadow: inset -2px 0 0 var(--accent);
+}
+
+.row-proxy-unified {
+    align-items: flex-start;
+}
+
+.proxy-address-input {
+    width: 240px;
+}
+
+.proxy-address-input.is-invalid {
+    border-color: var(--error);
+}
+
+.proxy-inline-msg {
+    margin-top: 5px;
+    font-size: 11.5px;
+    line-height: 1.45;
+    display: flex;
+    align-items: baseline;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.proxy-inline-msg.is-error {
+    color: var(--error);
+}
+
+.proxy-inline-msg.is-warn {
+    color: var(--warn, #d69c5a);
+}
+
+.proxy-inline-msg.is-note {
+    color: var(--text-3);
+}
+
+.proxy-unify-btn {
+    padding: 0;
+    font-size: 11.5px;
+    text-decoration: underline;
+    text-underline-offset: 2px;
 }
 
 /* Icon picker */
@@ -5299,12 +5438,9 @@ body.platform-macos .app.nav-console .sidebar {
 /* ── Static motion: nothing moves at all ────────────────────────────────── */
 
 [data-orbit="static"] .k-star-g,
-[data-orbit="static"] .k-base-g,
-[data-orbit="static"] .k-base-static,
-[data-orbit="static"] .k-base-flow,
+[data-orbit="static"] .k-logo-content,
+[data-orbit="static"] .k-logo-img,
 [data-orbit="static"] .k-orbits-wrap,
-[data-orbit="static"] .k-flow-rot-a,
-[data-orbit="static"] .k-flow-rot-b,
 [data-orbit="static"] .k-logo-box.just-started,
 [data-orbit="static"] .k-logo-box.just-stopped,
 [data-orbit="static"] .k-shimmer-a,
@@ -5324,8 +5460,10 @@ body.platform-macos .app.nav-console .sidebar {
 [data-orbit="static"] .side-toggle,
 [data-orbit="static"] .side-tab,
 [data-orbit="static"] .side-label,
-[data-orbit="static"] .side-status,
 [data-orbit="static"] .side-foot,
+[data-orbit="static"] .side-foot-col,
+[data-orbit="static"] .side-foot-dot,
+[data-orbit="static"] .row.is-highlight,
 [data-orbit="static"] .tl-node-wrap::before,
 [data-orbit="static"] .digest-fail-btn,
 [data-orbit="static"] .dial-spin-cw,
@@ -5356,26 +5494,24 @@ body.platform-macos .app.nav-console .sidebar {
     filter: none !important;
 }
 
+[data-orbit="static"] .dial-spin-cw,
+[data-orbit="static"] .dial-spin-ccw {
+    will-change: auto !important;
+}
+
 /* ── Reduced motion ─────────────────────────────────────────────────────── */
 
 @media (prefers-reduced-motion: reduce) {
-    .k-base-static {
-        opacity: 1 !important;
-    }
-
-    .k-base-flow,
-    .k-shimmer-a,
-    .k-shimmer-b {
-        opacity: 0 !important;
+    .k-logo-overlay {
+        display: none !important;
     }
 
     .k-shimmer-a,
     .k-shimmer-b,
     .k-orbits-wrap,
-    .k-flow-rot-a,
-    .k-flow-rot-b,
     .k-star-g,
-    .k-base-g,
+    .k-logo-content,
+    .k-logo-img,
     .k-logo-box,
     .dial-spin-cw,
     .dial-spin-ccw,
@@ -5394,11 +5530,15 @@ body.platform-macos .app.nav-console .sidebar {
         filter: none !important;
     }
 
+    .dial-spin-cw,
+    .dial-spin-ccw {
+        will-change: auto !important;
+    }
+
     .k-logo-box,
+    .k-logo-content,
+    .k-logo-img,
     .k-star-g,
-    .k-base-g,
-    .k-base-static,
-    .k-base-flow,
     .tl-node-btn::before,
     .t-node,
     .k-tip,
@@ -5413,8 +5553,10 @@ body.platform-macos .app.nav-console .sidebar {
     .side-toggle,
     .side-tab,
     .side-label,
-    .side-status,
     .side-foot,
+    .side-foot-col,
+    .side-foot-dot,
+    .row.is-highlight,
     .tl-node-wrap::before,
     .digest-fail-btn,
     .curtain-pull,

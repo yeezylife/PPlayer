@@ -23,7 +23,11 @@ use etlp_download::{
 use etlp_net::{HttpClient, HttpClientBuilder, build_media_download_client};
 use etlp_server::{AppState, SharedState, build_router, platform};
 
-use crate::config_patch::patch_field;
+use crate::config_patch::{
+    normalize_proxy_input, patch_field, patch_fields,
+    patch_fields_prevalidated, rollback_fields_preserving_concurrent_edits,
+    validate_enabled_proxy_config,
+};
 
 // ── Localized error helpers ───────────────────────────────────────────────────
 
@@ -63,30 +67,95 @@ fn err_icon_too_small(width: u32, height: u32) -> String {
     format!("ICON_TOO_SMALL:{width}x{height}")
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn is_key_down_bits(state: i16) -> bool {
+    (state as u16 & 0x8000) != 0
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn resolve_primary_mouse_vk(swapped: bool, left_vk: i32, right_vk: i32) -> i32 {
+    if swapped { right_vk } else { left_vk }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn pack_cursor_lparam(x: i32, y: i32) -> isize {
+    let lo = (x as u16) as u32;
+    let hi = (y as u16) as u32;
+    (lo | (hi << 16)) as isize
+}
+
 /// Start a native window move from a JS drag gesture.
 ///
-/// Tauri's `startDragging()` dispatches asynchronously; a quick click can
-/// release the left button before the move loop begins, leaving tao's Windows
-/// `dragging` state latched or sticking the window to the cursor (tao
-/// #1470/#1472). This command runs in the IPC handler and re-checks the live
-/// button state immediately before delegating to Tauri's native drag path, so
-/// a press that already released is ignored while a held drag starts normally.
+/// On Windows, Tauri/tao's `startDragging()` bounces across async message queues
+/// before entering Win32's move loop, so a quick release can leave the window
+/// latched to the cursor (tao #1470/#1472). We schedule directly onto the UI
+/// thread without blocking the IPC handler, re-check the live physical primary
+/// mouse button (respecting left/right button swap) immediately before and
+/// after `ReleaseCapture()`, and queue `WM_NCLBUTTONDOWN` via `PostMessageW`
+/// with packed screen coordinates.
+///
+/// Using `PostMessageW` instead of `SendMessageW` is essential: `run_on_main_thread`
+/// executes inside tao's `EventLoopRunner::call_event_handler`, where
+/// `should_buffer()` stays `true` until the closure returns. A synchronous
+/// `SendMessageW(WM_NCLBUTTONDOWN)` traps Win32's modal drag loop inside
+/// `call_event_handler`, buffering `ScaleFactorChanged`, `Resized`, `Moved`,
+/// and `UserEvent` (and deferring `RedrawWindow`) until mouse-up.
 #[tauri::command]
 pub fn start_window_drag(window: tauri::WebviewWindow) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{
-            GetAsyncKeyState, VK_LBUTTON,
-        };
+        let hwnd_raw = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+        window
+            .run_on_main_thread(move || {
+                use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+                use windows::Win32::UI::Input::KeyboardAndMouse::{
+                    GetAsyncKeyState, ReleaseCapture, VK_LBUTTON, VK_RBUTTON,
+                };
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    GetCursorPos, GetSystemMetrics, HTCAPTION, IsWindow,
+                    PostMessageW, SM_SWAPBUTTON, WM_NCLBUTTONDOWN,
+                };
 
-        let pressed = unsafe {
-            (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
-        };
-        if !pressed {
-            return Ok(());
-        }
+                // SAFETY: pure Win32 metric/key-state/cursor queries on the
+                // window's owning UI thread.
+                let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+                let vk = resolve_primary_mouse_vk(
+                    swapped,
+                    i32::from(VK_LBUTTON.0),
+                    i32::from(VK_RBUTTON.0),
+                );
+                if !is_key_down_bits(unsafe { GetAsyncKeyState(vk) }) {
+                    return;
+                }
+
+                let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+                if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                    return;
+                }
+
+                let mut pt = POINT::default();
+                let _ = unsafe { GetCursorPos(&mut pt) };
+                let lparam = LPARAM(pack_cursor_lparam(pt.x, pt.y));
+
+                let _ = unsafe { ReleaseCapture() };
+                if !is_key_down_bits(unsafe { GetAsyncKeyState(vk) }) {
+                    return;
+                }
+                let _ = unsafe {
+                    PostMessageW(
+                        Some(hwnd),
+                        WM_NCLBUTTONDOWN,
+                        WPARAM(HTCAPTION as usize),
+                        lparam,
+                    )
+                };
+            })
+            .map_err(|e| e.to_string())
     }
-    window.start_dragging().map_err(|e| e.to_string())
+    #[cfg(not(target_os = "windows"))]
+    {
+        window.start_dragging().map_err(|e| e.to_string())
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -313,11 +382,12 @@ fn copy_regular_file(
 ///
 /// Recorded accepted residual: when the first rename fails, the retry below
 /// deletes the target before renaming again, so a second failure (or a crash
-/// between delete and rename) loses the old file entirely. The only caller is
-/// the update-check cooldown stamp, where losing the stamp is harmless, so
-/// this is not a general-purpose atomic-write guarantee; do not reuse it for
-/// data whose loss matters without closing that window first.
-fn write_file_atomic(path: &Path, body: &str) -> Result<(), String> {
+/// between delete and rename) loses the old file entirely. Callers are the
+/// update-check cooldown stamp (losing it is harmless) and the window-state
+/// saver (losing it only resets geometry to defaults), so this is not a
+/// general-purpose atomic-write guarantee; do not reuse it for data whose
+/// loss matters without closing that window first.
+pub(crate) fn write_file_atomic(path: &Path, body: &str) -> Result<(), String> {
     use std::io::Write as _;
 
     if let Some(parent) = path.parent() {
@@ -329,7 +399,6 @@ fn write_file_atomic(path: &Path, body: &str) -> Result<(), String> {
     // `create_new`): the old fixed `<name>.tmp` could be
     // pre-placed as a symlink/FIFO in the data dir and the
     // truncating create would write through it or block.
-    // The only caller is the update-check cooldown stamp.
     static TEMP_COUNTER: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(0);
     let base_name = path
@@ -418,11 +487,30 @@ pub struct GuiState {
     pub running: AtomicBool,
     pub app_state: Mutex<Option<SharedState>>,
     pub shutdown_tx: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
-    pub lifecycle_lock: tokio::sync::Mutex<()>,
+    /// `Arc` so an owned guard can move into a `spawn_blocking`
+    /// closure (see [`spawn_blocking_holding`]): a dropped
+    /// command future must not release the lock while the
+    /// detached blocking work (e.g. an elevated copy waiting on
+    /// UAC) is still running.
+    pub lifecycle_lock: Arc<tokio::sync::Mutex<()>>,
     /// Serializes `update_config_field` and `reload_config` so concurrent UI
     /// edits (e.g. proxy input blur + proxy toggle click) cannot apply stale
-    /// config snapshots out of order.
-    pub config_lock: tokio::sync::Mutex<()>,
+    /// config snapshots out of order. `Arc` for the same
+    /// owned-guard-into-`spawn_blocking` reason as above.
+    pub config_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes `clear_cache`: two concurrent clears each
+    /// spawned an elevated delete (double UAC), and a dropped
+    /// clear future released nothing while its detached tree
+    /// delete kept running. `Arc` like the locks above.
+    pub clear_cache_lock: Arc<tokio::sync::Mutex<()>>,
+    // Lock order (never reverse): config_lock -> lifecycle_lock
+    // -> clear_cache_lock. Start/restart/ensure take config
+    // before lifecycle so a config writer (restore/reset/proxy)
+    // cannot land between start's config load and install;
+    // clear_cache takes lifecycle before clear_cache_lock so
+    // start/stop/restart/ensure/port-switch cannot interleave
+    // with its stopped-service check + delete. Stop takes
+    // lifecycle only (it reads no config).
     pub port: AtomicU16,
     /// Monotonic instant the service last started, or `None` while stopped.
     /// Lives in the backend so uptime survives window reloads but resets on a
@@ -432,7 +520,10 @@ pub struct GuiState {
     pub started_at: Mutex<Option<std::time::Instant>>,
     pub log_file: Mutex<PathBuf>,
     pub log_read_pos: Mutex<u64>,
-    pub log_handle: Mutex<Option<etlp_logging::LogHandle>>,
+    /// `Arc` so log-clearing commands can clone the handle
+    /// into a `spawn_blocking` closure (the elevated truncate
+    /// fallback waits on UAC off the executor).
+    pub log_handle: Mutex<Option<Arc<etlp_logging::LogHandle>>>,
     /// Single-flight flag preventing concurrent `download_and_apply_update`
     /// calls from racing on the update staging directory.
     pub update_in_progress: AtomicBool,
@@ -483,6 +574,11 @@ pub struct GuiState {
     /// Latest background startup update-check result, readable by the WebView
     /// whenever it mounts (including after a silent start).
     pub startup_update: Mutex<Option<UpdateInfo>>,
+    /// Set right before programmatic application exit (tray quit, updater exit)
+    /// so `CloseRequested` lets the window close instead of hiding to tray.
+    /// Must never be set by idle WebView destruction (`RunEvent::ExitRequested`
+    /// with `code: None`).
+    pub app_exiting: AtomicBool,
 }
 
 /// RAII guard that resets [`GuiState::update_in_progress`] when dropped.
@@ -525,8 +621,9 @@ impl GuiState {
             running: AtomicBool::new(false),
             app_state: Mutex::new(None),
             shutdown_tx: Mutex::new(None),
-            lifecycle_lock: tokio::sync::Mutex::new(()),
-            config_lock: tokio::sync::Mutex::new(()),
+            lifecycle_lock: Arc::new(tokio::sync::Mutex::new(())),
+            config_lock: Arc::new(tokio::sync::Mutex::new(())),
+            clear_cache_lock: Arc::new(tokio::sync::Mutex::new(())),
             port: AtomicU16::new(initial_port),
             started_at: Mutex::new(None),
             log_file: Mutex::new(
@@ -550,12 +647,13 @@ impl GuiState {
             session_recovery_started: AtomicBool::new(false),
             kill_player_done: AtomicBool::new(false),
             startup_update: Mutex::new(None),
+            app_exiting: AtomicBool::new(false),
         }
     }
 
     /// State for tests: never reads the host's config dir or data dir.
     #[cfg(test)]
-    fn new_for_test() -> Self {
+    pub(crate) fn new_for_test() -> Self {
         Self::from_initial_config(None, PathBuf::from("."))
     }
     /// Return the count of currently active player sessions, or 0 when idle/stopped.
@@ -583,6 +681,18 @@ impl GuiState {
     /// for the first caller in this process.
     pub fn claim_kill_players_once(&self) -> bool {
         !self.kill_player_done.swap(true, Ordering::AcqRel)
+    }
+
+    /// Record that the application is performing an intentional programmatic
+    /// exit (tray quit or update installer handoff).
+    pub fn mark_app_exiting(&self) {
+        self.app_exiting.store(true, Ordering::Release);
+    }
+
+    /// Return `true` once an intentional programmatic exit has started.
+    #[must_use]
+    pub fn is_app_exiting(&self) -> bool {
+        self.app_exiting.load(Ordering::Acquire)
     }
 
     /// Claim the single-flight update lock, returning a guard that releases it
@@ -751,9 +861,21 @@ pub(crate) fn clear_recent_syncs_locked(
 }
 
 /// Clear all recent sync records, in memory and persisted.
+///
+/// Async + blocking pool: the JSONL store clear is file IO
+/// under the store lock, and a sync command would run it on
+/// the main thread.
 #[tauri::command]
-pub fn clear_recent_syncs(state: State<'_, GuiState>) -> Result<(), String> {
-    clear_recent_syncs_locked(&state.sync_history_store, &state.sync_history)
+pub async fn clear_recent_syncs(
+    state: State<'_, GuiState>,
+) -> Result<(), String> {
+    let store = Arc::clone(&state.sync_history_store);
+    let history = Arc::clone(&state.sync_history);
+    tokio::task::spawn_blocking(move || {
+        clear_recent_syncs_locked(&store, &history)
+    })
+    .await
+    .map_err(|e| format!("clear recent syncs task failed: {e}"))?
 }
 
 /// Consume whether the tray "About" action was triggered before the frontend
@@ -951,8 +1073,11 @@ pub async fn start_server(
     app: tauri::AppHandle,
     state: State<'_, GuiState>,
 ) -> Result<u16, String> {
-    let _guard = state.lifecycle_lock.lock().await;
-    let port = start_server_locked(&state).await?;
+    // Config before lifecycle (lock order): start loads and
+    // may materialize the config, so it must serialize with
+    // config writers, not just lifecycle transitions.
+    let guards = lock_config_then_lifecycle(&state).await;
+    let (port, _guards) = start_server_locked(&state, Some(guards)).await?;
     crate::write_server_state(&app, true);
     Ok(port)
 }
@@ -977,7 +1102,7 @@ pub(crate) async fn ensure_server_running(
     {
         return Ok(app_state);
     }
-    let _guard = state.lifecycle_lock.lock().await;
+    let guards = lock_config_then_lifecycle(state).await;
     if state.running.load(Ordering::Acquire) {
         if let Some(app_state) = current(state) {
             return Ok(app_state);
@@ -991,7 +1116,7 @@ pub(crate) async fn ensure_server_running(
     // reuse across stop/start (active player sessions stay tracked by
     // exactly one state); start_server_locked reuses it. Never clear
     // it here.
-    start_server_locked(state).await?;
+    let (_port, _guards) = start_server_locked(state, Some(guards)).await?;
     crate::write_server_state(app, true);
     current(state).ok_or_else(|| "service started without state".to_owned())
 }
@@ -1001,9 +1126,21 @@ struct ServerClients {
     download: reqwest::Client,
 }
 
+/// Build the sync layer's proxy settings, validating first so a
+/// hand-edited illegal address cannot silently go direct.
+fn sync_proxy(config: &Config) -> Result<etlp_sync::SyncProxy, String> {
+    validate_enabled_proxy_config(config)?;
+    Ok(etlp_sync::SyncProxy::new(
+        config.dev.proxy_http.clone(),
+        config.dev.proxy_https.clone(),
+        config.dev.proxy_enabled,
+    ))
+}
+
 /// Build the upstream HTTP client and media download client from `config`,
 /// honouring the saved proxy settings and certificate-verification flag.
 fn build_server_clients(config: &Config) -> Result<ServerClients, String> {
+    validate_enabled_proxy_config(config)?;
     let cert_verify = !config.dev.skip_certificate_verify;
     let http = HttpClientBuilder::new()
         .proxy_http(config.dev.proxy_http.clone())
@@ -1089,6 +1226,13 @@ async fn apply_config_to_app_state(
     new_config: Config,
     clients: ServerClients,
 ) -> Result<(), String> {
+    // Central adoption guard: every reload/start/port-switch path
+    // funnels through here, so no caller can swap an illegal
+    // enabled proxy into the running server (whose sync/mpv
+    // consumers would silently connect directly) even if it forgot
+    // its own pre-validation. Rollback paths re-apply the
+    // previously adopted config, which already passed this guard.
+    validate_enabled_proxy_config(&new_config)?;
     let new_speed_limit =
         new_config.gui.speed_limit_mb.saturating_mul(1024 * 1024);
     let (bangumi_or_tmdb_changed, old_bgm_cache) = {
@@ -1179,7 +1323,45 @@ fn install_and_spawn_server(
     Ok(())
 }
 
-async fn start_server_locked(state: &GuiState) -> Result<u16, String> {
+type ConfigLifecycleGuards = (
+    tokio::sync::OwnedMutexGuard<()>,
+    tokio::sync::OwnedMutexGuard<()>,
+);
+
+/// Acquire `config_lock` then `lifecycle_lock` (the global
+/// lock order) as owned guards, so they can ride into a
+/// `spawn_blocking` closure via [`spawn_blocking_holding`].
+async fn lock_config_then_lifecycle(state: &GuiState) -> ConfigLifecycleGuards {
+    let cfg_guard = state.config_lock.clone().lock_owned().await;
+    let lifecycle_guard = state.lifecycle_lock.clone().lock_owned().await;
+    (cfg_guard, lifecycle_guard)
+}
+
+/// Caller holds config+lifecycle guards (lock order) and
+/// passes them in: the one-shot kill-players work runs on
+/// the blocking pool, and the guards must ride into that
+/// closure so a dropped start future cannot release them
+/// while the detached kill still runs (it could otherwise
+/// kill a player launched after a reopened start/play).
+async fn start_server_locked(
+    state: &GuiState,
+    mut guards: Option<ConfigLifecycleGuards>,
+) -> Result<(u16, ConfigLifecycleGuards), String> {
+    let port = start_server_locked_inner(state, &mut guards).await?;
+    let guards = match guards {
+        Some(guards) => guards,
+        // The kill-players task panicked and took the guards
+        // with it; nothing is detached anymore, so re-acquire
+        // in lock order for the caller's post-work.
+        None => lock_config_then_lifecycle(state).await,
+    };
+    Ok((port, guards))
+}
+
+async fn start_server_locked_inner(
+    state: &GuiState,
+    guards: &mut Option<ConfigLifecycleGuards>,
+) -> Result<u16, String> {
     if state.running.load(Ordering::Acquire) {
         return Ok(state.port.load(Ordering::Acquire));
     }
@@ -1197,7 +1379,18 @@ async fn start_server_locked(state: &GuiState) -> Result<u16, String> {
     // app was idle, and materializing a missing config must cancel any active
     // device-auth poll. Cleanup/marker failure is non-fatal so a locked token
     // file cannot block server startup; the token is preserved on failure.
-    let config = match load_or_create_config_with_state(state, &cfg_dir).await {
+    // The materialize segment may wait on UAC, so the guards
+    // ride into its blocking closure and come back here (see
+    // `load_or_create_config_with_state`); restore them into
+    // `guards` on every path so `start_server_locked` never
+    // has to re-acquire after a failed start.
+    let held = guards
+        .take()
+        .expect("start guards present before config load");
+    let (load_result, held) =
+        load_or_create_config_with_state(state, held, &cfg_dir).await;
+    *guards = Some(held);
+    let config = match load_result {
         Ok((config, cleanup)) => {
             if let Some(e) = cleanup {
                 if e.blocks_adoption {
@@ -1230,16 +1423,31 @@ async fn start_server_locked(state: &GuiState) -> Result<u16, String> {
         Err(e) => return Err(e),
     };
 
+    // Fail closed on an illegal enabled proxy before any live
+    // side effect (log settings, kill-process cleanup): starting
+    // anyway would silently connect directly.
+    validate_enabled_proxy_config(&config)?;
+
     // Apply the configured log level now that we have a running config.
     apply_live_log_settings(state, &config)?;
 
     // One-shot desktop equivalent of the CLI's `kill_process_at_start`: run at
     // most once per app process, never on every server restart/reload.
     if config.dev.kill_process_at_start && state.claim_kill_players_once() {
-        let _ = tauri::async_runtime::spawn_blocking(
+        let held = guards
+            .take()
+            .expect("start guards present before kill-players");
+        match spawn_blocking_holding(
+            held,
             etlp_server::platform::kill::kill_player_processes,
         )
-        .await;
+        .await
+        {
+            Ok((_killed, held)) => *guards = Some(held),
+            // Task died with the guards; start_server_locked
+            // re-acquires them. Kill failure never blocks start.
+            Err(_) => {}
+        }
     }
 
     let clients = build_server_clients(&config)?;
@@ -1364,12 +1572,16 @@ pub async fn get_config(
     // reported as an error by the read helper (never silently
     // replaced with defaults), and the helper reconciles Trakt
     // credentials for the loaded config.
-    let _cfg_guard = state.config_lock.lock().await;
+    // Owned: materializing a missing config may wait on UAC,
+    // so the guard rides into that blocking closure and comes
+    // back (see `load_config_for_read`).
+    let cfg_guard = state.config_lock.clone().lock_owned().await;
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
     std::fs::create_dir_all(&cfg_dir).map_err(err_create_config_dir)?;
 
-    let config = load_config_for_read(&state, &cfg_dir).await?;
-    Ok(ConfigDto::from(&config))
+    let (config, _cfg_guard) =
+        load_config_for_read(&state, cfg_guard, &cfg_dir).await;
+    Ok(ConfigDto::from(&config?))
 }
 
 /// Re-read the log-rotation settings from disk and push them to the live
@@ -1377,10 +1589,7 @@ pub async fn get_config(
 ///
 /// Both fields are read together because [`LogHandle::set_rotation`] needs the
 /// full policy, while a field patch only carries the one key that changed.
-fn apply_log_rotation(state: &GuiState, cfg_dir: &std::path::Path) {
-    let Ok(config) = load_or_default_config(cfg_dir) else {
-        return;
-    };
+fn apply_log_rotation(state: &GuiState, config: &Config) {
     let rotation = etlp_logging::LogRotation::from_mb(
         config.dev.log_max_size_mb,
         config.dev.log_max_files,
@@ -1422,6 +1631,7 @@ fn config_listen_port(config: &Config) -> Result<u16, String> {
         .map_err(|e| format!("invalid listen port: {e}"))
 }
 
+#[cfg(test)]
 fn configured_listen_port(cfg_dir: &std::path::Path) -> Result<u16, String> {
     let config = load_or_default_config(cfg_dir)?;
     config_listen_port(&config)
@@ -1456,16 +1666,21 @@ fn requested_listen_port(value: &serde_json::Value) -> Result<u16, String> {
 /// failure after the old server stopped restores it on the previous port; on a
 /// persist failure the previous port is restored from the untouched file.
 ///
-/// Caller holds both `config_lock` and `lifecycle_lock`.
+/// Caller passes its owned `config_lock` + `lifecycle_lock`
+/// guards: the persist patch runs on the blocking pool, and
+/// the guards must ride into that closure
+/// ([`spawn_blocking_holding`]) so a dropped future cannot
+/// release them while the detached patch (possibly waiting on
+/// UAC) still runs.
 async fn apply_running_port_change_locked(
     state: &GuiState,
     path: &Path,
     value: &serde_json::Value,
     previous_port: u16,
     next_port: u16,
+    old_config: Config,
+    mut guards: ConfigLifecycleGuards,
 ) -> Result<(), String> {
-    let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
-    let old_config = load_or_default_config(&cfg_dir)?;
     let mut new_config = old_config.clone();
     new_config.server.listen_port = u32::from(next_port);
 
@@ -1474,7 +1689,10 @@ async fn apply_running_port_change_locked(
     // Trakt Client ID must be reconciled first, and an ungated
     // legacy token surviving a known change blocks the switch
     // (the old server keeps serving untouched).
-    if let Err(e) = reconcile_trakt_client_id(state, &new_config).await {
+    let (reconcile_result, returned_guards) =
+        reconcile_trakt_client_id(state, guards, &new_config).await;
+    guards = returned_guards;
+    if let Err(e) = reconcile_result {
         if e.blocks_adoption {
             return Err(format!("trakt credential reconciliation failed: {e}"));
         }
@@ -1523,7 +1741,31 @@ async fn apply_running_port_change_locked(
         .await);
     }
 
-    if let Err(e) = patch_field(path, "server", "listen_port", value) {
+    let patch_path = path.to_path_buf();
+    let patch_value = value.clone();
+    let (persist_result, _guards) =
+        match spawn_blocking_holding(guards, move || {
+            patch_fields_prevalidated(
+                &patch_path,
+                &[("server", "listen_port", &patch_value)],
+            )
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(e) => (
+                Err(format!("config patch task failed: {e}")),
+                // The closure (and its guards) died with the task,
+                // so nothing is detached anymore; re-acquire (in the
+                // original config-then-lifecycle order) so the
+                // rollback below still runs serialized.
+                (
+                    state.config_lock.clone().lock_owned().await,
+                    state.lifecycle_lock.clone().lock_owned().await,
+                ),
+            ),
+        };
+    if let Err(e) = persist_result {
         error!(
             path = %path.display(),
             previous_port,
@@ -1636,6 +1878,496 @@ async fn rollback_running_port_change(
     )
 }
 
+/// Atomically persist the unified proxy address to both `dev.proxy_http` and
+/// `dev.proxy_https` in a single config write, then reload/reconcile.
+///
+/// Passing `None` or an empty/whitespace string clears both keys. If the config
+/// file does not exist yet, the full default template is materialized first.
+/// The address is normalized/validated in the backend before any
+/// write. A post-write parse/validation failure rolls the
+/// proxy fields back before reload runs, so runtime state is
+/// untouched; a reload failure rolls them back and reapplies
+/// the restored config so runtime side effects (log settings,
+/// port, clients) do not diverge from disk. Rollback restores
+/// the pre-write snapshot verbatim when nothing else changed,
+/// and inverse-patches only the proxy fields when a concurrent
+/// hand edit landed during the save window, so that edit is
+/// never silently discarded.
+#[tauri::command]
+pub async fn update_proxy_url(
+    state: State<'_, GuiState>,
+    proxy_url: Option<String>,
+) -> Result<(), String> {
+    // Owned: the patch/rollback below move this guard into
+    // their blocking closures and get it back, so dropping
+    // this future while an elevated copy waits on UAC cannot
+    // release the lock under the detached write (see
+    // `spawn_blocking_holding`).
+    let cfg_guard = state.config_lock.clone().lock_owned().await;
+    let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
+    let data_dir = platform::data_dir().ok_or_else(err_no_data_dir)?;
+    let state_ref = state.inner();
+    let reload_dir = cfg_dir.clone();
+    update_proxy_url_in_dir(
+        state_ref,
+        cfg_guard,
+        &cfg_dir,
+        &data_dir,
+        proxy_url,
+        move |guard| {
+            let reload_dir = reload_dir.clone();
+            async move {
+                reload_config_in_dir_locked(state_ref, guard, &reload_dir).await
+            }
+        },
+    )
+    .await
+}
+
+/// Roll the unified-proxy patch back on the blocking pool,
+/// holding `cfg_guard` inside the closure: the rollback write
+/// may wait on UAC, and a dropped save future must not release
+/// `config_lock` under the detached rollback. Preserves a
+/// concurrent hand edit outside the proxy fields (see
+/// [`rollback_fields_preserving_concurrent_edits`]). Returns
+/// the guard with the result; on a panicked task the guard is
+/// re-acquired so the caller's error path stays serialized.
+async fn rollback_proxy_patch(
+    state: &GuiState,
+    cfg_guard: tokio::sync::OwnedMutexGuard<()>,
+    path: &Path,
+    snapshot: &[u8],
+) -> (Result<(), String>, tokio::sync::OwnedMutexGuard<()>) {
+    let rollback_path = path.to_path_buf();
+    let snapshot = snapshot.to_vec();
+    match spawn_blocking_holding(cfg_guard, move || {
+        rollback_fields_preserving_concurrent_edits(
+            &rollback_path,
+            &snapshot,
+            &[("dev", "proxy_http"), ("dev", "proxy_https")],
+        )
+    })
+    .await
+    {
+        Ok((result, guard)) => {
+            if let Err(rb_err) = &result {
+                error!(
+                    path = %path.display(),
+                    error = %rb_err,
+                    "unified proxy rollback failed"
+                );
+            }
+            (result, guard)
+        }
+        Err(e) => (
+            Err(format!("unified proxy rollback task failed: {e}")),
+            state.config_lock.clone().lock_owned().await,
+        ),
+    }
+}
+
+async fn update_proxy_url_in_dir<FReload, Fut>(
+    state: &GuiState,
+    mut cfg_guard: tokio::sync::OwnedMutexGuard<()>,
+    cfg_dir: &Path,
+    data_dir: &Path,
+    proxy_url: Option<String>,
+    mut reload_fn: FReload,
+) -> Result<(), String>
+where
+    // The reload's Trakt reconcile may wait on UAC, so the
+    // config guard rides through it and comes back.
+    FReload: FnMut(tokio::sync::OwnedMutexGuard<()>) -> Fut,
+    Fut: std::future::Future<
+            Output = (Result<(), String>, tokio::sync::OwnedMutexGuard<()>),
+        >,
+{
+    // Validate/normalize first: an illegal address must not
+    // materialize a config, patch the file, or trigger a reload
+    // (previously it persisted and clients silently went direct,
+    // so the rollback below never fired).
+    let normalized = normalize_proxy_input(proxy_url.as_deref())?;
+
+    let path = etlp_config::existing_config_path(cfg_dir)
+        .unwrap_or_else(|| cfg_dir.join("config.toml"));
+    let config_existed = path.exists();
+    if !config_existed {
+        // Materializing may wait on UAC: guard-holding
+        // blocking segment inside the helper.
+        let (load_result, guard) = load_or_create_config_with_state_at(
+            state, cfg_guard, cfg_dir, data_dir,
+        )
+        .await;
+        cfg_guard = guard;
+        let (_config, cleanup) = load_result?;
+        if let Some(e) = cleanup {
+            return Err(e.to_string());
+        }
+    }
+
+    // Refuse to patch an unparseable config file. Read-only
+    // load on the blocking pool; a dropped future detaching it
+    // is harmless because it writes nothing.
+    let pre_config = load_config_blocking(cfg_dir).await?;
+
+    // Pre-validate the candidate config (proxy legality under
+    // the saved switch, client construction, listen port)
+    // before writing, so the reload after the patch has no
+    // foreseeable failure left to roll back from.
+    let mut candidate = pre_config;
+    candidate.dev.proxy_http.clone_from(&normalized);
+    candidate.dev.proxy_https.clone_from(&normalized);
+    validate_enabled_proxy_config(&candidate)?;
+    build_server_clients(&candidate)?;
+    config_listen_port(&candidate)?;
+
+    let val = match &normalized {
+        Some(url) => serde_json::Value::String(url.clone()),
+        None => serde_json::Value::Null,
+    };
+
+    // Snapshot + patch as one blocking segment holding the
+    // guard inside the closure: the patch may wait on UAC for
+    // an elevated copy, which must neither stall an executor
+    // worker nor outlive the lock if this future is dropped.
+    let patch_path = path.clone();
+    let (patch_result, guard) = match spawn_blocking_holding(
+        cfg_guard,
+        move || -> Result<Vec<u8>, String> {
+            let snapshot =
+                etlp_core::read_regular_file(&patch_path).map_err(|e| {
+                    format!(
+                        "read config snapshot {}: {e}",
+                        patch_path.display()
+                    )
+                })?;
+            patch_fields(
+                &patch_path,
+                &[("dev", "proxy_http", &val), ("dev", "proxy_https", &val)],
+            )?;
+            Ok(snapshot)
+        },
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(e) => (
+            Err(format!("unified proxy patch task failed: {e}")),
+            // Closure died with the guard; re-acquire so the
+            // error path below stays serialized.
+            state.config_lock.clone().lock_owned().await,
+        ),
+    };
+    cfg_guard = guard;
+    let pre_write_snapshot = patch_result?;
+
+    let new_config = match load_config_blocking(cfg_dir).await {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            warn!(
+                path = %path.display(),
+                "config parse failed after unified proxy patch; rolling back: {e}"
+            );
+            let (rollback, _cfg_guard) = rollback_proxy_patch(
+                state,
+                cfg_guard,
+                &path,
+                &pre_write_snapshot,
+            )
+            .await;
+            return Err(match rollback {
+                Ok(()) => format!("load config after proxy patch: {e}"),
+                Err(rb) => {
+                    format!(
+                        "load config after proxy patch: {e}; rollback failed: {rb}"
+                    )
+                }
+            });
+        }
+    };
+
+    // Validate the actually-patched config before reload: a
+    // hand edit that landed between the snapshot and the patch
+    // is preserved by `patch_fields` and would otherwise be
+    // adopted (log/port/token/client side effects) by reload
+    // before any failure could roll it back. The rollback
+    // preserves that hand edit and restores only the proxy
+    // fields (see `rollback_fields_preserving_concurrent_edits`).
+    if let Err(e) = validate_enabled_proxy_config(&new_config)
+        .and_then(|()| build_server_clients(&new_config).map(|_| ()))
+        .and_then(|()| config_listen_port(&new_config).map(|_| ()))
+    {
+        warn!(
+            path = %path.display(),
+            "patched config failed validation before reload; rolling back: {e}"
+        );
+        let (rollback, _cfg_guard) =
+            rollback_proxy_patch(state, cfg_guard, &path, &pre_write_snapshot)
+                .await;
+        return Err(match rollback {
+            Ok(()) => e,
+            Err(rb) => format!("{e}; rollback failed: {rb}"),
+        });
+    }
+
+    let (reload_result, guard) = reload_fn(cfg_guard).await;
+    cfg_guard = guard;
+    if let Err(e) = reload_result {
+        warn!(
+            path = %path.display(),
+            "config reload failed after unified proxy patch; rolling back: {e}"
+        );
+        // Reload may already have applied side effects (live log
+        // settings, port store/switch, client/config swap, Trakt
+        // reconcile) from the patched file — including any hand
+        // edit it piggybacked. Restoring only the file would
+        // leave runtime and disk diverged, so reapply the
+        // rolled-back config through the same reload path. A
+        // preserved hand edit is reapplied with it; if that
+        // edit is itself what reload rejects, the reapply error
+        // below surfaces instead of the edit being discarded.
+        // (Trakt token cleanup from reconcile is not reversible;
+        // it is gated on a Client ID change in the file itself,
+        // which the rollback also reverts for the next
+        // reconcile.)
+        let (rollback, guard) =
+            rollback_proxy_patch(state, cfg_guard, &path, &pre_write_snapshot)
+                .await;
+        cfg_guard = guard;
+        if let Err(rb) = rollback {
+            return Err(format!(
+                "{e}; rollback failed: {rb}; runtime may have adopted the patched config"
+            ));
+        }
+        let (reapply_result, _cfg_guard) = reload_fn(cfg_guard).await;
+        return Err(match reapply_result {
+            Ok(()) => e,
+            Err(reapply) => format!(
+                "{e}; restoring previous runtime config failed: {reapply}"
+            ),
+        });
+    }
+
+    let mut cleanup_errors: Vec<String> = Vec::new();
+    match trakt_post_save_action(
+        None,
+        &new_config.trakt.client_id,
+        config_existed,
+    ) {
+        TraktPostSaveAction::ExplicitChange => {}
+        TraktPostSaveAction::Reconcile => {
+            let token_path =
+                data_dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
+            let (reconcile_result, guard) =
+                reconcile_trakt_token_at_with_baseline(
+                    state,
+                    cfg_guard,
+                    &new_config,
+                    &token_path,
+                    Some(cfg_dir),
+                )
+                .await;
+            cfg_guard = guard;
+            if let Err(e) = reconcile_result {
+                warn!("trakt credential reconciliation failed: {e}");
+                cleanup_errors.push(e.to_string());
+            }
+        }
+        TraktPostSaveAction::RecordUnknownBaseline => {
+            let next = effective_trakt_client_id(&new_config);
+            // The marker write may wait on UAC for an elevated
+            // copy: blocking pool, guard inside the closure.
+            let record_dir = cfg_dir.to_path_buf();
+            let record_next = next.clone();
+            let (record_result, guard) =
+                match spawn_blocking_holding(cfg_guard, move || {
+                    record_trakt_unknown_baseline(&record_dir, &record_next)
+                })
+                .await
+                {
+                    Ok(pair) => pair,
+                    Err(e) => (
+                        Err(format!(
+                            "record unknown Trakt baseline task failed: {e}"
+                        )),
+                        state.config_lock.clone().lock_owned().await,
+                    ),
+                };
+            cfg_guard = guard;
+            if let Err(e) = record_result {
+                warn!("{e}");
+                cleanup_errors.push(e);
+            }
+            let _ = sync_trakt_effective_client_id(state, &next);
+            debug!("config was missing; preserving cached Trakt token");
+        }
+    }
+    let _cfg_guard = cfg_guard;
+
+    if cleanup_errors.is_empty() {
+        Ok(())
+    } else {
+        Err(cleanup_errors.join("; "))
+    }
+}
+
+/// Run blocking work while holding `guard` *inside* the
+/// blocking closure, returning the guard with the result.
+///
+/// A `spawn_blocking` task is detached: dropping the awaiting
+/// future (window reload, command cancellation) does not stop
+/// it. Holding the lock only in the async caller therefore
+/// released it while the detached work — an elevated config
+/// copy waiting on UAC, an elevated cache delete — was still
+/// running, so a reopened save/clear interleaved with it
+/// (double UAC, last-writer-wins on the config file). Moving
+/// the owned guard into the closure keeps the lock held until
+/// the work actually finishes; returning it lets the caller
+/// keep holding it for its post-work steps.
+async fn spawn_blocking_holding<G, T>(
+    guard: G,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<(T, G), tokio::task::JoinError>
+where
+    G: Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let result = work();
+        (result, guard)
+    })
+    .await
+}
+
+/// A config-serializing guard that can ride into a blocking
+/// closure and be re-acquired if that closure panics.
+///
+/// The config materialize/reconcile helpers below take the
+/// caller's guard by value and return it with their result:
+/// their sync segments (default-config publish, baseline
+/// marker record/clear, credential patch, legacy-token gate)
+/// may wait on UAC for an elevated copy, so they run on the
+/// blocking pool with the guard *inside* the closure
+/// ([`spawn_blocking_holding`]) — holding it only in the async
+/// caller would release `config_lock` under the detached write
+/// if the command future were dropped. Re-acquisition exists
+/// for the panic path only: the closure died with the guard,
+/// nothing is detached anymore, and the caller still needs
+/// its serialization for the steps that follow.
+trait ConfigGuard: Send + 'static {
+    fn reacquire(
+        state: &GuiState,
+    ) -> impl std::future::Future<Output = Self> + Send;
+}
+
+impl ConfigGuard for tokio::sync::OwnedMutexGuard<()> {
+    async fn reacquire(state: &GuiState) -> Self {
+        state.config_lock.clone().lock_owned().await
+    }
+}
+
+impl ConfigGuard for ConfigLifecycleGuards {
+    async fn reacquire(state: &GuiState) -> Self {
+        // Original config-then-lifecycle order.
+        lock_config_then_lifecycle(state).await
+    }
+}
+
+/// Test cores hold no lock; the unit guard lets them drive the
+/// same guard-threading helpers without a platform config dir.
+#[cfg(test)]
+impl ConfigGuard for () {
+    async fn reacquire(_state: &GuiState) -> Self {}
+}
+
+/// [`spawn_blocking_holding`] that always returns the guard:
+/// on a panicked task the guard is re-acquired (see
+/// [`ConfigGuard`]) so the caller's error path stays
+/// serialized.
+async fn spawn_blocking_holding_or_reacquire<G, T>(
+    state: &GuiState,
+    guard: G,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> (Result<T, tokio::task::JoinError>, G)
+where
+    G: ConfigGuard,
+    T: Send + 'static,
+{
+    match spawn_blocking_holding(guard, work).await {
+        Ok((result, guard)) => (Ok(result), guard),
+        Err(e) => (Err(e), G::reacquire(state).await),
+    }
+}
+
+/// Load the config on the blocking pool so file IO and TOML parsing never stall
+/// the async runtime.
+async fn load_config_blocking(cfg_dir: &Path) -> Result<Config, String> {
+    let dir = cfg_dir.to_path_buf();
+    match tokio::task::spawn_blocking(move || load_or_default_config(&dir))
+        .await
+    {
+        Ok(result) => result,
+        Err(e) => Err(format!("config load task failed: {e}")),
+    }
+}
+
+/// Validate the candidate config an `update_config_field` patch
+/// would produce — for *every* field, not just the proxy trio.
+/// Patching one proxy side while the other stored side is
+/// illegal (proxy enabled), switching the proxy on over a stored
+/// illegal address, and unrelated patches (which adopt the whole
+/// persisted config into the running server) must all be
+/// rejected before the patch lands, not after it is on disk and
+/// the reload fails. Fixing both sides (unified save), switching
+/// off, or clearing still validates. A non-bool `proxy_enabled`
+/// value is left to the patch layer's full-Config type
+/// validation, which also rejects pre-write. The patch layer
+/// re-validates the actual patched document, closing the
+/// hand-edit race between the caller's pre-load and the patch
+/// snapshot. `value` is the already-normalized patch value.
+fn validate_config_field_candidate(
+    pre_config: &Config,
+    section: &str,
+    key: &str,
+    value: &serde_json::Value,
+) -> Result<(), String> {
+    let proxy_enabled_type_invalid = section == "dev"
+        && key == "proxy_enabled"
+        && !matches!(
+            *value,
+            serde_json::Value::Bool(_) | serde_json::Value::Null
+        );
+    if !proxy_enabled_type_invalid {
+        let mut candidate = pre_config.clone();
+        if section == "dev" {
+            match key {
+                "proxy_http" => {
+                    candidate.dev.proxy_http =
+                        value.as_str().map(str::to_owned);
+                }
+                "proxy_https" => {
+                    candidate.dev.proxy_https =
+                        value.as_str().map(str::to_owned);
+                }
+                "proxy_enabled" => match value {
+                    serde_json::Value::Bool(enabled) => {
+                        candidate.dev.proxy_enabled = *enabled;
+                    }
+                    // Null removes the key: the default is disabled.
+                    serde_json::Value::Null => {
+                        candidate.dev.proxy_enabled = false;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        validate_enabled_proxy_config(&candidate)?;
+    }
+
+    Ok(())
+}
+
 /// Patch exactly one field in the config file without rewriting the rest.
 ///
 /// `section` is the TOML table name (e.g. `"emby"`, `"dev"`, `"playlist"`).
@@ -1646,9 +2378,14 @@ pub async fn update_config_field(
     state: State<'_, GuiState>,
     section: String,
     key: String,
-    value: serde_json::Value,
+    mut value: serde_json::Value,
 ) -> Result<(), String> {
-    let _cfg_guard = state.config_lock.lock().await;
+    // Owned: the patch below moves this guard into its
+    // blocking closure and gets it back, so dropping this
+    // future while the patch waits on UAC cannot release the
+    // lock under the detached patch (see
+    // `spawn_blocking_holding`).
+    let mut cfg_guard = state.config_lock.clone().lock_owned().await;
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
     // The app reads and writes the same single `config.toml`, so the path we
     // patch always matches the one that was loaded.
@@ -1656,31 +2393,61 @@ pub async fn update_config_field(
         .unwrap_or_else(|| cfg_dir.join("config.toml"));
 
     let config_existed = path.exists();
-    // If the file does not exist yet, write the default template so toml_edit
-    // has a valid document to patch into. Going through the state-aware helper
-    // records the unknown-baseline sentinel before publishing, cancels any
-    // active device-auth poll for the new effective Client ID, and reconciles
-    // cached credentials even if a later validation returns early.
-    if !config_existed {
-        let (_config, cleanup) =
-            load_or_create_config_with_state(&state, &cfg_dir).await?;
+    // One pre-patch load covers both validation and the previous-value reads
+    // (`listen_port`, `trakt.client_id`) instead of re-reading the file for
+    // each. If the file does not exist yet, write the default template so
+    // toml_edit has a valid document to patch into. Going through the
+    // state-aware helper records the unknown-baseline sentinel before
+    // publishing, cancels any active device-auth poll for the new effective
+    // Client ID, and reconciles cached credentials even if a later validation
+    // returns early.
+    let pre_config = if !config_existed {
+        // Materializing may wait on UAC: the guard rides into
+        // the helper's blocking segment and comes back.
+        let (load_result, guard) =
+            load_or_create_config_with_state(&state, cfg_guard, &cfg_dir).await;
+        cfg_guard = guard;
+        let (config, cleanup) = load_result?;
         if let Some(e) = cleanup {
             return Err(e.to_string());
         }
+        config
+    } else {
+        // Refuse to patch a config file that cannot be parsed: a typo
+        // elsewhere in the file must be reported to the user rather than
+        // silently rewritten.
+        load_config_blocking(&cfg_dir).await?
+    };
+
+    // Proxy fields get the same backend validation as the
+    // unified proxy save: a direct patch must not persist an
+    // illegal address (clients would silently go direct).
+    if section == "dev" && (key == "proxy_http" || key == "proxy_https") {
+        value = match &value {
+            serde_json::Value::Null => serde_json::Value::Null,
+            serde_json::Value::String(raw) => {
+                match normalize_proxy_input(Some(raw))? {
+                    Some(url) => serde_json::Value::String(url),
+                    None => serde_json::Value::Null,
+                }
+            }
+            _ => return Err("invalid proxy URL format".to_owned()),
+        };
     }
+    // Reject before the patch lands if the resulting config
+    // would carry an illegal enabled proxy (see
+    // `validate_config_field_candidate`).
+    validate_config_field_candidate(&pre_config, &section, &key, &value)?;
 
-    // Refuse to patch a config file that cannot be parsed: a typo elsewhere in
-    // the file must be reported to the user rather than silently rewritten.
-    load_or_default_config(&cfg_dir)?;
-
-    let next_listen_port = if is_listen_port_field(&section, &key) {
+    let is_port_field = is_listen_port_field(&section, &key);
+    let next_listen_port = if is_port_field {
         Some(requested_listen_port(&value)?)
     } else {
         None
     };
 
-    let previous_listen_port = if is_listen_port_field(&section, &key) {
-        Some(configured_listen_port(&cfg_dir)?)
+    let previous_listen_port = if is_port_field {
+        Some(config_listen_port(&pre_config)?)
     } else {
         None
     };
@@ -1694,15 +2461,22 @@ pub async fn update_config_field(
         (previous_listen_port, next_listen_port)
         && listen_port_changed(previous, next)
     {
-        let _lifecycle_guard = state.lifecycle_lock.lock().await;
+        let lifecycle_guard = state.lifecycle_lock.clone().lock_owned().await;
         if state.running.load(Ordering::Acquire)
             && state.port.load(Ordering::Acquire) == previous
         {
             return apply_running_port_change_locked(
-                &state, &path, &value, previous, next,
+                &state,
+                &path,
+                &value,
+                previous,
+                next,
+                pre_config,
+                (cfg_guard, lifecycle_guard),
             )
             .await;
         }
+        drop(lifecycle_guard);
     }
 
     // Capture the outgoing Trakt custom/effective Client ID before
@@ -1711,13 +2485,10 @@ pub async fn update_config_field(
     // the old token.
     let (previous_custom_trakt_client_id, previous_effective_trakt_client_id) =
         if section == "trakt" && key == "client_id" {
-            match load_or_default_config(&cfg_dir) {
-                Ok(config) => (
-                    Some(config.trakt.client_id.trim().to_owned()),
-                    effective_trakt_client_id(&config),
-                ),
-                Err(_) => (Some(String::new()), String::new()),
-            }
+            (
+                Some(pre_config.trakt.client_id.trim().to_owned()),
+                effective_trakt_client_id(&pre_config),
+            )
         } else {
             (None, String::new())
         };
@@ -1737,16 +2508,41 @@ pub async fn update_config_field(
     {
         let token_path = platform::data_dir()
             .map(|dir| dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME));
-        ensure_legacy_token_gated_before_client_id_change(
-            &previous_effective_trakt_client_id,
-            token_path.as_deref(),
-            LegacyTokenGateFailure::DeleteToken,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+        let (gate_result, guard) =
+            ensure_legacy_token_gated_before_client_id_change(
+                &state,
+                cfg_guard,
+                &previous_effective_trakt_client_id,
+                token_path.as_deref(),
+                LegacyTokenGateFailure::DeleteToken,
+            )
+            .await;
+        cfg_guard = guard;
+        gate_result.map_err(|e| e.to_string())?;
     }
 
-    match patch_field(&path, &section, &key, &value) {
+    let patch_path = path.clone();
+    let patch_section = section.clone();
+    let patch_key = key.clone();
+    let patch_value = value.clone();
+    let (patch_result, mut cfg_guard) =
+        match spawn_blocking_holding(cfg_guard, move || {
+            patch_fields_prevalidated(
+                &patch_path,
+                &[(&patch_section, &patch_key, &patch_value)],
+            )
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(e) => (
+                Err(format!("config patch task failed: {e}")),
+                // Closure died with the task; re-acquire so the
+                // error path below stays serialized.
+                state.config_lock.clone().lock_owned().await,
+            ),
+        };
+    match patch_result {
         Ok(()) => {
             debug!(
                 path = %path.display(),
@@ -1754,6 +2550,21 @@ pub async fn update_config_field(
                 key = %key,
                 "config field saved"
             );
+            // Re-read the persisted config once after the successful patch and
+            // reuse it for every live-apply / post-save path below.
+            let post_config = load_config_blocking(&cfg_dir).await;
+            // The patch layer validated the document it wrote, so
+            // an illegal enabled proxy here means a hand edit
+            // landed after the patch: reject before any live
+            // apply, Trakt reconciliation, reload, or in-memory
+            // adoption of `post_config` (the memory path below
+            // would otherwise adopt it into sync/mpv proxy
+            // consumers that silently connect directly). The
+            // persisted patch itself stays; fixing the proxy and
+            // saving again retries adoption.
+            if let Ok(new_config) = &post_config {
+                validate_enabled_proxy_config(new_config)?;
+            }
             // A log-level change takes effect immediately — the logging
             // subscriber uses a reload handle, so no restart is needed.
             if section == "dev"
@@ -1766,16 +2577,18 @@ pub async fn update_config_field(
                 info!(level, "log level applied live");
             }
             // Log-rotation changes apply live too: the writer reads its budget
-            // from a shared handle, so re-read both fields and push them down.
+            // from a shared handle, so push both fields down from the config
+            // already reloaded above.
             if section == "dev"
                 && (key == "log_max_size_mb" || key == "log_max_files")
+                && let Ok(config) = &post_config
             {
-                apply_log_rotation(&state, &cfg_dir);
+                apply_log_rotation(&state, config);
             }
             if ((section == "dev" && key == "mix_log")
                 || (section == "bangumi" && key == "username")
                 || (section == "trakt" && key == "user_name"))
-                && let Ok(new_config) = load_or_default_config(&cfg_dir)
+                && let Ok(new_config) = &post_config
                 && let Ok(guard) = state.log_handle.lock()
                 && let Some(handle) = guard.as_ref()
             {
@@ -1789,16 +2602,19 @@ pub async fn update_config_field(
                     "log masking rules applied live"
                 );
             }
-            // Re-read the persisted config on every successful patch so an
-            // external hand edit (e.g. changing `trakt.client_id`) followed by
-            // saving an unrelated UI field still reconciles the cached token.
+            // The reloaded config above is authoritative for every
+            // post-save step (Trakt reconciliation, live reload
+            // decisions, app-state refresh), so the file is parsed
+            // only once per side of the write. It also covers an
+            // external hand edit (e.g. changing `trakt.client_id`)
+            // followed by saving an unrelated UI field.
             let mut cleanup_errors: Vec<String> = Vec::new();
             // Set when an ungated legacy token survives a known
             // Client ID change: the persisted config must not be
             // adopted into the running server (reload or in-memory
             // sync) until a retry gates or removes the token.
             let mut blocks_adoption = false;
-            match load_or_default_config(&cfg_dir) {
+            match &post_config {
                 Ok(new_config) => {
                     match trakt_post_save_action(
                         previous_custom_trakt_client_id.as_deref(),
@@ -1812,24 +2628,29 @@ pub async fn update_config_field(
                             let token_path = platform::data_dir().map(|dir| {
                                 dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME)
                             });
-                            let outcome =
+                            let (outcome, guard) =
                                 apply_explicit_trakt_client_id_change(
                                     &state,
+                                    cfg_guard,
                                     &cfg_dir,
                                     &path,
                                     &previous_effective_trakt_client_id,
-                                    &new_config,
+                                    new_config,
                                     token_path.as_deref(),
                                 )
                                 .await;
+                            cfg_guard = guard;
                             blocks_adoption = outcome.blocks_adoption;
                             cleanup_errors.extend(outcome.errors);
                         }
                         TraktPostSaveAction::Reconcile => {
-                            if let Err(e) =
-                                reconcile_trakt_client_id(&state, &new_config)
-                                    .await
-                            {
+                            let (reconcile_result, guard) =
+                                reconcile_trakt_client_id(
+                                    &state, cfg_guard, new_config,
+                                )
+                                .await;
+                            cfg_guard = guard;
+                            if let Err(e) = reconcile_result {
                                 warn!(
                                     "trakt credential reconciliation failed: {e}"
                                 );
@@ -1842,10 +2663,38 @@ pub async fn update_config_field(
                             // its effective ID so unrelated saves/restarts keep
                             // preserving the pre-existing token until the ID
                             // actually changes.
-                            let next = effective_trakt_client_id(&new_config);
-                            if let Err(e) =
-                                record_trakt_unknown_baseline(&cfg_dir, &next)
-                            {
+                            let next = effective_trakt_client_id(new_config);
+                            // Marker write may wait on UAC
+                            // (elevated copy): guard-holding
+                            // blocking segment.
+                            let record_dir = cfg_dir.clone();
+                            let record_next = next.clone();
+                            let (record_result, guard) =
+                                match spawn_blocking_holding(
+                                    cfg_guard,
+                                    move || {
+                                        record_trakt_unknown_baseline(
+                                            &record_dir,
+                                            &record_next,
+                                        )
+                                    },
+                                )
+                                .await
+                                {
+                                    Ok(pair) => pair,
+                                    Err(e) => (
+                                        Err(format!(
+                                            "record unknown Trakt baseline task failed: {e}"
+                                        )),
+                                        state
+                                            .config_lock
+                                            .clone()
+                                            .lock_owned()
+                                            .await,
+                                    ),
+                                };
+                            cfg_guard = guard;
+                            if let Err(e) = record_result {
                                 warn!("{e}");
                                 cleanup_errors.push(e);
                             }
@@ -1873,7 +2722,10 @@ pub async fn update_config_field(
                 return Err(cleanup_errors.join("; "));
             }
             let should_reload = if let Some(previous) = previous_listen_port {
-                let next = configured_listen_port(&cfg_dir)?;
+                let next = match &post_config {
+                    Ok(cfg) => config_listen_port(cfg)?,
+                    Err(e) => return Err(e.clone()),
+                };
                 if listen_port_changed(previous, next) {
                     true
                 } else {
@@ -1887,7 +2739,10 @@ pub async fn update_config_field(
                 needs_server_reload(&section, &key)
             };
             if should_reload {
-                reload_config_locked(&state).await?;
+                let (reload_result, guard) =
+                    reload_config_locked(&state, cfg_guard).await;
+                cfg_guard = guard;
+                reload_result?;
             } else {
                 // Keep the running server's in-memory config in sync for fields
                 // that don't require rebuilding HTTP/download clients.
@@ -1897,18 +2752,27 @@ pub async fn update_config_field(
                     .ok()
                     .and_then(|guard| guard.as_ref().cloned());
                 if let Some(app_state) = app_state {
-                    let new_config = match Config::load_file(&path) {
-                        Ok(cfg) => cfg,
-                        Err(e) => {
-                            warn!(
-                                path = %path.display(),
-                                "config reload failed; keeping existing in-memory config: {e}"
-                            );
-                            return Err(format!(
-                                "reload config {}: {e}",
-                                path.display()
-                            ));
-                        }
+                    let new_config = match &post_config {
+                        Ok(cfg) => cfg.clone(),
+                        Err(_) => match Config::load_file(&path) {
+                            Ok(cfg) => {
+                                // Same adoption guard as the
+                                // `post_config` check above, for
+                                // the fallback re-read.
+                                validate_enabled_proxy_config(&cfg)?;
+                                cfg
+                            }
+                            Err(e) => {
+                                warn!(
+                                    path = %path.display(),
+                                    "config reload failed; keeping existing in-memory config: {e}"
+                                );
+                                return Err(format!(
+                                    "reload config {}: {e}",
+                                    path.display()
+                                ));
+                            }
+                        },
                     };
                     let (bangumi_or_tmdb_changed, old_bgm_cache) = {
                         let mut cfg = app_state
@@ -1937,6 +2801,7 @@ pub async fn update_config_field(
                     }
                 }
             }
+            let _cfg_guard = cfg_guard;
             if cleanup_errors.is_empty() {
                 Ok(())
             } else {
@@ -1944,6 +2809,7 @@ pub async fn update_config_field(
             }
         }
         Err(e) => {
+            let _cfg_guard = cfg_guard;
             error!(
                 path = %path.display(),
                 section = %section,
@@ -2056,6 +2922,13 @@ fn merge_bangumi_maps(
 /// dialog.
 #[tauri::command]
 pub async fn export_bangumi_map(app: tauri::AppHandle) -> Result<bool, String> {
+    // Blocking save dialog + file write: off the executor.
+    tokio::task::spawn_blocking(move || export_bangumi_map_blocking(app))
+        .await
+        .map_err(|e| format!("export bangumi map task failed: {e}"))?
+}
+
+fn export_bangumi_map_blocking(app: tauri::AppHandle) -> Result<bool, String> {
     use tauri_plugin_dialog::DialogExt as _;
 
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
@@ -2097,6 +2970,18 @@ pub async fn export_bangumi_map(app: tauri::AppHandle) -> Result<bool, String> {
 /// the user cancels the dialog.
 #[tauri::command]
 pub async fn import_bangumi_map(
+    app: tauri::AppHandle,
+    prefer_imported: bool,
+) -> Result<Option<serde_json::Value>, String> {
+    // Blocking pick dialog + file read: off the executor.
+    tokio::task::spawn_blocking(move || {
+        import_bangumi_map_blocking(app, prefer_imported)
+    })
+    .await
+    .map_err(|e| format!("import bangumi map task failed: {e}"))?
+}
+
+fn import_bangumi_map_blocking(
     app: tauri::AppHandle,
     prefer_imported: bool,
 ) -> Result<Option<serde_json::Value>, String> {
@@ -2179,8 +3064,18 @@ pub async fn import_bangumi_map_url(
 }
 
 /// Return the persisted custom app icon, if the user has configured one.
+///
+/// Async + blocking pool: reading and PNG-validating up to
+/// [`MAX_CUSTOM_ICON_BYTES`] must not run on the main thread
+/// (sync command) or an executor worker.
 #[tauri::command]
-pub fn get_custom_app_icon() -> Result<Option<CustomIconInfo>, String> {
+pub async fn get_custom_app_icon() -> Result<Option<CustomIconInfo>, String> {
+    tokio::task::spawn_blocking(get_custom_app_icon_blocking)
+        .await
+        .map_err(|e| format!("custom app icon task failed: {e}"))?
+}
+
+fn get_custom_app_icon_blocking() -> Result<Option<CustomIconInfo>, String> {
     let path = custom_icon_path()?;
     if !path.is_file() {
         return Ok(None);
@@ -2197,6 +3092,16 @@ pub fn get_custom_app_icon() -> Result<Option<CustomIconInfo>, String> {
 /// PNG is persisted for the in-window brand header only.
 #[tauri::command]
 pub async fn pick_custom_app_icon(
+    app: tauri::AppHandle,
+) -> Result<Option<CustomIconInfo>, String> {
+    // Blocking pick dialog, PNG validation, and the possibly
+    // elevated (UAC) icon write: off the executor.
+    tokio::task::spawn_blocking(move || pick_custom_app_icon_blocking(app))
+        .await
+        .map_err(|e| format!("pick custom app icon task failed: {e}"))?
+}
+
+fn pick_custom_app_icon_blocking(
     app: tauri::AppHandle,
 ) -> Result<Option<CustomIconInfo>, String> {
     use tauri_plugin_dialog::DialogExt as _;
@@ -2222,12 +3127,19 @@ pub async fn pick_custom_app_icon(
 }
 
 /// Remove the custom brand icon. The tray/menu-bar icon is always fixed.
+///
+/// Async + blocking pool: the remove may wait on UAC, which a
+/// sync command would do on the main thread.
 #[tauri::command]
-pub fn reset_custom_app_icon() -> Result<(), String> {
-    let path = custom_icon_path()?;
-    crate::elevated_fs::remove_file_if_exists(&path)
-        .map_err(|e| format!("ICON_REMOVE:{e}"))?;
-    Ok(())
+pub async fn reset_custom_app_icon() -> Result<(), String> {
+    tokio::task::spawn_blocking(|| {
+        let path = custom_icon_path()?;
+        crate::elevated_fs::remove_file_if_exists(&path)
+            .map_err(|e| format!("ICON_REMOVE:{e}"))?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("reset custom app icon task failed: {e}"))?
 }
 
 /// Validate a `version_filter` regular expression against the same engine the
@@ -2248,8 +3160,10 @@ pub fn validate_regex(pattern: String) -> Result<(), String> {
 /// effect without requiring a full server restart.
 #[tauri::command]
 pub async fn reload_config(state: State<'_, GuiState>) -> Result<(), String> {
-    let _cfg_guard = state.config_lock.lock().await;
-    reload_config_locked(&state).await
+    // Owned: the reload's Trakt reconcile may wait on UAC, so
+    // the guard rides into its blocking segments.
+    let cfg_guard = state.config_lock.clone().lock_owned().await;
+    reload_config_locked(&state, cfg_guard).await.0
 }
 
 /// Load the on-disk config for a reload, presence-check first.
@@ -2277,18 +3191,50 @@ fn load_config_for_reload(cfg_dir: &std::path::Path) -> Result<Config, String> {
     }
 }
 
-async fn reload_config_locked(state: &GuiState) -> Result<(), String> {
-    let working_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
-    let new_config = match load_config_for_reload(&working_dir) {
+async fn reload_config_locked<G: ConfigGuard>(
+    state: &GuiState,
+    guard: G,
+) -> (Result<(), String>, G) {
+    let working_dir = match platform::config_dir() {
+        Some(dir) => dir,
+        None => return (Err(err_no_config_dir()), guard),
+    };
+    reload_config_in_dir_locked(state, guard, &working_dir).await
+}
+
+/// Reload with the caller's config guard threaded through:
+/// the Trakt reconcile below may wait on UAC (baseline marker
+/// record/clear, legacy-token gate), so those segments run on
+/// the blocking pool with the guard inside the closure and
+/// return it here. Lock order is unchanged — `lifecycle_lock`
+/// is still taken after (and while holding) the config guard.
+async fn reload_config_in_dir_locked<G: ConfigGuard>(
+    state: &GuiState,
+    mut guard: G,
+    working_dir: &Path,
+) -> (Result<(), String>, G) {
+    // Presence-checked load (local deviation): a missing/invalid
+    // config errors without any read, and a FIFO at the config path
+    // cannot block the reload under the config lock.
+    let new_config = match load_config_for_reload(working_dir) {
         Ok(cfg) => cfg,
         Err(e) => {
             warn!(
                 "config reload failed; keeping existing in-memory config: {e}"
             );
-            return Err(e);
+            return (Err(e), guard);
         }
     };
-    let new_port = config_listen_port(&new_config)?;
+    let new_port = match config_listen_port(&new_config) {
+        Ok(port) => port,
+        Err(e) => return (Err(e), guard),
+    };
+    // Validate before any reload side effect (Trakt reconcile,
+    // live log settings, port store/switch): an illegal enabled
+    // proxy keeps the previous in-memory config untouched.
+    if let Err(e) = validate_enabled_proxy_config(&new_config) {
+        return (Err(e), guard);
+    }
 
     // External config edits can change the effective Trakt Client ID; a token
     // minted under the old application must not be reused for the new one.
@@ -2297,19 +3243,27 @@ async fn reload_config_locked(state: &GuiState) -> Result<(), String> {
     // server keeps the previous config and the tracker is not
     // advanced, so a later reload retries the gate); other
     // cleanup failures are logged without blocking the reload.
-    if let Err(e) = reconcile_trakt_client_id(state, &new_config).await {
+    let (reconcile_result, returned_guard) =
+        reconcile_trakt_client_id(state, guard, &new_config).await;
+    guard = returned_guard;
+    if let Err(e) = reconcile_result {
         if e.blocks_adoption {
-            return Err(format!(
-                "trakt credential reconciliation failed during reload: {e}; \
-                 keeping existing in-memory config"
-            ));
+            return (
+                Err(format!(
+                    "trakt credential reconciliation failed during reload: {e}; \
+                     keeping existing in-memory config"
+                )),
+                guard,
+            );
         }
         warn!("trakt credential reconciliation failed during reload: {e}");
     }
 
     // Apply log level before writing the new config so the level change is
     // visible in the logs that follow.
-    apply_live_log_settings(state, &new_config)?;
+    if let Err(e) = apply_live_log_settings(state, &new_config) {
+        return (Err(e), guard);
+    }
 
     if state.running.load(Ordering::Acquire)
         && state.port.load(Ordering::Acquire) != new_port
@@ -2320,28 +3274,38 @@ async fn reload_config_locked(state: &GuiState) -> Result<(), String> {
         {
             // Bind the new port before stopping the old server; a bind failure
             // leaves the running server untouched on its previous port.
-            return switch_running_server_port_locked(
-                state, new_config, new_port,
-            )
-            .await;
+            let result =
+                switch_running_server_port_locked(state, new_config, new_port)
+                    .await;
+            return (result, guard);
         }
-        return Ok(());
+        // Recheck failed (stopped, or port already matches):
+        // fall through to the plain apply below instead of
+        // returning half-applied (log/Trakt done, config and
+        // clients not). Start/restart cannot interleave here
+        // — they take config_lock before lifecycle_lock.
     }
     state.port.store(new_port, Ordering::Release);
 
     // Rebuild the upstream and download clients from the new proxy/cert config
     // so toggling the proxy switch applies without restarting the server.
-    let app_state = state
-        .app_state
-        .lock()
-        .map_err(|e| format!("lock app_state: {e}"))?
-        .clone();
+    let app_state = match state.app_state.lock() {
+        Ok(slot) => slot.clone(),
+        Err(e) => return (Err(format!("lock app_state: {e}")), guard),
+    };
     if let Some(app_state) = app_state {
-        let clients = build_server_clients(&new_config)?;
-        apply_config_to_app_state(&app_state, new_config, clients).await?;
+        let clients = match build_server_clients(&new_config) {
+            Ok(clients) => clients,
+            Err(e) => return (Err(e), guard),
+        };
+        if let Err(e) =
+            apply_config_to_app_state(&app_state, new_config, clients).await
+        {
+            return (Err(e), guard);
+        }
     }
 
-    Ok(())
+    (Ok(()), guard)
 }
 
 /// Move a running server to `new_port` while keeping its existing `AppState`
@@ -2410,12 +3374,12 @@ pub async fn restart_server(
     app: tauri::AppHandle,
     state: State<'_, GuiState>,
 ) -> Result<u16, String> {
-    let _guard = state.lifecycle_lock.lock().await;
+    let guards = lock_config_then_lifecycle(&state).await;
     if state.running.load(Ordering::Acquire) {
         stop_server_locked(&state).await?;
         tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
     }
-    let port = start_server_locked(&state).await?;
+    let (port, _guards) = start_server_locked(&state, Some(guards)).await?;
     crate::write_server_state(&app, true);
     Ok(port)
 }
@@ -2423,12 +3387,18 @@ pub async fn restart_server(
 /// Open the configuration directory in the system file manager.
 #[tauri::command]
 pub async fn open_config_folder(app: tauri::AppHandle) -> Result<(), String> {
-    use tauri_plugin_opener::OpenerExt as _;
-    let dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
-    std::fs::create_dir_all(&dir).map_err(err_create_config_dir)?;
-    app.opener()
-        .open_path(dir.to_string_lossy(), None::<&str>)
-        .map_err(|e| format!("open folder: {e}"))
+    // Directory creation + shell launch are sync IO: off the
+    // executor.
+    tokio::task::spawn_blocking(move || {
+        use tauri_plugin_opener::OpenerExt as _;
+        let dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
+        std::fs::create_dir_all(&dir).map_err(err_create_config_dir)?;
+        app.opener()
+            .open_path(dir.to_string_lossy(), None::<&str>)
+            .map_err(|e| format!("open folder: {e}"))
+    })
+    .await
+    .map_err(|e| format!("open config folder task failed: {e}"))?
 }
 
 /// Launch the editor the user has associated with `.toml` files on Windows.
@@ -2476,15 +3446,19 @@ pub async fn edit_config(
     // Local deviation (config-writer closure): seeding takes
     // config_lock; the guard is held across the editor launch (spawn
     // only, never waits on the editor) so no writer interleaves.
-    let _cfg_guard = state.config_lock.lock().await;
+    // Owned: seeding may wait on UAC, so the guard rides into
+    // the materialize blocking segment and comes back.
+    let mut cfg_guard = state.config_lock.clone().lock_owned().await;
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
     let path = config_file_path()?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(err_create_config_dir)?;
     }
     if !path.exists() {
-        let (_config, cleanup) =
-            load_or_create_config_with_state(&state, &cfg_dir).await?;
+        let (load_result, guard) =
+            load_or_create_config_with_state(&state, cfg_guard, &cfg_dir).await;
+        cfg_guard = guard;
+        let (_config, cleanup) = load_result?;
         if let Some(e) = cleanup {
             // Opening the config is a repair path: never block the editor on
             // a non-fatal credential cleanup failure.
@@ -2493,6 +3467,7 @@ pub async fn edit_config(
             );
         }
     }
+    let _cfg_guard = cfg_guard;
     #[cfg(target_os = "windows")]
     {
         // `app` drives the opener on other platforms; the shell verb and the
@@ -2535,7 +3510,7 @@ pub const AUTH_OPENED: &str = "AUTH_OPENED";
 /// user-configured one nor the compile-time built-in one).
 fn build_trakt_api() -> Result<Option<etlp_sync::TraktApi>, String> {
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
-    let config = load_or_default_config(&cfg_dir)?;
+    let config = load_config_for_network_client(&cfg_dir)?;
     let Some(client_id) = config.trakt.effective_client_id() else {
         return Ok(None);
     };
@@ -2548,11 +3523,7 @@ fn build_trakt_api() -> Result<Option<etlp_sync::TraktApi>, String> {
         &config.trakt.user_name,
         &token_path,
         etlp_sync::TraktApi::DEFAULT_BASE_URL,
-        etlp_sync::SyncProxy::new(
-            config.dev.proxy_http.clone(),
-            config.dev.proxy_https.clone(),
-            config.dev.proxy_enabled,
-        ),
+        sync_proxy(&config)?,
     )
     .map_err(|e| format!("init trakt client: {e}"))?
     // Provenance decides legacy-token usability: an unbound
@@ -2574,10 +3545,14 @@ fn build_trakt_api() -> Result<Option<etlp_sync::TraktApi>, String> {
 async fn build_trakt_api_reconciled(
     state: &GuiState,
 ) -> Result<Option<etlp_sync::TraktApi>, String> {
-    let _cfg_guard = state.config_lock.lock().await;
+    // Owned: reconcile's marker/gate writes may wait on UAC,
+    // so the guard rides into its blocking segments.
+    let cfg_guard = state.config_lock.clone().lock_owned().await;
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
-    let config = load_or_default_config(&cfg_dir)?;
-    if let Err(e) = reconcile_trakt_client_id(state, &config).await {
+    let config = load_config_for_network_client(&cfg_dir)?;
+    let (reconcile_result, _cfg_guard) =
+        reconcile_trakt_client_id(state, cfg_guard, &config).await;
+    if let Err(e) = reconcile_result {
         if e.blocks_adoption {
             return Err(e.to_string());
         }
@@ -2591,7 +3566,7 @@ async fn build_trakt_api_reconciled(
 /// Returns `Ok(None)` when Bangumi is not configured (empty `access_token`).
 fn build_bangumi_api() -> Result<Option<etlp_sync::BangumiApi>, String> {
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
-    let config = load_or_default_config(&cfg_dir)?;
+    let config = load_config_for_network_client(&cfg_dir)?;
     build_bangumi_api_with_credentials(
         &config,
         &config.bangumi.username,
@@ -2616,11 +3591,7 @@ fn build_bangumi_api_with_credentials(
         config.bangumi.private,
         etlp_sync::BangumiApi::DEFAULT_BASE_URL,
         etlp_sync::new_bgm_read_cache(),
-        etlp_sync::SyncProxy::new(
-            config.dev.proxy_http.clone(),
-            config.dev.proxy_https.clone(),
-            config.dev.proxy_enabled,
-        ),
+        sync_proxy(config)?,
     )
     .map_err(|e| format!("init bangumi client: {e}"))?;
     Ok(Some(api))
@@ -2947,27 +3918,45 @@ enum LegacyTokenGateFailure {
 /// [`TraktCleanupError::blocking`]: the caller must not write or
 /// adopt the new ID. A missing token path is blocking too —
 /// without it there is no proof the token is gated or gone.
-async fn ensure_legacy_token_gated_before_client_id_change(
+async fn ensure_legacy_token_gated_before_client_id_change<G: ConfigGuard>(
+    state: &GuiState,
+    guard: G,
     previous_effective_client_id: &str,
     token_path: Option<&Path>,
     policy: LegacyTokenGateFailure,
-) -> Result<(), TraktCleanupError> {
+) -> (Result<(), TraktCleanupError>, G) {
     let Some(token_path) = token_path else {
-        return Err(TraktCleanupError::blocking(
-            "cannot resolve data directory for trakt token cleanup; \
-             refusing to change Trakt Client ID while a legacy token \
-             may survive ungated"
-                .to_owned(),
-        ));
+        return (
+            Err(TraktCleanupError::blocking(
+                "cannot resolve data directory for trakt token cleanup; \
+                 refusing to change Trakt Client ID while a legacy token \
+                 may survive ungated"
+                    .to_owned(),
+            )),
+            guard,
+        );
     };
-    let gate_error = match etlp_sync::trakt::record_legacy_token_gate(
-        token_path,
-        previous_effective_client_id,
-    ) {
-        Ok(_) => return Ok(()),
-        Err(e) => format!("record legacy trakt token gate: {e}"),
+    // The gate record is a sync file write: blocking pool,
+    // guard inside the closure, like every other credential
+    // write in these paths.
+    let gate_token_path = token_path.to_path_buf();
+    let gate_previous = previous_effective_client_id.to_owned();
+    let (gate_result, guard) =
+        spawn_blocking_holding_or_reacquire(state, guard, move || {
+            etlp_sync::trakt::record_legacy_token_gate(
+                &gate_token_path,
+                &gate_previous,
+            )
+        })
+        .await;
+    let gate_error = match gate_result {
+        Ok(Ok(_)) => return (Ok(()), guard),
+        Ok(Err(e)) => format!("record legacy trakt token gate: {e}"),
+        Err(e) => {
+            format!("record legacy trakt token gate task failed: {e}")
+        }
     };
-    match policy {
+    let result = match policy {
         LegacyTokenGateFailure::PreserveToken => {
             Err(TraktCleanupError::blocking(format!(
                 "{gate_error}; refusing to write the new Trakt Client \
@@ -2991,7 +3980,8 @@ async fn ensure_legacy_token_gated_before_client_id_change(
                 ))),
             }
         }
-    }
+    };
+    (result, guard)
 }
 
 /// Whether the Trakt baseline is known: no unknown-baseline
@@ -3022,12 +4012,13 @@ fn trakt_baseline_is_known(cfg_dir: &Path) -> bool {
 /// its gate is still recorded best-effort as strip protection.
 /// The token is preserved on gate failure: restore/reset do not
 /// intend its deletion, and it may be the restored ID's token.
-async fn ensure_trakt_gate_before_config_write(
+async fn ensure_trakt_gate_before_config_write<G: ConfigGuard>(
     state: &GuiState,
+    guard: G,
     cfg_dir: &Path,
     token_path: Option<&Path>,
     next_config: &Config,
-) -> Result<(), TraktCleanupError> {
+) -> (Result<(), TraktCleanupError>, G) {
     let next = effective_trakt_client_id(next_config);
     let previous_known = state
         .trakt_effective_client_id
@@ -3035,30 +4026,45 @@ async fn ensure_trakt_gate_before_config_write(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     let Some(previous) = previous_known else {
-        return Ok(());
+        return (Ok(()), guard);
     };
     if !trakt_client_id_changed(&previous, &next)
         || !trakt_baseline_is_known(cfg_dir)
     {
-        return Ok(());
+        return (Ok(()), guard);
     }
     let Some(token_path) = token_path else {
-        return Err(TraktCleanupError::blocking(
-            "cannot resolve data directory for trakt token cleanup; \
-             refusing to write the new Trakt Client ID while a \
-             legacy token may survive ungated"
-                .to_owned(),
-        ));
+        return (
+            Err(TraktCleanupError::blocking(
+                "cannot resolve data directory for trakt token cleanup; \
+                 refusing to write the new Trakt Client ID while a \
+                 legacy token may survive ungated"
+                    .to_owned(),
+            )),
+            guard,
+        );
     };
     if !token_path.is_file() {
-        return Ok(());
+        return (Ok(()), guard);
     }
     if etlp_sync::trakt::token_client_id_at(token_path).is_some() {
-        let _ =
-            etlp_sync::trakt::record_legacy_token_gate(token_path, &previous);
-        return Ok(());
+        // Best-effort strip protection, still a sync write:
+        // blocking pool with the guard inside the closure.
+        let gate_token_path = token_path.to_path_buf();
+        let gate_previous = previous.clone();
+        let (_gate_result, guard) =
+            spawn_blocking_holding_or_reacquire(state, guard, move || {
+                etlp_sync::trakt::record_legacy_token_gate(
+                    &gate_token_path,
+                    &gate_previous,
+                )
+            })
+            .await;
+        return (Ok(()), guard);
     }
     ensure_legacy_token_gated_before_client_id_change(
+        state,
+        guard,
         &previous,
         Some(token_path),
         LegacyTokenGateFailure::PreserveToken,
@@ -3070,26 +4076,41 @@ async fn ensure_trakt_gate_before_config_write(
 /// gate for the ID it carries is recorded; see
 /// [`ensure_trakt_gate_before_config_write`]. On gate failure the
 /// write never runs and the current config stays in place.
-async fn write_config_after_trakt_gate<F, Fut>(
+///
+/// The config about to land is also validated here — before the
+/// gate's own side effects and before the write — so a backup (or
+/// template) carrying an illegal enabled proxy is rejected with
+/// the current config untouched, instead of landing on disk and
+/// only failing the subsequent reload. Both restore and reset
+/// funnel through this helper with the exact config they publish.
+async fn write_config_after_trakt_gate<G, F, Fut>(
     state: &GuiState,
     cfg_dir: &Path,
     token_path: Option<&Path>,
     next_config: &Config,
+    guard: G,
     write: F,
-) -> Result<(), String>
+) -> Result<G, String>
 where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<(), String>>,
+    G: ConfigGuard,
+    F: FnOnce(G) -> Fut,
+    Fut: std::future::Future<Output = Result<G, String>>,
 {
-    ensure_trakt_gate_before_config_write(
+    validate_enabled_proxy_config(next_config)?;
+    let (gate_result, guard) = ensure_trakt_gate_before_config_write(
         state,
+        guard,
         cfg_dir,
         token_path,
         next_config,
     )
-    .await
-    .map_err(|e| e.to_string())?;
-    write().await
+    .await;
+    gate_result.map_err(|e| e.to_string())?;
+    // The guard is threaded through the write so a detached
+    // blocking write (restore/reset, possibly waiting on
+    // UAC) holds config_lock inside its closure; see
+    // `spawn_blocking_holding`.
+    write(guard).await
 }
 
 /// The custom Client ID a `trakt.client_id` patch would land:
@@ -3154,18 +4175,34 @@ fn observe_trakt_effective_client_id_without_adoption(
 /// `blocks_adoption` (see [`TraktCleanupError`]) and adoption
 /// paths must keep the previous config instead of applying the
 /// new one.
-async fn reconcile_trakt_client_id(
+async fn reconcile_trakt_client_id<G: ConfigGuard>(
     state: &GuiState,
+    guard: G,
     config: &Config,
-) -> Result<(), TraktCleanupError> {
+) -> (Result<(), TraktCleanupError>, G) {
     // Without the config/data dirs there is no proof a legacy
     // token is gated or gone, so adoption fails closed.
-    let cfg_dir = platform::config_dir()
-        .ok_or_else(|| TraktCleanupError::blocking(err_no_config_dir()))?;
-    let data_dir = platform::data_dir()
-        .ok_or_else(|| TraktCleanupError::blocking(err_no_data_dir()))?;
+    let cfg_dir = match platform::config_dir() {
+        Some(dir) => dir,
+        None => {
+            return (
+                Err(TraktCleanupError::blocking(err_no_config_dir())),
+                guard,
+            );
+        }
+    };
+    let data_dir = match platform::data_dir() {
+        Some(dir) => dir,
+        None => {
+            return (
+                Err(TraktCleanupError::blocking(err_no_data_dir())),
+                guard,
+            );
+        }
+    };
     let token_path = data_dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
-    reconcile_trakt_client_id_at(state, config, &cfg_dir, &token_path).await
+    reconcile_trakt_client_id_at(state, guard, config, &cfg_dir, &token_path)
+        .await
 }
 
 /// Testable core of [`reconcile_trakt_client_id`] with explicit
@@ -3183,18 +4220,19 @@ async fn reconcile_trakt_client_id(
 /// the token's own binding already prevents replay under the
 /// guessed ID. Materialization records the sentinel first and
 /// only then reconciles, as before.
-async fn reconcile_trakt_client_id_at(
+async fn reconcile_trakt_client_id_at<G: ConfigGuard>(
     state: &GuiState,
+    guard: G,
     config: &Config,
     cfg_dir: &Path,
     token_path: &Path,
-) -> Result<(), TraktCleanupError> {
+) -> (Result<(), TraktCleanupError>, G) {
     if etlp_config::config_genuinely_missing(cfg_dir) {
         debug!(
             "trakt config missing; preserving cached token until a \
              config is materialized or restored"
         );
-        return Ok(());
+        return (Ok(()), guard);
     }
     let next = effective_trakt_client_id(config);
     // A device-auth poll started under a different Client ID is
@@ -3205,6 +4243,7 @@ async fn reconcile_trakt_client_id_at(
     let _ = cancel_trakt_device_auth_if_client_id_changed(state, &next);
     reconcile_trakt_token_at_with_baseline(
         state,
+        guard,
         config,
         token_path,
         Some(cfg_dir),
@@ -3238,48 +4277,78 @@ struct ExplicitTraktChangeOutcome {
 /// `previous_effective_client_id` before deletion keeps a
 /// surviving unbound token unusable under any other ID until it
 /// is deleted, re-authorized, or the previous ID is restored.
-async fn apply_explicit_trakt_client_id_change(
+async fn apply_explicit_trakt_client_id_change<G: ConfigGuard>(
     state: &GuiState,
+    mut guard: G,
     cfg_dir: &Path,
     config_path: &Path,
     previous_effective_client_id: &str,
     new_config: &Config,
     token_path: Option<&Path>,
-) -> ExplicitTraktChangeOutcome {
+) -> (ExplicitTraktChangeOutcome, G) {
     let mut errors: Vec<String> = Vec::new();
     let _ = cancel_trakt_device_auth_task(state);
-    if should_clear_trakt_client_secret(
+    // The `client_secret` patch and the legacy-token gate
+    // record are both sync writes that may wait on UAC (the
+    // patch's elevated copy): one guard-holding blocking
+    // segment, patch first then gate, as before. Clearing a
+    // personal Client ID while this build ships the built-in
+    // public one makes leftover `client_secret` meaningless:
+    // drop it, but keep going with token removal if this
+    // patch fails. Gate first, delete second: if deletion
+    // fails, the gate is already the enforcement that keeps
+    // the surviving unbound token from being replayed under
+    // the new Client ID. A gate failure only matters when
+    // deletion also fails (a deleted token needs no gate), so
+    // it is reported in that case.
+    let clear_secret = should_clear_trakt_client_secret(
         &new_config.trakt.client_id,
         etlp_config::TraktSection::has_builtin_client_id(),
-    ) {
-        // Clearing a personal Client ID while this build ships the built-in
-        // public one makes leftover `client_secret` meaningless: drop it, but
-        // keep going with token removal if this patch fails.
-        let empty = serde_json::Value::String(String::new());
-        if let Err(e) =
-            patch_field(config_path, "trakt", "client_secret", &empty)
-        {
-            warn!("clear trakt.client_secret failed: {e}");
-            errors.push(format!("clear trakt.client_secret: {e}"));
-        }
-    }
-    // Gate first, delete second: if deletion fails, the gate is
-    // already the enforcement that keeps the surviving unbound
-    // token from being replayed under the new Client ID. A gate
-    // failure only matters when deletion also fails (a deleted
-    // token needs no gate), so it is reported in that case.
-    let gate_error = match token_path {
-        Some(path) => etlp_sync::trakt::record_legacy_token_gate(
-            path,
-            previous_effective_client_id,
-        )
-        .err()
-        .map(|e| format!("record legacy trakt token gate: {e}")),
-        None => Some(
-            "record legacy trakt token gate: data directory unavailable"
-                .to_owned(),
+    );
+    let patch_path = config_path.to_path_buf();
+    let gate_token_path = token_path.map(Path::to_path_buf);
+    let gate_previous = previous_effective_client_id.to_owned();
+    let (segment_result, returned_guard) =
+        spawn_blocking_holding_or_reacquire(state, guard, move || {
+            let patch_error = if clear_secret {
+                let empty = serde_json::Value::String(String::new());
+                patch_field(&patch_path, "trakt", "client_secret", &empty).err()
+            } else {
+                None
+            };
+            let gate_error = match &gate_token_path {
+                Some(path) => etlp_sync::trakt::record_legacy_token_gate(
+                    path,
+                    &gate_previous,
+                )
+                .err()
+                .map(|e| format!("record legacy trakt token gate: {e}")),
+                None => Some(
+                    "record legacy trakt token gate: data directory \
+                     unavailable"
+                        .to_owned(),
+                ),
+            };
+            (patch_error, gate_error)
+        })
+        .await;
+    guard = returned_guard;
+    let (patch_error, gate_error) = match segment_result {
+        Ok(pair) => pair,
+        // The segment panicked: whether the patch/gate landed
+        // is unknown, so report both as failed and let the
+        // delete/marker logic below decide adoption, exactly
+        // as for ordinary failures.
+        Err(e) => (
+            clear_secret
+                .then(|| format!("clear trakt.client_secret task failed: {e}")),
+            Some(format!("record legacy trakt token gate task failed: {e}")),
         ),
     };
+    if let Some(e) = patch_error {
+        warn!("clear trakt.client_secret failed: {e}");
+        errors.push(format!("clear trakt.client_secret: {e}"));
+    }
     let token_error = match token_path {
         Some(path) => match delete_trakt_token_file_at(path).await {
             Ok(true) => {
@@ -3312,11 +4381,33 @@ async fn apply_explicit_trakt_client_id_change(
             errors.push(gate_error);
             blocks_adoption = true;
         }
-    } else if let Err(e) = clear_trakt_unknown_baseline(cfg_dir) {
-        warn!("{e}");
-        errors.push(e);
     } else {
-        debug!("unknown Trakt baseline marker cleared after client_id edit");
+        // Marker removal may wait on UAC (elevated fallback):
+        // guard-holding blocking segment.
+        let clear_dir = cfg_dir.to_path_buf();
+        let (clear_result, returned_guard) =
+            spawn_blocking_holding_or_reacquire(state, guard, move || {
+                clear_trakt_unknown_baseline(&clear_dir)
+            })
+            .await;
+        guard = returned_guard;
+        match clear_result {
+            Ok(Ok(())) => {
+                debug!(
+                    "unknown Trakt baseline marker cleared after client_id edit"
+                );
+            }
+            Ok(Err(e)) => {
+                warn!("{e}");
+                errors.push(e);
+            }
+            Err(e) => {
+                let e =
+                    format!("clear unknown Trakt baseline task failed: {e}");
+                warn!("{e}");
+                errors.push(e);
+            }
+        }
     }
     if !blocks_adoption {
         let _ = note_trakt_effective_client_id(
@@ -3324,10 +4415,13 @@ async fn apply_explicit_trakt_client_id_change(
             &effective_trakt_client_id(new_config),
         );
     }
-    ExplicitTraktChangeOutcome {
-        errors,
-        blocks_adoption,
-    }
+    (
+        ExplicitTraktChangeOutcome {
+            errors,
+            blocks_adoption,
+        },
+        guard,
+    )
 }
 
 const TRAKT_UNKNOWN_BASELINE_FILE: &str = ".trakt-baseline-unknown";
@@ -3505,13 +4599,16 @@ fn sync_trakt_effective_client_id(state: &GuiState, next: &str) -> bool {
 /// Testable core of [`reconcile_trakt_client_id`] operating on an explicit
 /// token path (without an unknown-baseline marker directory).
 #[cfg(test)]
-async fn reconcile_trakt_token_at(
+async fn reconcile_trakt_token_at<G: ConfigGuard>(
     state: &GuiState,
+    guard: G,
     config: &Config,
     token_path: &Path,
-) -> Result<(), TraktCleanupError> {
-    reconcile_trakt_token_at_with_baseline(state, config, token_path, None)
-        .await
+) -> (Result<(), TraktCleanupError>, G) {
+    reconcile_trakt_token_at_with_baseline(
+        state, guard, config, token_path, None,
+    )
+    .await
 }
 
 /// Testable core of [`reconcile_trakt_client_id`] operating on explicit token
@@ -3533,12 +4630,13 @@ async fn reconcile_trakt_token_at(
 /// refresh rotation binds it (proof of the minting app) or a bound
 /// token settles provenance; deleting it would destroy the very
 /// credential a config restore just made usable again.
-async fn reconcile_trakt_token_at_with_baseline(
+async fn reconcile_trakt_token_at_with_baseline<G: ConfigGuard>(
     state: &GuiState,
+    mut guard: G,
     config: &Config,
     token_path: &Path,
     baseline_dir: Option<&Path>,
-) -> Result<(), TraktCleanupError> {
+) -> (Result<(), TraktCleanupError>, G) {
     let next = effective_trakt_client_id(config);
     // Capture the previously reconciled ID first: it is the
     // "known" side of a known in-process change (hand edit +
@@ -3577,20 +4675,42 @@ async fn reconcile_trakt_token_at_with_baseline(
         }
         _ => {}
     }
+    // Inspecting the marker can promote the sentinel to a
+    // concrete baseline — a sync write that may wait on UAC —
+    // so it runs on the blocking pool with the guard inside
+    // the closure, like the gate/marker segments below.
     let outcome = match baseline_dir {
-        Some(dir) => match trakt_unknown_baseline_state(dir, &next) {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                warn!("{e}");
-                return Err(TraktCleanupError::non_blocking(e));
+        Some(dir) => {
+            let baseline_dir_owned = dir.to_path_buf();
+            let baseline_next = next.clone();
+            let (state_result, returned_guard) =
+                spawn_blocking_holding_or_reacquire(state, guard, move || {
+                    trakt_unknown_baseline_state(
+                        &baseline_dir_owned,
+                        &baseline_next,
+                    )
+                })
+                .await;
+            guard = returned_guard;
+            match state_result {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(e)) => {
+                    warn!("{e}");
+                    return (Err(TraktCleanupError::non_blocking(e)), guard);
+                }
+                Err(e) => {
+                    let e = format!("trakt baseline check task failed: {e}");
+                    warn!("{e}");
+                    return (Err(TraktCleanupError::non_blocking(e)), guard);
+                }
             }
-        },
+        }
         // No marker directory (test core): known-source baseline.
         None => TraktBaselineOutcome::Known,
     };
     if !token_path.is_file() {
         let _ = note_trakt_effective_client_id(state, &next);
-        return Ok(());
+        return (Ok(()), guard);
     }
     // `None` conflates unbound legacy and malformed files; both are
     // preserved unbound below, so neither can be misbound.
@@ -3654,30 +4774,64 @@ async fn reconcile_trakt_token_at_with_baseline(
                 // replayable under the new ID: blocking, and the
                 // tracker stays on the previous ID so the next
                 // reconcile retries instead of adopting `next`.
-                etlp_sync::trakt::record_legacy_token_gate(
-                    token_path, previous,
-                )
-                .map_err(|e| {
-                    TraktCleanupError::blocking(format!(
+                // The gate record is a sync write: blocking
+                // pool, guard inside the closure.
+                let gate_token_path = token_path.to_path_buf();
+                let gate_previous = previous.clone();
+                let (gate_result, returned_guard) =
+                    spawn_blocking_holding_or_reacquire(
+                        state,
+                        guard,
+                        move || {
+                            etlp_sync::trakt::record_legacy_token_gate(
+                                &gate_token_path,
+                                &gate_previous,
+                            )
+                        },
+                    )
+                    .await;
+                guard = returned_guard;
+                match gate_result {
+                    Ok(Ok(_)) => {
+                        debug!(
+                            "trakt legacy token gated to previous client_id after known change"
+                        );
+                        Ok(())
+                    }
+                    Ok(Err(e)) => Err(TraktCleanupError::blocking(format!(
                         "record legacy trakt token gate: {e}"
-                    ))
-                })?;
-                debug!(
-                    "trakt legacy token gated to previous client_id after known change"
-                );
+                    ))),
+                    Err(e) => Err(TraktCleanupError::blocking(format!(
+                        "record legacy trakt token gate task failed: {e}"
+                    ))),
+                }
             } else {
                 debug!(
                     "trakt token has no client_id binding; leaving untouched until refresh"
                 );
+                Ok(())
             }
-            Ok(())
         }
     };
     let result = if clear_marker
         && result.is_ok()
         && let Some(dir) = baseline_dir
     {
-        let marker_error = clear_trakt_unknown_baseline(dir).err();
+        // Marker removal may wait on UAC (elevated fallback):
+        // guard-holding blocking segment.
+        let clear_dir = dir.to_path_buf();
+        let (clear_result, returned_guard) =
+            spawn_blocking_holding_or_reacquire(state, guard, move || {
+                clear_trakt_unknown_baseline(&clear_dir)
+            })
+            .await;
+        guard = returned_guard;
+        let marker_error = match clear_result {
+            Ok(result) => result.err(),
+            Err(e) => {
+                Some(format!("clear unknown Trakt baseline task failed: {e}"))
+            }
+        };
         combine_cleanup_error(marker_error, result)
     } else {
         result
@@ -3685,7 +4839,7 @@ async fn reconcile_trakt_token_at_with_baseline(
     if result.is_ok() {
         let _ = note_trakt_effective_client_id(state, &next);
     }
-    result
+    (result, guard)
 }
 
 /// Whether the effective Trakt `Client ID` changed between two values.
@@ -3844,7 +4998,7 @@ pub async fn start_trakt_device_auth(
     // would be missed and the old-ID poll could save its token.
     let cfg_guard = state.config_lock.lock().await;
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
-    let config = load_or_default_config(&cfg_dir)?;
+    let config = load_config_for_network_client(&cfg_dir)?;
     let Some(client_id) = config.trakt.effective_client_id() else {
         return Err("trakt_not_configured".to_owned());
     };
@@ -3858,11 +5012,7 @@ pub async fn start_trakt_device_auth(
         &config.trakt.user_name,
         &token_path,
         etlp_sync::TraktApi::DEFAULT_BASE_URL,
-        etlp_sync::SyncProxy::new(
-            config.dev.proxy_http.clone(),
-            config.dev.proxy_https.clone(),
-            config.dev.proxy_enabled,
-        ),
+        sync_proxy(&config)?,
     )
     .map_err(|e| format!("init trakt client: {e}"))?
     .with_custom_client_id(config.trakt.using_custom_client_id())
@@ -4347,7 +5497,10 @@ pub async fn switch_trakt_to_builtin(
     if !etlp_config::TraktSection::has_builtin_client_id() {
         return Err("trakt_no_builtin_client_id".to_owned());
     }
-    let _cfg_guard = state.config_lock.lock().await;
+    // Owned: the materialize/patch/marker segments below move
+    // this guard into their blocking closures (elevated copies
+    // may wait on UAC) and get it back.
+    let mut cfg_guard = state.config_lock.clone().lock_owned().await;
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
     let path = etlp_config::existing_config_path(&cfg_dir)
         .unwrap_or_else(|| cfg_dir.join("config.toml"));
@@ -4357,13 +5510,33 @@ pub async fn switch_trakt_to_builtin(
         // existence, or a config appearing during that read would
         // be overwritten by defaults with no unknown-baseline
         // sentinel instead of adopted.
-        write_default_config(&path, intent)?;
+        let write_path = path.clone();
+        let (result, guard) =
+            match spawn_blocking_holding(cfg_guard, move || {
+                write_default_config(&write_path, intent)
+            })
+            .await
+            {
+                Ok(pair) => pair,
+                Err(e) => (
+                    Err(format!("materialize config task failed: {e}")),
+                    state.config_lock.clone().lock_owned().await,
+                ),
+            };
+        cfg_guard = guard;
+        result?;
     }
     // Read the persisted custom ID before touching anything: an
     // unreadable config must fail here rather than read as
     // already-built-in and skip (or perform) credential cleanup
     // based on a guessed baseline.
-    let config = load_or_default_config(&cfg_dir)?;
+    let config = load_config_blocking(&cfg_dir).await?;
+    // The credential-clearing patches below land through the
+    // patch layer (which re-validates the resulting document),
+    // but reject an illegal enabled proxy up front so the switch
+    // fails before the legacy-token gate, poll cancellation, or
+    // any patch side effect.
+    validate_enabled_proxy_config(&config)?;
     let switching =
         trakt_switch_to_builtin_changes_client_id(&config.trakt.client_id);
 
@@ -4378,24 +5551,45 @@ pub async fn switch_trakt_to_builtin(
         // patched and the custom ID stays in place.
         let token_path = platform::data_dir()
             .map(|dir| dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME));
-        ensure_legacy_token_gated_before_client_id_change(
-            &effective_trakt_client_id(&config),
-            token_path.as_deref(),
-            LegacyTokenGateFailure::DeleteToken,
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+        let (gate_result, guard) =
+            ensure_legacy_token_gated_before_client_id_change(
+                &state,
+                cfg_guard,
+                &effective_trakt_client_id(&config),
+                token_path.as_deref(),
+                LegacyTokenGateFailure::DeleteToken,
+            )
+            .await;
+        cfg_guard = guard;
+        gate_result.map_err(|e| e.to_string())?;
         let _ = cancel_trakt_device_auth_task(&state);
     }
-    let empty = serde_json::Value::String(String::new());
     // A client_id patch failure aborts inside the helper before
     // client_secret is cleared, so the surviving custom app keeps
     // a refreshable credential pair; the error is still surfaced
-    // after the reload below.
-    let (client_id_cleared, mut errors) =
-        clear_trakt_custom_credentials(switching, |key| {
-            patch_field(&path, "trakt", key, &empty)
-        });
+    // after the reload below. Both patches may wait on UAC, so
+    // they run as one guard-holding blocking segment.
+    let patch_path = path.clone();
+    let (clear_result, guard) =
+        match spawn_blocking_holding(cfg_guard, move || {
+            let empty = serde_json::Value::String(String::new());
+            clear_trakt_custom_credentials(switching, |key| {
+                patch_field(&patch_path, "trakt", key, &empty)
+            })
+        })
+        .await
+        {
+            Ok(pair) => pair,
+            Err(e) => (
+                (
+                    false,
+                    vec![format!("clear trakt credentials task failed: {e}")],
+                ),
+                state.config_lock.clone().lock_owned().await,
+            ),
+        };
+    cfg_guard = guard;
+    let (client_id_cleared, mut errors) = clear_result;
     // The effective Client ID changed only when a custom client_id
     // was actually cleared: drop the old token even if clearing
     // client_secret failed and surface any cleanup failure to the
@@ -4417,7 +5611,25 @@ pub async fn switch_trakt_to_builtin(
             }
         };
         if token_removed {
-            if let Err(e) = clear_trakt_unknown_baseline(&cfg_dir) {
+            // Marker removal may wait on UAC (elevated
+            // fallback): guard-holding blocking segment.
+            let clear_dir = cfg_dir.clone();
+            let (result, guard) =
+                match spawn_blocking_holding(cfg_guard, move || {
+                    clear_trakt_unknown_baseline(&clear_dir)
+                })
+                .await
+                {
+                    Ok(pair) => pair,
+                    Err(e) => (
+                        Err(format!(
+                            "clear unknown Trakt baseline task failed: {e}"
+                        )),
+                        state.config_lock.clone().lock_owned().await,
+                    ),
+                };
+            cfg_guard = guard;
+            if let Err(e) = result {
                 warn!("{e}");
                 errors.push(e);
             }
@@ -4432,7 +5644,9 @@ pub async fn switch_trakt_to_builtin(
     // Reload reconciliation still validates a bound token against
     // the built-in ID, so a stale custom-bound token is cleaned up
     // there rather than by an unconditional delete here.
-    if let Err(e) = reload_config_locked(&state).await {
+    let (reload_result, _cfg_guard) =
+        reload_config_locked(&state, cfg_guard).await;
+    if let Err(e) = reload_result {
         errors.push(format!("reload config: {e}"));
     }
     if !errors.is_empty() {
@@ -4823,7 +6037,7 @@ fn log_file_timestamp_bounds(path: &Path) -> (Option<i64>, Option<i64>) {
     let last = std::fs::metadata(path)
         .ok()
         .and_then(|m| read_lines_before(path, m.len(), 1).ok())
-        .and_then(|(_, lines)| lines.last().cloned())
+        .and_then(|(_, lines, _)| lines.last().cloned())
         .and_then(|line| parse_log_timestamp_ms(&line));
     (first, last)
 }
@@ -4839,7 +6053,7 @@ fn collect_recent_bangumi_lines(
         let Ok(len) = std::fs::metadata(path).map(|m| m.len()) else {
             continue;
         };
-        let Ok((_, lines)) =
+        let Ok((_, lines, _)) =
             read_lines_before(path, len, DIAGNOSTIC_LOG_TAIL_LINES)
         else {
             continue;
@@ -4944,7 +6158,7 @@ fn scan_log_file_window_backwards(
     };
     let mut reached_before_window = false;
     while end > 0 {
-        let Ok((start, lines)) =
+        let Ok((start, lines, _)) =
             read_lines_before(path, end, DIAGNOSTIC_LOG_TAIL_LINES)
         else {
             break;
@@ -4972,13 +6186,10 @@ fn scan_log_file_window_backwards(
                 // DIAGNOSTIC_LOG_MAX_LINES matches are exactly the
                 // newest ones the report keeps; older lines in
                 // the window would be discarded, so scanning on
-                // (potentially the whole window of a huge log,
-                // synchronously on the async command) buys
-                // nothing. Recorded residual: the scan itself
-                // still runs on the async command rather than
-                // `spawn_blocking`; with the early stop the
-                // remaining exposure is a window with few matches
-                // in a very large log.
+                // (potentially the whole window of a huge log)
+                // buys nothing. The scan runs on the blocking
+                // pool (see `build_sync_diagnostic_markdown`) and
+                // each page read is byte/line bounded.
                 if windowed.len() >= DIAGNOSTIC_LOG_MAX_LINES {
                     return true;
                 }
@@ -5295,21 +6506,28 @@ pub async fn build_sync_diagnostic_markdown(
     record_id: Option<u64>,
 ) -> Result<String, String> {
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
-    let config = load_or_default_config(&cfg_dir)?;
     let records: Vec<etlp_server::SyncRecord> = state
         .sync_history
         .lock()
         .map(|buf| buf.iter().cloned().collect())
         .unwrap_or_default();
-    let log_files = resolve_log_path(&state, None)
-        .map(|base| diagnostic_log_files(&base, config.dev.log_max_files))
-        .unwrap_or_default();
-    build_diagnostic_markdown_with_source(
-        &config,
-        &records,
-        record_id,
-        DiagnosticLogSource::Files(&log_files),
-    )
+    let log_base = resolve_log_path(&state, None).ok();
+    // Config load plus the backwards log scan are synchronous
+    // file IO; keep them off the async runtime.
+    tokio::task::spawn_blocking(move || {
+        let config = load_or_default_config(&cfg_dir)?;
+        let log_files = log_base
+            .map(|base| diagnostic_log_files(&base, config.dev.log_max_files))
+            .unwrap_or_default();
+        build_diagnostic_markdown_with_source(
+            &config,
+            &records,
+            record_id,
+            DiagnosticLogSource::Files(&log_files),
+        )
+    })
+    .await
+    .map_err(|e| format!("diagnostic task failed: {e}"))?
 }
 
 // ── Logs ───────────────────────────────────────────────────────────────────────
@@ -5329,37 +6547,86 @@ fn resolve_log_path(
     }
 }
 
+/// Hard caps for one log page read (`tail_log` /
+/// `read_log_before` and the diagnostic scan): the frontend asks
+/// for 200 lines and the diagnostic scan for 2,000, so anything
+/// beyond that is clamped instead of letting a caller pull an
+/// unbounded page over IPC. The byte cap bounds a page of
+/// pathologically long lines (or one huge line) the same way.
+const LOG_PAGE_MAX_LINES: usize = 2_000;
+const LOG_PAGE_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Read up to `max_lines` whole lines ending at byte offset `end`, scanning the
 /// file backwards in fixed chunks so a multi-hundred-MB log is never fully
-/// loaded. Returns `(start_offset, lines)` where bytes `[start_offset, end)`
-/// exactly cover the returned lines (each line excludes its trailing `\n`).
-/// `start_offset == 0` means the file head was reached (no older lines remain).
+/// loaded. Returns `(start_offset, lines, offsets)` where bytes
+/// `[start_offset, end)` exactly cover the returned lines (each line excludes
+/// its trailing `\n`) and `offsets[i]` is the absolute byte offset in the file
+/// where `lines[i]` starts. `start_offset == 0` means the file head was reached
+/// (no older lines remain). Opened through the regular-file primitive (local
+/// deviation), so a FIFO/device at the log path fails fast instead of blocking.
+///
+/// Bounds: `max_lines` is clamped to [`LOG_PAGE_MAX_LINES`] and
+/// the scanned window to [`LOG_PAGE_MAX_BYTES`]; the backward
+/// scan is linear (chunks are collected and joined once, newline
+/// counting is incremental) instead of re-copying and
+/// re-counting the whole buffer per chunk. A stale `end` past
+/// the current file length (rotation/truncation between pages)
+/// is clamped to the length instead of erroring. When the byte
+/// cap truncates the window, a partial first line is dropped
+/// (paging from the returned `start_offset` reaches it); a
+/// window containing no complete line at all returns its tail
+/// segment as one bounded line so paging can continue through
+/// a single huge line.
 fn read_lines_before(
     path: &std::path::Path,
     end: u64,
     max_lines: usize,
-) -> std::io::Result<(u64, Vec<String>)> {
+) -> std::io::Result<(u64, Vec<String>, Vec<u64>)> {
     use std::io::{Read as _, Seek as _, SeekFrom};
 
     const CHUNK: u64 = 64 * 1024;
+    let max_lines = max_lines.min(LOG_PAGE_MAX_LINES);
     let mut file = etlp_core::open_regular_file(path)?;
-    let mut start = end;
-    let mut buf: Vec<u8> = Vec::new();
+    let end = end.min(file.metadata()?.len());
+    if max_lines == 0 || end == 0 {
+        return Ok((end, Vec::new(), Vec::new()));
+    }
 
-    // Grow `buf` backwards until it holds more than `max_lines` newlines (so the
-    // last `max_lines` lines are fully contained) or the file head is reached.
-    while start > 0 {
-        let read = CHUNK.min(start);
+    let window_floor = end.saturating_sub(LOG_PAGE_MAX_BYTES);
+    let mut start = end;
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut newline_count = 0usize;
+    while start > window_floor {
+        let read = CHUNK.min(start - window_floor);
         start -= read;
         file.seek(SeekFrom::Start(start))?;
         let mut chunk = vec![0u8; read as usize];
         file.read_exact(&mut chunk)?;
-        chunk.extend_from_slice(&buf);
-        buf = chunk;
-        if buf.iter().filter(|&&b| b == b'\n').count() > max_lines {
+        newline_count += chunk.iter().filter(|&&b| b == b'\n').count();
+        chunks.push(chunk);
+        if newline_count > max_lines {
             break;
         }
     }
+    // Join once, oldest chunk first: total work is linear in the
+    // bounded window.
+    let mut buf: Vec<u8> = Vec::with_capacity((end - start) as usize);
+    for chunk in chunks.iter().rev() {
+        buf.extend_from_slice(chunk);
+    }
+
+    // Whether `buf` begins mid-line: only possible when the scan
+    // stopped before the file head. The byte before the window
+    // decides; a read failure there is treated as mid-line (the
+    // partial segment is dropped, never presented as whole).
+    let starts_mid_line = if start == 0 {
+        false
+    } else {
+        let mut prev = [0u8; 1];
+        !(file.seek(SeekFrom::Start(start - 1)).is_ok()
+            && file.read_exact(&mut prev).is_ok()
+            && prev[0] == b'\n')
+    };
 
     // Split `buf` (covering [start, end)) into lines, tracking absolute offsets.
     let mut lines: Vec<(u64, &[u8])> = Vec::new();
@@ -5373,6 +6640,9 @@ fn read_lines_before(
     if line_start < buf.len() {
         lines.push((start + line_start as u64, &buf[line_start..]));
     }
+    if starts_mid_line && lines.len() > 1 {
+        lines.remove(0);
+    }
 
     let keep_from = lines.len().saturating_sub(max_lines);
     let kept = lines.get(keep_from..).unwrap_or(&[]);
@@ -5384,7 +6654,8 @@ fn read_lines_before(
                 .into_owned()
         })
         .collect();
-    Ok((start_offset, out))
+    let offsets: Vec<u64> = kept.iter().map(|&(o, _)| o).collect();
+    Ok((start_offset, out, offsets))
 }
 
 /// Return the newest `max_lines` lines of the log (the initial page).
@@ -5401,21 +6672,34 @@ pub async fn tail_log(
     path: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let log_path = resolve_log_path(&state, path)?;
-    if !log_path.exists() {
-        return Ok(serde_json::json!({
-            "lines": [], "start_bytes": 0u64, "next_bytes": 0u64,
-        }));
-    }
-    let len = std::fs::metadata(&log_path)
-        .map_err(|e| format!("stat log file: {e}"))?
-        .len();
-    let (start_bytes, lines) = read_lines_before(&log_path, len, max_lines)
-        .map_err(|e| format!("read log file: {e}"))?;
-    Ok(serde_json::json!({
-        "lines": lines,
-        "start_bytes": start_bytes,
-        "next_bytes": len,
-    }))
+    // File IO on the blocking pool: a bounded but still
+    // multi-megabyte backward scan must not stall the async
+    // runtime (and every other command) behind it.
+    tokio::task::spawn_blocking(move || {
+        let len = match std::fs::metadata(&log_path) {
+            Ok(meta) => meta.len(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(serde_json::json!({
+                    "lines": [],
+                    "offsets": [],
+                    "start_bytes": 0u64,
+                    "next_bytes": 0u64,
+                }));
+            }
+            Err(e) => return Err(format!("stat log file: {e}")),
+        };
+        let (start_bytes, lines, offsets) =
+            read_lines_before(&log_path, len, max_lines)
+                .map_err(|e| format!("read log file: {e}"))?;
+        Ok(serde_json::json!({
+            "lines": lines,
+            "offsets": offsets,
+            "start_bytes": start_bytes,
+            "next_bytes": len,
+        }))
+    })
+    .await
+    .map_err(|e| format!("log tail task failed: {e}"))?
 }
 
 /// Page in up to `max_lines` older lines ending just before `before_bytes`.
@@ -5430,16 +6714,144 @@ pub async fn read_log_before(
     path: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let log_path = resolve_log_path(&state, path)?;
-    if !log_path.exists() || before_bytes == 0 {
-        return Ok(serde_json::json!({ "lines": [], "start_bytes": 0u64 }));
+    if before_bytes == 0 {
+        return Ok(serde_json::json!({
+            "lines": [],
+            "offsets": [],
+            "start_bytes": 0u64,
+        }));
     }
-    let (start_bytes, lines) =
-        read_lines_before(&log_path, before_bytes, max_lines)
-            .map_err(|e| format!("read log file: {e}"))?;
-    Ok(serde_json::json!({
-        "lines": lines,
-        "start_bytes": start_bytes,
-    }))
+    tokio::task::spawn_blocking(move || {
+        // A stale `before_bytes` past the (rotated/truncated)
+        // file length is clamped inside `read_lines_before`;
+        // a vanished file is an empty page, not an error.
+        let (start_bytes, lines, offsets) =
+            match read_lines_before(&log_path, before_bytes, max_lines) {
+                Ok(page) => page,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    (0, Vec::new(), Vec::new())
+                }
+                Err(e) => return Err(format!("read log file: {e}")),
+            };
+        Ok(serde_json::json!({
+            "lines": lines,
+            "offsets": offsets,
+            "start_bytes": start_bytes,
+        }))
+    })
+    .await
+    .map_err(|e| format!("log page task failed: {e}"))?
+}
+
+/// Upper bound (bytes) for one incremental log read. A single poll, a large
+/// backlog after the window was hidden, or a rotation wrap must never pull an
+/// entire large log file into memory and ship it over IPC.
+const LOG_INCREMENTAL_READ_CAP_BYTES: u64 = 256 * 1024;
+
+/// Read newly appended lines starting at `since_bytes` using a single
+/// metadata call on the idle / missing-file fast paths (zero file opens
+/// when the file does not exist or has not grown). The open goes through
+/// the regular-file primitive (local deviation), so a FIFO/device swapped
+/// in after the metadata check fails fast instead of blocking.
+fn read_log_lines_since(
+    log_path: &Path,
+    since_bytes: u64,
+) -> Result<(Vec<String>, Vec<u64>, u64), String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let len = match std::fs::metadata(log_path) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), Vec::new(), 0));
+        }
+        Err(e) => return Err(format!("stat log file: {e}")),
+    };
+
+    // Truncation/rotation guard: if the file shrank below our cursor, restart.
+    let from = if since_bytes > len { 0 } else { since_bytes };
+    if from >= len {
+        return Ok((Vec::new(), Vec::new(), len));
+    }
+
+    let mut file = match etlp_core::open_regular_file(log_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), Vec::new(), 0));
+        }
+        Err(e) => return Err(format!("open log file: {e}")),
+    };
+    let actual_len = file
+        .metadata()
+        .map_err(|e| format!("stat log file: {e}"))?
+        .len();
+    let cursor = if since_bytes > actual_len {
+        0
+    } else {
+        since_bytes
+    };
+    if cursor >= actual_len {
+        return Ok((Vec::new(), Vec::new(), actual_len));
+    }
+    // Bound the read window: on rotation wrap (cursor restarted at 0) or a
+    // large backlog while hidden, only read the newest LOG_INCREMENTAL_READ_CAP_BYTES.
+    let start =
+        if actual_len.saturating_sub(cursor) > LOG_INCREMENTAL_READ_CAP_BYTES {
+            actual_len - LOG_INCREMENTAL_READ_CAP_BYTES
+        } else {
+            cursor
+        };
+
+    let read_limit = actual_len - start;
+    file.seek(SeekFrom::Start(start))
+        .map_err(|e| format!("seek log file: {e}"))?;
+    let mut buf = Vec::with_capacity(read_limit as usize);
+    (&file)
+        .take(read_limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read log file: {e}"))?;
+    let read_len = buf.len() as u64;
+    let next_bytes = if read_len == 0 {
+        // The file shrank to or below `start` between metadata and read;
+        // reset to 0 so the next poll detects the new file from its head.
+        0
+    } else {
+        start + read_len
+    };
+
+    // When the window was advanced past the cursor the first chunk may be a
+    // partial line; drop through the first newline so every returned line is
+    // whole and its offset is exact.
+    let mut base = start;
+    if start > cursor {
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            buf.drain(..=pos);
+            base = start + pos as u64 + 1;
+        } else {
+            return Ok((Vec::new(), Vec::new(), next_bytes));
+        }
+    }
+
+    // Split raw bytes (not the lossy-decoded string) so offsets stay exact even
+    // with CRLF endings or multi-byte UTF-8 sequences.
+    let mut lines = Vec::new();
+    let mut offsets = Vec::new();
+    let mut line_start = 0usize;
+    for (i, &b) in buf.iter().enumerate() {
+        if b == b'\n' {
+            let seg = &buf[line_start..i];
+            let seg = seg.strip_suffix(b"\r").unwrap_or(seg);
+            lines.push(String::from_utf8_lossy(seg).into_owned());
+            offsets.push(base + line_start as u64);
+            line_start = i + 1;
+        }
+    }
+    if line_start < buf.len() {
+        let seg = &buf[line_start..];
+        let seg = seg.strip_suffix(b"\r").unwrap_or(seg);
+        lines.push(String::from_utf8_lossy(seg).into_owned());
+        offsets.push(base + line_start as u64);
+    }
+    Ok((lines, offsets, next_bytes))
 }
 
 /// Live-tail: return only the bytes appended since `since_bytes`.
@@ -5452,38 +6864,17 @@ pub async fn get_log_lines(
     since_bytes: u64,
     path: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-
     let log_path = resolve_log_path(&state, path)?;
-    if !log_path.exists() {
-        return Ok(serde_json::json!({ "lines": [], "next_bytes": 0u64 }));
-    }
-
-    let mut file = etlp_core::open_regular_file(&log_path)
-        .map_err(|e| format!("open log file: {e}"))?;
-    let len = file
-        .metadata()
-        .map_err(|e| format!("stat log file: {e}"))?
-        .len();
-
-    // Truncation/rotation guard: if the file shrank below our cursor, restart.
-    let from = if since_bytes > len { 0 } else { since_bytes };
-    if from >= len {
-        return Ok(serde_json::json!({ "lines": [], "next_bytes": len }));
-    }
-
-    file.seek(SeekFrom::Start(from))
-        .map_err(|e| format!("seek log file: {e}"))?;
-    let mut buf = Vec::with_capacity((len - from) as usize);
-    file.read_to_end(&mut buf)
-        .map_err(|e| format!("read log file: {e}"))?;
-
-    let text = String::from_utf8_lossy(&buf);
-    let lines: Vec<&str> = text.lines().collect();
+    let (lines, offsets, next_bytes) = tokio::task::spawn_blocking(move || {
+        read_log_lines_since(&log_path, since_bytes)
+    })
+    .await
+    .map_err(|e| format!("log tail task failed: {e}"))??;
 
     Ok(serde_json::json!({
         "lines": lines,
-        "next_bytes": len,
+        "offsets": offsets,
+        "next_bytes": next_bytes,
     }))
 }
 
@@ -5518,23 +6909,43 @@ pub async fn clear_log_file(
         .lock()
         .map_err(|e| format!("lock log_file: {e}"))?
         .clone();
+    let handle = state
+        .log_handle
+        .lock()
+        .map_err(|e| format!("lock log_handle: {e}"))?
+        .clone();
+    // Truncation may wait on UAC for an elevated truncate:
+    // blocking pool, never an executor worker. No lock guards
+    // this command (concurrent clears are idempotent), so
+    // there is no guard to ride into the closure.
+    tokio::task::spawn_blocking(move || {
+        clear_log_target(&target, &app_log, handle.as_deref())
+    })
+    .await
+    .map_err(|e| format!("clear log file task failed: {e}"))?
+}
 
+/// Synchronous core of [`clear_log_file`], also used by
+/// [`clear_cache`] inside its guard-holding blocking segment.
+/// Must only run on the blocking pool: the elevated truncate
+/// fallback waits on UAC.
+fn clear_log_target(
+    target: &Path,
+    app_log: &Path,
+    handle: Option<&etlp_logging::LogHandle>,
+) -> Result<(), String> {
     // The app log: clear it through the logger so the in-process write cursor is
     // reset in lock-step with the truncation.
     if target == app_log
-        && let Some(handle) = state
-            .log_handle
-            .lock()
-            .map_err(|e| format!("lock log_handle: {e}"))?
-            .as_ref()
+        && let Some(handle) = handle
     {
         match handle.clear_log_file() {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                crate::elevated_fs::truncate_file(&target).map_err(
+                crate::elevated_fs::truncate_file(target).map_err(
                     |elevated| {
                         log_clear_elevation_error(
-                            &target,
+                            target,
                             "clear_app_log_handle",
                             &e,
                             &elevated,
@@ -5545,7 +6956,7 @@ pub async fn clear_log_file(
             }
             Err(e) => {
                 return Err(log_clear_error(
-                    &target,
+                    target,
                     "clear_app_log_handle",
                     &e,
                 ));
@@ -5556,7 +6967,7 @@ pub async fn clear_log_file(
     // Any other file (or a missing logger handle): a plain truncate is enough,
     // since no in-process handle holds a stale cursor into it.
     truncate_log_file_with_diagnostics(
-        &target,
+        target,
         "open_log_file",
         "truncate_log_file",
     )
@@ -5568,20 +6979,27 @@ pub async fn open_log_folder(
     app: tauri::AppHandle,
     state: State<'_, GuiState>,
 ) -> Result<(), String> {
-    use tauri_plugin_opener::OpenerExt as _;
     let log_path = state
         .log_file
         .lock()
         .map_err(|e| format!("lock log_file: {e}"))?
         .clone();
-    let dir = log_path
-        .parent()
-        .ok_or_else(|| "log file has no parent directory".to_owned())?;
-    crate::elevated_fs::create_dir_all(dir)
-        .map_err(|e| format!("create log dir: {e}"))?;
-    app.opener()
-        .open_path(dir.to_string_lossy(), None::<&str>)
-        .map_err(|e| format!("open folder: {e}"))
+    // The directory creation may wait on UAC (elevated
+    // fallback) and the opener launches a shell process: both
+    // belong on the blocking pool.
+    tokio::task::spawn_blocking(move || {
+        use tauri_plugin_opener::OpenerExt as _;
+        let dir = log_path
+            .parent()
+            .ok_or_else(|| "log file has no parent directory".to_owned())?;
+        crate::elevated_fs::create_dir_all(dir)
+            .map_err(|e| format!("create log dir: {e}"))?;
+        app.opener()
+            .open_path(dir.to_string_lossy(), None::<&str>)
+            .map_err(|e| format!("open folder: {e}"))
+    })
+    .await
+    .map_err(|e| format!("open log folder task failed: {e}"))?
 }
 
 // ── File picker ────────────────────────────────────────────────────────────────
@@ -5593,15 +7011,19 @@ pub async fn open_log_folder(
 pub async fn pick_player_path(
     app: tauri::AppHandle,
 ) -> Result<Option<String>, String> {
-    use tauri_plugin_dialog::DialogExt as _;
-
-    let path = app
-        .dialog()
-        .file()
-        .set_title("选择播放器可执行文件")
-        .blocking_pick_file();
-
-    Ok(path.map(|p| p.to_string()))
+    // Blocking dialog: waits for the user, so it belongs on
+    // the blocking pool, not an executor worker.
+    tokio::task::spawn_blocking(move || {
+        use tauri_plugin_dialog::DialogExt as _;
+        let path = app
+            .dialog()
+            .file()
+            .set_title("选择播放器可执行文件")
+            .blocking_pick_file();
+        path.map(|p| p.to_string())
+    })
+    .await
+    .map_err(|e| format!("pick player path task failed: {e}"))
 }
 
 /// Open a native folder-picker dialog and return the chosen directory path.
@@ -5609,15 +7031,19 @@ pub async fn pick_player_path(
 pub async fn pick_folder(
     app: tauri::AppHandle,
 ) -> Result<Option<String>, String> {
-    use tauri_plugin_dialog::DialogExt as _;
-
-    let path = app
-        .dialog()
-        .file()
-        .set_title("选择下载目录")
-        .blocking_pick_folder();
-
-    Ok(path.map(|p| p.to_string()))
+    // Blocking dialog: waits for the user, so it belongs on
+    // the blocking pool, not an executor worker.
+    tokio::task::spawn_blocking(move || {
+        use tauri_plugin_dialog::DialogExt as _;
+        let path = app
+            .dialog()
+            .file()
+            .set_title("选择下载目录")
+            .blocking_pick_folder();
+        path.map(|p| p.to_string())
+    })
+    .await
+    .map_err(|e| format!("pick folder task failed: {e}"))
 }
 
 /// Return the system default downloads directory path, or an empty string if
@@ -5678,27 +7104,85 @@ fn cache_log_paths(state: &GuiState) -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
+/// What occupies a cache-tree path, from a single
+/// `symlink_metadata` (never following the final component).
+/// Classification errors are propagated by callers that delete:
+/// the previous shape check treated a failed Windows reparse
+/// stat as "not a reparse point" and recursed through junctions
+/// whose metadata could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheEntry {
+    /// Symlink/junction/reparse point: remove the link itself,
+    /// never recurse into its target. `dir` selects `remove_dir`
+    /// vs `remove_file` on Windows.
+    Reparse {
+        dir: bool,
+    },
+    Dir,
+    File {
+        len: u64,
+    },
+    /// FIFO/socket/device/etc.: unlink only, never open.
+    Other,
+}
+
+fn classify_cache_entry(path: &Path) -> std::io::Result<Option<CacheEntry>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        let attrs = meta.file_attributes();
+        if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(Some(CacheEntry::Reparse {
+                dir: attrs & FILE_ATTRIBUTE_DIRECTORY != 0,
+            }));
+        }
+    }
+    let file_type = meta.file_type();
+    Ok(Some(if file_type.is_symlink() {
+        CacheEntry::Reparse { dir: false }
+    } else if file_type.is_dir() {
+        CacheEntry::Dir
+    } else if file_type.is_file() {
+        CacheEntry::File { len: meta.len() }
+    } else {
+        CacheEntry::Other
+    }))
+}
+
 /// Recursively sum the byte size of every regular file under `dir`, skipping
-/// `exclude` (and anything beneath it).
+/// `exclude` (and anything beneath it) and never following
+/// symlinks/junctions.
 ///
 /// Missing directories contribute zero so a fresh install reports no cache.
 /// `exclude` keeps config backups out of the cache total even if they were ever
-/// nested inside the cache tree.
+/// nested inside the cache tree. Sizing is best-effort: entries
+/// that cannot be classified contribute zero rather than being
+/// followed.
 fn dir_size(dir: &std::path::Path, exclude: Option<&std::path::Path>) -> u64 {
-    let mut total = 0u64;
+    if !matches!(classify_cache_entry(dir), Ok(Some(CacheEntry::Dir))) {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
+    let mut total = 0u64;
     for entry in entries.flatten() {
         let path = entry.path();
         if exclude.is_some_and(|ex| path == ex) {
             continue;
         }
-        match entry.file_type() {
-            Ok(ft) if ft.is_dir() => total += dir_size(&path, exclude),
-            Ok(ft) if ft.is_file() => {
-                total += entry.metadata().map(|m| m.len()).unwrap_or(0);
-            }
+        match classify_cache_entry(&path) {
+            Ok(Some(CacheEntry::Dir)) => total += dir_size(&path, exclude),
+            Ok(Some(CacheEntry::File { len })) => total += len,
             _ => {}
         }
     }
@@ -5708,16 +7192,341 @@ fn dir_size(dir: &std::path::Path, exclude: Option<&std::path::Path>) -> u64 {
 /// Total clearable cache size: the log files plus everything under `cache/`.
 #[tauri::command]
 pub async fn get_cache_size(state: State<'_, GuiState>) -> Result<u64, String> {
-    let mut total: u64 = cache_log_paths(&state)?
-        .iter()
-        .filter_map(|p| std::fs::metadata(p).ok())
-        .map(|m| m.len())
-        .sum();
-    if let Some(cache) = platform::cache_dir() {
-        // Config backups are not cache — never count them.
-        total += dir_size(&cache, platform::backup_dir().as_deref());
+    let logs = cache_log_paths(&state)?;
+    let cache = platform::cache_dir();
+    let backup = platform::backup_dir();
+    tokio::task::spawn_blocking(move || {
+        let mut total: u64 = logs
+            .iter()
+            .filter_map(|p| std::fs::metadata(p).ok())
+            .map(|m| m.len())
+            .sum();
+        if let Some(cache) = cache {
+            // Config backups are not cache — never count them.
+            total += dir_size(&cache, backup.as_deref());
+        }
+        total
+    })
+    .await
+    .map_err(|e| format!("cache size task failed: {e}"))
+}
+
+fn remove_reparse_entry(path: &Path, dir: bool) -> std::io::Result<()> {
+    // Directory symlinks and NTFS junctions require `remove_dir`
+    // on Windows; `remove_file` returns ERROR_ACCESS_DENIED.
+    // Either call removes only the link, never its target.
+    #[cfg(target_os = "windows")]
+    {
+        if dir {
+            std::fs::remove_dir(path)
+        } else {
+            std::fs::remove_file(path)
+        }
     }
-    Ok(total)
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = dir;
+        std::fs::remove_file(path)
+    }
+}
+
+/// Returns `true` when `dir` contains any reparse point/symlink
+/// or `backup`, or when that cannot be proven. Used to refuse
+/// `elevated_fs::remove_dir_all` before prompting for UAC: the
+/// elevated script revalidates reparse points itself (this
+/// pre-check cannot cover a junction swap during the prompt),
+/// but it knows nothing about `backup`, and prompting for a
+/// delete that is already known to abort helps no one. Every
+/// uncertainty — unreadable directory, failed entry, failed
+/// classification — fails closed as "protected".
+fn dir_has_protected_entry(dir: &Path, backup: Option<&Path>) -> bool {
+    if backup.is_some_and(|ex| ex.starts_with(dir)) {
+        return true;
+    }
+    if !matches!(classify_cache_entry(dir), Ok(Some(CacheEntry::Dir))) {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return true;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let path = entry.path();
+        if backup.is_some_and(|ex| path == ex) {
+            return true;
+        }
+        match classify_cache_entry(&path) {
+            Ok(Some(CacheEntry::Dir)) => {
+                if dir_has_protected_entry(&path, backup) {
+                    return true;
+                }
+            }
+            Ok(Some(CacheEntry::File { .. } | CacheEntry::Other)) => {}
+            // Reparse point, vanished mid-scan (shape unknown),
+            // or classification failure: protected.
+            _ => return true,
+        }
+    }
+    false
+}
+
+/// Whether the elevated delete may be requested for `path`:
+/// still a plain directory right now, with no protected entry
+/// anywhere beneath it. This only gates the UAC prompt; the
+/// elevated script rechecks the root and every descendant
+/// immediately before deleting, since the tree can change
+/// while the prompt is up.
+fn elevated_dir_delete_allowed(path: &Path, backup: Option<&Path>) -> bool {
+    matches!(classify_cache_entry(path), Ok(Some(CacheEntry::Dir)))
+        && !dir_has_protected_entry(path, backup)
+}
+
+/// Delete every entry under `cache` (preserving `backup`) while summing the
+/// bytes freed in the same pass. Returns `(freed, errors)`.
+///
+/// A missing cache directory is success (nothing to clear);
+/// any other failure to enumerate or classify is reported, not
+/// swallowed as an empty cache. Symlinks/junctions are removed
+/// as links and never recursed into, including a reparse point
+/// at the cache root itself, which is refused outright.
+fn clear_cache_tree(cache: &Path, backup: Option<&Path>) -> (u64, Vec<String>) {
+    let mut freed = 0u64;
+    let mut errors = Vec::new();
+    match classify_cache_entry(cache) {
+        Ok(None) => return (0, errors),
+        Ok(Some(CacheEntry::Dir)) => {}
+        Ok(Some(_)) => {
+            errors.push(format!(
+                "{}: cache path is not a directory; refusing to clear through it",
+                cache.display()
+            ));
+            return (0, errors);
+        }
+        Err(e) => {
+            errors.push(format!("{}: {e}", cache.display()));
+            return (0, errors);
+        }
+    }
+    let entries = match std::fs::read_dir(cache) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (0, errors);
+        }
+        Err(e) => {
+            errors.push(format!("{}: {e}", cache.display()));
+            return (0, errors);
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                errors.push(format!("{}: {e}", cache.display()));
+                continue;
+            }
+        };
+        let path = entry.path();
+        if backup.is_some_and(|ex| path == ex) {
+            continue;
+        }
+        match classify_cache_entry(&path) {
+            Ok(None) => {}
+            Err(e) => errors.push(format!("{}: {e}", path.display())),
+            Ok(Some(CacheEntry::Reparse { dir })) => {
+                if let Err(e) = remove_reparse_entry(&path, dir) {
+                    errors.push(format!("{}: {e}", path.display()));
+                }
+            }
+            Ok(Some(CacheEntry::Dir)) => {
+                let mut dir_freed = 0u64;
+                match remove_dir_tree(&path, backup, &mut dir_freed) {
+                    Ok(true) => {
+                        // A nested backup directory was preserved inside `path`.
+                        freed += dir_freed;
+                    }
+                    Ok(false) => {
+                        freed += dir_freed;
+                        // Re-classify before removing the now-empty
+                        // directory: if it was swapped for a link
+                        // mid-clear, remove only the link.
+                        match classify_cache_entry(&path) {
+                            Ok(None) => {}
+                            Ok(Some(CacheEntry::Reparse { dir })) => {
+                                if let Err(e) = remove_reparse_entry(&path, dir)
+                                {
+                                    errors.push(format!(
+                                        "{}: {e}",
+                                        path.display()
+                                    ));
+                                }
+                            }
+                            Ok(Some(CacheEntry::Dir)) => {
+                                if let Err(e) = std::fs::remove_dir(&path) {
+                                    if e.kind()
+                                        == std::io::ErrorKind::PermissionDenied
+                                        && elevated_dir_delete_allowed(
+                                            &path, backup,
+                                        )
+                                    {
+                                        if let Err(elevated_err) =
+                                            crate::elevated_fs::remove_dir_all(
+                                                &path,
+                                            )
+                                        {
+                                            errors.push(format!(
+                                                "{}: {e}; elevated: {elevated_err}",
+                                                path.display()
+                                            ));
+                                        }
+                                    } else {
+                                        errors.push(format!(
+                                            "{}: {e}",
+                                            path.display()
+                                        ));
+                                    }
+                                }
+                            }
+                            Ok(Some(_)) => errors.push(format!(
+                                "{}: changed shape during cache clear",
+                                path.display()
+                            )),
+                            Err(e) => {
+                                errors.push(format!("{}: {e}", path.display()))
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if e.kind() == std::io::ErrorKind::PermissionDenied
+                            && elevated_dir_delete_allowed(&path, backup)
+                        {
+                            let remaining = dir_size(&path, backup);
+                            match crate::elevated_fs::remove_dir_all(&path) {
+                                Ok(()) => freed += dir_freed + remaining,
+                                Err(elevated_err) => {
+                                    freed += dir_freed;
+                                    errors.push(format!(
+                                        "{}: {e}; elevated: {elevated_err}",
+                                        path.display()
+                                    ));
+                                }
+                            }
+                        } else {
+                            freed += dir_freed;
+                            errors.push(format!("{}: {e}", path.display()));
+                        }
+                    }
+                }
+            }
+            Ok(Some(entry_kind)) => {
+                let size = match entry_kind {
+                    CacheEntry::File { len } => len,
+                    _ => 0,
+                };
+                match std::fs::remove_file(&path) {
+                    Ok(()) => freed += size,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::PermissionDenied =>
+                    {
+                        match crate::elevated_fs::remove_file(&path) {
+                            Ok(()) => freed += size,
+                            Err(elevated_err) => errors.push(format!(
+                                "{}: {e}; elevated: {elevated_err}",
+                                path.display()
+                            )),
+                        }
+                    }
+                    Err(e) => errors.push(format!("{}: {e}", path.display())),
+                }
+            }
+        }
+    }
+    (freed, errors)
+}
+
+/// Recursively delete the contents of `dir`, summing deleted file bytes as it
+/// goes. Returns `Ok(true)` when a nested `backup` directory was preserved so
+/// callers leave its ancestor directories intact.
+///
+/// No-follow: `dir` itself and every child are classified from
+/// `symlink_metadata` immediately before use, and a directory
+/// swapped for a symlink/junction since enumeration is removed
+/// as a link instead of being recursed into. (A swap landing
+/// between the final classification and `read_dir` remains
+/// theoretically possible with path-based std APIs; the
+/// classification error path no longer treats an unreadable
+/// reparse point as a plain directory.)
+fn remove_dir_tree(
+    dir: &Path,
+    backup: Option<&Path>,
+    freed: &mut u64,
+) -> std::io::Result<bool> {
+    match classify_cache_entry(dir)? {
+        None => return Ok(false),
+        Some(CacheEntry::Dir) => {}
+        Some(CacheEntry::Reparse { dir: link_dir }) => {
+            remove_reparse_entry(dir, link_dir)?;
+            return Ok(false);
+        }
+        Some(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{} is not a directory", dir.display()),
+            ));
+        }
+    }
+    let mut preserved_backup = false;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if backup.is_some_and(|ex| path == ex) {
+            preserved_backup = true;
+            continue;
+        }
+        match classify_cache_entry(&path)? {
+            None => {}
+            Some(CacheEntry::Reparse { dir: link_dir }) => {
+                remove_reparse_entry(&path, link_dir)?;
+            }
+            Some(CacheEntry::Dir) => {
+                let child_preserved = remove_dir_tree(&path, backup, freed)?;
+                if child_preserved {
+                    preserved_backup = true;
+                } else {
+                    // Re-classify before `remove_dir` for the
+                    // same swap reason as in `clear_cache_tree`.
+                    match classify_cache_entry(&path)? {
+                        None => {}
+                        Some(CacheEntry::Dir) => {
+                            std::fs::remove_dir(&path)?;
+                        }
+                        Some(CacheEntry::Reparse { dir: link_dir }) => {
+                            remove_reparse_entry(&path, link_dir)?;
+                        }
+                        Some(_) => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "{} changed shape during cache clear",
+                                    path.display()
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            Some(entry_kind) => {
+                let size = match entry_kind {
+                    CacheEntry::File { len } => len,
+                    _ => 0,
+                };
+                std::fs::remove_file(&path)?;
+                *freed += size;
+            }
+        }
+    }
+    Ok(preserved_backup)
 }
 
 /// Clear the cache: truncate the log files and delete everything under `cache/`.
@@ -5730,6 +7539,19 @@ pub async fn get_cache_size(state: State<'_, GuiState>) -> Result<u64, String> {
 /// Returns the number of bytes freed.
 #[tauri::command]
 pub async fn clear_cache(state: State<'_, GuiState>) -> Result<u64, String> {
+    // Lifecycle before clear_cache_lock (lock order), held
+    // for the whole clear: the stopped-service check below
+    // is only sound if start/stop/restart/ensure/port-switch
+    // (all lifecycle holders) cannot interleave with the
+    // log truncation + tree delete. Both owned guards ride
+    // into each blocking closure (log truncation, then tree
+    // delete), so a dropped clear future cannot release them
+    // while a detached elevated truncate/delete still waits
+    // on UAC. Concurrent clears still serialize on
+    // clear_cache_lock (no double UAC).
+    let lifecycle_guard = state.lifecycle_lock.clone().lock_owned().await;
+    let clear_guard = state.clear_cache_lock.clone().lock_owned().await;
+    let mut guards = (lifecycle_guard, clear_guard);
     if state.running.load(Ordering::Acquire) {
         return Err(ERR_SERVICE_RUNNING.to_owned());
     }
@@ -5740,68 +7562,90 @@ pub async fn clear_cache(state: State<'_, GuiState>) -> Result<u64, String> {
         .lock()
         .map_err(|e| format!("lock log_file: {e}"))?
         .clone();
-    for path in cache_log_paths(&state)? {
-        let size = match std::fs::metadata(&path) {
-            Ok(meta) => meta.len(),
-            Err(_) => continue, // missing file → nothing to clear
-        };
-        if path == app_log {
-            match clear_log_file(state.clone(), None).await {
+    let log_handle = state
+        .log_handle
+        .lock()
+        .map_err(|e| format!("lock log_handle: {e}"))?
+        .clone();
+    let log_paths = cache_log_paths(&state)?;
+    // Log truncation as a guard-holding blocking segment: an
+    // elevated truncate waits on UAC, which must neither stall
+    // an executor worker nor outlive the locks above if this
+    // future is dropped.
+    let (log_result, held) = match spawn_blocking_holding(guards, move || {
+        let mut freed = 0u64;
+        let mut errors: Vec<String> = Vec::new();
+        for path in &log_paths {
+            let size = match std::fs::metadata(path) {
+                Ok(meta) => meta.len(),
+                Err(_) => continue, // missing file → nothing to clear
+            };
+            let result = if *path == app_log {
+                clear_log_target(path, &app_log, log_handle.as_deref())
+            } else {
+                truncate_log_file_with_diagnostics(
+                    path,
+                    "open_cache_log_file",
+                    "truncate_cache_log_file",
+                )
+            };
+            match result {
                 Ok(()) => freed += size,
                 Err(e) => errors.push(format!("{}: {e}", path.display())),
             }
-            continue;
         }
-        match truncate_log_file_with_diagnostics(
-            &path,
-            "open_cache_log_file",
-            "truncate_cache_log_file",
-        ) {
-            Ok(()) => freed += size,
-            Err(e) => errors.push(format!("{}: {e}", path.display())),
-        }
-    }
-    if let Some(cache) = platform::cache_dir()
-        && cache.is_dir()
+        (freed, errors)
+    })
+    .await
     {
+        Ok(pair) => pair,
+        Err(e) => (
+            (0, vec![format!("clear cache log task failed: {e}")]),
+            // Closure died with the guards; re-acquire in lock
+            // order so the tree delete below stays serialized
+            // against start/clear.
+            (
+                state.lifecycle_lock.clone().lock_owned().await,
+                state.clear_cache_lock.clone().lock_owned().await,
+            ),
+        ),
+    };
+    guards = held;
+    let (log_freed, log_errors) = log_result;
+    freed += log_freed;
+    errors.extend(log_errors);
+    if let Some(cache) = platform::cache_dir() {
+        // `clear_cache_tree` classifies the root without
+        // following it: missing is success, a symlink/junction
+        // or file at the cache path is reported instead of
+        // being cleared through (or silently skipped).
         // Clear the cache tree entry-by-entry, preserving config backups: they
         // are not cache and must survive a cache clear (they live under
         // `backup/`, but skip the dir explicitly so the guarantee holds even if
-        // that ever moves under `cache/`).
+        // that ever moves under `cache/`). Size is accumulated during the
+        // single removal pass instead of a separate pre-delete scan.
         let backup = platform::backup_dir();
-        freed += dir_size(&cache, backup.as_deref());
-        if let Ok(entries) = std::fs::read_dir(&cache) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if backup.as_deref().is_some_and(|ex| path == ex) {
-                    continue;
-                }
-                let is_dir =
-                    entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
-                let res = if is_dir {
-                    std::fs::remove_dir_all(&path)
-                } else {
-                    std::fs::remove_file(&path)
-                };
-                if let Err(e) = res {
-                    if e.kind() != std::io::ErrorKind::PermissionDenied {
-                        errors.push(format!("{}: {e}", path.display()));
-                        continue;
-                    }
-                    let elevated = if is_dir {
-                        crate::elevated_fs::remove_dir_all(&path)
-                    } else {
-                        crate::elevated_fs::remove_file(&path)
-                    };
-                    if let Err(elevated_err) = elevated {
-                        errors.push(format!(
-                            "{}: {e}; elevated: {elevated_err}",
-                            path.display()
-                        ));
-                    }
-                }
-            }
-        }
+        let (tree_result, _guards) =
+            match spawn_blocking_holding(guards, move || {
+                clear_cache_tree(&cache, backup.as_deref())
+            })
+            .await
+            {
+                Ok(pair) => pair,
+                Err(e) => (
+                    (0, vec![format!("clear cache task failed: {e}")]),
+                    // Closure died with the guards; re-acquire
+                    // in lock order so the error path below
+                    // stays serialized against start/clear.
+                    (
+                        state.lifecycle_lock.clone().lock_owned().await,
+                        state.clear_cache_lock.clone().lock_owned().await,
+                    ),
+                ),
+            };
+        let (delta, tree_errors) = tree_result;
+        freed += delta;
+        errors.extend(tree_errors);
     }
     if errors.is_empty() {
         info!(freed, "cache cleared");
@@ -5817,7 +7661,11 @@ pub async fn clear_cache(state: State<'_, GuiState>) -> Result<u64, String> {
 #[tauri::command]
 pub async fn list_config_backups()
 -> Result<Vec<crate::backup::BackupEntry>, String> {
-    crate::backup::list_backups()
+    // Directory scan is sync IO: off the executor, like the
+    // other backup commands.
+    tokio::task::spawn_blocking(crate::backup::list_backups)
+        .await
+        .map_err(|e| format!("list config backups task failed: {e}"))?
 }
 
 /// Create a timestamped backup of the current config; returns the new entry.
@@ -5831,13 +7679,16 @@ pub async fn backup_config(
     // Local deviation (config-writer closure): a missing config is
     // materialized below, and the backup must snapshot a config that
     // no concurrent writer is mid-way through replacing.
-    let _cfg_guard = state.config_lock.lock().await;
+    let mut cfg_guard = state.config_lock.clone().lock_owned().await;
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
     // Never parse the existing config here: backup is a recovery path for
     // corrupt files and must archive the raw bytes. Only a missing config is
     // materialized statefully so its sentinel/poll reconciliation still runs.
     if etlp_config::config_genuinely_missing(&cfg_dir) {
-        match load_or_create_config_with_state(&state, &cfg_dir).await {
+        let (load_result, guard) =
+            load_or_create_config_with_state(&state, cfg_guard, &cfg_dir).await;
+        cfg_guard = guard;
+        match load_result {
             Ok((_config, cleanup)) => {
                 if let Some(e) = cleanup {
                     warn!(
@@ -5856,21 +7707,44 @@ pub async fn backup_config(
                 // cancelled, without advancing the tracker past a
                 // known change whose legacy-token gate is still owed.
                 if etlp_config::config_genuinely_missing(&cfg_dir) {
-                    let path = cfg_dir.join("config.toml");
                     // Same intent capture as every materializing
                     // caller: fixed at this missing check, before
-                    // the template read inside the write.
-                    write_default_config(
-                        &path,
-                        DefaultConfigIntent::MaterializeMissing,
-                    )?;
-                    // `write_default_config` may seed from the user's
-                    // ~/Downloads/config.toml template, so read the file that
-                    // was actually published instead of assuming built-in
-                    // defaults; fall back only if that read/parse fails.
-                    let defaults = load_or_default_config(&cfg_dir)
-                        .unwrap_or_else(|_| Config::with_defaults(path));
-                    let next = effective_trakt_client_id(&defaults);
+                    // the template read inside the write. The
+                    // write may wait on UAC (elevated copy), so
+                    // it runs on the blocking pool with the
+                    // guard inside the closure.
+                    let write_dir = cfg_dir.clone();
+                    let (next_result, guard) = match spawn_blocking_holding(
+                        cfg_guard,
+                        move || -> Result<String, String> {
+                            let path = write_dir.join("config.toml");
+                            write_default_config(
+                                &path,
+                                DefaultConfigIntent::MaterializeMissing,
+                            )?;
+                            // Read the file that was actually
+                            // published instead of assuming
+                            // built-in defaults; fall back only
+                            // if that read/parse fails.
+                            let defaults = load_or_default_config(&write_dir)
+                                .unwrap_or_else(|_| {
+                                    Config::with_defaults(path)
+                                });
+                            Ok(effective_trakt_client_id(&defaults))
+                        },
+                    )
+                    .await
+                    {
+                        Ok(pair) => pair,
+                        Err(e) => (
+                            Err(format!(
+                                "materialize config before backup task failed: {e}"
+                            )),
+                            state.config_lock.clone().lock_owned().await,
+                        ),
+                    };
+                    cfg_guard = guard;
+                    let next = next_result?;
                     observe_trakt_effective_client_id_without_adoption(
                         &state, &next,
                     );
@@ -5878,10 +7752,15 @@ pub async fn backup_config(
             }
         }
     }
-    let entry =
-        tauri::async_runtime::spawn_blocking(crate::backup::create_backup)
+    // Guard rides into the blocking closure: a dropped
+    // backup future must not release config_lock while the
+    // detached zip snapshot still reads the config, or a
+    // concurrent writer could land mid-snapshot.
+    let (entry, _cfg_guard) =
+        spawn_blocking_holding(cfg_guard, crate::backup::create_backup)
             .await
-            .map_err(|e| format!("backup task panicked: {e}"))??;
+            .map_err(|e| format!("backup task panicked: {e}"))?;
+    let entry = entry?;
     debug!(name = %entry.name, "config backed up");
     Ok(entry)
 }
@@ -5897,7 +7776,7 @@ pub async fn restore_config(
 ) -> Result<(), String> {
     // Serialize the backup restore + marker/token reconciliation + reload with
     // every other config writer and Trakt device-auth entry point.
-    let _cfg_guard = state.config_lock.lock().await;
+    let cfg_guard = state.config_lock.clone().lock_owned().await;
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
     // Read and validate the backup before writing anything: the
     // legacy-token gate for a known Client ID change must be
@@ -5906,24 +7785,34 @@ pub async fn restore_config(
     // restart would seed the tracker from it. Gate failure
     // aborts the restore with the current config untouched.
     let path_clone = path.clone();
-    let (body, restored) = tauri::async_runtime::spawn_blocking(move || {
-        crate::backup::read_validated_backup(&path_clone)
-    })
-    .await
-    .map_err(|e| format!("restore task panicked: {e}"))??;
+    let (read_result, cfg_guard) =
+        spawn_blocking_holding(cfg_guard, move || {
+            crate::backup::read_validated_backup(&path_clone)
+        })
+        .await
+        .map_err(|e| format!("restore task panicked: {e}"))?;
+    let (body, restored) = read_result?;
     let token_path = platform::data_dir()
         .map(|dir| dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME));
-    write_config_after_trakt_gate(
+    let mut cfg_guard = write_config_after_trakt_gate(
         &state,
         &cfg_dir,
         token_path.as_deref(),
         &restored,
-        move || async move {
-            tauri::async_runtime::spawn_blocking(move || {
+        cfg_guard,
+        move |guard| async move {
+            // Guard inside the blocking closure: dropping
+            // this future while the elevated copy waits on
+            // UAC must not release config_lock under the
+            // detached write (a concurrent update/restore/
+            // reset would otherwise land first and then be
+            // overwritten by this restore).
+            let (result, guard) = spawn_blocking_holding(guard, move || {
                 crate::backup::write_restored_config(&body)
             })
             .await
-            .map_err(|e| format!("restore task panicked: {e}"))?
+            .map_err(|e| format!("restore task panicked: {e}"))?;
+            result.map(|()| guard)
         },
     )
     .await?;
@@ -5935,16 +7824,22 @@ pub async fn restore_config(
     // only cleared after token invalidation succeeds, and only when the
     // effective Client ID actually differs from the recorded baseline.
     let mut errors = Vec::new();
-    if let Err(e) = reconcile_trakt_client_id(&state, &restored).await {
+    let (reconcile_result, guard) =
+        reconcile_trakt_client_id(&state, cfg_guard, &restored).await;
+    cfg_guard = guard;
+    if let Err(e) = reconcile_result {
         warn!("trakt credential reconciliation failed after restore: {e}");
         errors.push(format!("reconcile trakt credentials: {e}"));
     }
     // Push the restored config into a running server, if any. The backup
-    // was validated as a Config before overwriting, so this reload can
-    // only fail operationally (e.g. port rebind), not on config content.
+    // was validated as a Config and for proxy legality before
+    // overwriting, so this reload can only fail operationally (e.g.
+    // port rebind) or on a hand edit that landed after the write.
     // Local deviation: config_lock is already held above, so use the
     // locked reload instead of re-acquiring it.
-    if let Err(e) = reload_config_locked(&state).await {
+    let (reload_result, _cfg_guard) =
+        reload_config_locked(&state, cfg_guard).await;
+    if let Err(e) = reload_result {
         errors.push(format!("apply restored config: {e}"));
     }
     if errors.is_empty() {
@@ -5956,8 +7851,24 @@ pub async fn restore_config(
 
 /// Delete a backup archive at `path`.
 #[tauri::command]
-pub async fn delete_config_backup(path: String) -> Result<(), String> {
-    crate::backup::delete_backup(&path)?;
+pub async fn delete_config_backup(
+    state: State<'_, GuiState>,
+    path: String,
+) -> Result<(), String> {
+    // Serialize with backup/restore/reset under config_lock:
+    // deleting the archive a restore is reading (or one a
+    // backup just created) must not interleave with them. The
+    // delete may wait on UAC (elevated fallback), so it runs
+    // on the blocking pool with the owned guard inside the
+    // closure.
+    let cfg_guard = state.config_lock.clone().lock_owned().await;
+    let delete_path = path.clone();
+    let (result, _cfg_guard) = spawn_blocking_holding(cfg_guard, move || {
+        crate::backup::delete_backup(&delete_path)
+    })
+    .await
+    .map_err(|e| format!("delete config backup task failed: {e}"))?;
+    result?;
     debug!(path = %path, "config backup deleted");
     Ok(())
 }
@@ -5979,7 +7890,7 @@ pub async fn reveal_config_backup(
 pub async fn reset_config(state: State<'_, GuiState>) -> Result<(), String> {
     // Serialize the default-config write + marker/token reconciliation +
     // reload with every other config writer and Trakt device-auth entry point.
-    let _cfg_guard = state.config_lock.lock().await;
+    let cfg_guard = state.config_lock.clone().lock_owned().await;
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
     let config_path = etlp_config::existing_config_path(&cfg_dir)
         .unwrap_or_else(|| cfg_dir.join("config.toml"));
@@ -6006,12 +7917,23 @@ pub async fn reset_config(state: State<'_, GuiState>) -> Result<(), String> {
     let fresh = parse_default_template_config(&config_path, &template)?;
     let token_path = platform::data_dir()
         .map(|dir| dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME));
-    write_config_after_trakt_gate(
+    let mut cfg_guard = write_config_after_trakt_gate(
         &state,
         &cfg_dir,
         token_path.as_deref(),
         &fresh,
-        move || async move { crate::backup::reset_config(&template, intent) },
+        cfg_guard,
+        move |guard| async move {
+            // Same detached-write closure as restore: the
+            // reset write may wait on UAC, so config_lock
+            // rides inside the blocking closure.
+            let (result, guard) = spawn_blocking_holding(guard, move || {
+                crate::backup::reset_config(&template, intent)
+            })
+            .await
+            .map_err(|e| format!("reset task panicked: {e}"))?;
+            result.map(|()| guard)
+        },
     )
     .await?;
     debug!("config reset to default");
@@ -6022,13 +7944,26 @@ pub async fn reset_config(state: State<'_, GuiState>) -> Result<(), String> {
     // reconciliation: materializing a missing config can adopt a
     // file that appeared in the meantime instead of the template.
     let fresh = load_or_default_config(&cfg_dir)?;
+    // Materializing a missing config can adopt a file that
+    // appeared in the meantime (see above); if that file carries
+    // an illegal enabled proxy, surface it without reconciling
+    // credentials or reloading it into the running server. The
+    // template itself was validated before the write.
+    if let Err(e) = validate_enabled_proxy_config(&fresh) {
+        return Err(format!("apply reset config: {e}"));
+    }
     let mut errors = Vec::new();
-    if let Err(e) = reconcile_trakt_client_id(&state, &fresh).await {
+    let (reconcile_result, guard) =
+        reconcile_trakt_client_id(&state, cfg_guard, &fresh).await;
+    cfg_guard = guard;
+    if let Err(e) = reconcile_result {
         warn!("trakt credential reconciliation failed after reset: {e}");
         errors.push(format!("reconcile trakt credentials: {e}"));
     }
     // Local deviation: config_lock is already held above.
-    if let Err(e) = reload_config_locked(&state).await {
+    let (reload_result, _cfg_guard) =
+        reload_config_locked(&state, cfg_guard).await;
+    if let Err(e) = reload_result {
         errors.push(format!("apply reset config: {e}"));
     }
     if errors.is_empty() {
@@ -6097,6 +8032,11 @@ pub struct UpdateProgress {
     /// Total units; `0` when the size is unknown (renders as indeterminate).
     pub total: u64,
 }
+
+/// Minimum gap between progress event frames for the download and extract
+/// phases, so a fast transfer/archive cannot flood the event channel.
+const UPDATE_PROGRESS_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(120);
 
 /// Broadcast a single [`UpdateProgress`] frame; emit failures are non-fatal.
 fn emit_update_progress(
@@ -6180,7 +8120,7 @@ fn version_eq(a: &str, b: &str) -> bool {
 /// user agent is always used — callers must not hand-craft one.
 fn build_proxied_http_client() -> Result<HttpClient, String> {
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
-    let config = load_or_default_config(&cfg_dir)?;
+    let config = load_config_for_network_client(&cfg_dir)?;
     build_gui_http_client(&config, !config.dev.skip_certificate_verify)
 }
 
@@ -6188,6 +8128,7 @@ fn build_gui_http_client(
     config: &Config,
     cert_verify: bool,
 ) -> Result<HttpClient, String> {
+    validate_enabled_proxy_config(config)?;
     HttpClientBuilder::new()
         .proxy_http(config.dev.proxy_http.clone())
         .proxy_https(config.dev.proxy_https.clone())
@@ -6205,14 +8146,15 @@ fn build_gui_http_client(
 /// only and must never weaken update downloads).
 fn build_updater_http_client() -> Result<HttpClient, String> {
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
-    let config = load_or_default_config(&cfg_dir)?;
+    let config = load_config_for_network_client(&cfg_dir)?;
     build_gui_http_client(&config, true)
 }
 
 /// Download client for update assets; always enforces TLS verification.
 fn build_updater_download_client() -> Result<reqwest::Client, String> {
     let cfg_dir = platform::config_dir().ok_or_else(err_no_config_dir)?;
-    let config = load_or_default_config(&cfg_dir)?;
+    let config = load_config_for_network_client(&cfg_dir)?;
+    validate_enabled_proxy_config(&config)?;
     build_media_download_client(
         config.dev.proxy_http.clone(),
         config.dev.proxy_https.clone(),
@@ -7513,7 +9455,7 @@ pub(crate) async fn run_startup_update_check(app: tauri::AppHandle) {
     let Some(cfg_dir) = platform::config_dir() else {
         return;
     };
-    let config = match load_or_default_config(&cfg_dir) {
+    let config = match load_config_for_network_client(&cfg_dir) {
         Ok(c) => c,
         Err(e) => {
             debug!(error = %e, "startup update check skipped: unreadable config");
@@ -7668,9 +9610,6 @@ where
     use sha2::{Digest as _, Sha256};
     use tokio::io::AsyncWriteExt as _;
 
-    const PROGRESS_INTERVAL: std::time::Duration =
-        std::time::Duration::from_millis(120);
-
     // Meta validation already rejects a declared size over the
     // absolute cap; the `min` keeps direct callers bounded too.
     let cap = expected_size
@@ -7757,7 +9696,7 @@ where
                 .map_err(|e| format!("write downloaded file: {e}"))?;
             hasher.update(&chunk);
             received = next;
-            if last_emit.elapsed() >= PROGRESS_INTERVAL {
+            if last_emit.elapsed() >= UPDATE_PROGRESS_INTERVAL {
                 on_progress(received, total);
                 last_emit = std::time::Instant::now();
             }
@@ -7821,7 +9760,7 @@ where
 ///
 /// Streams the body chunk by chunk so large assets are written incrementally
 /// and `update-progress` events can report live download progress. Emits are
-/// throttled to at most one per `PROGRESS_INTERVAL` to avoid flooding the
+/// throttled to at most one per `UPDATE_PROGRESS_INTERVAL` to avoid flooding the
 /// event channel on fast connections; the final 100% frame is always sent.
 async fn download_file(
     app: &tauri::AppHandle,
@@ -7906,6 +9845,7 @@ fn extract_zip_with_limits(
 
     let mut budget = max_expanded_bytes;
     on_progress(0, entry_count as u64);
+    let mut last_emit = std::time::Instant::now();
     for i in 0..entry_count {
         let mut entry = archive
             .by_index(i)
@@ -7947,7 +9887,15 @@ fn extract_zip_with_limits(
             std::io::Write::flush(&mut out)
                 .map_err(|e| format!("write {}: {e}", entry_path.display()))?;
         }
-        on_progress((i + 1) as u64, entry_count as u64);
+        // Throttle per-entry progress like the download phase, while always
+        // emitting the final frame so the bar settles at 100%.
+        let done = (i + 1) as u64;
+        if i + 1 == entry_count
+            || last_emit.elapsed() >= UPDATE_PROGRESS_INTERVAL
+        {
+            on_progress(done, entry_count as u64);
+            last_emit = std::time::Instant::now();
+        }
     }
     Ok(())
 }
@@ -8143,7 +10091,7 @@ fn apply_installer_inner(
         return Err(format!("launch install script: {e}"));
     }
     info!("macOS update helper launched; exiting to allow bundle swap");
-    app.exit(0);
+    crate::request_app_exit(app);
     Ok(true)
 }
 
@@ -8259,7 +10207,7 @@ fn apply_installer_inner(
     // without a file-lock conflict.
     shell_execute_runas(dest, &windows_silent_install_args())?;
 
-    app.exit(0);
+    crate::request_app_exit(app);
     Ok(true)
 }
 
@@ -8344,7 +10292,7 @@ while kill -0 "$PID" 2>/dev/null; do sleep 0.3; done
             let _ = std::fs::remove_file(&script_path);
             return Err(format!("launch AppImage helper: {e}"));
         }
-        app.exit(0);
+        crate::request_app_exit(app);
         Ok(true)
     };
 
@@ -8395,7 +10343,7 @@ UPDATED=1
         return Err(format!("launch install script: {e}"));
     }
     info!("Linux update helper launched; exiting to allow AppImage swap");
-    app.exit(0);
+    crate::request_app_exit(app);
     Ok(true)
 }
 
@@ -8568,7 +10516,7 @@ pub async fn download_and_apply_update(
         // from it and swaps from its `tmp/` after we exit.
         let _ = staging.keep();
         info!("updater-runner.exe launched; exiting to allow file swap");
-        app.exit(0);
+        crate::request_app_exit(&app);
         return Ok(true);
     }
 
@@ -8849,10 +10797,53 @@ fn config_file_path() -> Result<PathBuf, String> {
 pub(crate) fn load_or_default_config(
     cfg_dir: &std::path::Path,
 ) -> Result<Config, String> {
+    load_or_default_config_inner(cfg_dir, false)
+}
+
+/// [`load_or_default_config`] for builders of outbound network
+/// clients (Trakt/Bangumi APIs, proxied/updater HTTP): defaults
+/// may only stand in for a config proven genuinely absent. A
+/// dangling `config.toml` symlink — or a dangling config
+/// directory/ancestor link — classifies as missing for
+/// fresh-install materialisation, but here it means a config
+/// the user had, possibly with an enabled proxy, whose target
+/// was deleted; building a client from defaults would connect
+/// directly, bypassing that proxy, so fail closed instead,
+/// mirroring `EarlyConfig` and the CLI subcommands. The check
+/// runs only on the `NotFound` arm: a present config loads (or
+/// errors) exactly as before, and a config created in the race
+/// window between the load and the re-check reads as
+/// uncheckable and errors once, fail-closed — a retry loads it.
+fn load_config_for_network_client(
+    cfg_dir: &std::path::Path,
+) -> Result<Config, String> {
+    load_or_default_config_inner(cfg_dir, true)
+}
+
+fn load_or_default_config_inner(
+    cfg_dir: &std::path::Path,
+    require_absent_proof: bool,
+) -> Result<Config, String> {
     use etlp_config::ConfigError;
     match Config::load_from_dir(cfg_dir) {
         Ok(c) => Ok(c),
         Err(ConfigError::NotFound(_)) => {
+            if require_absent_proof
+                && let Err(path) =
+                    etlp_config::config_absent_without_dangling_link(cfg_dir)
+            {
+                error!(
+                    path = %path.display(),
+                    "config path is a dangling symlink or cannot be \
+                     checked; refusing default direct connection"
+                );
+                return Err(format!(
+                    "config path {} is a dangling symlink or cannot be \
+                     checked; refusing to connect directly with default \
+                     settings",
+                    path.display()
+                ));
+            }
             let path = cfg_dir.join("config.toml");
             debug!(
                 path = %path.display(),
@@ -8886,45 +10877,77 @@ pub(crate) fn load_or_default_config(
 /// without the sentinel. Token-cleanup errors are returned as `Some(error)` so
 /// callers can decide whether they are fatal; adoption paths must
 /// treat a `blocks_adoption` error as fatal for adoption.
-async fn load_or_create_config_with_state(
+async fn load_or_create_config_with_state<G: ConfigGuard>(
     state: &GuiState,
+    guard: G,
     cfg_dir: &std::path::Path,
-) -> Result<(Config, Option<TraktCleanupError>), String> {
-    let data_dir = platform::data_dir().ok_or_else(err_no_data_dir)?;
-    load_or_create_config_with_state_at(state, cfg_dir, &data_dir).await
+) -> (Result<(Config, Option<TraktCleanupError>), String>, G) {
+    let data_dir = match platform::data_dir() {
+        Some(dir) => dir,
+        None => return (Err(err_no_data_dir()), guard),
+    };
+    load_or_create_config_with_state_at(state, guard, cfg_dir, &data_dir).await
 }
 
 /// Testable core of [`load_or_create_config_with_state`] with explicit config
 /// and data directories.
-async fn load_or_create_config_with_state_at(
+///
+/// The materialize+load segment is sync IO whose publish may
+/// wait on UAC for an elevated copy, so it runs on the
+/// blocking pool with the caller's guard inside the closure
+/// (see [`ConfigGuard`]); the reconcile that follows threads
+/// the same guard through its own marker/gate segments. The
+/// missing check stays inside the segment, immediately before
+/// the publish it gates, exactly as it ran on the executor.
+async fn load_or_create_config_with_state_at<G: ConfigGuard>(
     state: &GuiState,
+    guard: G,
     cfg_dir: &std::path::Path,
     data_dir: &std::path::Path,
-) -> Result<(Config, Option<TraktCleanupError>), String> {
-    if etlp_config::config_genuinely_missing(cfg_dir) {
-        let path = cfg_dir.join("config.toml");
-        write_default_config(&path, DefaultConfigIntent::MaterializeMissing)?;
-    }
-    let config = load_or_default_config(cfg_dir)?;
+) -> (Result<(Config, Option<TraktCleanupError>), String>, G) {
+    let materialize_dir = cfg_dir.to_path_buf();
+    let (load_result, guard) =
+        spawn_blocking_holding_or_reacquire(state, guard, move || {
+            if etlp_config::config_genuinely_missing(&materialize_dir) {
+                let path = materialize_dir.join("config.toml");
+                write_default_config(
+                    &path,
+                    DefaultConfigIntent::MaterializeMissing,
+                )?;
+            }
+            load_or_default_config(&materialize_dir)
+        })
+        .await;
+    let config = match load_result {
+        Ok(Ok(config)) => config,
+        Ok(Err(e)) => return (Err(e), guard),
+        Err(e) => {
+            return (
+                Err(format!("materialize/load config task failed: {e}")),
+                guard,
+            );
+        }
+    };
     // No pre-sync of the effective-ID tracker here: reconcile
     // syncs it, and it needs the previous value to gate a legacy
     // token on a known in-process change.
     let token_path = data_dir.join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
-    let cleanup = match reconcile_trakt_token_at_with_baseline(
+    let (reconcile_result, guard) = reconcile_trakt_token_at_with_baseline(
         state,
+        guard,
         &config,
         &token_path,
         Some(cfg_dir),
     )
-    .await
-    {
+    .await;
+    let cleanup = match reconcile_result {
         Ok(()) => None,
         Err(e) => {
             warn!("trakt credential reconciliation failed: {e}");
             Some(e)
         }
     };
-    Ok((config, cleanup))
+    (Ok((config, cleanup)), guard)
 }
 
 /// Read wrapper used by UI startup: log and continue after non-fatal
@@ -8934,11 +10957,14 @@ async fn load_or_create_config_with_state_at(
 /// no unknown-baseline marker exists on this fallback path. A present but
 /// invalid-shape config fails closed with the error surfaced instead of
 /// running defaults with Trakt sync open.
-async fn load_config_for_read(
+async fn load_config_for_read<G: ConfigGuard>(
     state: &GuiState,
+    guard: G,
     cfg_dir: &std::path::Path,
-) -> Result<Config, String> {
-    match load_or_create_config_with_state(state, cfg_dir).await {
+) -> (Result<Config, String>, G) {
+    let (load_result, guard) =
+        load_or_create_config_with_state(state, guard, cfg_dir).await;
+    let result = match load_result {
         Ok((config, None)) => Ok(config),
         Ok((config, Some(e))) => {
             warn!(
@@ -8956,7 +10982,8 @@ async fn load_config_for_read(
             Ok(defaults)
         }
         Err(e) => Err(e),
-    }
+    };
+    (result, guard)
 }
 
 /// Publish the default template at `path` (reset / materialize path).
@@ -8978,10 +11005,9 @@ pub(crate) fn write_default_config(
     path: &std::path::Path,
     intent: DefaultConfigIntent,
 ) -> Result<(), String> {
-    // The template read (a user `~/Downloads/config.toml` may be
-    // adopted) happens after the caller fixed `intent` at its
-    // missing/existing check, so it cannot flip a materialization
-    // into an overwrite.
+    // `intent` was fixed by the caller at its missing/existing
+    // check, so seeding cannot flip a materialization into an
+    // overwrite of a config that appeared in the meantime.
     write_default_config_with_template(path, &default_config_template(), intent)
 }
 
@@ -9021,16 +11047,26 @@ fn parse_default_template_config(
     template: &str,
 ) -> Result<Config, String> {
     let stamped = fresh_template_with_trakt_enable_host(template)?;
-    Config::parse_toml(&stamped, path).map_err(|e| {
+    let config = Config::parse_toml(&stamped, path).map_err(|e| {
         format!("default config template is invalid, not written: {e}")
-    })
+    })?;
+    validate_enabled_proxy_config(&config).map_err(|e| {
+        format!("default config template is invalid, not written: {e}")
+    })?;
+    Ok(config)
 }
 
 fn validate_default_template(
     path: &std::path::Path,
     template: &str,
 ) -> Result<(), String> {
-    Config::parse_toml(template, path).map(|_| ()).map_err(|e| {
+    // Parse *and* proxy legality, before any sentinel/write side
+    // effect in `write_default_config_with_template`: a template
+    // carrying an illegal enabled proxy must never be published.
+    let config = Config::parse_toml(template, path).map_err(|e| {
+        format!("default config template is invalid, not written: {e}")
+    })?;
+    validate_enabled_proxy_config(&config).map_err(|e| {
         format!("default config template is invalid, not written: {e}")
     })
 }
@@ -9158,33 +11194,12 @@ pub(crate) fn write_default_config_with_template(
     }
 }
 
-/// Resolve the template used to seed a brand-new config.
-///
-/// Prefers a user-provided `~/Downloads/config.toml` so users can drop in a
-/// pre-filled file and have it adopted verbatim on first run; falls back to
-/// the template embedded at build time when none is present (or unreadable).
-pub(crate) fn default_config_template() -> String {
-    if let Some(home) = dirs::home_dir() {
-        let user_template = home.join("Downloads").join("config.toml");
-        if user_template.is_file() {
-            // Regular-file read: a FIFO swapped in after the
-            // `is_file` check must not block template seeding
-            // (which runs under the config lock) forever.
-            match etlp_core::read_regular_file_to_string(&user_template) {
-                Ok(contents) => {
-                    debug!(
-                        path = %user_template.display(),
-                        "seeding config from user template in Downloads"
-                    );
-                    return contents;
-                }
-                Err(e) => warn!(
-                    path = %user_template.display(),
-                    "read user template failed: {e} — using embedded default"
-                ),
-            }
-        }
-    }
+/// Template used to seed a brand-new config; always the embedded default so a
+/// fresh install is deterministic and never adopts unrelated files (upstream;
+/// the old `~/Downloads/config.toml` adoption is dropped). The embedded
+/// template itself carries the local defaults (debug log level,
+/// `skip_certificate_verify`, resume rewind, silent start, no update check).
+fn default_config_template() -> String {
     include_str!("../default_config.toml").to_owned()
 }
 
@@ -9196,16 +11211,408 @@ mod tests {
         effective_update_channel, is_listen_port_field, listen_port_changed,
         needs_server_reload, read_lines_before, release_asset_url,
         resolve_nightly_update, resolve_stable_update, scan_system_fonts,
-        version_gt, write_file_atomic,
+        spawn_blocking_holding, version_gt, write_file_atomic,
     };
     use std::io::Write as _;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
+    #[tokio::test]
+    async fn spawn_blocking_holding_keeps_lock_after_future_dropped() {
+        // Regression pin: the guard must live inside the
+        // blocking closure. Holding it only in the async caller
+        // released the config/clear lock when the command
+        // future was dropped (window reload) while the detached
+        // elevated work still waited on UAC, letting a reopened
+        // save/clear interleave with it.
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let guard = lock.clone().lock_owned().await;
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let fut = spawn_blocking_holding(guard, move || {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            42
+        });
+        let handle = tokio::spawn(fut);
+        // Wait until the blocking work is actually running,
+        // then drop the awaiting future like a cancelled
+        // command would.
+        tokio::task::spawn_blocking(move || started_rx.recv())
+            .await
+            .expect("join")
+            .expect("work started");
+        handle.abort();
+        let _ = handle.await;
+        assert!(
+            lock.try_lock().is_err(),
+            "lock must stay held by the detached blocking work"
+        );
+        release_tx.send(()).expect("release work");
+        // Once the work finishes, the guard drops with the
+        // discarded result and the lock frees.
+        let _guard = tokio::time::timeout(Duration::from_secs(5), lock.lock())
+            .await
+            .expect("lock frees after detached work finishes");
+    }
+
+    #[test]
+    fn lock_order_and_detached_write_guards_are_pinned() {
+        // Wiring pins for entry points bound to platform dirs:
+        // lock order config -> lifecycle -> clear_cache, and
+        // every detached blocking write holds its guard inside
+        // the closure (spawn_blocking_holding), never borrowed
+        // in the async caller.
+        let src = include_str!("commands.rs");
+        let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let slice = |start: &str, end: &str| -> &str {
+            let a = prod.find(start).expect(start);
+            let b = prod[a..].find(end).expect(end) + a;
+            &prod[a..b]
+        };
+        let before = |body: &str, first: &str, second: &str| {
+            let a = body.find(first).expect(first);
+            let b = body.find(second).expect(second);
+            assert!(a < b, "{first} must precede {second}");
+        };
+        // Start/ensure/restart: config before lifecycle.
+        for (start, end) in [
+            (
+                "pub async fn start_server(",
+                "pub(crate) async fn ensure_server_running",
+            ),
+            (
+                "pub async fn restart_server(",
+                "pub async fn open_config_folder",
+            ),
+        ] {
+            let body = slice(start, end);
+            assert!(
+                body.contains("lock_config_then_lifecycle"),
+                "{start} must take config before lifecycle"
+            );
+        }
+        let body = slice(
+            "async fn lock_config_then_lifecycle",
+            "async fn start_server_locked(",
+        );
+        before(
+            body,
+            "config_lock.clone().lock_owned()",
+            "lifecycle_lock.clone().lock_owned()",
+        );
+        // Kill-players detached write holds both guards.
+        let body = slice(
+            "async fn start_server_locked_inner",
+            "pub async fn stop_server(",
+        );
+        assert!(body.contains("spawn_blocking_holding("));
+        assert!(!body.contains("async_runtime::spawn_blocking("));
+        // Clear: lifecycle before clear_cache_lock, both ride
+        // into the tree-delete closure; running check after.
+        let body = slice(
+            "pub async fn clear_cache(",
+            "pub async fn list_config_backups",
+        );
+        before(
+            body,
+            "lifecycle_lock.clone().lock_owned()",
+            "clear_cache_lock.clone().lock_owned()",
+        );
+        before(
+            body,
+            "clear_cache_lock.clone().lock_owned()",
+            "state.running.load",
+        );
+        // Both the log-truncation and tree-delete segments
+        // hold the guards inside their closures; the log
+        // segment must not go through the clear_log_file
+        // command (which would run its elevated truncate on
+        // the executor / without these guards).
+        assert_eq!(body.matches("spawn_blocking_holding(guards,").count(), 2);
+        assert!(!body.contains("clear_log_file(state"));
+        // Backup/restore/reset detached writes hold config.
+        for (start, end) in [
+            (
+                "pub async fn backup_config(",
+                "pub async fn restore_config(",
+            ),
+            (
+                "pub async fn restore_config(",
+                "pub async fn delete_config_backup(",
+            ),
+            ("pub async fn reset_config(", "pub fn get_app_version"),
+        ] {
+            let body = slice(start, end);
+            assert!(
+                body.contains("spawn_blocking_holding"),
+                "{start} detached write must hold its guard"
+            );
+            assert!(
+                !body.contains("async_runtime::spawn_blocking("),
+                "{start} must not spawn a detached write borrowed"
+            );
+        }
+        // Unified proxy: owned config guard, patch + rollback
+        // + baseline marker as guard-holding blocking segments
+        // (elevated copies wait on UAC off the executor), and
+        // the rollback preserves concurrent hand edits instead
+        // of restoring the whole snapshot.
+        let body = slice(
+            "pub async fn update_proxy_url(",
+            "async fn spawn_blocking_holding",
+        );
+        assert!(body.contains("config_lock.clone().lock_owned()"));
+        assert!(
+            body.matches("spawn_blocking_holding(").count() >= 3,
+            "proxy patch/rollback/record segments must hold the guard"
+        );
+        assert!(body.contains("rollback_fields_preserving_concurrent_edits"));
+        assert!(!body.contains("restore_raw_bytes"));
+        // Delete-backup and switch-to-builtin elevated writes
+        // hold config inside their closures.
+        for (start, end) in [
+            (
+                "pub async fn delete_config_backup(",
+                "pub async fn reveal_config_backup(",
+            ),
+            (
+                "pub async fn switch_trakt_to_builtin(",
+                "pub async fn refresh_bangumi_auth(",
+            ),
+        ] {
+            let body = slice(start, end);
+            assert!(
+                body.contains("spawn_blocking_holding"),
+                "{start} elevated write must hold its guard"
+            );
+            assert!(
+                !body.contains("config_lock.lock()"),
+                "{start} must not hold a borrowed guard across blocking IO"
+            );
+        }
+        // Blocking dialogs, elevated icon/log writes, and the
+        // backup listing run on the blocking pool, never an
+        // executor worker (or, for the formerly sync icon /
+        // recent-syncs commands, the main thread).
+        for (start, end) in [
+            (
+                "pub async fn export_bangumi_map(",
+                "pub async fn import_bangumi_map(",
+            ),
+            (
+                "pub async fn import_bangumi_map(",
+                "pub async fn import_bangumi_map_url(",
+            ),
+            (
+                "pub async fn get_custom_app_icon(",
+                "pub async fn pick_custom_app_icon(",
+            ),
+            (
+                "pub async fn pick_custom_app_icon(",
+                "pub async fn reset_custom_app_icon(",
+            ),
+            (
+                "pub async fn reset_custom_app_icon(",
+                "pub fn validate_regex(",
+            ),
+            (
+                "pub async fn clear_recent_syncs(",
+                "pub fn take_pending_about(",
+            ),
+            (
+                "pub async fn clear_log_file(",
+                "pub async fn open_log_folder(",
+            ),
+            (
+                "pub async fn open_log_folder(",
+                "pub async fn pick_player_path(",
+            ),
+            (
+                "pub async fn pick_player_path(",
+                "pub async fn pick_folder(",
+            ),
+            ("pub async fn pick_folder(", "pub fn default_download_dir("),
+            (
+                "pub async fn list_config_backups(",
+                "pub async fn backup_config(",
+            ),
+        ] {
+            let body = slice(start, end);
+            assert!(
+                body.contains("spawn_blocking"),
+                "{start} blocking IO must leave the executor"
+            );
+        }
+    }
+
+    #[test]
+    fn materialize_and_trakt_writes_hold_guard_on_blocking_pool() {
+        // Wiring pins (P2-2/P2-3): every sync write that may
+        // wait on UAC in the config-materialize and Trakt
+        // explicit-change/reconcile paths runs on the blocking
+        // pool with the caller's config guard inside the
+        // closure (spawn_blocking_holding_or_reacquire), never
+        // on the async executor with a borrowed guard. Entry
+        // points bound to platform dirs cannot be driven
+        // directly here; the helpers' behaviour is covered by
+        // the reconcile/gate/materialize tests.
+        let src = include_str!("commands.rs");
+        let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let slice = |start: &str, end: &str| -> &str {
+            let a = prod.find(start).expect(start);
+            let b = prod[a..].find(end).expect(end) + a;
+            &prod[a..b]
+        };
+        let before = |body: &str, first: &str, second: &str| {
+            let a = body.find(first).expect(first);
+            let b = body.find(second).expect(second);
+            assert!(a < b, "{first} must precede {second}");
+        };
+
+        // Materialize+load is one guard-holding blocking
+        // segment; reconcile then threads the same guard.
+        let body = slice(
+            "async fn load_or_create_config_with_state_at",
+            "async fn load_config_for_read",
+        );
+        before(
+            body,
+            "spawn_blocking_holding_or_reacquire",
+            "write_default_config(",
+        );
+        assert!(body.contains("reconcile_trakt_token_at_with_baseline("));
+        assert!(body.contains("guard,"));
+
+        // Reconcile internals: baseline-state promotion, gate
+        // record, and marker clear are three blocking
+        // segments, none on the executor.
+        let body = slice(
+            "async fn reconcile_trakt_token_at_with_baseline",
+            "fn trakt_client_id_changed",
+        );
+        assert!(
+            body.matches("spawn_blocking_holding_or_reacquire(").count() >= 3,
+            "baseline/gate/marker segments must hold the guard"
+        );
+        for write in [
+            "trakt_unknown_baseline_state(",
+            "record_legacy_token_gate(",
+            "clear_trakt_unknown_baseline(",
+        ] {
+            before(body, "spawn_blocking_holding_or_reacquire", write);
+        }
+
+        // Explicit Client ID change: patch+gate segment and
+        // marker-clear segment.
+        let body = slice(
+            "async fn apply_explicit_trakt_client_id_change",
+            "const TRAKT_UNKNOWN_BASELINE_FILE",
+        );
+        assert!(
+            body.matches("spawn_blocking_holding_or_reacquire(").count() >= 2,
+            "patch+gate and marker-clear segments must hold the guard"
+        );
+        before(body, "spawn_blocking_holding_or_reacquire", "patch_field(");
+        assert!(body.contains("clear_trakt_unknown_baseline("));
+
+        // Gate helpers: record runs blocking in both.
+        for (start, end) in [
+            (
+                "async fn ensure_legacy_token_gated_before_client_id_change",
+                "fn trakt_baseline_is_known",
+            ),
+            (
+                "async fn ensure_trakt_gate_before_config_write",
+                "async fn write_config_after_trakt_gate",
+            ),
+        ] {
+            let body = slice(start, end);
+            before(
+                body,
+                "spawn_blocking_holding_or_reacquire",
+                "record_legacy_token_gate(",
+            );
+        }
+
+        // Callers thread an owned guard into the helpers
+        // instead of holding a borrowed one across the write.
+        for (start, end) in [
+            ("pub async fn get_config(", "fn apply_log_rotation"),
+            (
+                "pub async fn edit_config(",
+                "// ── Third-party authorization",
+            ),
+            (
+                "async fn build_trakt_api_reconciled(",
+                "fn build_bangumi_api()",
+            ),
+            ("pub async fn reload_config(", "fn load_config_for_reload"),
+        ] {
+            let body = slice(start, end);
+            assert!(
+                body.contains("config_lock.clone().lock_owned()"),
+                "{start} must hold an owned config guard"
+            );
+            assert!(
+                !body.contains("config_lock.lock()"),
+                "{start} must not hold a borrowed guard across blocking IO"
+            );
+        }
+        let body = slice(
+            "async fn start_server_locked_inner",
+            "pub async fn stop_server(",
+        );
+        assert!(
+            body.contains("load_or_create_config_with_state(state, held,"),
+            "start must thread its guards through materialize"
+        );
+        let body = slice(
+            "pub async fn update_config_field",
+            "pub fn validate_bangumi_mapping",
+        );
+        for threaded in [
+            "load_or_create_config_with_state(&state, cfg_guard,",
+            "apply_explicit_trakt_client_id_change(",
+            "reconcile_trakt_client_id(",
+        ] {
+            assert!(
+                body.contains(threaded),
+                "update_config_field must thread the guard: {threaded}"
+            );
+        }
+        assert!(!body.contains("config_lock.lock()"));
+        for (start, end) in [
+            (
+                "pub async fn backup_config(",
+                "pub async fn restore_config(",
+            ),
+            (
+                "pub async fn restore_config(",
+                "pub async fn delete_config_backup(",
+            ),
+            ("pub async fn reset_config(", "pub fn get_app_version"),
+            (
+                "pub async fn switch_trakt_to_builtin(",
+                "pub async fn refresh_bangumi_auth(",
+            ),
+        ] {
+            let body = slice(start, end);
+            assert!(
+                body.contains("cfg_guard"),
+                "{start} must thread its owned guard"
+            );
+            assert!(
+                !body.contains("config_lock.lock()"),
+                "{start} must not hold a borrowed guard across blocking IO"
+            );
+        }
+    }
+
     #[test]
     fn clear_pending_overview_drops_queue_but_keeps_ready() {
-        let state = GuiState::default();
+        let state = GuiState::new_for_test();
         state
             .overview_nav_state
             .store(OVERVIEW_NAV_PENDING, Ordering::Release);
@@ -9220,6 +11627,24 @@ mod tests {
             state.overview_nav_state.load(Ordering::Acquire),
             OVERVIEW_NAV_READY
         );
+    }
+
+    #[test]
+    fn embedded_default_config_template_parses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        etlp_config::write_config_str(&path, &super::default_config_template())
+            .expect("write default template");
+        let cfg = etlp_config::Config::load_file(&path).expect("load template");
+        // Local defaults carried by the embedded template.
+        assert_eq!(cfg.dev.log_level, "debug");
+        assert!(!cfg.dev.kill_process_at_start);
+        assert!(cfg.dev.log_file.is_none());
+        assert!(cfg.dev.skip_certificate_verify);
+        assert_eq!(cfg.dev.resume_rewind_sec, 2);
+        assert_eq!(cfg.server.listen_port, 58_000);
+        assert!(cfg.gui.silent_start);
+        assert!(!cfg.gui.check_update);
     }
 
     #[test]
@@ -9564,19 +11989,23 @@ mod tests {
     fn tail_returns_last_n_lines() {
         let f = write_tmp("a\nb\nc\nd\ne\n");
         let len = f.path().metadata().unwrap().len();
-        let (start, lines) = read_lines_before(f.path(), len, 2).unwrap();
+        let (start, lines, offsets) =
+            read_lines_before(f.path(), len, 2).unwrap();
         assert_eq!(lines, vec!["d".to_owned(), "e".to_owned()]);
         // "d\n" begins at byte 6 ("a\nb\nc\n" == 6 bytes).
         assert_eq!(start, 6);
+        assert_eq!(offsets, vec![6, 8]);
     }
 
     #[test]
     fn tail_clamps_to_available_lines() {
         let f = write_tmp("only\ntwo\n");
         let len = f.path().metadata().unwrap().len();
-        let (start, lines) = read_lines_before(f.path(), len, 10).unwrap();
+        let (start, lines, offsets) =
+            read_lines_before(f.path(), len, 10).unwrap();
         assert_eq!(lines, vec!["only".to_owned(), "two".to_owned()]);
         assert_eq!(start, 0); // file head reached
+        assert_eq!(offsets, vec![0, 5]);
     }
 
     #[test]
@@ -9584,20 +12013,160 @@ mod tests {
         let f = write_tmp("a\nb\nc\nd\ne\n");
         let len = f.path().metadata().unwrap().len();
         // First page: last 2 lines, starting at byte 6.
-        let (start, _) = read_lines_before(f.path(), len, 2).unwrap();
+        let (start, _, _) = read_lines_before(f.path(), len, 2).unwrap();
         // Older page ending just before byte 6.
-        let (older_start, older) =
+        let (older_start, older, older_offsets) =
             read_lines_before(f.path(), start, 2).unwrap();
         assert_eq!(older, vec!["b".to_owned(), "c".to_owned()]);
         assert_eq!(older_start, 2); // "b\n" begins at byte 2
+        assert_eq!(older_offsets, vec![2, 4]);
     }
 
     #[test]
     fn crlf_endings_are_trimmed() {
         let f = write_tmp("x\r\ny\r\n");
         let len = f.path().metadata().unwrap().len();
-        let (_, lines) = read_lines_before(f.path(), len, 5).unwrap();
+        let (_, lines, offsets) = read_lines_before(f.path(), len, 5).unwrap();
         assert_eq!(lines, vec!["x".to_owned(), "y".to_owned()]);
+        assert_eq!(offsets, vec![0, 3]);
+    }
+
+    #[test]
+    fn multibyte_utf8_offsets_are_exact() {
+        let f = write_tmp("中文\n日本語\n");
+        let len = f.path().metadata().unwrap().len();
+        let (start, lines, offsets) =
+            read_lines_before(f.path(), len, 5).unwrap();
+        assert_eq!(lines, vec!["中文".to_owned(), "日本語".to_owned()]);
+        assert_eq!(start, 0);
+        // "中文" = 6 bytes + '\n' = 7; "日本語" = 9 bytes.
+        assert_eq!(offsets, vec![0, 7]);
+    }
+
+    #[test]
+    fn read_log_lines_since_handles_missing_idle_append_and_truncate() {
+        use crate::commands::read_log_lines_since;
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.log");
+        assert_eq!(
+            read_log_lines_since(&missing, 42).unwrap(),
+            (vec![], vec![], 0)
+        );
+
+        let path = dir.path().join("app.log");
+        std::fs::write(&path, "line1\nline2\n").unwrap();
+        let len1 = std::fs::metadata(&path).unwrap().len();
+        // Idle: same offset returns empty and preserves offset.
+        assert_eq!(
+            read_log_lines_since(&path, len1).unwrap(),
+            (vec![], vec![], len1)
+        );
+
+        // Append: reads only the newly appended bytes.
+        std::fs::write(&path, "line1\nline2\nline3\n").unwrap();
+        let len2 = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(
+            read_log_lines_since(&path, len1).unwrap(),
+            (vec!["line3".to_owned()], vec![len1], len2)
+        );
+
+        // Truncated to zero: wraps cursor back to 0.
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(
+            read_log_lines_since(&path, len2).unwrap(),
+            (vec![], vec![], 0)
+        );
+
+        // Rotated / shrunk to smaller non-empty file: reads from head.
+        std::fs::write(&path, "new\n").unwrap();
+        let len3 = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(
+            read_log_lines_since(&path, len2).unwrap(),
+            (vec!["new".to_owned()], vec![0], len3)
+        );
+    }
+
+    #[test]
+    fn read_log_lines_since_caps_backlog_and_rotation_wrap_reads() {
+        use crate::commands::{
+            LOG_INCREMENTAL_READ_CAP_BYTES, read_log_lines_since,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.log");
+        let line = format!("{}\n", "a".repeat(599));
+        let count = 700usize;
+        let content: String =
+            std::iter::repeat_n(line.as_str(), count).collect();
+        std::fs::write(&path, &content).unwrap();
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert!(len > LOG_INCREMENTAL_READ_CAP_BYTES);
+
+        // Rotation wrap (cursor now beyond the new file length) and a plain
+        // backlog read (cursor at 0) must both return only the bounded tail.
+        for since in [len + 1, 0] {
+            let (lines, offsets, next_bytes) =
+                read_log_lines_since(&path, since).unwrap();
+            assert_eq!(next_bytes, len);
+            assert!(!lines.is_empty());
+            assert!(lines.len() < count, "entire file must not be returned");
+            let total_bytes: usize = lines.iter().map(|l| l.len() + 1).sum();
+            assert!(total_bytes <= LOG_INCREMENTAL_READ_CAP_BYTES as usize);
+            // Offsets stay absolute and point at whole lines in the file.
+            let raw = std::fs::read(&path).unwrap();
+            assert_eq!(offsets.len(), lines.len());
+            for (line_text, off) in lines.iter().zip(offsets.iter()) {
+                let start = *off as usize;
+                assert!(start > 0 || since == 0);
+                let end = start + line_text.len();
+                assert_eq!(&raw[start..end], line_text.as_bytes());
+                assert_eq!(raw[end], b'\n');
+            }
+            assert!(
+                matches!(offsets.windows(2), _ if offsets.windows(2).all(|w| w[0] < w[1]))
+            );
+        }
+    }
+
+    #[test]
+    fn clear_cache_tree_preserves_nested_backup_without_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let nested = cache.join("sub");
+        let backup = nested.join("backup");
+        std::fs::create_dir_all(&backup).unwrap();
+        let keep = backup.join("config.toml.bak");
+        let drop_nested = nested.join("temp.bin");
+        let drop_root = cache.join("other.bin");
+        std::fs::write(&keep, b"backup").unwrap();
+        std::fs::write(&drop_nested, b"1234").unwrap();
+        std::fs::write(&drop_root, b"56789").unwrap();
+
+        let (freed, errors) =
+            crate::commands::clear_cache_tree(&cache, Some(&backup));
+        assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+        assert_eq!(freed, 9);
+        assert!(keep.exists());
+        assert!(!drop_nested.exists());
+        assert!(!drop_root.exists());
+        assert!(nested.exists());
+        assert!(backup.exists());
+    }
+
+    #[test]
+    fn windows_drag_helpers_respect_swap_and_bitmask() {
+        use crate::commands::{
+            is_key_down_bits, pack_cursor_lparam, resolve_primary_mouse_vk,
+        };
+        assert_eq!(resolve_primary_mouse_vk(false, 0x01, 0x02), 0x01);
+        assert_eq!(resolve_primary_mouse_vk(true, 0x01, 0x02), 0x02);
+        assert!(is_key_down_bits(i16::MIN));
+        assert!(is_key_down_bits(-32767));
+        assert!(!is_key_down_bits(0));
+        assert!(!is_key_down_bits(1));
+        assert_eq!(pack_cursor_lparam(10, 20), (10 | (20 << 16)) as isize);
+        let neg = pack_cursor_lparam(-5, -10);
+        assert_eq!((neg as u32 & 0xFFFF) as u16 as i16, -5);
+        assert_eq!(((neg as u32 >> 16) & 0xFFFF) as u16 as i16, -10);
     }
 
     #[test]
@@ -9758,6 +12327,10 @@ mod tests {
             "[server]\nlisten_port = \"abc\"\n",
             "[gui]\nsync_notify_mode = \"loud\"\n",
             "[server\n",
+            // Valid Config, illegal enabled proxy: publishing it
+            // would only fail the subsequent reload.
+            "[dev]\nproxy_http = \"socks5://127.0.0.1:1080\"\n\
+             proxy_enabled = true\n",
         ] {
             let err = super::write_default_config_with_template(
                 &path,
@@ -12327,6 +14900,50 @@ mod tests {
         assert!(!super::trakt_unknown_baseline_path(dir.path()).exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn network_client_config_rejects_dangling_links() {
+        // Dangling config.toml link: defaults would connect
+        // directly, bypassing the proxy the deleted target may
+        // have enabled. The plain loader keeps its materialise
+        // semantics (defaults), the network loader fails closed.
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::os::unix::fs::symlink(
+            dir.path().join("gone.toml"),
+            dir.path().join("config.toml"),
+        )
+        .expect("dangling config link");
+        super::load_or_default_config(dir.path())
+            .expect("plain loader still yields defaults");
+        let err = super::load_config_for_network_client(dir.path())
+            .expect_err("dangling config link must fail closed");
+        assert!(err.contains("dangling symlink"), "error: {err}");
+
+        // Dangling config-directory link: the joined path simply
+        // does not exist, same refusal.
+        let parent = tempfile::tempdir().expect("parent");
+        let link = parent.path().join("cfg");
+        std::os::unix::fs::symlink(parent.path().join("gone"), &link)
+            .expect("dangling dir link");
+        let err = super::load_config_for_network_client(&link)
+            .expect_err("dangling dir link must fail closed");
+        assert!(err.contains("dangling symlink"), "error: {err}");
+
+        // Genuinely missing still gets defaults, and a present
+        // config loads its values.
+        let fresh = tempfile::tempdir().expect("fresh");
+        super::load_config_for_network_client(fresh.path())
+            .expect("genuinely missing loads defaults");
+        std::fs::write(
+            fresh.path().join("config.toml"),
+            "[dev]\nproxy_enabled = true\n",
+        )
+        .expect("write config");
+        let config = super::load_config_for_network_client(fresh.path())
+            .expect("present config loads");
+        assert!(config.dev.proxy_enabled);
+    }
+
     #[tokio::test]
     async fn config_materialization_helper_keeps_legacy_token_unbound_without_host_dirs()
      {
@@ -12354,10 +14971,12 @@ mod tests {
         let state = super::GuiState::new_for_test();
         let (config, cleanup) = super::load_or_create_config_with_state_at(
             &state,
+            (),
             cfg_dir.path(),
             data_dir.path(),
         )
         .await
+        .0
         .expect("materialize + reconcile");
         assert!(cleanup.is_none());
         assert_eq!(config.trakt.client_id, "client-a");
@@ -12429,11 +15048,13 @@ mod tests {
 
         super::reconcile_trakt_client_id_at(
             &state,
+            (),
             &config,
             cfg_dir.path(),
             &token_path,
         )
         .await
+        .0
         .expect("missing config preserves token");
         assert!(
             token_path.is_file(),
@@ -12472,11 +15093,13 @@ mod tests {
         .expect("write config");
         super::reconcile_trakt_client_id_at(
             &state,
+            (),
             &config,
             cfg_dir.path(),
             &token_path,
         )
         .await
+        .0
         .expect("present config reconciles");
         assert!(
             !token_path.exists(),
@@ -12526,11 +15149,13 @@ mod tests {
             config.trakt.client_id = String::new();
             super::reconcile_trakt_token_at_with_baseline(
                 &state,
+                (),
                 &config,
                 &token_path,
                 Some(cfg_dir.path()),
             )
             .await
+            .0
             .expect("preserve bound token with no effective id");
             assert!(token_path.is_file());
             assert_eq!(
@@ -12548,11 +15173,13 @@ mod tests {
         config.trakt.client_id = "client-a".to_owned();
         super::reconcile_trakt_token_at_with_baseline(
             &state,
+            (),
             &config,
             &token_path,
             Some(cfg_dir.path()),
         )
         .await
+        .0
         .expect("validate bound token under preserve baseline");
         assert!(
             !token_path.exists(),
@@ -12564,11 +15191,13 @@ mod tests {
         write_bound("client-a");
         super::reconcile_trakt_token_at_with_baseline(
             &state,
+            (),
             &config,
             &token_path,
             Some(cfg_dir.path()),
         )
         .await
+        .0
         .expect("keep bound token matching baseline");
         assert!(token_path.is_file());
     }
@@ -12608,11 +15237,13 @@ mod tests {
         config.trakt.client_id = "client-a".to_owned();
         super::reconcile_trakt_token_at_with_baseline(
             &state,
+            (),
             &config,
             &token_path,
             Some(cfg_dir.path()),
         )
         .await
+        .0
         .expect("preserve legacy token unbound");
         assert!(token_path.is_file());
         assert_eq!(
@@ -12626,11 +15257,13 @@ mod tests {
         config.trakt.client_id = "client-b".to_owned();
         super::reconcile_trakt_token_at_with_baseline(
             &state,
+            (),
             &config,
             &token_path,
             Some(cfg_dir.path()),
         )
         .await
+        .0
         .expect("restore must not delete the legacy token");
         assert!(token_path.is_file());
         assert_eq!(etlp_sync::trakt::token_client_id_at(&token_path), None);
@@ -12653,11 +15286,13 @@ mod tests {
         .expect("write rotated token");
         super::reconcile_trakt_token_at_with_baseline(
             &state,
+            (),
             &config,
             &token_path,
             Some(cfg_dir.path()),
         )
         .await
+        .0
         .expect("bound match settles provenance");
         assert!(token_path.is_file());
         assert!(!super::trakt_unknown_baseline_path(cfg_dir.path()).exists());
@@ -12694,11 +15329,13 @@ mod tests {
             config.trakt.client_id = client_id.to_owned();
             super::reconcile_trakt_token_at_with_baseline(
                 &state,
+                (),
                 &config,
                 &token_path,
                 Some(cfg_dir.path()),
             )
             .await
+            .0
             .expect("known baseline keeps legacy token unbound");
             assert!(token_path.is_file());
             assert_eq!(
@@ -12751,11 +15388,13 @@ mod tests {
         config.trakt.client_id = "client-b".to_owned();
         super::reconcile_trakt_token_at_with_baseline(
             &state,
+            (),
             &config,
             &token_path,
             Some(cfg_dir.path()),
         )
         .await
+        .0
         .expect("known change gates legacy token");
         assert!(token_path.is_file(), "gated token is kept, not deleted");
         assert_eq!(
@@ -12782,11 +15421,13 @@ mod tests {
         config.trakt.client_id = "client-a".to_owned();
         super::reconcile_trakt_token_at_with_baseline(
             &state,
+            (),
             &config,
             &token_path,
             Some(cfg_dir.path()),
         )
         .await
+        .0
         .expect("restore previous ID");
         assert!(etlp_sync::trakt::token_file_usable_with(
             &token_path,
@@ -12808,13 +15449,15 @@ mod tests {
         config.trakt.client_id = "client-b".to_owned();
         let outcome = super::apply_explicit_trakt_client_id_change(
             &state,
+            (),
             cfg_dir.path(),
             &config_path,
             "client-a",
             &config,
             Some(&token_path),
         )
-        .await;
+        .await
+        .0;
         assert!(
             outcome.errors.is_empty(),
             "explicit cleanup failed: {:?}",
@@ -12870,11 +15513,13 @@ mod tests {
         config.trakt.client_id = "client-b".to_owned();
         super::reconcile_trakt_token_at_with_baseline(
             &state,
+            (),
             &config,
             &token_path,
             Some(cfg_dir.path()),
         )
         .await
+        .0
         .expect("unknown baseline restore preserves token");
         assert!(
             etlp_sync::trakt::token_file_usable_with(
@@ -12929,11 +15574,13 @@ mod tests {
             };
             let err = super::reconcile_trakt_token_at_with_baseline(
                 &state,
+                (),
                 &config,
                 &token_path,
                 Some(cfg_dir.path()),
             )
             .await
+            .0
             .expect_err("failed token removal must surface an error");
             assert!(!err.to_string().is_empty());
             assert!(
@@ -12949,11 +15596,13 @@ mod tests {
 
         super::reconcile_trakt_token_at_with_baseline(
             &state,
+            (),
             &config,
             &token_path,
             Some(cfg_dir.path()),
         )
         .await
+        .0
         .expect("retry must invalidate the unbound token");
         assert!(
             !token_path.exists(),
@@ -13091,13 +15740,15 @@ mod tests {
 
         let outcome = super::apply_explicit_trakt_client_id_change(
             &state,
+            (),
             cfg_dir.path(),
             &config_path,
             "old",
             &config,
             Some(&token_path),
         )
-        .await;
+        .await
+        .0;
         assert!(
             outcome.errors.is_empty(),
             "cleanup failed: {:?}",
@@ -13135,13 +15786,15 @@ mod tests {
         }
         let outcome = super::apply_explicit_trakt_client_id_change(
             &state,
+            (),
             cfg_dir.path(),
             &config_path,
             "old",
             &config,
             Some(&blocked_path),
         )
-        .await;
+        .await
+        .0;
         assert!(
             !outcome.errors.is_empty(),
             "remove failure must be surfaced to the caller"
@@ -13177,13 +15830,15 @@ mod tests {
         .expect("write legacy token");
         let outcome = super::apply_explicit_trakt_client_id_change(
             &state,
+            (),
             cfg_dir.path(),
             &config_path,
             "old",
             &config,
             Some(&token_path),
         )
-        .await;
+        .await
+        .0;
         assert!(
             outcome.errors.is_empty(),
             "retry cleanup failed: {:?}",
@@ -13266,11 +15921,13 @@ mod tests {
 
         let err = super::reconcile_trakt_token_at_with_baseline(
             &state,
+            (),
             &config,
             &token_path,
             Some(cfg_dir.path()),
         )
         .await
+        .0
         .expect_err("unwritable gate must fail reconcile");
         assert!(err.blocks_adoption, "ungated survivor must block adoption");
         assert_eq!(
@@ -13285,11 +15942,13 @@ mod tests {
         std::fs::remove_dir(&gate_path).expect("unblock gate path");
         super::reconcile_trakt_token_at_with_baseline(
             &state,
+            (),
             &config,
             &token_path,
             Some(cfg_dir.path()),
         )
         .await
+        .0
         .expect("retry gates the legacy token");
         assert!(gate_path.is_file());
         assert!(!etlp_sync::trakt::token_file_usable_with(
@@ -13315,12 +15974,16 @@ mod tests {
             data_dir.path().join(etlp_sync::TraktApi::TOKEN_FILE_NAME);
         write_legacy_trakt_token(&token_path);
         let _gate_path = block_legacy_token_gate(&token_path);
+        let state = super::GuiState::new_for_test();
         super::ensure_legacy_token_gated_before_client_id_change(
+            &state,
+            (),
             "client-a",
             Some(&token_path),
             super::LegacyTokenGateFailure::DeleteToken,
         )
         .await
+        .0
         .expect("delete fallback covers gate failure");
         assert!(!token_path.exists(), "fallback deletes the token");
 
@@ -13328,11 +15991,14 @@ mod tests {
         // without deleting the possibly-revivable token.
         write_legacy_trakt_token(&token_path);
         let err = super::ensure_legacy_token_gated_before_client_id_change(
+            &state,
+            (),
             "client-a",
             Some(&token_path),
             super::LegacyTokenGateFailure::PreserveToken,
         )
         .await
+        .0
         .expect_err("preserve policy must fail closed on gate failure");
         assert!(err.blocks_adoption);
         assert!(token_path.is_file(), "preserve policy keeps the token");
@@ -13346,11 +16012,14 @@ mod tests {
             return;
         };
         let err = super::ensure_legacy_token_gated_before_client_id_change(
+            &state,
+            (),
             "client-a",
             Some(&token_path),
             super::LegacyTokenGateFailure::DeleteToken,
         )
         .await
+        .0
         .expect_err("gate + delete both failing must block the change");
         assert!(err.blocks_adoption);
         drop(lock);
@@ -13358,11 +16027,14 @@ mod tests {
 
         // No token path at all is blocking, never a silent pass.
         let err = super::ensure_legacy_token_gated_before_client_id_change(
+            &state,
+            (),
             "client-a",
             None,
             super::LegacyTokenGateFailure::DeleteToken,
         )
         .await
+        .0
         .expect_err("missing token path must block");
         assert!(err.blocks_adoption);
     }
@@ -13392,7 +16064,8 @@ mod tests {
             cfg_dir.path(),
             Some(&token_path),
             &next,
-            || async move {
+            (),
+            |()| async move {
                 assert!(
                     write_gate_path.is_file(),
                     "gate must be recorded before the config write"
@@ -13407,7 +16080,8 @@ mod tests {
                     &write_config_path,
                     "[trakt]\nclient_id = \"client-b\"\n",
                 )
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string())?;
+                Ok(())
             },
         )
         .await
@@ -13433,7 +16107,8 @@ mod tests {
             cfg_dir.path(),
             Some(&token_path),
             &next,
-            || async move {
+            (),
+            |()| async move {
                 wrote_flag.store(true, Ordering::Release);
                 Ok(())
             },
@@ -13460,7 +16135,8 @@ mod tests {
             cfg_dir.path(),
             Some(&token_path),
             &next,
-            || async move {
+            (),
+            |()| async move {
                 wrote_flag.store(true, Ordering::Release);
                 Ok(())
             },
@@ -13477,6 +16153,59 @@ mod tests {
             ),
             "restored minting ID must revive the legacy token"
         );
+        // Illegal enabled proxy in the config about to land
+        // (restore backup / reset template): rejected before the
+        // gate and before the write, current config untouched.
+        let mut illegal = config_with_trakt_id(cfg_dir.path(), "client-b");
+        illegal.dev.proxy_http = Some("socks5://127.0.0.1:1080".to_owned());
+        illegal.dev.proxy_enabled = true;
+        let before =
+            std::fs::read_to_string(&config_path).expect("read config");
+        let wrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wrote_flag = Arc::clone(&wrote);
+        let err = super::write_config_after_trakt_gate(
+            &state,
+            cfg_dir.path(),
+            Some(&token_path),
+            &illegal,
+            (),
+            |()| async move {
+                wrote_flag.store(true, Ordering::Release);
+                Ok(())
+            },
+        )
+        .await
+        .expect_err("illegal enabled proxy must abort the config write");
+        assert!(err.contains("dev.proxy_http"), "unexpected: {err}");
+        assert!(
+            !wrote.load(Ordering::Acquire),
+            "config write must not run for an illegal enabled proxy"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config_path).expect("read config"),
+            before,
+            "rejected restore/reset must leave the config untouched"
+        );
+
+        // The same address retained while disabled is inert and
+        // must not block the write.
+        illegal.dev.proxy_enabled = false;
+        let wrote = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let wrote_flag = Arc::clone(&wrote);
+        super::write_config_after_trakt_gate(
+            &state,
+            cfg_dir.path(),
+            Some(&token_path),
+            &illegal,
+            (),
+            |()| async move {
+                wrote_flag.store(true, Ordering::Release);
+                Ok(())
+            },
+        )
+        .await
+        .expect("disabled illegal proxy is inert");
+        assert!(wrote.load(Ordering::Acquire));
     }
 
     #[test]
@@ -13597,8 +16326,9 @@ mod tests {
         let mut config =
             etlp_config::Config::with_defaults(dir.path().join("config.toml"));
         config.trakt.client_id = "client-a".to_owned();
-        super::reconcile_trakt_token_at(&state, &config, &token_path)
+        super::reconcile_trakt_token_at(&state, (), &config, &token_path)
             .await
+            .0
             .expect("keep legacy token unbound");
         assert_eq!(
             etlp_sync::trakt::token_client_id_at(&token_path),
@@ -13617,8 +16347,9 @@ mod tests {
         };
         super::set_trakt_pending_auth(&state, 9, pending);
         config.trakt.client_id = "client-b".to_owned();
-        super::reconcile_trakt_token_at(&state, &config, &token_path)
+        super::reconcile_trakt_token_at(&state, (), &config, &token_path)
             .await
+            .0
             .expect("gate token to previous client_id");
         // Known in-process change: token stays unbound on disk but
         // gated to client-a, so it cannot replay under client-b
@@ -13653,8 +16384,9 @@ mod tests {
         let config =
             etlp_config::Config::with_defaults(dir.path().join("config.toml"));
         assert!(!config.trakt.using_custom_client_id());
-        super::reconcile_trakt_token_at(&state, &config, &token_path)
+        super::reconcile_trakt_token_at(&state, (), &config, &token_path)
             .await
+            .0
             .expect("preserve legacy token unbound");
         assert!(token_path.is_file());
         assert_eq!(etlp_sync::trakt::token_client_id_at(&token_path), None);
@@ -13831,10 +16563,12 @@ mod tests {
         let state = super::GuiState::new_for_test();
         let err = super::load_or_create_config_with_state_at(
             &state,
+            (),
             cfg_dir.path(),
             data_dir.path(),
         )
         .await
+        .0
         .expect_err("directory config must not materialize defaults");
         assert!(err.contains("config.toml"), "error names file: {err}");
         assert!(cfg_dir.path().join("config.toml").is_dir());
@@ -14186,5 +16920,803 @@ mod tests {
             std::fs::read_to_string(&stamp).expect("read stamp"),
             "12345"
         );
+    }
+
+    #[tokio::test]
+    async fn unified_proxy_save_materializes_template_sets_and_clears_both_fields()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg_dir = tempfile::tempdir()?;
+        let data_dir = tempfile::tempdir()?;
+        let state = super::GuiState::new_for_test();
+
+        // Missing config.toml must materialize the full default template before
+        // patching proxy_http and proxy_https together.
+        super::update_proxy_url_in_dir(
+            &state,
+            state.config_lock.clone().lock_owned().await,
+            cfg_dir.path(),
+            data_dir.path(),
+            Some("http://127.0.0.1:7890".to_owned()),
+            |guard| async move { (Ok(()), guard) },
+        )
+        .await?;
+
+        let cfg_path = cfg_dir.path().join("config.toml");
+        let raw = std::fs::read_to_string(&cfg_path)?;
+        assert!(
+            raw.contains("[emby]") && raw.contains("[gui]"),
+            "full default template must be materialized, got:\n{raw}"
+        );
+        let cfg = etlp_config::Config::load_file(&cfg_path)?;
+        assert_eq!(
+            cfg.dev.proxy_http.as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            cfg.dev.proxy_https.as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+
+        // Clearing removes both keys in one write.
+        super::update_proxy_url_in_dir(
+            &state,
+            state.config_lock.clone().lock_owned().await,
+            cfg_dir.path(),
+            data_dir.path(),
+            None,
+            |guard| async move { (Ok(()), guard) },
+        )
+        .await?;
+        let cleared = etlp_config::Config::load_file(&cfg_path)?;
+        assert_eq!(cleared.dev.proxy_http, None);
+        assert_eq!(cleared.dev.proxy_https, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unified_proxy_save_rolls_back_verbatim_on_reload_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg_dir = tempfile::tempdir()?;
+        let data_dir = tempfile::tempdir()?;
+        let cfg_path = cfg_dir.path().join("config.toml");
+        let original = concat!(
+            "# keep my comment\n",
+            "[dev]\n",
+            "proxy_http = \"\" # explicit empty\n",
+            "proxy_https = \"http://legacy.local:8443\"\n",
+        );
+        std::fs::write(&cfg_path, original)?;
+        let original_bytes = std::fs::read(&cfg_path)?;
+
+        let state = super::GuiState::new_for_test();
+        let err = super::update_proxy_url_in_dir(
+            &state,
+            state.config_lock.clone().lock_owned().await,
+            cfg_dir.path(),
+            data_dir.path(),
+            Some("http://127.0.0.1:7890".to_owned()),
+            |guard| async move {
+                (Err("simulated client rebuild failure".to_owned()), guard)
+            },
+        )
+        .await;
+        assert!(err.is_err());
+
+        // Exact byte snapshot (comments + empty string + legacy split value)
+        // must be restored verbatim.
+        let after_bytes = std::fs::read(&cfg_path)?;
+        assert_eq!(after_bytes, original_bytes);
+        Ok(())
+    }
+    #[test]
+    fn normalize_proxy_input_mirrors_frontend_semantics() {
+        // Same corpus as proxyUrl.test.ts (frontend), so the two
+        // implementations cannot drift on these shapes.
+        for (raw, expected) in [
+            ("", None),
+            ("   ", None),
+            ("127.0.0.1:7890", Some("http://127.0.0.1:7890")),
+            ("  HTTP://127.0.0.1:7890  ", Some("http://127.0.0.1:7890")),
+            (
+                "HTTPS://proxy.example.com:8443",
+                Some("https://proxy.example.com:8443"),
+            ),
+            ("[::1]:7890", Some("http://[::1]:7890")),
+            (
+                "user:pass@127.0.0.1:7890",
+                Some("http://user:pass@127.0.0.1:7890"),
+            ),
+            ("http://127.0.0.1:7890/", Some("http://127.0.0.1:7890")),
+        ] {
+            assert_eq!(
+                super::normalize_proxy_input(Some(raw)).expect(raw),
+                expected.map(str::to_owned),
+                "input: {raw}"
+            );
+        }
+        for raw in [
+            "socks5://127.0.0.1:1080",
+            "SOCKS5H://127.0.0.1:1080",
+            "ftp://proxy.local:21",
+        ] {
+            let err = super::normalize_proxy_input(Some(raw)).expect_err(raw);
+            assert!(err.contains("unsupported proxy scheme"), "{raw}: {err}");
+        }
+        for raw in [
+            "http://",
+            "https://",
+            "http:///127.0.0.1:7890",
+            "http://127.0.0.1:abc",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:99999",
+            "127.0.0.1:",
+            "http://[::1]:",
+            "127.0.0.1 7890",
+            "http://127.0.0.1:7890/path",
+            "http://127.0.0.1:7890?a=1",
+            "http://127.0.0.1:7890?",
+            "http://127.0.0.1:7890#",
+            "http://127.0.0.1:7890#frag",
+            "http://127.0.0.1:7890\\",
+            "http://127.0.0.1:7890/.",
+            "http://127.0.0.1:7890/..",
+            "http://127.0.0.1:7890//",
+            "://127.0.0.1:7890",
+        ] {
+            assert!(
+                super::normalize_proxy_input(Some(raw)).is_err(),
+                "expected invalid: {raw}"
+            );
+        }
+        // Errors never echo the (possibly credential-bearing) value.
+        let err = super::normalize_proxy_input(Some(
+            "socks5://user:secret@127.0.0.1:1080",
+        ))
+        .expect_err("socks rejected");
+        assert!(!err.contains("secret"), "error leaked value: {err}");
+    }
+
+    #[test]
+    fn enabled_illegal_proxy_fails_closed_disabled_is_inert() {
+        let mut cfg = etlp_config::Config::with_defaults(
+            std::path::PathBuf::from("config.toml"),
+        );
+        cfg.dev.proxy_http = Some("socks5://127.0.0.1:1080".to_owned());
+        // Disabled: retained inertly, no validation.
+        cfg.dev.proxy_enabled = false;
+        assert!(super::validate_enabled_proxy_config(&cfg).is_ok());
+        assert!(super::build_server_clients(&cfg).is_ok());
+        // Enabled: fail closed instead of silently going direct.
+        cfg.dev.proxy_enabled = true;
+        let err = super::validate_enabled_proxy_config(&cfg)
+            .expect_err("illegal enabled proxy");
+        assert!(err.contains("dev.proxy_http"), "{err}");
+        assert!(super::build_server_clients(&cfg).is_err());
+        assert!(super::sync_proxy(&cfg).is_err());
+    }
+
+    #[test]
+    fn config_field_candidate_rejects_illegal_enabled_proxy_result() {
+        // The candidate guard is the only thing standing between
+        // a single-field patch and persisting/adopting a config
+        // whose enabled proxy is illegal on the *other* side (or
+        // was hand-edited in): every row must discriminate.
+        let legal = serde_json::json!("http://127.0.0.1:7891");
+        let mut pre = etlp_config::Config::with_defaults(
+            std::path::PathBuf::from("config.toml"),
+        );
+        pre.dev.proxy_http = Some("http://127.0.0.1:7890".to_owned());
+        pre.dev.proxy_https = Some("socks5://127.0.0.1:1080".to_owned());
+        pre.dev.proxy_enabled = true;
+        // Patching the legal side, clearing the legal side, an
+        // unrelated field, and re-affirming the switch all keep
+        // the illegal https side: rejected, naming it.
+        for (section, key, value) in [
+            ("dev", "proxy_http", legal.clone()),
+            ("dev", "proxy_http", serde_json::Value::Null),
+            ("emby", "fullscreen", serde_json::json!(true)),
+            ("dev", "log_level", serde_json::json!("info")),
+            ("dev", "proxy_enabled", serde_json::json!(true)),
+        ] {
+            let err = super::validate_config_field_candidate(
+                &pre, section, key, &value,
+            )
+            .expect_err("illegal enabled result must be rejected");
+            assert!(err.contains("dev.proxy_https"), "{section}.{key}: {err}");
+        }
+        // Repair rows validate: fix the illegal side, clear it,
+        // switch off, or remove the switch key (default off).
+        for (section, key, value) in [
+            ("dev", "proxy_https", legal.clone()),
+            ("dev", "proxy_https", serde_json::Value::Null),
+            ("dev", "proxy_enabled", serde_json::json!(false)),
+            ("dev", "proxy_enabled", serde_json::Value::Null),
+        ] {
+            super::validate_config_field_candidate(&pre, section, key, &value)
+                .unwrap_or_else(|e| {
+                    panic!("repair {section}.{key} must validate: {e}")
+                });
+        }
+        // Mirror image: illegal http side.
+        pre.dev.proxy_http = Some("socks5://127.0.0.1:1080".to_owned());
+        pre.dev.proxy_https = Some("http://127.0.0.1:7890".to_owned());
+        let err = super::validate_config_field_candidate(
+            &pre,
+            "dev",
+            "proxy_https",
+            &legal,
+        )
+        .expect_err("illegal http side must be rejected");
+        assert!(err.contains("dev.proxy_http"), "{err}");
+
+        // Disabled: retained illegal addresses are inert for
+        // unrelated patches, but switching on over them rejects.
+        pre.dev.proxy_enabled = false;
+        super::validate_config_field_candidate(
+            &pre,
+            "emby",
+            "fullscreen",
+            &serde_json::json!(true),
+        )
+        .expect("unrelated patch while disabled");
+        let err = super::validate_config_field_candidate(
+            &pre,
+            "dev",
+            "proxy_enabled",
+            &serde_json::json!(true),
+        )
+        .expect_err("enabling over illegal address must reject");
+        assert!(err.contains("dev.proxy_http"), "{err}");
+        // A non-bool switch value is deferred to the patch
+        // layer's full-Config type validation (also pre-write).
+        super::validate_config_field_candidate(
+            &pre,
+            "dev",
+            "proxy_enabled",
+            &serde_json::json!("yes"),
+        )
+        .expect("non-bool switch deferred to patch layer");
+    }
+
+    #[tokio::test]
+    async fn reload_precheck_rejects_illegal_enabled_proxy_before_side_effects()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // GUI reload must validate before Trakt reconcile, live
+        // log settings, and the port store/switch: an illegal
+        // enabled proxy keeps the previous runtime untouched.
+        let cfg_dir = tempfile::tempdir()?;
+        std::fs::write(
+            cfg_dir.path().join("config.toml"),
+            "[server]\nlisten_port = 58099\n\
+             [dev]\nproxy_http = \"socks5://127.0.0.1:1080\"\n\
+             proxy_enabled = true\n",
+        )?;
+        let state = super::GuiState::new_for_test();
+        state.port.store(58000, Ordering::Release);
+        let err =
+            super::reload_config_in_dir_locked(&state, (), cfg_dir.path())
+                .await
+                .0
+                .expect_err("illegal enabled proxy must reject reload");
+        assert!(err.contains("dev.proxy_http"), "{err}");
+        assert_eq!(
+            state.port.load(Ordering::Acquire),
+            58000,
+            "port must not be stored/switched on rejected reload"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unified_proxy_save_fixes_existing_illegal_enabled_proxy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // The unified save is the repair path for a hand-edited
+        // illegal enabled proxy: it replaces both sides at once,
+        // so candidate + patched-document validation pass and
+        // the fix lands (single-field patches cannot, by design).
+        let cfg_dir = tempfile::tempdir()?;
+        let data_dir = tempfile::tempdir()?;
+        let cfg_path = cfg_dir.path().join("config.toml");
+        let illegal = "[dev]\n\
+            proxy_http = \"socks5://127.0.0.1:1080\"\n\
+            proxy_https = \"socks5://127.0.0.1:1080\"\n\
+            proxy_enabled = true\n";
+        std::fs::write(&cfg_path, illegal)?;
+        let state = super::GuiState::new_for_test();
+
+        // An illegal replacement is still rejected before any
+        // write/reload, leaving the file byte-identical.
+        let reloads = std::cell::Cell::new(0u32);
+        let err = super::update_proxy_url_in_dir(
+            &state,
+            state.config_lock.clone().lock_owned().await,
+            cfg_dir.path(),
+            data_dir.path(),
+            Some("ftp://127.0.0.1:21".to_owned()),
+            |guard| {
+                reloads.set(reloads.get() + 1);
+                async move { (Ok(()), guard) }
+            },
+        )
+        .await
+        .expect_err("illegal replacement must be rejected");
+        assert!(err.contains("unsupported proxy scheme"), "{err}");
+        assert_eq!(std::fs::read_to_string(&cfg_path)?, illegal);
+        assert_eq!(reloads.get(), 0);
+
+        // A legal replacement fixes both sides and reloads once.
+        super::update_proxy_url_in_dir(
+            &state,
+            state.config_lock.clone().lock_owned().await,
+            cfg_dir.path(),
+            data_dir.path(),
+            Some("http://127.0.0.1:7890".to_owned()),
+            |guard| {
+                reloads.set(reloads.get() + 1);
+                async move { (Ok(()), guard) }
+            },
+        )
+        .await?;
+        assert_eq!(reloads.get(), 1);
+        let cfg = etlp_config::Config::load_file(&cfg_path)?;
+        assert!(cfg.dev.proxy_enabled);
+        assert_eq!(
+            cfg.dev.proxy_http.as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            cfg.dev.proxy_https.as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        etlp_config::validate_enabled_proxy_config(&cfg)
+            .expect("fixed config adopts");
+
+        // Clearing over a re-illegalized enabled proxy also
+        // lands: both sides become empty (no proxy configured).
+        std::fs::write(&cfg_path, illegal)?;
+        super::update_proxy_url_in_dir(
+            &state,
+            state.config_lock.clone().lock_owned().await,
+            cfg_dir.path(),
+            data_dir.path(),
+            None,
+            |guard| async move { (Ok(()), guard) },
+        )
+        .await?;
+        let cfg = etlp_config::Config::load_file(&cfg_path)?;
+        assert_eq!(cfg.dev.proxy_http, None);
+        assert_eq!(cfg.dev.proxy_https, None);
+        Ok(())
+    }
+
+    #[test]
+    fn proxy_guards_run_before_adoption_side_effects() {
+        // Wiring/order pins for guards whose entry points are
+        // bound to platform dirs (Tauri commands) and so cannot
+        // be driven directly here: deleting or moving a guard
+        // after the side effect it protects must turn this red.
+        // Behaviour of the guards themselves is covered by the
+        // candidate/reload/unified tests above.
+        let src = include_str!("commands.rs");
+        let prod = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        let slice = |start: &str, end: &str| -> &str {
+            let a = prod.find(start).expect(start);
+            let b = prod[a..].find(end).expect(end) + a;
+            &prod[a..b]
+        };
+        let before = |body: &str, first: &str, second: &str| {
+            let a = body.find(first).expect(first);
+            let b = body.find(second).expect(second);
+            assert!(a < b, "{first} must precede {second}");
+        };
+
+        // update_config_field: candidate guard before the patch
+        // lands; post-patch guard before live log apply, Trakt
+        // reconcile, reload, and in-memory adoption.
+        let body = slice(
+            "pub async fn update_config_field",
+            "pub fn validate_bangumi_mapping",
+        );
+        before(
+            body,
+            "validate_config_field_candidate(&pre_config",
+            "patch_fields_prevalidated(",
+        );
+        before(
+            body,
+            "validate_enabled_proxy_config(new_config)?",
+            "handle.set_level(level)",
+        );
+        before(
+            body,
+            "validate_enabled_proxy_config(new_config)?",
+            "trakt_post_save_action(",
+        );
+        before(
+            body,
+            "validate_enabled_proxy_config(new_config)?",
+            "reload_config_locked(&state, cfg_guard).await;",
+        );
+        before(
+            body,
+            "validate_enabled_proxy_config(&cfg)?",
+            "*cfg = new_config",
+        );
+
+        // reload: precheck before reconcile / log / port switch.
+        let body = slice(
+            "async fn reload_config_in_dir_locked",
+            "async fn switch_running_server_port_locked",
+        );
+        before(
+            body,
+            "validate_enabled_proxy_config(&new_config)",
+            "reconcile_trakt_client_id(state, guard, &new_config)",
+        );
+        before(
+            body,
+            "validate_enabled_proxy_config(&new_config)",
+            "apply_live_log_settings(state, &new_config)",
+        );
+        before(
+            body,
+            "validate_enabled_proxy_config(&new_config)",
+            "state.port.store(new_port",
+        );
+
+        // switch-to-builtin: guard before the legacy-token gate
+        // and before any credential-clearing patch.
+        let body = slice(
+            "pub async fn switch_trakt_to_builtin",
+            "pub async fn refresh_bangumi_auth",
+        );
+        before(
+            body,
+            "validate_enabled_proxy_config(&config)?",
+            "ensure_legacy_token_gated_before_client_id_change(",
+        );
+        before(
+            body,
+            "validate_enabled_proxy_config(&config)?",
+            "clear_trakt_custom_credentials(switching",
+        );
+
+        // reset: the re-read (possibly adopted-instead-of-template)
+        // config is validated before reconcile and reload; the
+        // shared restore/reset write helper validates before the
+        // gate and before the write itself.
+        let body = slice("pub async fn reset_config", "pub fn get_app_version");
+        before(
+            body,
+            "validate_enabled_proxy_config(&fresh)",
+            "reconcile_trakt_client_id(&state, cfg_guard, &fresh)",
+        );
+        before(
+            body,
+            "validate_enabled_proxy_config(&fresh)",
+            "reload_config_locked(&state, cfg_guard).await;",
+        );
+        let body = slice(
+            "async fn write_config_after_trakt_gate",
+            "fn trakt_client_id_patch_next_custom",
+        );
+        before(
+            body,
+            "validate_enabled_proxy_config(next_config)?",
+            "ensure_trakt_gate_before_config_write(",
+        );
+        before(
+            body,
+            "validate_enabled_proxy_config(next_config)?",
+            "write(guard).await",
+        );
+    }
+
+    #[tokio::test]
+    async fn unified_proxy_save_rejects_illegal_before_any_write()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg_dir = tempfile::tempdir()?;
+        let data_dir = tempfile::tempdir()?;
+        let state = super::GuiState::new_for_test();
+        let reloads = std::cell::Cell::new(0u32);
+        let err = super::update_proxy_url_in_dir(
+            &state,
+            state.config_lock.clone().lock_owned().await,
+            cfg_dir.path(),
+            data_dir.path(),
+            Some("socks5://127.0.0.1:1080".to_owned()),
+            |guard| {
+                reloads.set(reloads.get() + 1);
+                async move { (Ok(()), guard) }
+            },
+        )
+        .await
+        .expect_err("illegal proxy must be rejected");
+        assert!(err.contains("unsupported proxy scheme"), "{err}");
+        // No materialization, no patch, no reload.
+        assert!(!cfg_dir.path().join("config.toml").exists());
+        assert_eq!(reloads.get(), 0);
+
+        // A bare host:port is normalized by the backend itself.
+        super::update_proxy_url_in_dir(
+            &state,
+            state.config_lock.clone().lock_owned().await,
+            cfg_dir.path(),
+            data_dir.path(),
+            Some("127.0.0.1:7890".to_owned()),
+            |guard| async move { (Ok(()), guard) },
+        )
+        .await?;
+        let cfg = etlp_config::Config::load_file(
+            &cfg_dir.path().join("config.toml"),
+        )?;
+        assert_eq!(
+            cfg.dev.proxy_http.as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            cfg.dev.proxy_https.as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unified_proxy_reload_failure_reapplies_restored_config()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cfg_dir = tempfile::tempdir()?;
+        let data_dir = tempfile::tempdir()?;
+        let cfg_path = cfg_dir.path().join("config.toml");
+        let original = "[dev]\nproxy_http = \"http://old.local:8080\"\n";
+        std::fs::write(&cfg_path, original)?;
+        let state = super::GuiState::new_for_test();
+        // First reload (patched config) fails after applying
+        // side effects; the rollback must run reload again on
+        // the restored snapshot so runtime matches disk.
+        let calls = std::cell::Cell::new(0u32);
+        let err = super::update_proxy_url_in_dir(
+            &state,
+            state.config_lock.clone().lock_owned().await,
+            cfg_dir.path(),
+            data_dir.path(),
+            Some("http://127.0.0.1:7890".to_owned()),
+            |guard| {
+                let n = calls.get() + 1;
+                calls.set(n);
+                async move {
+                    if n == 1 {
+                        (Err("simulated reload failure".to_owned()), guard)
+                    } else {
+                        (Ok(()), guard)
+                    }
+                }
+            },
+        )
+        .await
+        .expect_err("reload failure surfaces");
+        assert_eq!(err, "simulated reload failure");
+        assert_eq!(calls.get(), 2, "rollback must reapply via reload");
+        assert_eq!(std::fs::read_to_string(&cfg_path)?, original);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unified_proxy_rollback_preserves_hand_edit_during_reload()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // P2-1: a hand edit landing while the patched config
+        // reloads must survive the rollback; only the proxy
+        // fields return to their prior values, and the reapply
+        // reload observes hand edit + restored proxy together.
+        let cfg_dir = tempfile::tempdir()?;
+        let data_dir = tempfile::tempdir()?;
+        let cfg_path = cfg_dir.path().join("config.toml");
+        let original = "[emby]\nplayer = \"mpv\"\n\
+            [dev]\nproxy_http = \"http://old.local:8080\"\n";
+        std::fs::write(&cfg_path, original)?;
+        let state = super::GuiState::new_for_test();
+        let calls = std::cell::Cell::new(0u32);
+        let seen_on_reapply =
+            std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let err = super::update_proxy_url_in_dir(
+            &state,
+            state.config_lock.clone().lock_owned().await,
+            cfg_dir.path(),
+            data_dir.path(),
+            Some("http://127.0.0.1:7890".to_owned()),
+            |guard| {
+                let n = calls.get() + 1;
+                calls.set(n);
+                let cfg_path = cfg_path.clone();
+                let seen_on_reapply = std::rc::Rc::clone(&seen_on_reapply);
+                async move {
+                    if n == 1 {
+                        // Concurrent hand edit during reload,
+                        // then the reload itself fails.
+                        let current =
+                            std::fs::read_to_string(&cfg_path).unwrap();
+                        std::fs::write(
+                            &cfg_path,
+                            current.replace(
+                                "player = \"mpv\"",
+                                "player = \"vlc\" # hand edit",
+                            ),
+                        )
+                        .unwrap();
+                        (Err("simulated reload failure".to_owned()), guard)
+                    } else {
+                        *seen_on_reapply.borrow_mut() =
+                            std::fs::read_to_string(&cfg_path).unwrap();
+                        (Ok(()), guard)
+                    }
+                }
+            },
+        )
+        .await
+        .expect_err("reload failure surfaces");
+        assert_eq!(err, "simulated reload failure");
+        assert_eq!(calls.get(), 2, "rollback must reapply via reload");
+        let after = std::fs::read_to_string(&cfg_path)?;
+        assert!(
+            after.contains("player = \"vlc\" # hand edit"),
+            "hand edit lost in rollback: {after}"
+        );
+        assert!(
+            after.contains("proxy_http = \"http://old.local:8080\""),
+            "proxy not restored: {after}"
+        );
+        assert!(!after.contains("7890"), "patch survived: {after}");
+        assert!(
+            seen_on_reapply.borrow().contains("player = \"vlc\""),
+            "reapply must observe the preserved hand edit"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unified_proxy_rollback_reports_broken_hand_edit_without_clobbering()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // A hand edit that breaks TOML during reload cannot be
+        // inverse-patched; rollback must report failure and
+        // leave the broken file (the user's edit) untouched
+        // instead of silently restoring the snapshot over it.
+        let cfg_dir = tempfile::tempdir()?;
+        let data_dir = tempfile::tempdir()?;
+        let cfg_path = cfg_dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[dev]\nproxy_http = \"http://old.local:8080\"\n",
+        )?;
+        let state = super::GuiState::new_for_test();
+        let calls = std::cell::Cell::new(0u32);
+        let err = super::update_proxy_url_in_dir(
+            &state,
+            state.config_lock.clone().lock_owned().await,
+            cfg_dir.path(),
+            data_dir.path(),
+            Some("http://127.0.0.1:7890".to_owned()),
+            |guard| {
+                let n = calls.get() + 1;
+                calls.set(n);
+                let cfg_path = cfg_path.clone();
+                async move {
+                    if n == 1 {
+                        let current =
+                            std::fs::read_to_string(&cfg_path).unwrap();
+                        std::fs::write(&cfg_path, format!("{current}[dev\n"))
+                            .unwrap();
+                    }
+                    (Err("simulated reload failure".to_owned()), guard)
+                }
+            },
+        )
+        .await
+        .expect_err("reload failure surfaces");
+        assert!(
+            err.contains("rollback failed"),
+            "broken hand edit must surface as rollback failure: {err}"
+        );
+        assert_eq!(calls.get(), 1, "no reapply after failed rollback");
+        let after = std::fs::read_to_string(&cfg_path)?;
+        assert!(after.ends_with("[dev\n"), "hand edit clobbered: {after}");
+        Ok(())
+    }
+
+    #[test]
+    fn read_lines_before_clamps_stale_end_and_caps_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("app.log");
+        // 3,000 short lines: max_lines beyond the cap clamps.
+        let content: String = (0..3000).map(|i| format!("line{i}\n")).collect();
+        std::fs::write(&path, &content).unwrap();
+        let len = content.len() as u64;
+        let (start, lines, offsets) =
+            read_lines_before(&path, len + 1_000_000, usize::MAX).unwrap();
+        assert_eq!(lines.len(), super::LOG_PAGE_MAX_LINES);
+        assert_eq!(lines.last().map(String::as_str), Some("line2999"));
+        assert_eq!(offsets.len(), lines.len());
+        assert!(start > 0);
+        // Stale end after truncation clamps instead of erroring.
+        std::fs::write(&path, "a\nb\n").unwrap();
+        let (start, lines, _) = read_lines_before(&path, len, 10).unwrap();
+        assert_eq!(lines, vec!["a".to_owned(), "b".to_owned()]);
+        assert_eq!(start, 0);
+    }
+
+    #[test]
+    fn read_lines_before_byte_cap_bounds_huge_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.log");
+        let huge = "x".repeat((super::LOG_PAGE_MAX_BYTES as usize) * 2);
+        std::fs::write(&path, format!("first\n{huge}\nlast\n")).unwrap();
+        let len = std::fs::metadata(&path).unwrap().len();
+        let (start, lines, offsets) =
+            read_lines_before(&path, len, 200).unwrap();
+        // Only the complete tail line fits the byte window; the
+        // partial huge line is dropped, not returned whole.
+        assert_eq!(lines, vec!["last".to_owned()]);
+        assert_eq!(offsets, vec![len - 5]);
+        assert_eq!(start, len - 5);
+        // Paging before it returns a bounded segment of the huge
+        // line, so paging can continue without unbounded IPC.
+        let (seg_start, seg_lines, _) =
+            read_lines_before(&path, start, 200).unwrap();
+        assert_eq!(seg_lines.len(), 1);
+        assert!(
+            seg_lines[0].len() <= super::LOG_PAGE_MAX_BYTES as usize,
+            "segment {} exceeds byte cap",
+            seg_lines[0].len()
+        );
+        assert!(seg_start > 0 && seg_start < start);
+    }
+
+    #[test]
+    fn clear_cache_tree_reports_unreadable_root_instead_of_success() {
+        let dir = tempfile::tempdir().unwrap();
+        // Missing cache: success, nothing freed.
+        let (freed, errors) =
+            super::clear_cache_tree(&dir.path().join("missing"), None);
+        assert_eq!(freed, 0);
+        assert!(errors.is_empty(), "{errors:?}");
+        // A regular file at the cache path: read_dir would fail;
+        // that must surface, not report a successful clear.
+        let file_root = dir.path().join("cache");
+        std::fs::write(&file_root, b"not a dir").unwrap();
+        let (freed, errors) = super::clear_cache_tree(&file_root, None);
+        assert_eq!(freed, 0);
+        assert!(!errors.is_empty(), "file root must error");
+        assert!(file_root.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_cache_tree_removes_links_without_following_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let precious = outside.join("precious.txt");
+        std::fs::write(&precious, b"keep me").unwrap();
+        let cache = dir.path().join("cache");
+        std::fs::create_dir_all(cache.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&outside, cache.join("link-dir")).unwrap();
+        std::os::unix::fs::symlink(&precious, cache.join("sub/link-file"))
+            .unwrap();
+        std::fs::write(cache.join("real.bin"), b"1234").unwrap();
+
+        let (freed, errors) = super::clear_cache_tree(&cache, None);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(freed, 4);
+        assert_eq!(std::fs::read(&precious).unwrap(), b"keep me");
+        assert!(!cache.join("link-dir").exists());
+        assert!(!cache.join("sub").exists());
+        assert!(!cache.join("real.bin").exists());
+
+        // A symlink at the cache root itself is refused, and its
+        // target is left untouched.
+        let root_link = dir.path().join("cache-link");
+        std::os::unix::fs::symlink(&outside, &root_link).unwrap();
+        let (_freed, errors) = super::clear_cache_tree(&root_link, None);
+        assert!(!errors.is_empty(), "root link must be refused");
+        assert_eq!(std::fs::read(&precious).unwrap(), b"keep me");
+        assert!(root_link.exists());
     }
 }

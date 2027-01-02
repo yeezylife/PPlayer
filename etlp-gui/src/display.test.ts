@@ -21,9 +21,11 @@ describe("display preferences", () => {
         expect(d.platformColumns).toBe("compact");
         expect(d.navStyle).toBe("boxed");
         expect(d.bgAtmos).toBe("none");
+        expect(d.motionLevel).toBe("flow10");
+        expect(d.pauseDialOnBlur).toBe(true);
     });
 
-    it("loads legacy saved display without resetting existing fields", () => {
+    it("loads legacy saved display and maps instant motion to standard", () => {
         localStorage.setItem(FORCED_RESET_KEY, "1");
         localStorage.setItem(
             "etlp-display",
@@ -41,7 +43,7 @@ describe("display preferences", () => {
         expect(d.theme).toBe("dark");
         expect(d.navStyle).toBe("flat");
         expect(d.bgAtmos).toBe("mist");
-        expect(d.motionLevel).toBe("instant");
+        expect(d.motionLevel).toBe("flow10");
         expect(d.showTopbarStatus).toBe(true);
         expect(d.fontSize).toBe(14);
         // New fields fall back to their backward-compatible defaults.
@@ -49,6 +51,21 @@ describe("display preferences", () => {
         expect(d.sidebarCollapsed).toBe(false);
         expect(d.airDepth).toBe(true);
         expect(d.platformColumns).toBe("compact");
+        expect(d.pauseDialOnBlur).toBe(true);
+    });
+
+    it("preserves static motion and explicit pauseDialOnBlur=false", () => {
+        localStorage.setItem(FORCED_RESET_KEY, "1");
+        localStorage.setItem(
+            "etlp-display",
+            JSON.stringify({
+                motionLevel: "static",
+                pauseDialOnBlur: false,
+            }),
+        );
+        const d = loadDisplay();
+        expect(d.motionLevel).toBe("static");
+        expect(d.pauseDialOnBlur).toBe(false);
     });
 
     it("keeps explicit new values and normalizes invalid ones", () => {
@@ -75,6 +92,8 @@ describe("display preferences", () => {
                 sidebarCollapsed: "yes",
                 airDepth: "nope",
                 platformColumns: "wide",
+                motionLevel: "bogus",
+                pauseDialOnBlur: "yes",
             }),
         );
         d = loadDisplay();
@@ -82,6 +101,8 @@ describe("display preferences", () => {
         expect(d.sidebarCollapsed).toBe(false);
         expect(d.airDepth).toBe(true);
         expect(d.platformColumns).toBe("compact");
+        expect(d.motionLevel).toBe("flow10");
+        expect(d.pauseDialOnBlur).toBe(true);
     });
 
     it("exposes root data attributes for shell and appearance options", () => {

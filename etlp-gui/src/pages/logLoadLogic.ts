@@ -177,6 +177,50 @@ export function appendCappedLogLines<T>(
 }
 
 /**
+ * Paging cursor after a live-tail append trimmed the oldest
+ * rows. The cursor must follow the trim to the new top row:
+ * leaving it at the pre-trim top while `hasOlder` revives (the
+ * trim freed room under the hard cap) would make the next
+ * older page jump over the trimmed span and splice it as
+ * contiguous; leaving `hasOlder` false instead would make
+ * those rows unreachable for the rest of the buffer's life.
+ * Rows carry their byte offset for exactly this.
+ *
+ * `nextOldestBytes`/`hasOlder` are null when nothing trimmed
+ * (leave both untouched). A negative `oldestBytes` is the
+ * paging-invalidated sentinel (rotation): the resident rows
+ * straddle two files, so no offset names a pageable top and
+ * paging stays dead. A trimmed top without a usable offset
+ * (older backend) likewise invalidates paging rather than
+ * guessing a cursor that could skip lines.
+ */
+export function logCursorAfterAppendTrim(
+    trimmedCount: number,
+    nextTopOffset: number | undefined,
+    oldestBytes: number,
+    residentAfter: number,
+    hardMaxLines: number,
+): { nextOldestBytes: number | null; hasOlder: boolean | null } {
+    if (trimmedCount <= 0) {
+        return { nextOldestBytes: null, hasOlder: null };
+    }
+    if (oldestBytes < 0) {
+        return { nextOldestBytes: null, hasOlder: false };
+    }
+    if (
+        nextTopOffset === undefined ||
+        !Number.isFinite(nextTopOffset) ||
+        nextTopOffset < 0
+    ) {
+        return { nextOldestBytes: -1, hasOlder: false };
+    }
+    return {
+        nextOldestBytes: nextTopOffset,
+        hasOlder: nextTopOffset > 0 && residentAfter < hardMaxLines,
+    };
+}
+
+/**
  * Prepend an older page under the same cap, trimming from the
  * bottom (newest) end: scroll-up paging must not grow the DOM
  * without bound. The live-tail cursor is unaffected — rows
@@ -191,6 +235,103 @@ export function prependCappedLogLines<T>(
 ): T[] {
     const merged = [...older, ...prev];
     return merged.length > maxLines ? merged.slice(0, maxLines) : merged;
+}
+
+/** One older page as `read_log_before` returns it. */
+export interface OlderLogPage {
+    lines: readonly string[];
+    /** Absolute byte offset of each line; absent on older backends. */
+    offsets?: readonly number[];
+    /** Byte offset where the returned block begins. */
+    startBytes: number;
+}
+
+/** How much of an older page may enter the resident buffer. */
+export interface OlderLogPagePlan {
+    /** Newest lines of the page to prepend (contiguous with the buffer top). */
+    keepCount: number;
+    /**
+     * New oldest-loaded cursor, or null to leave it unchanged. When
+     * set it names the first kept line, never the start of a page
+     * whose older lines were dropped: advancing past dropped lines
+     * would make the next page jump over them, a silent gap in the
+     * middle of the buffer.
+     */
+    nextOldestBytes: number | null;
+    /**
+     * Whether scroll-up paging may continue: older lines exist and
+     * the resident buffer still has room for them. At the resident
+     * cap paging is exhausted for this buffer (a bottom append
+     * trims back to the cap, never below it), so the hint must not
+     * promise pages it cannot load.
+     */
+    hasOlder: boolean;
+}
+
+/**
+ * Plan an older-page prepend against the resident count at apply
+ * time, not request time: a live append landing while the page is
+ * in flight (the common scroll-top case — the poll keeps running)
+ * shrinks the room the page was sized for, and slicing the page
+ * to the shrunken room while advancing the cursor to the page
+ * start silently skips the sliced-off lines forever.
+ *
+ * The kept slice is the page's newest lines, contiguous with the
+ * current top. If older lines of the page are dropped, the cursor
+ * moves only to the first kept line's offset, so the dropped span
+ * stays exactly pageable if room ever frees. Without usable
+ * offsets that cursor cannot be named, so the page is discarded
+ * whole and the cursor stays put — the retry asks for a page
+ * sized to the then-current room instead of jumping a gap. (The
+ * caller sizes each request to the room at request time, so a
+ * dropped span only arises from the append race or an oversized
+ * response, never from ordinary paging near the cap.)
+ */
+export function planOlderLogPage(
+    page: OlderLogPage,
+    residentCount: number,
+    maxLines: number,
+): OlderLogPagePlan {
+    if (page.lines.length === 0) {
+        return { keepCount: 0, nextOldestBytes: null, hasOlder: false };
+    }
+    const room = Math.max(0, maxLines - residentCount);
+    const keepCount = Math.min(page.lines.length, room);
+    if (keepCount === 0) {
+        // An append filled the buffer to the cap mid-load: consume
+        // nothing, keep the cursor, and stop promising older pages.
+        return { keepCount: 0, nextOldestBytes: null, hasOlder: false };
+    }
+    const dropped = page.lines.length - keepCount;
+    if (dropped === 0) {
+        const residentAfter = residentCount + keepCount;
+        return {
+            keepCount,
+            nextOldestBytes: page.startBytes,
+            hasOlder: page.startBytes > 0 && residentAfter < maxLines,
+        };
+    }
+    const firstKeptOffset = page.offsets?.[dropped];
+    if (
+        page.offsets === undefined ||
+        page.offsets.length !== page.lines.length ||
+        firstKeptOffset === undefined ||
+        !Number.isFinite(firstKeptOffset) ||
+        firstKeptOffset <= page.startBytes
+    ) {
+        return {
+            keepCount: 0,
+            nextOldestBytes: null,
+            hasOlder: residentCount < maxLines,
+        };
+    }
+    return {
+        keepCount,
+        nextOldestBytes: firstKeptOffset,
+        // keepCount filled the room exactly, so the buffer is at
+        // the cap and paging cannot continue in this buffer.
+        hasOlder: false,
+    };
 }
 
 export function createLogLoadGuard(): LogLoadGuard {

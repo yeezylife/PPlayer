@@ -16,13 +16,30 @@
 // without a component-test harness mocking invoke; replace with runtime
 // component tests if such a harness is ever added.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { test } from "node:test";
 
 import { mapUpdateError } from "./updateHelpers.ts";
 import type { T } from "./i18n/index.ts";
 
 const t = ((key: string) => key) as T;
+
+// Settings was split into a shell (pages/Settings.tsx) plus section
+// components (pages/settings/*.tsx and their .ts plumbing); wiring
+// assertions below pin the whole Settings surface, so they read the
+// concatenation. File order
+// is sorted for determinism; assertions that slice by indexOf must
+// still find their anchors within one file's span.
+function readSettingsSource(): string {
+    const shell = readFileSync(new URL("./pages/Settings.tsx", import.meta.url), "utf8");
+    const sections = readdirSync(new URL("./pages/settings/", import.meta.url))
+        .filter((name) => name.endsWith(".tsx") || name.endsWith(".ts"))
+        .sort()
+        .map((name) =>
+            readFileSync(new URL(`./pages/settings/${name}`, import.meta.url), "utf8"),
+        );
+    return [shell, ...sections].join("\n");
+}
 
 test("mapUpdateError maps known backend errors, passes others through", () => {
     assert.equal(
@@ -54,10 +71,7 @@ test("auto-update wiring stays in the backend, no frontend cooldown", () => {
     assert.match(app, /"update-available"/);
     assert.doesNotMatch(app, /runAutoUpdateCheck|recordAutoUpdateCheckNow/);
 
-    const settings = readFileSync(
-        new URL("./pages/Settings.tsx", import.meta.url),
-        "utf8",
-    );
+    const settings = readSettingsSource();
     // Manual check is a plain backend invoke.
     assert.match(settings, /invoke<UpdateInfo>\("check_update"\)/);
     assert.doesNotMatch(settings, /runManualUpdateCheck|recordAutoUpdateCheckNow/);

@@ -180,7 +180,7 @@ export const he: typeof zhCN = {
     sys_autostart_desc: "הפעל את האפליקציה אוטומטית בעת כניסה למערכת",
     sys_silent_start: "הפעלה שקטה",
     sys_silent_start_desc:
-        "הפעל מוסתר בסל המערכת ללא הצגת החלון הראשי (שקט יותר עם הפעלה בכניסה)",
+        "הפעל מוסתר במגש רק בהפעלה אוטומטית; הפעלה ידנית תמיד מציגה את החלון הראשי",
     sys_service: "Local Service",
     sys_listen_port: "Listen Port",
     sys_listen_port_desc:
@@ -530,13 +530,13 @@ export const he: typeof zhCN = {
     nav_top_logs: "Logs",
     nav_top_prefs: "Prefs",
     sub_player: "Player",
-    sub_version_prefer: "Version & Subtitles",
+    sub_version_prefer: "גרסה וכתוביות",
     sub_bangumi: "Bangumi",
     sub_trakt: "Trakt",
     sub_logs_app: "Kiseki Log",
     sub_logs_mpv: "mpv Log",
-    sub_prefs_system: "System & Appearance",
-    sub_prefs_network: "Network & Paths",
+    sub_prefs_system: "מערכת",
+    sub_prefs_network: "רשת והורדות",
     sub_prefs_config: "Config File",
     topbar_brand_running_tip: "Click to stop the local service ({addr} · up {uptime})",
     topbar_brand_stopped_tip: "Click to start the local service",
@@ -552,10 +552,12 @@ export const he: typeof zhCN = {
     sys_bg_atmos_mist: "Blurred top mist",
     sys_motion_level: "Motion",
     sys_motion_level_desc:
-        "Controls the logo orbit and view transitions; always follows the system reduced-motion setting",
-    sys_motion_level_flow10: "Standard (continuous orbit flow)",
-    sys_motion_level_instant: "Only on start / stop",
+        "Controls logo transitions, dial rotation, and view animations; follows system reduced motion",
+    sys_motion_level_flow10: "Standard",
     sys_motion_level_static: "Reduced (static)",
+    sys_pause_dial_on_blur: "Pause dial when unfocused",
+    sys_pause_dial_on_blur_desc:
+        "Pause the home dial rings while another app has focus to reduce overhead. Turn off to keep spinning when visible (always paused when minimized).",
     sys_topbar_status: "Show port and uptime in the topbar",
     sys_topbar_status_desc:
         "Shows the local address and uptime next to the Kiseki icon; when off they stay in the hover tooltip",
@@ -681,9 +683,9 @@ export const he: typeof zhCN = {
 
     // Navigation shell, timeline polish & appearance options
     sys_nav_layout: "פריסת הניווט",
-    sys_nav_layout_desc: "סרגל עליון כברירת מחדל, או סרגל צד של מסוף מתקפל",
+    sys_nav_layout_desc: "השתמש בסרגל העליון כברירת מחדל או עבור לסרגל צד ניתן לכיווץ",
     sys_nav_layout_topbar: "סרגל עליון",
-    sys_nav_layout_console: "מסוף · מתקפל",
+    sys_nav_layout_console: "סרגל צד",
     sys_platform_columns: "עמודות פלטפורמה",
     sys_platform_columns_desc:
         "זרימה קומפקטית בשורה כברירת מחדל, או עמודות קבועות לפי Bangumi / Trakt",
@@ -703,4 +705,30 @@ export const he: typeof zhCN = {
     ov_today_tick_failed: "הסנכרון נכשל",
     ov_recent_sync_extra_items: "הושלמו {count} פריטים",
     ov_recent_sync_extra_items_one: "הושלם {count} פריט",
+
+    // Settings IA & unified proxy
+    sub_prefs_appearance: "מראה",
+    sub_sync_records: "היסטוריה והתראות",
+    sub_logs_settings: "הגדרות יומן",
+    pl_playlist: "רשימת השמעה",
+    app_group_theme: "ערכת נושא וצבע",
+    app_group_layout: "ניווט ופריסה",
+    app_group_display: "תצוגה וטיפוגרפיה",
+    app_group_motion: "אווירה ותנועה",
+    net_proxy_address: "כתובת פרוקסי",
+    net_proxy_address_desc:
+        "חל על בקשות HTTP/HTTPS ועל mpv. תומך ב-http://, https:// או host:port (ברירת מחדל http://); SOCKS5 אינו נתמך. השאר ריק להשבתה",
+    net_proxy_err_scheme:
+        "פרוטוקול הפרוקסי {scheme}:// אינו נתמך — השתמש ב-http:// או https://",
+    net_proxy_err_invalid:
+        "כתובת פרוקסי לא תקינה — הזן למשל 127.0.0.1:7890 או http://127.0.0.1:7890",
+    net_proxy_https_notice:
+        "https:// מתחבר לשרת הפרוקסי עצמו דרך TLS (פרוקסי מקומי משתמש לרוב ב-http://), והתמיכה של mpv בפרוקסי https:// מוגבלת",
+    net_proxy_legacy_split_notice:
+        "הגדרות פרוקסי HTTP/HTTPS נפרדות ישנות עדיין פעילות; לחץ Enter או אחד ושמור למיזוג",
+    net_proxy_unify_save: "אחד ושמור",
+    net_proxy_legacy_single_notice:
+        "Only one legacy proxy field is set: API requests use it only for that protocol, but mpv already uses it for all media (including HTTP and private-network targets, with no bypass). Press Enter or click Unify & Save to apply it to both HTTP and HTTPS",
+    sys_silent_start_disabled_desc:
+        "הפעל תחילה הפעלה אוטומטית — הפעלה שקטה חלה רק בכניסה למערכת; הפעלה ידנית תמיד מציגה את החלון הראשי",
 };

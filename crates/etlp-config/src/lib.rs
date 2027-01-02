@@ -161,10 +161,14 @@ pub struct DevSection {
     /// Kill leftover player processes on startup.
     pub kill_process_at_start: bool,
     /// Proxy for HTTP traffic (`http://host:port`).  Also forwarded to the
-    /// player via `--http-proxy` when it speaks HTTP/HTTPS.
+    /// player via its single `--http-proxy` flag when set.
     pub proxy_http: Option<String>,
     /// Proxy for HTTPS traffic.  Usually an HTTP proxy server that speaks
     /// CONNECT tunnelling (`http://host:port`), but can also be `https://`.
+    /// Legacy single-sided config (only this set): API clients use it for
+    /// HTTPS only, but the player's single `--http-proxy` flag has no
+    /// per-scheme routing or private-range bypass, so mpv sends all media
+    /// (HTTP and private-network targets included) through it.
     pub proxy_https: Option<String>,
     /// When `false`, all proxy URLs are retained but every connection is made
     /// directly.  Private IP ranges (RFC 1918) are always bypassed.
@@ -258,7 +262,7 @@ impl Default for DevSection {
             log_file: None,
             log_max_size_mb: 50,
             log_max_files: 7,
-            kill_process_at_start: true,
+            kill_process_at_start: false,
             proxy_http: None,
             proxy_https: None,
             // Upstream semantics accepted 2027-01-01: default off, so
@@ -419,7 +423,7 @@ impl Default for GuiSection {
             speed_limit_mb: 0,
             server_cache_path: None,
             download_dir: None,
-            silent_start: false,
+            silent_start: true,
             check_update: false,
             update_channel: None,
             autostart: false,
@@ -920,6 +924,60 @@ pub fn config_genuinely_missing(dir: &Path) -> bool {
     matches!(config_presence(dir), ConfigPresence::Missing)
 }
 
+/// Stricter absence proof for fail-closed callers (GUI startup
+/// visibility, CLI subcommands): `Ok(())` only when no config
+/// exists *and* no dangling symlink hides where it would be —
+/// neither at `config.toml` itself nor at `dir` or any ancestor
+/// of it. [`config_presence`] deliberately calls a dangling
+/// `config.toml` link [`ConfigPresence::Missing`] so fresh-install
+/// materialisation can seed its target, and it cannot see a
+/// dangling directory link at all (the joined path simply does
+/// not exist). For a caller deciding "no config, run defaults /
+/// connect directly", both shapes mean a config the user had —
+/// possibly with `silent_start = false` or an enabled proxy —
+/// whose target was deleted, so they must fail closed instead.
+/// `Err(path)` names the dangling (or uncheckable) link. A
+/// genuinely missing directory chain is still `Ok(())`, as is a
+/// directory reached through a live symlink.
+pub fn config_absent_without_dangling_link(
+    dir: &Path,
+) -> std::result::Result<(), PathBuf> {
+    let path = dir.join(CONFIG_FILE_NAME);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        // Present (a dangling link, or raced with a create) or
+        // uncheckable: not proof of absence either way.
+        _ => return Err(path),
+    }
+    for ancestor in dir.ancestors() {
+        // A relative path's ancestor chain ends in "" (the
+        // implicit current directory). That is not a link to
+        // check, and on Windows `symlink_metadata("")` fails
+        // with InvalidFilename rather than NotFound, which
+        // would misread every relative config dir (the CLI
+        // search's "." entry, an explicit `--config-dir cfg`)
+        // as uncheckable and refuse a genuinely absent config.
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                match std::fs::metadata(ancestor) {
+                    Ok(target) if target.is_dir() => {}
+                    // Dangling, looping, pointing at a non-directory,
+                    // or unresolvable: the config directory the user
+                    // pointed at is gone, not never-existed.
+                    _ => return Err(ancestor.to_path_buf()),
+                }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(ancestor.to_path_buf()),
+        }
+    }
+    Ok(())
+}
+
 /// The path of the config file in `dir`, if a regular file is
 /// present there.
 ///
@@ -982,6 +1040,15 @@ pub fn write_config_str(path: &Path, content: &str) -> std::io::Result<()> {
     }
     tmp.persist(&target).map_err(|e| e.error)?;
     Ok(())
+}
+
+/// Resolve `path` through symlinks to the file a config write should
+/// replace (see `resolve_symlink_target`). Exposed for the GUI's raw
+/// snapshot rollback, which must follow a symlinked `config.toml`
+/// (dotfiles setups) exactly like [`write_config_str`] instead of
+/// replacing the link itself with a regular file.
+pub fn resolve_config_write_target(path: &Path) -> std::io::Result<PathBuf> {
+    resolve_symlink_target(path)
 }
 
 /// Resolve `path` through symlinks to the file a write should replace.
@@ -1129,6 +1196,170 @@ fn write_created_config_file(
             Err(e)
         }
     }
+}
+
+// ── Proxy legality ───────────────────────────────────────────────────────────
+//
+// `Config::parse_toml` / `load_file` deliberately stay permissive
+// about an illegal *enabled* proxy: the GUI must be able to load
+// such a hand-edited config to display and repair it (unified
+// proxy save, switching the proxy off), and the patch layer must
+// be able to read it before writing the fix. Legality is instead
+// enforced at every *adoption* boundary — any path that would
+// run with the config (GUI write/reload/start, the server's
+// per-request hot reload, CLI startup/subcommands) must call
+// [`validate_enabled_proxy_config`] first and fail closed / keep
+// the previous config, never silently connect directly.
+
+/// Normalize and validate one proxy address, mirroring the
+/// frontend `normalizeProxyInput` (`proxyUrl.ts`) semantics:
+/// empty clears, a bare `host:port` gains `http://`, only
+/// `http://`/`https://` proxy servers are supported, an
+/// explicit port is required (mpv/libcurl defaults a
+/// port-less proxy to 1080 while reqwest uses the scheme
+/// default 80/443, so the consumers would diverge), and
+/// malformed authorities, empty/zero/out-of-range ports,
+/// whitespace, and path/query/fragment are rejected. The
+/// backend must not trust the frontend to have validated:
+/// without this, an illegal address was persisted and the
+/// client builders silently fell back to direct connections.
+/// Error messages never echo the value (it may carry proxy
+/// credentials).
+pub fn normalize_proxy_input(
+    raw: Option<&str>,
+) -> std::result::Result<Option<String>, String> {
+    let trimmed = raw.map(str::trim).unwrap_or_default();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("invalid proxy URL format".to_owned());
+    }
+
+    let (scheme, candidate) =
+        if let Some((raw_scheme, rest)) = trimmed.split_once("://") {
+            let valid_scheme = raw_scheme
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+                && raw_scheme.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')
+                });
+            if !valid_scheme {
+                return Err("invalid proxy URL format".to_owned());
+            }
+            let scheme = raw_scheme.to_ascii_lowercase();
+            if scheme != "http" && scheme != "https" {
+                return Err(format!(
+                    "unsupported proxy scheme: {scheme} (only http/https)"
+                ));
+            }
+            if rest.is_empty() || rest.starts_with('/') {
+                return Err("invalid proxy URL format".to_owned());
+            }
+            let candidate = format!("{scheme}://{rest}");
+            (scheme, candidate)
+        } else {
+            if trimmed.starts_with('/') {
+                return Err("invalid proxy URL format".to_owned());
+            }
+            ("http".to_owned(), format!("http://{trimmed}"))
+        };
+
+    // Reject shapes WHATWG URL parsing tolerates or folds away:
+    // bare `?`/`#`, backslashes, non-root or dot path segments,
+    // and an explicit empty port (`127.0.0.1:`).
+    let after_scheme = &candidate[scheme.len() + 3..];
+    if after_scheme.contains(['?', '#', '\\']) {
+        return Err("invalid proxy URL format".to_owned());
+    }
+    let (authority, path) = match after_scheme.find('/') {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, ""),
+    };
+    if !path.is_empty() && path != "/" {
+        return Err("invalid proxy URL format".to_owned());
+    }
+    let host_port = match authority.rfind('@') {
+        Some(idx) => &authority[idx + 1..],
+        None => authority,
+    };
+    if host_port.is_empty() {
+        return Err("invalid proxy URL format".to_owned());
+    }
+    // An explicit port is required, checked on the raw
+    // authority text: URL parsing elides an explicit default
+    // port (`http://host:80` parses port-less), which is fine
+    // for every consumer and must stay accepted, while a
+    // truly port-less address diverges (see above).
+    if host_port.starts_with('[') {
+        let Some(close) = host_port.find(']') else {
+            return Err("invalid proxy URL format".to_owned());
+        };
+        let after_bracket = &host_port[close + 1..];
+        if !after_bracket.starts_with(':') || after_bracket.len() == 1 {
+            return Err("invalid proxy URL format".to_owned());
+        }
+    } else {
+        match host_port.rfind(':') {
+            Some(idx) if idx + 1 < host_port.len() => {}
+            _ => return Err("invalid proxy URL format".to_owned()),
+        }
+    }
+
+    let parsed = url::Url::parse(&candidate)
+        .map_err(|_| "invalid proxy URL format".to_owned())?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err("invalid proxy URL format".to_owned());
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
+        return Err("invalid proxy URL format".to_owned());
+    }
+    if parsed.port() == Some(0) {
+        return Err("invalid proxy URL format".to_owned());
+    }
+    if parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !matches!(parsed.path(), "" | "/")
+    {
+        return Err("invalid proxy URL format".to_owned());
+    }
+
+    Ok(Some(
+        candidate.strip_suffix('/').unwrap_or(&candidate).to_owned(),
+    ))
+}
+
+/// Fail closed when the proxy switch is on but a configured
+/// proxy address is illegal: adopting such a config would make
+/// every client silently connect directly instead of through
+/// the proxy the user enabled. A disabled proxy retains its
+/// addresses inertly, so they are not validated here (saving an
+/// address still validates it via [`normalize_proxy_input`]).
+///
+/// Validation discards the normalized form, so the stored value
+/// may still be a hand-edited shape (surrounding whitespace,
+/// uppercase scheme, bare `host:port`, trailing `/`, empty).
+/// Every consumer must therefore re-normalize equivalently —
+/// trim, blank-as-unset (including for the HTTPS fallback),
+/// bare-address `http://`, scheme case folding — as the reqwest
+/// clients (`etlp-net`, `etlp-sync`) and mpv's `--http-proxy`
+/// builder (`etlp-player`) each do; a consumer that reads the
+/// raw value diverges silently from the rest.
+pub fn validate_enabled_proxy_config(
+    config: &Config,
+) -> std::result::Result<(), String> {
+    if !config.dev.proxy_enabled {
+        return Ok(());
+    }
+    for (key, value) in [
+        ("proxy_http", config.dev.proxy_http.as_deref()),
+        ("proxy_https", config.dev.proxy_https.as_deref()),
+    ] {
+        normalize_proxy_input(value)
+            .map_err(|e| format!("invalid dev.{key}: {e}"))?;
+    }
+    Ok(())
 }
 
 impl Config {
@@ -1346,7 +1577,7 @@ const DEFAULT_CONFIG_TOML: &str = "\
 # mpv_input_ipc_server = \"\"
 # log_max_size_mb = 50   # rotate once the log exceeds this size (20–200 MB)
 # log_max_files = 7      # number of rotated log files to keep (1–14)
-# kill_process_at_start = true
+# kill_process_at_start = false
 # pretty_title = true
 # user_agent = \"Kiseki\"   # inert: identity is fixed to Tsukimi, this no longer takes effect
 
@@ -1401,6 +1632,86 @@ speed_dummy = 1.5
     }
 
     #[test]
+    fn enabled_proxy_legality_is_an_adoption_check_not_a_parse_check() {
+        // Parsing stays permissive so the GUI can load and repair
+        // a hand-edited illegal enabled proxy; adoption paths
+        // reject it via `validate_enabled_proxy_config`.
+        let path = Path::new("config.toml");
+        let illegal = "[dev]\n\
+            proxy_http = \"socks5://user:secret@127.0.0.1:1080\"\n\
+            proxy_https = \"http://127.0.0.1:7890\"\n\
+            proxy_enabled = true\n";
+        let cfg = Config::parse_toml(illegal, path)
+            .expect("illegal enabled proxy still parses for repair");
+        let err = validate_enabled_proxy_config(&cfg)
+            .expect_err("enabled illegal proxy must fail adoption");
+        assert!(err.contains("dev.proxy_http"), "{err}");
+        assert!(!err.contains("secret"), "error leaked value: {err}");
+
+        // The other side is named when it is the illegal one.
+        let mut cfg = cfg;
+        cfg.dev.proxy_http = Some("http://127.0.0.1:7890".to_owned());
+        cfg.dev.proxy_https = Some("127.0.0.1:".to_owned());
+        let err = validate_enabled_proxy_config(&cfg)
+            .expect_err("illegal https side must fail adoption");
+        assert!(err.contains("dev.proxy_https"), "{err}");
+
+        // Disabled: retained addresses are inert. Enabled with
+        // both sides legal (bare host:port included) or empty
+        // (no proxy configured) adopts fine.
+        cfg.dev.proxy_enabled = false;
+        assert!(validate_enabled_proxy_config(&cfg).is_ok());
+        cfg.dev.proxy_enabled = true;
+        cfg.dev.proxy_https = Some("127.0.0.1:7890".to_owned());
+        assert!(validate_enabled_proxy_config(&cfg).is_ok());
+        cfg.dev.proxy_http = None;
+        cfg.dev.proxy_https = Some(String::new());
+        assert!(validate_enabled_proxy_config(&cfg).is_ok());
+    }
+
+    #[test]
+    fn normalize_proxy_input_shared_semantics() {
+        assert_eq!(normalize_proxy_input(None).expect("none"), None);
+        assert_eq!(
+            normalize_proxy_input(Some(" 127.0.0.1:7890 ")).expect("bare"),
+            Some("http://127.0.0.1:7890".to_owned())
+        );
+        // An explicit default port stays accepted even though
+        // URL parsing elides it.
+        assert_eq!(
+            normalize_proxy_input(Some("http://127.0.0.1:80"))
+                .expect("default port"),
+            Some("http://127.0.0.1:80".to_owned())
+        );
+        assert_eq!(
+            normalize_proxy_input(Some("https://proxy.example.com:443"))
+                .expect("default tls port"),
+            Some("https://proxy.example.com:443".to_owned())
+        );
+        for raw in [
+            "socks5://127.0.0.1:1080",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:99999",
+            "http://127.0.0.1:7890/path",
+            "127.0.0.1:",
+            // Port-less: mpv/libcurl would default to 1080
+            // while reqwest uses the scheme default.
+            "127.0.0.1",
+            "http://127.0.0.1",
+            "http://127.0.0.1/",
+            "https://proxy.example.com",
+            "[::1]",
+            "http://[::1]",
+            "user:pass@127.0.0.1",
+        ] {
+            assert!(
+                normalize_proxy_input(Some(raw)).is_err(),
+                "expected invalid: {raw}"
+            );
+        }
+    }
+
+    #[test]
     fn typed_fields_read_values() {
         let dir = tempdir().expect("tempdir");
         write_config(dir.path(), "config.toml", SAMPLE);
@@ -1436,7 +1747,7 @@ speed_dummy = 1.5
         assert_eq!(cfg.dev.mpv_input_ipc_server, None);
         assert_eq!(cfg.dev.log_max_size_mb, 50);
         assert_eq!(cfg.dev.log_max_files, 7);
-        assert!(cfg.dev.kill_process_at_start);
+        assert!(!cfg.dev.kill_process_at_start);
         assert_eq!(cfg.playlist.item_limit, 0);
         assert_eq!(cfg.dandan.port, 8080);
         assert_eq!(cfg.server.listen_port, DEFAULT_LISTEN_PORT);
@@ -2238,6 +2549,75 @@ speed_dummy = 1.5
         );
     }
 
+    #[test]
+    fn config_absent_without_dangling_link_relative_dirs() {
+        // Relative dirs are the CLI search's "." entry and an
+        // explicit `--config-dir cfg`. Their ancestor chain ends
+        // in "", which must not be probed: on Windows probing it
+        // errors InvalidFilename (not NotFound) and would refuse
+        // a genuinely absent config. This test only discriminates
+        // on Windows; on Unix "" probes as NotFound either way.
+        assert!(
+            config_absent_without_dangling_link(Path::new(
+                "no-such-relative-config-dir-7b67d17"
+            ))
+            .is_ok()
+        );
+        assert!(
+            config_absent_without_dangling_link(Path::new(
+                "no-such-relative-config-dir-7b67d17/sub"
+            ))
+            .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_absent_without_dangling_link_shapes() {
+        use std::os::unix::fs::symlink;
+
+        // Genuinely missing, including a missing directory chain.
+        let dir = tempdir().expect("tempdir");
+        assert!(config_absent_without_dangling_link(dir.path()).is_ok());
+        assert!(
+            config_absent_without_dangling_link(
+                &dir.path().join("no/such/dir")
+            )
+            .is_ok()
+        );
+
+        // Dangling config.toml link: missing for materialisation,
+        // not absent for fail-closed callers.
+        symlink("gone.toml", dir.path().join(CONFIG_FILE_NAME))
+            .expect("dangling config link");
+        assert_eq!(
+            config_absent_without_dangling_link(dir.path()),
+            Err(dir.path().join(CONFIG_FILE_NAME))
+        );
+
+        // Dangling directory link: the joined config path does
+        // not exist, so only the ancestor walk can see it.
+        let dir = tempdir().expect("tempdir");
+        let link = dir.path().join("link-dir");
+        symlink(dir.path().join("gone"), &link).expect("dangling dir link");
+        assert_eq!(
+            config_absent_without_dangling_link(&link),
+            Err(link.clone())
+        );
+        // ...including below the dangling link.
+        assert_eq!(
+            config_absent_without_dangling_link(&link.join("sub")),
+            Err(link)
+        );
+
+        // Live directory link with no config inside: absent.
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).expect("real dir");
+        let live = dir.path().join("live-dir");
+        symlink(&real, &live).expect("live dir link");
+        assert!(config_absent_without_dangling_link(&live).is_ok());
+    }
+
     /// Run `f` on a thread and fail (rather than hang the suite)
     /// if it does not finish promptly: a regression to a bare
     /// blocking read of a FIFO must surface as a test failure,
@@ -2613,6 +2993,11 @@ dst = 'F:\media'
         write_config(dir.path(), "config.toml", "[gui]\ncheck_update = true\n");
         let cfg = Config::load_from_dir(dir.path())?;
         assert!(cfg.gui.local_playback_history);
+        assert!(cfg.gui.silent_start);
+
+        let defaults = GuiSection::default();
+        assert!(defaults.silent_start);
+        assert!(!defaults.check_update);
 
         write_config(
             dir.path(),
@@ -2621,6 +3006,16 @@ dst = 'F:\media'
         );
         let cfg = Config::load_from_dir(dir.path())?;
         assert!(!cfg.gui.local_playback_history);
+
+        // Explicit `silent_start = false` is preserved.
+        write_config(
+            dir.path(),
+            "config.toml",
+            "[gui]\nsilent_start = false\n",
+        );
+        let explicit_false = Config::load_from_dir(dir.path())?;
+        assert!(!explicit_false.gui.silent_start);
+
         Ok(())
     }
 

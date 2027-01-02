@@ -118,6 +118,20 @@ struct LaunchCfg {
     chapters_priority: etlp_core::ChaptersPriority,
 }
 
+/// Single proxy address for the player: `proxy_http` when set
+/// (non-blank), else the legacy `proxy_https`-only value.
+fn player_proxy_url(
+    proxy_http: Option<&str>,
+    proxy_https: Option<&str>,
+) -> Option<String> {
+    [proxy_http, proxy_https]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
 fn read_launch_cfg(state: &SharedState) -> Option<LaunchCfg> {
     let cfg = state.config.read().ok()?;
     let player = cfg.emby.player.clone();
@@ -128,9 +142,21 @@ fn read_launch_cfg(state: &SharedState) -> Option<LaunchCfg> {
         .unwrap_or_else(|| player.clone());
     let fullscreen = cfg.emby.fullscreen;
     let disable_audio = cfg.emby.disable_audio;
-    // mpv only supports --http-proxy; use proxy_http.
+    // mpv only supports a single --http-proxy. Prefer
+    // proxy_http, but a legacy config with only proxy_https
+    // set must still reach mpv: the API clients route HTTPS
+    // through it, and silently playing direct would split the
+    // proxy behavior the user configured. Accepted tradeoff
+    // (2027-01-02): that single flag also sends mpv's HTTP
+    // media and private-network targets through the
+    // proxy_https value — mpv has no per-scheme proxy or
+    // private-range bypass to mirror the API clients — and
+    // the legacy single-sided warning in Settings says so.
     let http_proxy = if cfg.dev.proxy_enabled {
-        cfg.dev.proxy_http.clone()
+        player_proxy_url(
+            cfg.dev.proxy_http.as_deref(),
+            cfg.dev.proxy_https.as_deref(),
+        )
     } else {
         None
     };
@@ -9265,7 +9291,32 @@ pub(crate) fn play_local_payload_reserved(
 
 #[cfg(test)]
 mod tests {
+    use super::player_proxy_url;
     use axum::body::Body;
+
+    #[test]
+    fn player_proxy_falls_back_to_https_only_legacy_config() {
+        assert_eq!(
+            player_proxy_url(None, Some("https://proxy.example.com:8443"))
+                .as_deref(),
+            Some("https://proxy.example.com:8443")
+        );
+        assert_eq!(
+            player_proxy_url(Some("  "), Some("http://127.0.0.1:7890"))
+                .as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            player_proxy_url(
+                Some("http://127.0.0.1:7890"),
+                Some("https://proxy.example.com:8443")
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(player_proxy_url(None, None), None);
+        assert_eq!(player_proxy_url(Some(""), Some(" ")), None);
+    }
     use axum::http::{Method, Request, StatusCode};
     use etlp_core::{PlaybackData, Server};
     use tower::ServiceExt as _;

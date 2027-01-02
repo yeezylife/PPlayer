@@ -187,7 +187,7 @@ export const uk: typeof zhCN = {
     sys_autostart_desc: "Автоматично запускати застосунок після входу в систему",
     sys_silent_start: "Тихий запуск",
     sys_silent_start_desc:
-        "Запускати прихованим у лотку без показу головного вікна (тихіше разом із запуском під час входу)",
+        "Ховати в трей лише під час автозапуску; при ручному запуску головне вікно завжди відкривається",
     sys_service: "Local Service",
     sys_listen_port: "Listen Port",
     sys_listen_port_desc:
@@ -554,13 +554,13 @@ export const uk: typeof zhCN = {
     nav_top_logs: "Logs",
     nav_top_prefs: "Prefs",
     sub_player: "Player",
-    sub_version_prefer: "Version & Subtitles",
+    sub_version_prefer: "Версія та субтитри",
     sub_bangumi: "Bangumi",
     sub_trakt: "Trakt",
     sub_logs_app: "Kiseki Log",
     sub_logs_mpv: "mpv Log",
-    sub_prefs_system: "System & Appearance",
-    sub_prefs_network: "Network & Paths",
+    sub_prefs_system: "Система",
+    sub_prefs_network: "Мережа та завантаження",
     sub_prefs_config: "Config File",
     topbar_brand_running_tip: "Click to stop the local service ({addr} · up {uptime})",
     topbar_brand_stopped_tip: "Click to start the local service",
@@ -576,10 +576,12 @@ export const uk: typeof zhCN = {
     sys_bg_atmos_mist: "Blurred top mist",
     sys_motion_level: "Motion",
     sys_motion_level_desc:
-        "Controls the logo orbit and view transitions; always follows the system reduced-motion setting",
-    sys_motion_level_flow10: "Standard (continuous orbit flow)",
-    sys_motion_level_instant: "Only on start / stop",
+        "Controls logo transitions, dial rotation, and view animations; follows system reduced motion",
+    sys_motion_level_flow10: "Standard",
     sys_motion_level_static: "Reduced (static)",
+    sys_pause_dial_on_blur: "Pause dial when unfocused",
+    sys_pause_dial_on_blur_desc:
+        "Pause the home dial rings while another app has focus to reduce overhead. Turn off to keep spinning when visible (always paused when minimized).",
     sys_topbar_status: "Show port and uptime in the topbar",
     sys_topbar_status_desc:
         "Shows the local address and uptime next to the Kiseki icon; when off they stay in the hover tooltip",
@@ -705,10 +707,9 @@ export const uk: typeof zhCN = {
 
     // Navigation shell, timeline polish & appearance options
     sys_nav_layout: "Розташування навігації",
-    sys_nav_layout_desc:
-        "За замовчуванням верхня панель або згортувана бічна панель консолі",
+    sys_nav_layout_desc: "Верхня панель за замовчуванням або згортувана бічна панель",
     sys_nav_layout_topbar: "Верхня панель",
-    sys_nav_layout_console: "Консоль · згортувана",
+    sys_nav_layout_console: "Бічна панель",
     sys_platform_columns: "Колонки платформ",
     sys_platform_columns_desc:
         "За замовчуванням компактний потік у рядку або фіксовані колонки з вирівнюванням за Bangumi / Trakt",
@@ -728,4 +729,30 @@ export const uk: typeof zhCN = {
     ov_today_tick_failed: "Синхронізація не вдалася",
     ov_recent_sync_extra_items: "Доповнено {count} елементів",
     ov_recent_sync_extra_items_one: "Доповнено {count} елемент",
+
+    // Settings IA & unified proxy
+    sub_prefs_appearance: "Зовнішній вигляд",
+    sub_sync_records: "Історія та сповіщення",
+    sub_logs_settings: "Налаштування журналу",
+    pl_playlist: "Плейлист",
+    app_group_theme: "Тема та кольори",
+    app_group_layout: "Навігація та макет",
+    app_group_display: "Дисплей і типографіка",
+    app_group_motion: "Атмосфера та рух",
+    net_proxy_address: "Адреса проксі",
+    net_proxy_address_desc:
+        "Застосовується до HTTP/HTTPS-запитів і mpv. Підтримує http://, https:// або host:port (типово http://); SOCKS5 не підтримується. Порожньо — вимкнути",
+    net_proxy_err_scheme:
+        "Схема {scheme}:// не підтримується — використовуйте http:// або https://",
+    net_proxy_err_invalid:
+        "Некоректна адреса проксі — напр. 127.0.0.1:7890 або http://127.0.0.1:7890",
+    net_proxy_https_notice:
+        "https:// означає TLS до самого проксі-сервера (локальні проксі зазвичай використовують http://), а mpv обмежено підтримує https://-проксі",
+    net_proxy_legacy_split_notice:
+        "Досі діють старі роздільні проксі HTTP/HTTPS; натисніть Enter або «Об'єднати й зберегти»",
+    net_proxy_unify_save: "Об'єднати й зберегти",
+    net_proxy_legacy_single_notice:
+        "Only one legacy proxy field is set: API requests use it only for that protocol, but mpv already uses it for all media (including HTTP and private-network targets, with no bypass). Press Enter or click Unify & Save to apply it to both HTTP and HTTPS",
+    sys_silent_start_disabled_desc:
+        "Спочатку увімкніть автозапуск — тихий запуск діє лише при вході в систему; ручний запуск завжди показує головне вікно",
 };

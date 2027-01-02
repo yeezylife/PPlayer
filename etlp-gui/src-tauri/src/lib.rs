@@ -4,6 +4,7 @@ pub mod backup;
 pub mod commands;
 pub mod config_patch;
 pub mod elevated_fs;
+pub mod webview_memory;
 
 use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -12,17 +13,23 @@ use tauri_plugin_autostart::MacosLauncher;
 
 use commands::GuiState;
 
-const MAIN_WINDOW_LABEL: &str = "main";
+pub(crate) const MAIN_WINDOW_LABEL: &str = "main";
 const WINDOW_TITLE: &str = "Kiseki";
+// Local deviation: the default window stays 1400x900 (with maximized
+// persistence, see `WindowState`); the upstream 680x500 minimum is
+// adopted so the compact layout / frontend min-size scaling works.
 const DEFAULT_WINDOW_WIDTH: f64 = 1400.0;
 const DEFAULT_WINDOW_HEIGHT: f64 = 900.0;
-const MIN_WINDOW_WIDTH: f64 = 900.0;
-const MIN_WINDOW_HEIGHT: f64 = 650.0;
+const MIN_WINDOW_WIDTH: f64 = 680.0;
+const MIN_WINDOW_HEIGHT: f64 = 500.0;
 const UPDATE_DEFER_POLL: std::time::Duration =
     std::time::Duration::from_secs(15);
 pub const CUSTOM_APP_ICON_FILE: &str = "custom-app-icon.png";
 pub const TRAY_ICON_ID: &str = "main";
 const WINDOW_STATE_FILE: &str = "window-state.json";
+const WINDOW_STATE_DEBOUNCE_MS: u64 = 400;
+const WINDOW_STATE_RETRY_DELAY: std::time::Duration =
+    std::time::Duration::from_secs(5);
 pub const SERVER_STATE_FILE: &str = "server-state.json";
 
 #[derive(Debug, serde::Deserialize, serde::Serialize)]
@@ -30,7 +37,9 @@ struct ServerState {
     running: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize,
+)]
 struct WindowState {
     width: u32,
     height: u32,
@@ -43,6 +52,196 @@ struct WindowState {
     /// restore migrates it (see `migrate_legacy_maximized`).
     #[serde(default)]
     maximized: Option<bool>,
+}
+
+#[derive(Default)]
+struct WindowStateBuffer {
+    path: Option<std::path::PathBuf>,
+    pending: Option<WindowState>,
+    last_written: Option<WindowState>,
+    dirty_epoch: u64,
+    /// The pending state has already failed one write attempt, so
+    /// re-recording the identical geometry must schedule a retry
+    /// instead of being deduplicated away forever. Consumed when
+    /// that retry is scheduled; a further failure re-arms it.
+    write_failed: bool,
+}
+
+/// Coalesces, deduplicates, and atomically persists normal window geometry.
+///
+/// Lock order is strictly `disk_lock` -> `inner`. `record` never acquires
+/// `disk_lock`, so UI thread move/resize events stay completely non-blocking.
+#[derive(Default)]
+struct WindowStateSaver {
+    inner: std::sync::Mutex<WindowStateBuffer>,
+    disk_lock: std::sync::Mutex<()>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlushOutcome {
+    Clean,
+    Superseded,
+    Written,
+    /// The pending state is retained and `write_failed` is armed,
+    /// so the next identical-geometry record (or the one delayed
+    /// retry in `schedule_window_state_save`) tries again.
+    Failed,
+}
+
+/// Validate a live *normal* (unmaximized) geometry observation for
+/// persistence. `min_width`/`min_height` are physical-pixel minimums
+/// for the window's current scale factor (local deviation: upstream
+/// compared against fixed 680x500 physical pixels, which at high DPI
+/// would persist a window far below the logical minimum). Maximized
+/// observations never reach here as live bounds — `capture_window_state`
+/// merges them into the last normal bounds instead (see
+/// `merged_window_state`) — so `maximized` is rejected defensively.
+fn filter_valid_window_state(
+    minimized: bool,
+    maximized: bool,
+    width: u32,
+    height: u32,
+    pos: Option<(i32, i32)>,
+    min_width: u32,
+    min_height: u32,
+) -> Option<WindowState> {
+    if minimized || maximized || width < min_width || height < min_height {
+        return None;
+    }
+    // Win32 reports (-32000, -32000) for iconic windows during transitions.
+    if matches!(pos, Some((-32000, -32000))) {
+        return None;
+    }
+    Some(WindowState {
+        width,
+        height,
+        x: pos.map(|(x, _)| x),
+        y: pos.map(|(_, y)| y),
+        maximized: Some(false),
+    })
+}
+
+impl WindowStateSaver {
+    fn set_path(&self, path: std::path::PathBuf) {
+        let mut buf = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        buf.path = Some(path);
+    }
+
+    fn seed(&self, path: std::path::PathBuf, state: WindowState) {
+        let mut buf = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        buf.path = Some(path);
+        buf.last_written = Some(state);
+        buf.pending = None;
+        buf.write_failed = false;
+    }
+
+    /// Latest known state (pending, else last written), if any. A
+    /// maximized observation merges into this instead of re-reading
+    /// the state file on every resize event.
+    fn current(&self) -> Option<WindowState> {
+        let buf = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        buf.pending.or(buf.last_written)
+    }
+
+    /// Record a new valid geometry. Returns `Some(epoch)` when a fresh
+    /// debounced write should be scheduled, or `None` when deduplicated.
+    fn record(
+        &self,
+        path: Option<std::path::PathBuf>,
+        state: WindowState,
+    ) -> Option<u64> {
+        let mut buf = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let path_arrived = path.is_some() && buf.path.is_none();
+        if let Some(p) = path {
+            buf.path = Some(p);
+        }
+        if buf.pending == Some(state) {
+            // Identical geometry is normally deduplicated, but a
+            // pending state whose write already failed (or which
+            // could not be written for lack of a path) must retry:
+            // otherwise it would sit unwritten until the geometry
+            // happens to change or the app exits.
+            if buf.write_failed || path_arrived {
+                buf.write_failed = false;
+                buf.dirty_epoch = buf.dirty_epoch.saturating_add(1);
+                return Some(buf.dirty_epoch);
+            }
+            return None;
+        }
+        if buf.pending.is_none() && buf.last_written == Some(state) {
+            return None;
+        }
+        buf.pending = Some(state);
+        buf.write_failed = false;
+        buf.dirty_epoch = buf.dirty_epoch.saturating_add(1);
+        Some(buf.dirty_epoch)
+    }
+
+    /// Arm the identical-geometry retry after a failed write of
+    /// `epoch`'s pending state. A newer pending state (epoch moved
+    /// on while the write was in flight) already has its own
+    /// scheduled flush, so it is left alone.
+    fn arm_write_retry(&self, epoch: u64) {
+        let mut buf = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if buf.dirty_epoch == epoch && buf.pending.is_some() {
+            buf.write_failed = true;
+        }
+    }
+
+    fn flush_if_epoch(&self, expected_epoch: u64) -> FlushOutcome {
+        self.flush_inner(Some(expected_epoch))
+    }
+
+    fn flush_now(&self) -> FlushOutcome {
+        self.flush_inner(None)
+    }
+
+    fn flush_inner(&self, expected_epoch: Option<u64>) -> FlushOutcome {
+        let _disk_guard =
+            self.disk_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (path, state, epoch) = {
+            let mut buf = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(expected) = expected_epoch
+                && buf.dirty_epoch != expected
+            {
+                return FlushOutcome::Superseded;
+            }
+            let Some(state) = buf.pending else {
+                return FlushOutcome::Clean;
+            };
+            let Some(path) = buf.path.clone() else {
+                return FlushOutcome::Clean;
+            };
+            if buf.last_written == Some(state) {
+                buf.pending = None;
+                buf.write_failed = false;
+                return FlushOutcome::Clean;
+            }
+            (path, state, buf.dirty_epoch)
+        };
+
+        let body = match serde_json::to_string_pretty(&state) {
+            Ok(body) => body,
+            Err(e) => {
+                eprintln!("[kiseki] serialize window state: {e}");
+                self.arm_write_retry(epoch);
+                return FlushOutcome::Failed;
+            }
+        };
+        if let Err(e) = commands::write_file_atomic(&path, &body) {
+            eprintln!("[kiseki] write window state: {e}");
+            self.arm_write_retry(epoch);
+            return FlushOutcome::Failed;
+        }
+
+        let mut buf = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        buf.last_written = Some(state);
+        if buf.dirty_epoch == epoch {
+            buf.pending = None;
+            buf.write_failed = false;
+        }
+        FlushOutcome::Written
+    }
 }
 
 // ── Language helpers ──────────────────────────────────────────────────────────
@@ -854,6 +1053,7 @@ fn dedup_group_to_apply<'a>(
 }
 
 #[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
 fn send_windows_clickable_toast(
     app: &tauri::AppHandle,
     title: &str,
@@ -1129,6 +1329,101 @@ fn play_new_episode_from_toast(
             }));
         }
     });
+}
+
+/// Centralized programmatic application exit (tray quit, updater install).
+/// Flushes any pending valid window geometry and marks `app_exiting` before
+/// calling `app.exit(0)` so `CloseRequested` lets the window close instead
+/// of hiding it to the tray. (Local deviation: no close-to-tray notice
+/// is ever sent; closing hides silently.)
+pub(crate) fn request_app_exit(app: &tauri::AppHandle) {
+    if let Some(saver) = app.try_state::<WindowStateSaver>() {
+        saver.flush_now();
+    }
+    app.state::<GuiState>().mark_app_exiting();
+    app.exit(0);
+}
+
+/// Early config load outcome for startup decisions that must
+/// distinguish a genuinely missing config from one that exists
+/// but could not be loaded. Collapsing both into `None` made a
+/// parse failure (e.g. an explicit `silent_start = false` plus a
+/// typo elsewhere) fall back to the `silent_start = true`
+/// default and launch hidden, with no window to fix the typo in.
+enum EarlyConfig {
+    Loaded(Box<etlp_config::Config>),
+    /// No config file yet: fresh-install defaults may apply.
+    Missing,
+    /// A config exists (or its directory cannot even be
+    /// determined) but loading failed: fail visible.
+    Unavailable,
+}
+
+impl EarlyConfig {
+    fn load() -> Self {
+        let Some(dir) = etlp_server::platform::config_dir() else {
+            return Self::Unavailable;
+        };
+        Self::from_dir(&dir)
+    }
+
+    fn from_dir(dir: &std::path::Path) -> Self {
+        match etlp_config::Config::load_from_dir(dir) {
+            Ok(config) => Self::Loaded(Box::new(config)),
+            Err(etlp_config::ConfigError::NotFound(_)) => {
+                // `NotFound` alone is not proof of absence:
+                // `load_from_dir` also classifies a dangling
+                // `config.toml` symlink as missing (right for
+                // fresh-install materialisation, which seeds
+                // the target), and a dangling config-*directory*
+                // symlink makes the joined path simply not
+                // exist. Either link's target being deleted
+                // means a config the user had — possibly with
+                // `silent_start = false` — so fail visible
+                // instead of hiding on the default, mirroring
+                // the CLI subcommand re-check.
+                match etlp_config::config_absent_without_dangling_link(dir) {
+                    Ok(()) => Self::Missing,
+                    Err(_) => Self::Unavailable,
+                }
+            }
+            Err(_) => Self::Unavailable,
+        }
+    }
+
+    fn config(&self) -> Option<&etlp_config::Config> {
+        match self {
+            Self::Loaded(config) => Some(config),
+            Self::Missing | Self::Unavailable => None,
+        }
+    }
+}
+
+fn resolve_silent_start(
+    initial_config: &EarlyConfig,
+    is_autostart: bool,
+    is_explicit_silent: bool,
+) -> bool {
+    if is_explicit_silent {
+        return true;
+    }
+    if !is_autostart {
+        return false;
+    }
+    match initial_config {
+        // Loaded: the saved value, which is the upstream default
+        // `true` when the key is absent and the explicit value
+        // when present.
+        EarlyConfig::Loaded(config) => config.gui.silent_start,
+        // Genuinely missing config + `--autostart`: the accepted
+        // upstream default hides the window.
+        EarlyConfig::Missing => etlp_config::GuiSection::default().silent_start,
+        // Present but unloadable: never hide. The user needs the
+        // window (and the startup error) to repair the config;
+        // an explicit `silent_start = false` must not be
+        // overridden by a typo elsewhere in the file.
+        EarlyConfig::Unavailable => false,
+    }
 }
 
 /// Show a best-effort system notification. The caller has already decided
@@ -2077,6 +2372,10 @@ fn create_main_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
     .center()
     .visible(false)
     .transparent(false);
+    #[cfg(target_os = "windows")]
+    let builder = builder.additional_browser_args(
+        webview_memory::WINDOWS_ADDITIONAL_BROWSER_ARGS,
+    );
     #[cfg(target_os = "macos")]
     let builder = builder
         .title_bar_style(tauri::TitleBarStyle::Overlay)
@@ -2095,6 +2394,25 @@ fn create_main_window(app: &tauri::AppHandle) -> Option<tauri::WebviewWindow> {
 }
 
 fn prepare_main_window(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
+    let generation = webview_memory::on_window_created(window);
+    // Bind destruction to this window instance: the handler
+    // captures its generation, so a late `Destroyed` from a
+    // lightweight-destroyed window cannot clear the successor
+    // window's memory-target bookkeeping or ready flag (the
+    // global handler below deliberately does not handle
+    // `Destroyed` for the same reason).
+    let app_handle = app.clone();
+    window.on_window_event(move |event| {
+        if matches!(event, WindowEvent::Destroyed)
+            && webview_memory::on_window_destroyed(generation)
+        {
+            app_handle.state::<GuiState>().mark_main_window_not_ready();
+            // The WebView is gone, but the Trakt device-auth poll
+            // (if any) intentionally keeps running in the
+            // background until it completes, expires, or is
+            // explicitly cancelled.
+        }
+    });
     restore_window_state(app, window);
     apply_window_frame(window);
     #[cfg(target_os = "windows")]
@@ -2145,7 +2463,7 @@ fn create_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 });
             }
             "about" => show_about_modal(app),
-            "quit" => app.exit(0),
+            "quit" => request_app_exit(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -2185,6 +2503,7 @@ fn show_main_window(app: &tauri::AppHandle) -> bool {
         let _ = w.show();
         let _ = w.set_focus();
         emit_window_visibility(app, true);
+        webview_memory::on_window_shown(app);
         true
     } else {
         // Creation failed and the pending lightweight timer was cancelled
@@ -2366,8 +2685,8 @@ fn centered_default_bounds(
 /// `MIN_WINDOW_*` constants are logical pixels (as passed to
 /// `min_inner_size`); persisted bounds are physical, so comparisons must
 /// scale first. Rounded down: the OS may enforce a physical minimum one
-/// pixel below the exact product (650 * 1.25 = 812.5, OS minimum 812),
-/// and persist must not reject that legitimate smallest window; on
+/// pixel below the exact product at fractional scale factors, and
+/// persist must not reject that legitimate smallest window; on
 /// restore the OS clamps back up to the logical minimum anyway.
 /// Invalid scale factors fall back to 100%. A tiny but valid positive
 /// scale must still yield at least 1px per dimension, or a 0x0 window
@@ -2451,8 +2770,9 @@ fn primary_default_bounds(window: &tauri::WebviewWindow) -> WindowState {
 }
 
 fn restore_window_state(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
-    let mut state = read_window_state(app)
-        .unwrap_or_else(|| primary_default_bounds(window));
+    let saved_state = read_window_state(app);
+    let mut state =
+        saved_state.unwrap_or_else(|| primary_default_bounds(window));
 
     // Target the monitor holding the saved top-left corner, else the
     // primary monitor. Recorded residuals: a window deliberately spanning
@@ -2503,6 +2823,22 @@ fn restore_window_state(app: &tauri::AppHandle, window: &tauri::WebviewWindow) {
         ) {
             state = migrated;
             write_window_state(app, &state);
+        }
+    }
+
+    // Seed the debounced saver (upstream) with what is actually on
+    // disk — the migrated state when migration just wrote it back —
+    // so its dedupe never suppresses the first real change. With no
+    // readable state file only the path is set: seeding the centered
+    // defaults as "last written" could dedupe away the first genuine
+    // write of identical geometry.
+    if let (Some(path), Some(saver)) =
+        (window_state_path(app), app.try_state::<WindowStateSaver>())
+    {
+        if saved_state.is_some() {
+            saver.seed(path, state);
+        } else {
+            saver.set_path(path);
         }
     }
 
@@ -2628,47 +2964,116 @@ fn merged_window_state(
     })
 }
 
-fn persist_window_state(window: &tauri::Window) {
-    // The window is created hidden and restore_window_state resizes/moves
-    // it before first show; those Resized/Moved events must not overwrite
-    // the saved state with builder defaults. Only user-visible geometry
-    // is worth persisting. Minimized windows report degenerate geometry
-    // (e.g. position -32000 on Windows) and are likewise skipped.
+/// Capture the window's current geometry for persistence, if it is
+/// worth persisting. The window is created hidden and
+/// `restore_window_state` resizes/moves it before first show; those
+/// Resized/Moved events must not overwrite the saved state with
+/// builder defaults, so only user-visible geometry counts.
+/// Minimized windows report degenerate geometry (e.g. position
+/// -32000 on Windows) and are likewise skipped. While maximized,
+/// the live bounds are the full screen: only the flag flips and
+/// the last normal bounds (from the saver, else disk, else centered
+/// defaults) survive — see `merged_window_state`.
+fn capture_valid_window_state(window: &tauri::Window) -> Option<WindowState> {
     if !window.is_visible().unwrap_or(false)
         || window.is_minimized().unwrap_or(false)
     {
-        return;
+        return None;
     }
-    let Ok(size) = window.inner_size() else {
-        return;
-    };
+    let size = window.inner_size().ok()?;
     let maximized = window.is_maximized().unwrap_or(false);
     let position = window.outer_position().ok();
-    let existing = if maximized {
-        read_window_state(window.app_handle())
-    } else {
-        None
-    };
     let (min_width, min_height) =
         physical_min_size(window.scale_factor().unwrap_or(1.0));
-    let Some(state) = merged_window_state(
-        existing,
-        || {
-            default_bounds_from_monitor(
-                window.primary_monitor().ok().flatten().as_ref(),
-            )
-        },
+    if maximized {
+        let app = window.app_handle();
+        let existing = app
+            .try_state::<WindowStateSaver>()
+            .and_then(|saver| saver.current())
+            .or_else(|| read_window_state(app));
+        return merged_window_state(
+            existing,
+            || {
+                default_bounds_from_monitor(
+                    window.primary_monitor().ok().flatten().as_ref(),
+                )
+            },
+            size.width,
+            size.height,
+            position.map(|p| p.x),
+            position.map(|p| p.y),
+            true,
+            min_width,
+            min_height,
+        );
+    }
+    filter_valid_window_state(
+        false,
+        false,
         size.width,
         size.height,
-        position.map(|p| p.x),
-        position.map(|p| p.y),
-        maximized,
+        position.map(|p| (p.x, p.y)),
         min_width,
         min_height,
-    ) else {
+    )
+}
+
+fn schedule_window_state_save(window: &tauri::Window) {
+    let app = window.app_handle();
+    let Some(state) = capture_valid_window_state(window) else {
         return;
     };
-    write_window_state(window.app_handle(), &state);
+    let Some(saver) = app.try_state::<WindowStateSaver>() else {
+        return;
+    };
+    let path = window_state_path(app);
+    let Some(epoch) = saver.record(path, state) else {
+        return;
+    };
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(
+            WINDOW_STATE_DEBOUNCE_MS,
+        ))
+        .await;
+        let flush_app = app_handle.clone();
+        let outcome = tauri::async_runtime::spawn_blocking(move || {
+            flush_app
+                .try_state::<WindowStateSaver>()
+                .map(|saver| saver.flush_if_epoch(epoch))
+        })
+        .await
+        .ok()
+        .flatten();
+        if outcome == Some(FlushOutcome::Failed) {
+            // One delayed retry for a transient failure (locked
+            // file, briefly unavailable data dir) even if the
+            // geometry never changes again. Bounded to a single
+            // retry: a persistent failure re-arms `write_failed`,
+            // so the next identical-geometry record or the exit
+            // flush retries instead of a hot loop here. The epoch
+            // is unchanged by a failed flush, and a newer record
+            // supersedes this retry via its own epoch.
+            tokio::time::sleep(WINDOW_STATE_RETRY_DELAY).await;
+            drop(tauri::async_runtime::spawn_blocking(move || {
+                if let Some(saver) = app_handle.try_state::<WindowStateSaver>()
+                {
+                    saver.flush_if_epoch(epoch);
+                }
+            }));
+        }
+    });
+}
+
+fn flush_window_state_now(window: &tauri::Window) {
+    let app = window.app_handle();
+    let Some(saver) = app.try_state::<WindowStateSaver>() else {
+        return;
+    };
+    if let Some(state) = capture_valid_window_state(window) {
+        let _ = saver.record(window_state_path(app), state);
+    }
+    saver.flush_now();
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -2876,12 +3281,14 @@ pub fn run() {
     let log_file = log_dir.join(commands::APP_LOG_FILE);
 
     // Read the config early so we can honour dev.log_level from the very first
-    // log line and decide whether to start hidden.  Failures are silently
-    // ignored here — the server will re-read and report the error on startup.
-    let initial_config = etlp_server::platform::config_dir()
-        .and_then(|d| etlp_config::Config::load_from_dir(&d).ok());
+    // log line and decide whether to start hidden. The outcome stays
+    // three-state (`EarlyConfig`): only a genuinely missing config may
+    // take fresh-install defaults such as silent autostart; a present
+    // but unloadable config fails visible (the server re-reads and
+    // reports the error on startup).
+    let initial_config = EarlyConfig::load();
     let initial_log_level = initial_config
-        .as_ref()
+        .config()
         .map(|c| c.dev.log_level.clone())
         .unwrap_or_else(|| "info".to_owned());
     // Silent start: when enabled, launch straight to the tray without showing
@@ -2895,22 +3302,18 @@ pub fn run() {
             || a == "--minimized"
             || a == "--hidden"
     });
-    let silent_start_pref = initial_config
-        .as_ref()
-        .map(|c| c.gui.silent_start)
-        .unwrap_or(false);
     let silent_start =
-        is_explicit_silent || (is_autostart && silent_start_pref);
+        resolve_silent_start(&initial_config, is_autostart, is_explicit_silent);
     // Saved launch-at-login preference; reconciled against the OS in `setup` so
     // the persisted value stays the source of truth even if the registration
     // drifted (e.g. the macOS backend that cannot read its own state back).
     let want_autostart = initial_config
-        .as_ref()
+        .config()
         .map(|c| c.gui.autostart)
         .unwrap_or(false);
 
     let rotation = initial_config
-        .as_ref()
+        .config()
         .map(|c| {
             etlp_logging::LogRotation::from_mb(
                 c.dev.log_max_size_mb,
@@ -2919,11 +3322,11 @@ pub fn run() {
         })
         .unwrap_or_default();
     let initial_mix_log = initial_config
-        .as_ref()
+        .config()
         .map(|c| c.dev.mix_log)
         .unwrap_or(true);
     let masker = etlp_logging::Masker::new(initial_mix_log);
-    if let Some(cfg) = initial_config.as_ref() {
+    if let Some(cfg) = initial_config.config() {
         masker.set_users(&[&cfg.bangumi.username, &cfg.trakt.user_name]);
     }
     let log_handle = etlp_logging::init(
@@ -2946,7 +3349,7 @@ pub fn run() {
             *lf = log_file;
         }
         if let Ok(mut h) = s.log_handle.lock() {
-            *h = log_handle;
+            *h = log_handle.map(std::sync::Arc::new);
         }
         // Recent-sync history was seeded from the JSONL store in
         // `GuiState::default`, before the window mounts.
@@ -2969,6 +3372,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .manage(gui_state)
+        .manage(WindowStateSaver::default())
         .setup(move |app| {
             // Migrate the legacy AppleScript launch-at-login backend to
             // LaunchAgent (best-effort, runs once). LaunchAgent reports its own
@@ -3140,6 +3544,11 @@ pub fn run() {
             // ── Tray icon ──────────────────────────────────────────────────────
             create_tray(app.handle())?;
 
+            // Periodic WebView2 memory-target reevaluation (1 s, Windows
+            // only) so the focused-idle threshold triggers without a
+            // frontend timer.
+            webview_memory::spawn_monitor(app.handle().clone());
+
             // No static main window: on silent start the app lives in the
             // tray with zero WebView processes until the user opens the UI
             // (lightweight destroy then removes the tray as before).
@@ -3197,6 +3606,7 @@ pub fn run() {
             commands::start_window_drag,
             commands::get_config,
             commands::update_config_field,
+            commands::update_proxy_url,
             commands::reload_config,
             commands::open_config_folder,
             commands::edit_config,
@@ -3249,11 +3659,12 @@ pub fn run() {
             commands::switch_trakt_to_builtin,
             commands::build_sync_diagnostic_markdown,
             set_window_visual_style,
+            webview_memory::report_ui_activity,
         ])
         .on_window_event(|window, event| {
             match event {
                 WindowEvent::Resized(_) => {
-                    persist_window_state(window);
+                    schedule_window_state_save(window);
                     // Minimize/restore also arrive as Resized; notify the
                     // frontend only on an actual minimized-state change.
                     let minimized = window.is_minimized().unwrap_or(false);
@@ -3270,32 +3681,44 @@ pub fn run() {
 
                 WindowEvent::Moved(_)
                 | WindowEvent::ScaleFactorChanged { .. } => {
-                    persist_window_state(window);
+                    schedule_window_state_save(window);
                 }
 
                 WindowEvent::CloseRequested { api, .. } => {
-                    // Closing the window only hides it — the app keeps running
-                    // in the tray. Drop the dock icon too so the dock stays in
-                    // sync with the window; it is restored whenever the window
-                    // is shown again.
-                    persist_window_state(window);
+                    let app_handle = window.app_handle();
+                    let state = app_handle.state::<GuiState>();
+                    if state.is_app_exiting() {
+                        // Programmatic quit or update installer exit:
+                        // flush any cached valid geometry and let the
+                        // window close without hiding to the tray.
+                        flush_window_state_now(window);
+                        return;
+                    }
+                    // Closing the window only hides it — the app keeps
+                    // running in the tray, silently (local deviation:
+                    // no close-to-tray notice). Drop the dock icon too
+                    // so the dock stays in sync with the window; it is
+                    // restored whenever the window is shown again.
+                    // Lightweight mode later destroys the hidden
+                    // WebView and tray (see `schedule_lightweight`).
+                    flush_window_state_now(window);
                     let _ = window.hide();
-                    emit_window_visibility(window.app_handle(), false);
-                    set_dock_visible(window.app_handle(), false);
-                    schedule_lightweight(window.app_handle());
+                    emit_window_visibility(app_handle, false);
+                    webview_memory::on_window_hidden(app_handle);
+                    set_dock_visible(app_handle, false);
                     // Hiding the window must not abort an in-flight Trakt
                     // device-code login: the background poll continues until
                     // authorized, expired, or explicitly cancelled.
                     api.prevent_close();
+                    schedule_lightweight(app_handle);
                 }
 
-                WindowEvent::Destroyed => {
-                    let state = window.app_handle().state::<GuiState>();
-                    state.mark_main_window_not_ready();
-                    // The WebView is gone, but the Trakt device-auth poll (if
-                    // any) intentionally keeps running in the background until
-                    // it completes, expires, or is explicitly cancelled.
-                }
+                // `Destroyed` is handled by the per-window handler
+                // registered in `prepare_main_window`, bound to
+                // that window's generation; handling it here too
+                // would let a replaced window's late event clear
+                // its successor's state.
+                WindowEvent::Destroyed => {}
 
                 _ => {}
             }
@@ -3469,9 +3892,9 @@ mod window_state_tests {
     #[test]
     fn physical_minimum_rejects_below_logical_minimum_at_high_dpi() {
         // 150% scaling: 1000 physical px is only ~667 logical, below the
-        // 900 logical minimum, so it must not be persisted as normal.
+        // 680 logical minimum, so it must not be persisted as normal.
         let (min_width, min_height) = physical_min_size(1.5);
-        assert_eq!((min_width, min_height), (1350, 975));
+        assert_eq!((min_width, min_height), (1020, 750));
         assert!(
             merged_window_state(
                 None,
@@ -3491,11 +3914,9 @@ mod window_state_tests {
     #[test]
     fn physical_min_size_invalid_scale_falls_back_to_100_percent() {
         for scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            assert_eq!(physical_min_size(scale), (900, 650), "scale {scale}");
+            assert_eq!(physical_min_size(scale), (680, 500), "scale {scale}");
         }
-        // Rounded down so the OS-enforced physical minimum (812 at
-        // 125%) is never rejected by persist.
-        assert_eq!(physical_min_size(1.25), (1125, 812));
+        assert_eq!(physical_min_size(1.25), (850, 625));
         // A tiny but valid positive scale floors to 0; the minimum
         // must stay at least 1px so 0x0 never passes the gate.
         assert_eq!(physical_min_size(0.0001), (1, 1));
@@ -4162,5 +4583,376 @@ mod autostart_migration_tests {
         for sym in ['✓', '✗', '✕', '⚠'] {
             assert!(!xml.contains(sym));
         }
+    }
+
+    #[test]
+    fn resolve_silent_start_defaults_true_on_missing_config_with_autostart() {
+        use super::EarlyConfig;
+        // Missing config + --autostart follows GuiSection::default().silent_start (true).
+        assert!(super::resolve_silent_start(
+            &EarlyConfig::Missing,
+            true,
+            false
+        ));
+        // Missing config + manual launch always shows the main window.
+        assert!(!super::resolve_silent_start(
+            &EarlyConfig::Missing,
+            false,
+            false
+        ));
+        // Explicit --silent always starts hidden.
+        assert!(super::resolve_silent_start(
+            &EarlyConfig::Missing,
+            false,
+            true
+        ));
+
+        // Explicit silent_start = false disables autostart hiding.
+        let mut cfg = etlp_config::Config::with_defaults(
+            std::path::PathBuf::from("config.toml"),
+        );
+        cfg.gui.silent_start = false;
+        assert!(!super::resolve_silent_start(
+            &EarlyConfig::Loaded(Box::new(cfg.clone())),
+            true,
+            false
+        ));
+        // Explicit silent_start = true hides only with --autostart (not manual launch).
+        cfg.gui.silent_start = true;
+        assert!(super::resolve_silent_start(
+            &EarlyConfig::Loaded(Box::new(cfg.clone())),
+            true,
+            false
+        ));
+        assert!(!super::resolve_silent_start(
+            &EarlyConfig::Loaded(Box::new(cfg)),
+            false,
+            false
+        ));
+
+        // Present but unloadable config fails visible even on
+        // --autostart: the default must not override an explicit
+        // `silent_start = false` hiding behind a typo elsewhere.
+        assert!(!super::resolve_silent_start(
+            &EarlyConfig::Unavailable,
+            true,
+            false
+        ));
+        // An explicit --silent flag still wins over the failure.
+        assert!(super::resolve_silent_start(
+            &EarlyConfig::Unavailable,
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn early_config_distinguishes_missing_from_load_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::EarlyConfig;
+        let dir = tempfile::tempdir()?;
+
+        // Genuinely missing: fresh-install defaults may apply.
+        let missing = EarlyConfig::from_dir(dir.path());
+        assert!(matches!(missing, EarlyConfig::Missing));
+        assert!(super::resolve_silent_start(&missing, true, false));
+
+        // Explicit silent_start = false plus a typo elsewhere:
+        // the load fails, and startup must show the window.
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[gui]\nsilent_start = false\n[dev]\nlog_level = 42\n",
+        )?;
+        let broken = EarlyConfig::from_dir(dir.path());
+        assert!(matches!(broken, EarlyConfig::Unavailable));
+        assert!(!super::resolve_silent_start(&broken, true, false));
+
+        // Missing key in a loadable config: upstream default true.
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[gui]\ncheck_update = true\n",
+        )?;
+        let loaded = EarlyConfig::from_dir(dir.path());
+        assert!(matches!(loaded, EarlyConfig::Loaded(_)));
+        assert!(super::resolve_silent_start(&loaded, true, false));
+
+        // Dangling config symlink (dotfiles target deleted):
+        // `load_from_dir` calls it missing for materialisation,
+        // but startup must fail visible, not hide on the
+        // `silent_start = true` default.
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir()?;
+            std::os::unix::fs::symlink(
+                "deleted-target.toml",
+                dir.path().join("config.toml"),
+            )?;
+            let dangling = EarlyConfig::from_dir(dir.path());
+            assert!(matches!(dangling, EarlyConfig::Unavailable));
+            assert!(!super::resolve_silent_start(&dangling, true, false));
+
+            // Dangling config-directory symlink: the joined
+            // config path does not exist, but the directory the
+            // user had is gone, not never-existed — same
+            // fail-visible outcome.
+            let dir = tempfile::tempdir()?;
+            let link = dir.path().join("link-dir");
+            std::os::unix::fs::symlink(dir.path().join("gone"), &link)?;
+            let dangling_dir = EarlyConfig::from_dir(&link);
+            assert!(matches!(dangling_dir, EarlyConfig::Unavailable));
+            assert!(!super::resolve_silent_start(
+                &dangling_dir,
+                true,
+                false
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn window_state_saver_deduplicates_and_debounces()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("window-state.json");
+        let saver = super::WindowStateSaver::default();
+        let s1 = super::WindowState {
+            width: 1120,
+            height: 700,
+            x: Some(100),
+            y: Some(80),
+            maximized: Some(false),
+        };
+        let s2 = super::WindowState {
+            width: 1280,
+            height: 820,
+            x: Some(140),
+            y: Some(120),
+            maximized: Some(false),
+        };
+
+        let ep1 = saver.record(Some(path.clone()), s1);
+        assert!(ep1.is_some());
+        // Identical geometry is deduplicated.
+        assert_eq!(saver.record(None, s1), None);
+
+        let ep2 = saver.record(None, s2);
+        assert!(ep2.is_some());
+        let (Some(ep1), Some(ep2)) = (ep1, ep2) else {
+            return Err("expected epochs".into());
+        };
+        assert_ne!(ep1, ep2);
+
+        // Stale debounce tick is superseded and writes nothing.
+        assert_eq!(saver.flush_if_epoch(ep1), super::FlushOutcome::Superseded);
+        assert!(!path.exists());
+
+        // Latest debounce tick writes atomically.
+        assert_eq!(saver.flush_if_epoch(ep2), super::FlushOutcome::Written);
+        let written: super::WindowState =
+            serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+        assert_eq!(written, s2);
+        assert_eq!(saver.flush_if_epoch(ep2), super::FlushOutcome::Clean);
+        Ok(())
+    }
+
+    #[test]
+    fn window_state_saver_filters_invalid_and_flushes_last_valid_on_exit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert!(
+            super::filter_valid_window_state(
+                true,
+                false,
+                1200,
+                800,
+                Some((10, 10)),
+                680,
+                500
+            )
+            .is_none()
+        );
+        assert!(
+            super::filter_valid_window_state(
+                false,
+                true,
+                1920,
+                1080,
+                Some((0, 0)),
+                680,
+                500
+            )
+            .is_none()
+        );
+        assert!(
+            super::filter_valid_window_state(
+                false,
+                false,
+                640,
+                480,
+                Some((10, 10)),
+                680,
+                500
+            )
+            .is_none()
+        );
+        assert!(
+            super::filter_valid_window_state(
+                false,
+                false,
+                680,
+                500,
+                Some((10, 10)),
+                680,
+                500
+            )
+            .is_some()
+        );
+        assert!(
+            super::filter_valid_window_state(
+                false,
+                false,
+                1200,
+                800,
+                Some((-32000, -32000)),
+                680,
+                500
+            )
+            .is_none()
+        );
+
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("window-state.json");
+        let saver = super::WindowStateSaver::default();
+        let valid = super::WindowState {
+            width: 1180,
+            height: 760,
+            x: Some(40),
+            y: Some(60),
+            maximized: Some(false),
+        };
+        assert!(saver.record(Some(path.clone()), valid).is_some());
+        // Simulate minimize / maximize event after move: must not
+        // overwrite cache. (Production capture merges a maximized
+        // observation into the last normal bounds instead of passing
+        // its live full-screen bounds through this filter.)
+        if let Some(bad) = super::filter_valid_window_state(
+            true,
+            false,
+            160,
+            28,
+            Some((-32000, -32000)),
+            680,
+            500,
+        ) {
+            let _ = saver.record(None, bad);
+        }
+        if let Some(bad) = super::filter_valid_window_state(
+            false,
+            true,
+            1920,
+            1080,
+            Some((0, 0)),
+            680,
+            500,
+        ) {
+            let _ = saver.record(None, bad);
+        }
+
+        // Exit flush still lands the last valid normal geometry.
+        assert_eq!(saver.flush_now(), super::FlushOutcome::Written);
+        let written: super::WindowState =
+            serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+        assert_eq!(written, valid);
+        Ok(())
+    }
+
+    #[test]
+    fn window_state_saver_retries_same_geometry_after_write_failure()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        // Parent path is a regular file, so creating the state
+        // file's directory (and thus the write) fails.
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x")?;
+        let path = blocker.join("window-state.json");
+        let saver = super::WindowStateSaver::default();
+        let state = super::WindowState {
+            width: 1120,
+            height: 700,
+            x: Some(100),
+            y: Some(80),
+            maximized: Some(false),
+        };
+
+        let epoch = saver
+            .record(Some(path.clone()), state)
+            .ok_or("first record must schedule")?;
+        // Identical geometry before any attempt stays deduplicated.
+        assert_eq!(saver.record(None, state), None);
+        assert_eq!(saver.flush_if_epoch(epoch), super::FlushOutcome::Failed);
+        assert!(!path.exists());
+
+        // The failure is repaired; re-recording the *same*
+        // geometry must schedule a retry instead of deduping.
+        std::fs::remove_file(&blocker)?;
+        let retry_epoch = saver
+            .record(None, state)
+            .ok_or("same geometry after failure must retry")?;
+        assert_ne!(retry_epoch, epoch);
+        // The retry is consumed: a further identical record while
+        // it is merely pending does not schedule another.
+        assert_eq!(saver.record(None, state), None);
+        assert_eq!(
+            saver.flush_if_epoch(retry_epoch),
+            super::FlushOutcome::Written
+        );
+        let written: super::WindowState =
+            serde_json::from_str(&std::fs::read_to_string(&path)?)?;
+        assert_eq!(written, state);
+        Ok(())
+    }
+
+    #[test]
+    fn window_state_saver_concurrent_flushes_stay_atomic_and_valid()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("window-state.json");
+        let saver = std::sync::Arc::new(super::WindowStateSaver::default());
+        saver.set_path(path.clone());
+
+        let mut handles = Vec::new();
+        for t in 0..6u32 {
+            let saver_c = std::sync::Arc::clone(&saver);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..12u32 {
+                    let s = super::WindowState {
+                        width: 1000 + t * 10 + i,
+                        height: 700 + i,
+                        x: Some((t * 20) as i32),
+                        y: Some((i * 5) as i32),
+                        maximized: Some(false),
+                    };
+                    let _ = saver_c.record(None, s);
+                    let _ = saver_c.flush_now();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().map_err(|_| "worker thread panicked")?;
+        }
+        let final_state = super::WindowState {
+            width: 1333,
+            height: 777,
+            x: Some(55),
+            y: Some(66),
+            maximized: Some(false),
+        };
+        let _ = saver.record(None, final_state);
+        assert_eq!(saver.flush_now(), super::FlushOutcome::Written);
+
+        let body = std::fs::read_to_string(&path)?;
+        let parsed: super::WindowState = serde_json::from_str(&body)?;
+        assert_eq!(parsed, final_state);
+        assert!(!path.with_file_name("window-state.json.tmp").exists());
+        Ok(())
     }
 }

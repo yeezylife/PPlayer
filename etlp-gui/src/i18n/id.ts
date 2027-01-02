@@ -183,7 +183,7 @@ export const id: typeof zhCN = {
     sys_autostart_desc: "Jalankan aplikasi secara otomatis saat login sistem",
     sys_silent_start: "Startup Senyap",
     sys_silent_start_desc:
-        "Mulai tersembunyi di system tray tanpa menampilkan jendela utama (lebih senyap dengan startup saat login)",
+        "Mulai tersembunyi di tray hanya saat login otomatis; peluncuran manual tetap menampilkan jendela utama",
     sys_service: "Local Service",
     sys_listen_port: "Listen Port",
     sys_listen_port_desc:
@@ -551,13 +551,13 @@ export const id: typeof zhCN = {
     nav_top_logs: "Logs",
     nav_top_prefs: "Prefs",
     sub_player: "Player",
-    sub_version_prefer: "Version & Subtitles",
+    sub_version_prefer: "Versi & Subtitel",
     sub_bangumi: "Bangumi",
     sub_trakt: "Trakt",
     sub_logs_app: "Kiseki Log",
     sub_logs_mpv: "mpv Log",
-    sub_prefs_system: "System & Appearance",
-    sub_prefs_network: "Network & Paths",
+    sub_prefs_system: "Sistem",
+    sub_prefs_network: "Jaringan & Unduhan",
     sub_prefs_config: "Config File",
     topbar_brand_running_tip: "Click to stop the local service ({addr} · up {uptime})",
     topbar_brand_stopped_tip: "Click to start the local service",
@@ -573,10 +573,12 @@ export const id: typeof zhCN = {
     sys_bg_atmos_mist: "Blurred top mist",
     sys_motion_level: "Motion",
     sys_motion_level_desc:
-        "Controls the logo orbit and view transitions; always follows the system reduced-motion setting",
-    sys_motion_level_flow10: "Standard (continuous orbit flow)",
-    sys_motion_level_instant: "Only on start / stop",
+        "Controls logo transitions, dial rotation, and view animations; follows system reduced motion",
+    sys_motion_level_flow10: "Standard",
     sys_motion_level_static: "Reduced (static)",
+    sys_pause_dial_on_blur: "Pause dial when unfocused",
+    sys_pause_dial_on_blur_desc:
+        "Pause the home dial rings while another app has focus to reduce overhead. Turn off to keep spinning when visible (always paused when minimized).",
     sys_topbar_status: "Show port and uptime in the topbar",
     sys_topbar_status_desc:
         "Shows the local address and uptime next to the Kiseki icon; when off they stay in the hover tooltip",
@@ -703,9 +705,9 @@ export const id: typeof zhCN = {
     // Navigation shell, timeline polish & appearance options
     sys_nav_layout: "Tata Letak Navigasi",
     sys_nav_layout_desc:
-        "Bilah atas secara bawaan, atau bilah samping konsol yang dapat diciutkan",
+        "Gunakan bilah atas secara default, atau beralih ke bilah samping yang dapat diciutkan",
     sys_nav_layout_topbar: "Bilah atas",
-    sys_nav_layout_console: "Konsol · dapat diciutkan",
+    sys_nav_layout_console: "Bilah samping",
     sys_platform_columns: "Kolom Platform",
     sys_platform_columns_desc:
         "Alur sebaris ringkas secara bawaan, atau kolom tetap sejajar menurut Bangumi / Trakt",
@@ -725,4 +727,30 @@ export const id: typeof zhCN = {
     ov_today_tick_failed: "Sinkronisasi gagal",
     ov_recent_sync_extra_items: "Diisi ulang {count} item",
     ov_recent_sync_extra_items_one: "Diisi ulang {count} item",
+
+    // Settings IA & unified proxy
+    sub_prefs_appearance: "Tampilan",
+    sub_sync_records: "Riwayat & Notifikasi",
+    sub_logs_settings: "Pengaturan Log",
+    pl_playlist: "Daftar Putar",
+    app_group_theme: "Tema & Warna",
+    app_group_layout: "Navigasi & Tata Letak",
+    app_group_display: "Tampilan & Tipografi",
+    app_group_motion: "Atmosfer & Gerakan",
+    net_proxy_address: "Alamat Proxy",
+    net_proxy_address_desc:
+        "Berlaku untuk permintaan HTTP/HTTPS dan mpv. Mendukung http://, https://, atau host:port (default http://); SOCKS5 belum didukung. Kosongkan untuk menonaktifkan",
+    net_proxy_err_scheme:
+        "Skema proxy {scheme}:// tidak didukung — gunakan http:// atau https://",
+    net_proxy_err_invalid:
+        "Format alamat proxy tidak valid — masukkan mis. 127.0.0.1:7890 atau http://127.0.0.1:7890",
+    net_proxy_https_notice:
+        "https:// terhubung via TLS ke server proxy itu sendiri (proxy lokal biasanya memakai http://), dan dukungan mpv untuk proxy https:// terbatas",
+    net_proxy_legacy_split_notice:
+        "Konfigurasi proxy HTTP/HTTPS terpisah versi lama masih aktif; tekan Enter atau klik Gabungkan & Simpan",
+    net_proxy_unify_save: "Gabungkan & Simpan",
+    net_proxy_legacy_single_notice:
+        "Only one legacy proxy field is set: API requests use it only for that protocol, but mpv already uses it for all media (including HTTP and private-network targets, with no bypass). Press Enter or click Unify & Save to apply it to both HTTP and HTTPS",
+    sys_silent_start_disabled_desc:
+        "Aktifkan mulai otomatis terlebih dahulu — mulai senyap hanya berlaku saat login; peluncuran manual tetap menampilkan jendela utama",
 };

@@ -174,7 +174,7 @@ export const zhTW: typeof zhCN = {
     sys_autostart: "開機自動啟動",
     sys_autostart_desc: "登入後自動啟動應用",
     sys_silent_start: "靜默啟動",
-    sys_silent_start_desc: "啟動時不彈出主視窗，僅在系統匣執行（搭配開機自動啟動更安靜）",
+    sys_silent_start_desc: "僅在開機自動啟動時隱藏至系統匣執行，手動啟動仍會顯示主視窗",
     sys_service: "本機服務",
     sys_listen_port: "監聽連接埠",
     sys_listen_port_desc:
@@ -221,11 +221,11 @@ export const zhTW: typeof zhCN = {
     sys_trakt_id: "應用程式 ID",
     sys_trakt_id_desc:
         "可選：留空預設使用 Kiseki 內建登入；僅在使用自建 Trakt 應用程式時填寫",
-    sys_trakt_id_placeholder: "可選：自建 Trakt 應用程式的 Client ID",
+    sys_trakt_id_placeholder: "Client ID（可選）",
     sys_trakt_secret: "應用程式密鑰",
     sys_trakt_secret_desc:
         "可選：使用自訂 Trakt 機密應用程式時填寫；留空走無金鑰裝置碼登入",
-    sys_trakt_secret_placeholder: "可選：自建應用程式的 Client Secret",
+    sys_trakt_secret_placeholder: "Client Secret（可選）",
     sys_trakt_host: "啟用網域",
     sys_trakt_host_desc:
         "逗號分隔的網域關鍵字，符合任一項即啟用同步；留空則不匹配任何伺服器。",
@@ -514,13 +514,13 @@ export const zhTW: typeof zhCN = {
     nav_top_logs: "日誌",
     nav_top_prefs: "偏好",
     sub_player: "播放器",
-    sub_version_prefer: "版本與字幕偏好",
+    sub_version_prefer: "版本與字幕",
     sub_bangumi: "Bangumi",
     sub_trakt: "Trakt",
     sub_logs_app: "Kiseki 日誌",
     sub_logs_mpv: "mpv 日誌",
-    sub_prefs_system: "系統與外觀",
-    sub_prefs_network: "網路與路徑",
+    sub_prefs_system: "系統",
+    sub_prefs_network: "網路與下載",
     sub_prefs_config: "設定檔",
     topbar_brand_running_tip: "點擊停止本機服務（{addr} · 已執行 {uptime}）",
     topbar_brand_stopped_tip: "點擊啟動本機服務",
@@ -535,10 +535,12 @@ export const zhTW: typeof zhCN = {
     sys_bg_atmos_corners: "雙角極淡霧面",
     sys_bg_atmos_mist: "頂部模糊微霧",
     sys_motion_level: "動態效果",
-    sys_motion_level_desc: "控制 Logo 柔和軌道與轉場動效，自動遵循系統減弱動態設定",
-    sys_motion_level_flow10: "標準（含整軌旋流）",
-    sys_motion_level_instant: "僅啟停瞬間",
+    sys_motion_level_desc: "控制 Logo 啟停流光、儀盤與轉場動效，自動遵循系統減弱動態設定",
+    sys_motion_level_flow10: "標準",
     sys_motion_level_static: "減弱動效（靜態）",
+    sys_pause_dial_on_blur: "視窗失焦時暫停儀盤",
+    sys_pause_dial_on_blur_desc:
+        "切換至其他應用程式時暫停首頁雙環旋轉以降低負擔；關閉後可見失焦視窗會繼續旋轉（最小化始終暫停）",
     sys_topbar_status: "頂欄顯示埠與執行時間",
     sys_topbar_status_desc:
         "開啟後在 Kiseki 圖示旁顯示本機位址與執行時間；關閉時仍可在懸停提示中查看",
@@ -656,9 +658,9 @@ export const zhTW: typeof zhCN = {
 
     // Navigation shell, timeline polish & appearance options
     sys_nav_layout: "導覽形態",
-    sys_nav_layout_desc: "預設使用頂欄，或切換為可收起的儀表側欄",
+    sys_nav_layout_desc: "預設使用頂欄，或切換為可收合的側欄",
     sys_nav_layout_topbar: "頂欄",
-    sys_nav_layout_console: "儀表·可收起",
+    sys_nav_layout_console: "側欄",
     sys_platform_columns: "平台欄佈局",
     sys_platform_columns_desc: "預設緊湊行內排列，或依 Bangumi / Trakt 固定兩欄對齊",
     sys_platform_columns_compact: "緊湊",
@@ -677,4 +679,29 @@ export const zhTW: typeof zhCN = {
     ov_today_tick_failed: "同步失敗",
     ov_recent_sync_extra_items: "回補 {count} 筆",
     ov_recent_sync_extra_items_one: "回補 {count} 筆",
+
+    // Settings IA & unified proxy
+    sub_prefs_appearance: "外觀",
+    sub_sync_records: "紀錄與通知",
+    sub_logs_settings: "日誌設定",
+    pl_playlist: "播放清單",
+    app_group_theme: "主題與配色",
+    app_group_layout: "導覽與版面",
+    app_group_display: "顯示與排版",
+    app_group_motion: "氛圍與動效",
+    net_proxy_address: "代理位址",
+    net_proxy_address_desc:
+        "同時套用於 HTTP/HTTPS 請求與 mpv；支援 http://、https:// 或 host:port（預設 http://），目前不支援 SOCKS5；留空不使用",
+    net_proxy_err_scheme: "暫不支援 {scheme}:// 代理協定，請使用 http:// 或 https://",
+    net_proxy_err_invalid:
+        "代理位址格式無效，請輸入如 127.0.0.1:7890 或 http://127.0.0.1:7890",
+    net_proxy_https_notice:
+        "https:// 表示以 TLS 連線代理伺服器本身（本機代理通常應填 http://），且 mpv 對 https:// 代理支援有限",
+    net_proxy_legacy_split_notice:
+        "目前仍沿用舊版分協定代理設定；確認位址後按 Enter 或點擊統一儲存即可合併",
+    net_proxy_unify_save: "統一儲存",
+    net_proxy_legacy_single_notice:
+        "目前僅設定了舊版單側代理：介面請求只對該協定使用它，但 mpv 已對全部媒體使用它（包括 HTTP 與私網目標，無繞過）；確認地址後按 Enter 或點擊統一儲存，將同時應用於 HTTP 與 HTTPS",
+    sys_silent_start_disabled_desc:
+        "請先開啟「開機自動啟動」；靜默啟動僅影響開機自啟，手動啟動仍會顯示主視窗",
 };

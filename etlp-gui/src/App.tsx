@@ -11,27 +11,31 @@ import {
     type ReactElement,
 } from "react";
 import { usePlatform } from "./hooks/usePlatform";
-import { useDocumentVisible } from "./hooks/useDocumentVisible";
+import { useWindowActivity } from "./hooks/useWindowActivity";
+import { publishServerUptime, useServerUptime } from "./hooks/useServerUptime";
+import { useUiActivityReporter } from "./hooks/useUiActivityReporter";
+import {
+    publishUpdateProgress,
+    useIsUpdatePhaseActive,
+    useUpdateProgress,
+    type UpdateProgressEvent,
+} from "./hooks/useUpdateProgress";
 import { useModalFocusTrap } from "./hooks/useModalFocusTrap";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { currentMonitor, getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useI18n } from "./i18n";
 import type { I18nKey } from "./i18n";
 import { I18nProvider } from "./i18n/provider";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import {
-    KisekiDefs,
-    KisekiLiveLogo,
-    KisekiStaticLogo,
-    type LogoAnim,
-} from "./components/KisekiLogo";
+import { KisekiLiveLogo, KisekiStaticLogo, type LogoAnim } from "./components/KisekiLogo";
 import { BangumiIcon, TraktIcon } from "./components/PlatformIcons";
 import { TooltipLayer } from "./components/TooltipLayer";
 import {
     type DisplaySettings,
+    type LangMode,
     loadDisplay,
     applyDisplay,
     displayZoomFactor,
@@ -41,6 +45,7 @@ import {
 import Overview from "./pages/Overview";
 import Settings, { type SectionTab } from "./pages/Settings";
 import { configGateRegistry, serviceGate, updateGate } from "./pages/configGates";
+import { useConfigSnapshotStaleRecorder } from "./pages/settings/gatePlumbing";
 import {
     createLatestRequestGuard,
     isSharedGateBlocked,
@@ -53,17 +58,30 @@ import {
 import Logs from "./pages/Logs";
 import { formatUptimeWithSeconds } from "./uptime";
 import { mapUpdateError } from "./updateHelpers";
-import { armWindowDrag } from "./windowDrag";
+import {
+    armWindowDrag,
+    createDragClickSuppressor,
+    DRAG_START_DISTANCE_PX,
+    NAV_DRAG_START_DISTANCE_PX,
+} from "./windowDrag";
+import {
+    DEFAULTS_SUB,
+    LEGACY_LAST_TAB_KEY,
+    NAV_STATE_KEY,
+    SUB_TABS,
+    loadNavState,
+    type SectionId,
+    resolveLogSource,
+} from "./navState";
+import { deriveSidebarFootDisplay } from "./sidebarStatus";
 
 export type { ThemeMode, LangMode, DisplaySettings } from "./display";
+export type { SectionId } from "./navState";
 
 export interface MappingJumpIntent {
     seq: number;
     prefill?: string;
 }
-
-/** Five number-free primary sections of the topbar. */
-export type SectionId = "overview" | "play" | "sync" | "logs" | "prefs";
 
 /** Server status reported by `get_server_status`. */
 export interface ServerStatus {
@@ -623,35 +641,6 @@ function AboutModal({
 
 // ── Navigation model ────────────────────────────────────────────────────────────
 
-const VALID_SECTIONS: SectionId[] = ["overview", "play", "sync", "logs", "prefs"];
-
-interface SubTabDef {
-    id: string;
-    labelKey: I18nKey;
-}
-
-/** Secondary tabs per primary section. The container stays mounted so the
- *  underline indicator glides bidirectionally instead of resetting to 0. */
-const SUB_TABS: Record<Exclude<SectionId, "overview">, SubTabDef[]> = {
-    play: [
-        { id: "player", labelKey: "sub_player" },
-        { id: "version-prefer", labelKey: "sub_version_prefer" },
-    ],
-    sync: [
-        { id: "bangumi", labelKey: "sub_bangumi" },
-        { id: "trakt", labelKey: "sub_trakt" },
-    ],
-    logs: [
-        { id: "app", labelKey: "sub_logs_app" },
-        { id: "mpv", labelKey: "sub_logs_mpv" },
-    ],
-    prefs: [
-        { id: "system", labelKey: "sub_prefs_system" },
-        { id: "network", labelKey: "sub_prefs_network" },
-        { id: "config", labelKey: "sub_prefs_config" },
-    ],
-};
-
 const TOP_TABS: { id: SectionId; labelKey: I18nKey }[] = [
     { id: "overview", labelKey: "nav_top_overview" },
     { id: "play", labelKey: "nav_top_play" },
@@ -659,79 +648,6 @@ const TOP_TABS: { id: SectionId; labelKey: I18nKey }[] = [
     { id: "logs", labelKey: "nav_top_logs" },
     { id: "prefs", labelKey: "nav_top_prefs" },
 ];
-
-const DEFAULTS_SUB: Record<string, string> = {
-    play: "player",
-    sync: "bangumi",
-    logs: "app",
-    prefs: "system",
-};
-
-const NAV_STATE_KEY = "etlp-nav-state";
-const LEGACY_LAST_TAB_KEY = "etlp-last-tab";
-
-/** Map a legacy leaf tab id onto the new section + sub-tab pair. */
-function migrateLegacyTab(tab: string): { section: SectionId; sub?: string } {
-    switch (tab) {
-        case "player":
-            return { section: "play", sub: "player" };
-        case "version-prefer":
-            return { section: "play", sub: "version-prefer" };
-        case "bangumi":
-            return { section: "sync", sub: "bangumi" };
-        case "trakt":
-            return { section: "sync", sub: "trakt" };
-        case "logs":
-            return { section: "logs", sub: "app" };
-        case "system":
-            return { section: "prefs", sub: "system" };
-        case "network":
-            return { section: "prefs", sub: "network" };
-        case "download":
-            return { section: "prefs", sub: "network" };
-        case "config":
-            return { section: "prefs", sub: "config" };
-        default:
-            return { section: "overview" };
-    }
-}
-
-function loadNavState(): { section: SectionId; subs: Record<string, string> } {
-    const fallback = { section: "overview" as SectionId, subs: { ...DEFAULTS_SUB } };
-    try {
-        const raw = localStorage.getItem(NAV_STATE_KEY);
-        if (raw) {
-            const parsed = JSON.parse(raw) as {
-                section?: string;
-                subs?: Record<string, string>;
-            };
-            const section = VALID_SECTIONS.includes(parsed.section as SectionId)
-                ? (parsed.section as SectionId)
-                : "overview";
-            const subs = { ...DEFAULTS_SUB };
-            for (const key of Object.keys(DEFAULTS_SUB)) {
-                const candidate = parsed.subs?.[key];
-                const tabs = SUB_TABS[key as keyof typeof SUB_TABS];
-                if (candidate && tabs.some((tab) => tab.id === candidate)) {
-                    subs[key] = candidate;
-                }
-            }
-            return { section, subs };
-        }
-        const legacy = localStorage.getItem(LEGACY_LAST_TAB_KEY);
-        if (legacy) {
-            const mapped = migrateLegacyTab(legacy);
-            const subs = { ...DEFAULTS_SUB };
-            if (mapped.sub && mapped.section !== "overview") {
-                subs[mapped.section] = mapped.sub;
-            }
-            return { section: mapped.section, subs };
-        }
-    } catch {
-        /* ignore corrupted storage */
-    }
-    return fallback;
-}
 
 // ── Update types ────────────────────────────────────────────────────────────────
 
@@ -743,23 +659,46 @@ export interface UpdateInfo {
     channel?: "stable" | "nightly";
 }
 
-/** Live progress frame emitted by the backend on the `update-progress` event. */
-export interface UpdateProgressEvent {
-    /** Pipeline stage: download → extract (portable only) → install. */
-    phase: "download" | "extract" | "install";
-    /** Units done so far (bytes while downloading, entries while extracting). */
-    received: number;
-    /** Total units; 0 when unknown, rendered as an indeterminate bar. */
-    total: number;
-}
+export type { UpdateProgressEvent };
 
 /** Shared update-install controller lifted to App so tab switches keep progress. */
 export interface UpdateInstallState {
     downloading: boolean;
-    progress: UpdateProgressEvent | null;
     error: string | null;
     startInstall: (version: string, channel?: string | null) => Promise<void>;
 }
+
+const UpdateProgressBanner = memo(function UpdateProgressBanner() {
+    const t = useI18n();
+    const updateProgress = useUpdateProgress();
+    const phase = updateProgress?.phase ?? "download";
+    const pct = progressPercent(updateProgress);
+    const label =
+        phase === "install"
+            ? t("ov_update_installing")
+            : phase === "extract"
+              ? t("ov_update_extracting")
+              : t("ov_update_downloading");
+    const progressLabel =
+        pct !== null && phase !== "install" ? `${label} ${pct}%` : label;
+
+    return (
+        <div className="update-banner update-banner-progress">
+            <span className="update-banner-dot" />
+            <div className="update-progress-body">
+                <span className="update-progress-label">{progressLabel}</span>
+                <div
+                    className={`update-progress-track${pct === null ? " indeterminate" : ""}`}
+                >
+                    <div
+                        className="update-progress-fill"
+                        style={pct !== null ? { width: `${pct}%` } : undefined}
+                    />
+                </div>
+            </div>
+        </div>
+    );
+});
 
 // Stores the version the user dismissed so the banner stays hidden until a
 // newer release appears.
@@ -794,46 +733,22 @@ function isVersionNewer(a: string, b: string): boolean {
 /**
  * Optional topbar service readout (`127.0.0.1:{port} · {uptime}`).
  *
- * Owns its own 1-second ticker so the per-second update re-renders this leaf
- * only — never `AppInner` or the always-mounted `<Logs>` buffer. The ticker
- * runs only while the service is running and the readout is actually visible
- * (window shown + `showTopbarStatus` enabled); otherwise it stays idle and
- * falls back to the authoritative value from the 5s status poll.
+ * Subscribes to the lightweight uptime store and owns a 1-second ticker so
+ * only this leaf re-renders — never `AppInner`. The ticker runs only while the
+ * readout is actually visible (window shown + `showTopbarStatus` enabled).
  */
 const TopbarStatus = memo(function TopbarStatus({
     running,
     port,
-    uptimeSecs,
     visible,
 }: {
     running: boolean;
     port: number;
-    /** Authoritative seconds-since-start from the backend, or null when stopped. */
-    uptimeSecs: number | null;
     /** Whether the readout can be seen at all (window shown + pref enabled). */
     visible: boolean;
 }) {
     const t = useI18n();
-    const [uptime, setUptime] = useState(uptimeSecs ?? 0);
-
-    useEffect(() => {
-        if (!running || uptimeSecs == null) {
-            const reset = setTimeout(() => setUptime(0), 0);
-            return () => clearTimeout(reset);
-        }
-        // Anchor to the backend value and re-anchor on every poll refresh so
-        // wall-clock drift cannot accumulate.
-        const anchoredAt = Date.now();
-        const sync = setTimeout(() => setUptime(uptimeSecs), 0);
-        if (!visible) return () => clearTimeout(sync);
-        const iv = setInterval(() => {
-            setUptime(uptimeSecs + Math.floor((Date.now() - anchoredAt) / 1000));
-        }, 1000);
-        return () => {
-            clearTimeout(sync);
-            clearInterval(iv);
-        };
-    }, [running, uptimeSecs, visible]);
+    const uptime = useServerUptime(visible);
 
     const addr = `127.0.0.1:${port}`;
     return (
@@ -849,45 +764,44 @@ const TopbarStatus = memo(function TopbarStatus({
 });
 
 /**
- * Bottom sidebar readout (`UPTIME` + live seconds). Keeps its layout height
- * even while hidden (offline or collapsed) so the sidebar never shifts; owns
- * its own 1-second ticker so AppInner and the always-mounted Logs buffer never
- * re-render on a second tick.
+ * Bottom sidebar two-column status readout (`LISTEN /:port` on the left,
+ * `UPTIME` + live seconds on the right). Keeps its layout height even while
+ * offline or collapsed so the sidebar never shifts vertically; subscribes to
+ * the lightweight uptime store with its own 1-second ticker so `AppInner`
+ * never re-renders on a second tick.
  */
 const SidebarFoot = memo(function SidebarFoot({
     running,
-    uptimeSecs,
+    port,
     visible,
 }: {
     running: boolean;
-    uptimeSecs: number | null;
-    /** Whether the footer is shown (running + expanded + window visible). */
+    port: number;
+    /** Whether the footer is visible (expanded + window visible). */
     visible: boolean;
 }) {
-    const [uptime, setUptime] = useState(uptimeSecs ?? 0);
+    const uptime = useServerUptime(visible);
 
-    useEffect(() => {
-        if (!running || uptimeSecs == null) {
-            const reset = setTimeout(() => setUptime(0), 0);
-            return () => clearTimeout(reset);
-        }
-        if (!visible) return;
-        const anchoredAt = Date.now();
-        const sync = setTimeout(() => setUptime(uptimeSecs), 0);
-        const iv = setInterval(() => {
-            setUptime(uptimeSecs + Math.floor((Date.now() - anchoredAt) / 1000));
-        }, 1000);
-        return () => {
-            clearTimeout(sync);
-            clearInterval(iv);
-        };
-    }, [running, uptimeSecs, visible]);
-
-    const shown = running && visible;
+    const info = deriveSidebarFootDisplay(running, port, uptime);
     return (
-        <div className={`side-foot${shown ? "" : " is-hidden"}`} aria-hidden={!shown}>
-            <span className="side-foot-k">UPTIME</span>
-            <span className="side-foot-v">{formatUptimeWithSeconds(uptime)}</span>
+        <div
+            className={`side-foot${visible ? "" : " is-hidden"}${info.offline ? " is-offline" : ""}`}
+            aria-hidden={!visible}
+        >
+            <div className="side-foot-col is-listen">
+                <span className="side-foot-k">
+                    <span className="side-foot-dot" aria-hidden="true" />
+                    <span className="side-foot-k-text">{info.listenLabel}</span>
+                </span>
+                <span className="side-foot-v">{info.portText || "\u00A0"}</span>
+            </div>
+            <div
+                className={`side-foot-col is-uptime${info.showUptime ? "" : " is-hidden"}`}
+                aria-hidden={!info.showUptime}
+            >
+                <span className="side-foot-k">UPTIME</span>
+                <span className="side-foot-v">{info.uptimeText}</span>
+            </div>
         </div>
     );
 });
@@ -907,7 +821,20 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     const t = useI18n();
     const platform = usePlatform();
     const isWindows = platform === "windows";
-    const documentVisible = useDocumentVisible();
+    const {
+        focused: windowFocused,
+        minimized: windowMinimized,
+        documentVisible,
+    } = useWindowActivity();
+    // Resident config-staleness recording: a focus regain may mean
+    // config.toml was hand-edited while the window was away, which
+    // condemns config derivations started before it. Recorded
+    // here, not in Settings: Settings unmounts on Overview/Logs,
+    // and a derivation it started (import, tag commit, Trakt
+    // credential save) outlives that unmount — a regain observed
+    // only by a live Settings mount would miss the edit and let
+    // the pre-edit value land over it. Settings keeps the reload.
+    useConfigSnapshotStaleRecorder();
     const initialNav = useMemo(() => loadNavState(), []);
     const [section, setSection] = useState<SectionId>(initialNav.section);
     const [subs, setSubs] = useState<Record<string, string>>(initialNav.subs);
@@ -917,15 +844,20 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     const mappingJumpSeqRef = useRef(0);
     const [timelineJump, setTimelineJump] = useState<{ seq: number } | null>(null);
     const timelineJumpSeqRef = useRef(0);
+    // Local deviation: upstream reaches the sync-notification row
+    // highlight only from its sync coachmark, which is excluded
+    // here (no onboarding/coachmark). The Overview timeline's
+    // notification-settings entry issues the same one-shot seq
+    // intent instead; Settings/SyncRecordsSection consumes it.
+    const [syncNotifyJump, setSyncNotifyJump] = useState<{ seq: number } | null>(null);
+    const syncNotifyJumpSeqRef = useRef(0);
     const [update, setUpdate] = useState<UpdateInfo | null>(null);
     const [downloadingUpdate, setDownloadingUpdate] = useState(false);
-    const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(
-        null,
-    );
+    const updatePhaseActive = useIsUpdatePhaseActive();
     const [updateInstallErr, setUpdateInstallErr] = useState<string | null>(null);
     const installToastedRef = useRef(false);
     const downloadingUpdateRef = useRef(false);
-    const [windowFocused, setWindowFocused] = useState(true);
+    const [curtainOpen, setCurtainOpen] = useState(false);
     const [reducedMotion, setReducedMotion] = useState(() => prefersReducedMotion());
     const [customIconUrl, setCustomIconUrl] = useState<string | null>(null);
     // Orders the initial icon read against pick/reset writes: a
@@ -940,7 +872,11 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     const toastIdRef = useRef(0);
     const brandName = display.customBrandName.trim() || t("app_name");
     const viewportRef = useRef<HTMLElement>(null);
-    const lastNavDragAtRef = useRef(0);
+    // Suppresses the click trailing a nav-tab window drag,
+    // timed from the drag's release, not its start: a drag
+    // held past the suppression window and released back on
+    // the same tab must not switch section (see windowDrag.ts).
+    const navDragClickSuppressorRef = useRef(createDragClickSuppressor());
     const staticMotion = display.motionLevel === "static" || reducedMotion;
     const isConsole = display.navLayout === "console";
     const sidebarCollapsed = display.sidebarCollapsed === true;
@@ -993,6 +929,7 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
         isSharedGateBlocked(updateGate),
     );
     const statusLoadedRef = useRef(false);
+    const statusInFlightRef = useRef(false);
     const prevRunningRef = useRef<boolean | null>(null);
     const [logoAnim, setLogoAnim] = useState<LogoAnim>("none");
     const [logoAnimKey, setLogoAnimKey] = useState(0);
@@ -1011,6 +948,8 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     // cannot land over its own result either.
     const statusSeqRef = useRef(createLatestRequestGuard());
     const refreshStatus = useCallback(async () => {
+        if (statusInFlightRef.current) return;
+        statusInFlightRef.current = true;
         const seq = statusSeqRef.current.next();
         try {
             const s = await invoke<ServerStatus>("get_server_status");
@@ -1019,33 +958,48 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                 prevRunningRef.current = s.running;
                 statusLoadedRef.current = true;
             }
-            // Keep the previous object identity when nothing changed so an
-            // idle service does not trigger a re-render on every poll.
+            // Uptime ticks live in the lightweight store; only running/port
+            // changes update App state (avoiding an AppInner re-render every
+            // 5s poll just because the uptime counter advanced).
+            publishServerUptime(s.running, s.uptime_secs);
             setStatus((prev) =>
-                prev.running === s.running &&
-                prev.port === s.port &&
-                prev.uptime_secs === s.uptime_secs
+                prev.running === s.running && prev.port === s.port
                     ? prev
-                    : s,
+                    : {
+                          running: s.running,
+                          port: s.port,
+                          uptime_secs: s.uptime_secs,
+                      },
             );
         } catch {
             /* ignore: service status is best-effort */
+        } finally {
+            statusInFlightRef.current = false;
         }
     }, []);
 
+    // Graded status polling: focused = 5s, unfocused-but-visible = 20s,
+    // minimized/hidden = paused. Regaining visibility/focus restarts the
+    // effect and triggers an immediate refresh round.
     useEffect(() => {
-        if (!documentVisible) return;
+        if (!documentVisible || windowMinimized) return;
+        const intervalMs = windowFocused ? 5000 : 20000;
         const init = setTimeout(() => void refreshStatus(), 0);
-        const iv = setInterval(() => void refreshStatus(), 5000);
+        const iv = setInterval(() => void refreshStatus(), intervalMs);
         return () => {
             clearTimeout(init);
             clearInterval(iv);
         };
-    }, [refreshStatus, documentVisible]);
+    }, [refreshStatus, documentVisible, windowMinimized, windowFocused]);
 
-    // The live per-second uptime lives inside `<TopbarStatus>` (and in the
-    // Overview empty state), so `AppInner` and the kept-mounted `<Logs>` panel
-    // never re-render on a 1s tick.
+    // The live per-second uptime lives inside the lightweight uptime store,
+    // subscribed to by `<TopbarStatus>`, `<SidebarFoot>` and the Overview
+    // uptime strip, so `AppInner` never re-renders on a 1s tick or 5s poll.
+    const dialPaused =
+        staticMotion ||
+        windowMinimized ||
+        !documentVisible ||
+        ((display.pauseDialOnBlur ?? true) && !windowFocused);
 
     // Cold-start anti-flash guard: the first backend status load establishes
     // the baseline (no animation), only a subsequent user-driven change plays
@@ -1058,14 +1012,29 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
             prevRunningRef.current = status.running;
             return;
         }
+        // Clear any in-flight transition whenever static motion is active,
+        // even if `status.running` did not change, so re-enabling standard
+        // motion later can never resurrect a stale overlay.
+        if (staticMotion) {
+            prevRunningRef.current = status.running;
+            const clearId = setTimeout(() => setLogoAnim("none"), 0);
+            return () => clearTimeout(clearId);
+        }
         if (prev === status.running) return;
         prevRunningRef.current = status.running;
-        setLogoAnim(status.running ? "just-started" : "just-stopped");
-        setLogoAnimKey((k) => k + 1);
+        const nextAnim: LogoAnim = status.running ? "just-started" : "just-stopped";
         const ms = status.running ? 1240 : 1280;
-        const id = setTimeout(() => setLogoAnim("none"), ms);
-        return () => clearTimeout(id);
-    }, [status.running]);
+        let endId: ReturnType<typeof setTimeout> | null = null;
+        const startId = setTimeout(() => {
+            setLogoAnim(nextAnim);
+            setLogoAnimKey((k) => k + 1);
+            endId = setTimeout(() => setLogoAnim("none"), ms);
+        }, 0);
+        return () => {
+            clearTimeout(startId);
+            if (endId !== null) clearTimeout(endId);
+        };
+    }, [status.running, staticMotion]);
 
     const toggleService = useCallback(async () => {
         // Acquire the registered service gate synchronously, before
@@ -1085,9 +1054,11 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
         try {
             if (status.running) {
                 await invoke("stop_server");
+                publishServerUptime(false, null);
                 setStatus((s) => ({ ...s, running: false, uptime_secs: null }));
             } else {
                 const port = await invoke<number>("start_server");
+                publishServerUptime(true, 0);
                 setStatus({ running: true, port, uptime_secs: 0 });
             }
         } catch (e) {
@@ -1194,7 +1165,10 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
         let cancelled = false;
         let unlisten: (() => void) | undefined;
         listen<UpdateProgressEvent>("update-progress", (e) => {
-            setUpdateProgress(e.payload);
+            // Ignore late frames emitted just before an update failed/finished
+            // so the module-level progress store cannot stay stuck non-null.
+            if (!downloadingUpdateRef.current) return;
+            publishUpdateProgress(e.payload);
             if (e.payload.phase === "install" && !installToastedRef.current) {
                 installToastedRef.current = true;
                 addToast(t("ov_update_installing"));
@@ -1256,7 +1230,7 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                 downloadingUpdateRef.current = true;
                 setDownloadingUpdate(true);
                 setUpdateInstallErr(null);
-                setUpdateProgress(null);
+                publishUpdateProgress(null);
                 installToastedRef.current = false;
                 try {
                     exiting = await invoke<boolean>("download_and_apply_update", {
@@ -1276,6 +1250,10 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                 if (!exiting) {
                     downloadingUpdateRef.current = false;
                     setDownloadingUpdate(false);
+                    // Install did not hand off to an exit: clear the stale
+                    // phase so UI activity (idle-low-memory gating) does not
+                    // stay permanently active for this session.
+                    publishUpdateProgress(null);
                     releaseAllSharedGates(heldGates);
                 }
             }
@@ -1285,7 +1263,6 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
 
     const updateInstall: UpdateInstallState = {
         downloading: downloadingUpdate,
-        progress: updateProgress,
         error: updateInstallErr,
         startInstall: startInstallUpdate,
     };
@@ -1317,35 +1294,6 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     useEffect(() => {
         document.body.className = platform !== "unknown" ? `platform-${platform}` : "";
     }, [platform]);
-
-    useEffect(() => {
-        const win = getCurrentWindow();
-        let cancelled = false;
-        let unlisten: (() => void) | undefined;
-
-        win.isFocused()
-            .then((focused) => {
-                if (!cancelled) setWindowFocused(focused);
-            })
-            .catch(() => {});
-
-        win.onFocusChanged(({ payload }) => {
-            setWindowFocused(payload);
-        })
-            .then((fn) => {
-                // Cleanup may have run before registration
-                // resolved; unlisten immediately instead of
-                // leaking the listener for the app's lifetime.
-                if (cancelled) fn();
-                else unlisten = fn;
-            })
-            .catch(() => {});
-
-        return () => {
-            cancelled = true;
-            unlisten?.();
-        };
-    }, []);
 
     useEffect(() => {
         let cancelled = false;
@@ -1407,7 +1355,10 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
 
     const handleSectionChange = useCallback((id: SectionId) => {
         setSection(id);
-        if (id !== "sync") setMappingJump(null);
+        if (id !== "sync") {
+            setMappingJump(null);
+            setSyncNotifyJump(null);
+        }
         // Leaving Overview drops an unconsumed notification intent so it
         // cannot fire stale on a later manual return.
         if (id !== "overview") setTimelineJump(null);
@@ -1445,6 +1396,7 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
             }
             setSubs((prev) => ({ ...prev, [section]: sub }));
             if (!(section === "sync" && sub === "bangumi")) setMappingJump(null);
+            if (!(section === "sync" && sub === "records")) setSyncNotifyJump(null);
             viewportRef.current?.scrollTo({ top: 0, behavior: "auto" });
         },
         [section, activeSub, display.motionLevel],
@@ -1453,6 +1405,7 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     const handleOpenBangumiMapping = useCallback((prefill?: string) => {
         setSection("sync");
         setSubs((prev) => ({ ...prev, sync: "bangumi" }));
+        setSyncNotifyJump(null);
         const seq = ++mappingJumpSeqRef.current;
         setMappingJump({ seq, prefill });
     }, []);
@@ -1460,6 +1413,20 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     const handleOpenBangumiSync = useCallback(() => {
         setSection("sync");
         setSubs((prev) => ({ ...prev, sync: "bangumi" }));
+        setSyncNotifyJump(null);
+    }, []);
+
+    const handleOpenSyncNotify = useCallback(() => {
+        setSection("sync");
+        setSubs((prev) => ({ ...prev, sync: "records" }));
+        setMappingJump(null);
+        setTimelineJump(null);
+        const seq = ++syncNotifyJumpSeqRef.current;
+        setSyncNotifyJump({ seq });
+    }, []);
+
+    const handleConsumeSyncNotifyJump = useCallback((seq: number) => {
+        setSyncNotifyJump((prev) => (prev && prev.seq === seq ? null : prev));
     }, []);
 
     const handleConsumeMappingJump = useCallback((seq: number) => {
@@ -1508,9 +1475,14 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     const navSliderRef = useRef<HTMLSpanElement>(null);
     const subTabsRef = useRef<HTMLDivElement>(null);
     const subSliderRef = useRef<HTMLSpanElement>(null);
+    const indicatorRestoreRafRef = useRef<WeakMap<HTMLElement, number>>(new WeakMap());
 
     const syncIndicator = useCallback(
-        (container: HTMLElement | null, slider: HTMLSpanElement | null) => {
+        (
+            container: HTMLElement | null,
+            slider: HTMLSpanElement | null,
+            instant = false,
+        ) => {
             if (!container || !slider) return;
             const active = container.querySelector<HTMLElement>(".is-active-tab");
             if (!active) return;
@@ -1525,13 +1497,27 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                 slider.style.opacity = "1";
                 return true;
             };
+            const restoreLater = () => {
+                const prev = indicatorRestoreRafRef.current.get(slider);
+                if (prev !== undefined) window.cancelAnimationFrame(prev);
+                const rafId = window.requestAnimationFrame(() => {
+                    indicatorRestoreRafRef.current.delete(slider);
+                    slider.style.transition = "";
+                });
+                indicatorRestoreRafRef.current.set(slider, rafId);
+            };
             if (slider.dataset.ready !== "1") {
                 slider.style.transition = "none";
                 if (apply()) {
                     slider.dataset.ready = "1";
-                    requestAnimationFrame(() => {
-                        slider.style.transition = "";
-                    });
+                    restoreLater();
+                }
+                return;
+            }
+            if (instant) {
+                slider.style.transition = "none";
+                if (apply()) {
+                    restoreLater();
                 }
                 return;
             }
@@ -1541,11 +1527,13 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     );
 
     const syncNav = useCallback(
-        () => syncIndicator(navShellRef.current, navSliderRef.current),
+        (instant = false) =>
+            syncIndicator(navShellRef.current, navSliderRef.current, instant),
         [syncIndicator],
     );
     const syncSub = useCallback(
-        () => syncIndicator(subTabsRef.current, subSliderRef.current),
+        (instant = false) =>
+            syncIndicator(subTabsRef.current, subSliderRef.current, instant),
         [syncIndicator],
     );
 
@@ -1571,8 +1559,8 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
             if (raf !== 0) return;
             raf = window.requestAnimationFrame(() => {
                 raf = 0;
-                syncNav();
-                syncSub();
+                syncNav(true);
+                syncSub(true);
             });
         };
         const obs = new ResizeObserver(handler);
@@ -1603,9 +1591,14 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
             return;
         }
         const fromNav = Boolean(target?.closest(".nav-shell"));
-        armWindowDrag(event.clientX, event.clientY, () => {
-            if (fromNav) lastNavDragAtRef.current = Date.now();
-        });
+        armWindowDrag(
+            event.clientX,
+            event.clientY,
+            () => {
+                if (fromNav) navDragClickSuppressorRef.current.dragStarted();
+            },
+            fromNav ? NAV_DRAG_START_DISTANCE_PX : DRAG_START_DISTANCE_PX,
+        );
     }, []);
 
     // Unified sidebar drag controller: the brand/toggle buttons are excluded;
@@ -1614,11 +1607,18 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
     const handleSidebarMouseDown = useCallback((event: MouseEvent<HTMLElement>) => {
         if (event.button !== 0 || event.detail > 1) return;
         const target = event.target as HTMLElement | null;
-        if (target?.closest(".side-brand, .side-toggle, a, input, select")) return;
+        if (target?.closest(".side-brand, .side-toggle, a, input, select")) {
+            return;
+        }
         const fromNav = Boolean(target?.closest(".side-tab"));
-        armWindowDrag(event.clientX, event.clientY, () => {
-            if (fromNav) lastNavDragAtRef.current = Date.now();
-        });
+        armWindowDrag(
+            event.clientX,
+            event.clientY,
+            () => {
+                if (fromNav) navDragClickSuppressorRef.current.dragStarted();
+            },
+            fromNav ? NAV_DRAG_START_DISTANCE_PX : DRAG_START_DISTANCE_PX,
+        );
     }, []);
 
     const handleSidebarDoubleClick = useCallback(
@@ -1695,17 +1695,36 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
             case "play":
                 return activeSub === "version-prefer" ? "version-prefer" : "player";
             case "sync":
-                return activeSub === "trakt" ? "trakt" : "bangumi";
+                if (activeSub === "trakt") return "trakt";
+                if (activeSub === "records") return "sync-records";
+                return "bangumi";
+            case "logs":
+                return activeSub === "settings" ? "log-settings" : null;
             case "prefs":
-                return activeSub === "network"
-                    ? "network"
-                    : activeSub === "config"
-                      ? "config"
-                      : "system";
+                if (activeSub === "system") return "system";
+                if (activeSub === "network") return "network";
+                if (activeSub === "config") return "config";
+                return "appearance";
             default:
                 return null;
         }
     })();
+    const showLogsViewer = section === "logs" && activeSub !== "settings";
+    // The viewer's source only changes on the app/mpv
+    // sub-pages: Log Settings retains the previous source, so
+    // entering it from mpv does not flip the (hidden, mounted)
+    // viewer to app and destroy its buffer, nor reload on
+    // return. Render-adjust like `logsVisited` below.
+    const [logSource, setLogSource] = useState<"app" | "mpv">(() =>
+        resolveLogSource(subs.logs, "app"),
+    );
+    const nextLogSource = resolveLogSource(subs.logs, logSource);
+    if (nextLogSource !== logSource) setLogSource(nextLogSource);
+    // Logs stays mounted once first visited so its buffer,
+    // filter and scroll survive tab switches (polling pauses
+    // via `active`); before the first visit it costs nothing.
+    const [logsVisited, setLogsVisited] = useState(false);
+    if (showLogsViewer && !logsVisited) setLogsVisited(true);
 
     const bannerText = (() => {
         if (!update) return "";
@@ -1714,39 +1733,8 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
         return version.startsWith("nightly") ? raw.replace(`v${version}`, version) : raw;
     })();
 
-    const progressLabel = (() => {
-        const phase = updateProgress?.phase ?? "download";
-        const pct = progressPercent(updateProgress);
-        const label =
-            phase === "install"
-                ? t("ov_update_installing")
-                : phase === "extract"
-                  ? t("ov_update_extracting")
-                  : t("ov_update_downloading");
-        return pct !== null && phase !== "install" ? `${label} ${pct}%` : label;
-    })();
-
     const updateBanner = downloadingUpdate ? (
-        <div className="update-banner update-banner-progress">
-            <span className="update-banner-dot" />
-            <div className="update-progress-body">
-                <span className="update-progress-label">{progressLabel}</span>
-                <div
-                    className={`update-progress-track${
-                        progressPercent(updateProgress) === null ? " indeterminate" : ""
-                    }`}
-                >
-                    <div
-                        className="update-progress-fill"
-                        style={
-                            progressPercent(updateProgress) !== null
-                                ? { width: `${progressPercent(updateProgress)}%` }
-                                : undefined
-                        }
-                    />
-                </div>
-            </div>
-        </div>
+        <UpdateProgressBanner />
     ) : update ? (
         <div className="update-banner">
             <span className="update-banner-dot" />
@@ -1775,10 +1763,23 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
         </div>
     ) : null;
 
+    const dialSpinning =
+        section === "overview" &&
+        status.running &&
+        !staticMotion &&
+        documentVisible &&
+        !dialPaused &&
+        !curtainOpen;
+    const updateInProgress = downloadingUpdate || updatePhaseActive;
+    const reportLogActivity = useUiActivityReporter({
+        visible: documentVisible,
+        focused: windowFocused,
+        minimized: windowMinimized,
+        interfaceActive: dialSpinning || updateInProgress,
+    });
+
     return (
         <div className={appClass} data-hidden={!documentVisible}>
-            <KisekiDefs />
-
             <div className="atmos" aria-hidden="true">
                 <div className="mist-top" />
             </div>
@@ -1822,6 +1823,7 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                                     running={status.running}
                                     anim={logoAnim}
                                     animKey={logoAnimKey}
+                                    staticMotion={staticMotion}
                                 />
                             )}
                             {display.showBrandLogo && (
@@ -1832,7 +1834,6 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                         <TopbarStatus
                             running={status.running}
                             port={status.port}
-                            uptimeSecs={status.uptime_secs}
                             visible={documentVisible && Boolean(display.showTopbarStatus)}
                         />
                     </div>
@@ -1845,7 +1846,9 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                                 type="button"
                                 className={`nav-tab${section === tab.id ? " is-active-tab active" : ""}`}
                                 onClick={() => {
-                                    if (Date.now() - lastNavDragAtRef.current < 300) {
+                                    if (
+                                        navDragClickSuppressorRef.current.shouldSuppressClick()
+                                    ) {
                                         return;
                                     }
                                     handleSectionChange(tab.id);
@@ -1893,6 +1896,7 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                                         running={status.running}
                                         anim={logoAnim}
                                         animKey={logoAnimKey}
+                                        staticMotion={staticMotion}
                                     />
                                 )}
                                 {display.showBrandLogo && (
@@ -1912,14 +1916,6 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                             >
                                 <IconPanelLeft />
                             </button>
-                        </div>
-                        <div
-                            className={`side-status${status.running ? "" : " is-stopped"}`}
-                        >
-                            <span className="side-status-dot" aria-hidden="true" />
-                            <span className="side-status-text">
-                                {status.running ? `LISTEN · :${status.port}` : "OFFLINE"}
-                            </span>
                         </div>
                     </div>
 
@@ -1941,7 +1937,9 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                                     aria-label={label}
                                     aria-current={section === tab.id ? "page" : undefined}
                                     onClick={() => {
-                                        if (Date.now() - lastNavDragAtRef.current < 300) {
+                                        if (
+                                            navDragClickSuppressorRef.current.shouldSuppressClick()
+                                        ) {
                                             return;
                                         }
                                         handleSectionChange(tab.id);
@@ -1958,7 +1956,7 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
 
                     <SidebarFoot
                         running={status.running}
-                        uptimeSecs={status.uptime_secs}
+                        port={status.port}
                         visible={documentVisible && !sidebarCollapsed}
                     />
                 </aside>
@@ -1981,13 +1979,16 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                             addToast={addToast}
                             status={status}
                             staticMotion={staticMotion}
+                            dialPaused={dialPaused}
                             onOpenBangumiMapping={handleOpenBangumiMapping}
                             onOpenSync={handleOpenBangumiSync}
+                            onOpenSyncNotify={handleOpenSyncNotify}
                             onToggleService={toggleService}
                             serviceBusy={serverBusy}
                             pendingTimelineJump={timelineJump}
                             onConsumeTimelineJump={handleConsumeTimelineJump}
                             platformColumns={display.platformColumns}
+                            onCurtainOpenChange={setCurtainOpen}
                         />
                     )}
 
@@ -2047,23 +2048,35 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
                                     updateInstall={updateInstall}
                                     pendingMappingJump={mappingJump}
                                     onConsumeMappingJump={handleConsumeMappingJump}
+                                    pendingSyncNotifyJump={syncNotifyJump}
+                                    onConsumeSyncNotifyJump={handleConsumeSyncNotifyJump}
+                                    staticMotion={staticMotion}
                                 />
                             ) : null}
                         </>
                     )}
 
-                    {/* Logs stays mounted so its buffer survives tab switches;
-                        polling pauses while hidden via the `active` prop. */}
-                    <div style={{ display: section === "logs" ? "contents" : "none" }}>
-                        <Logs
-                            active={section === "logs"}
-                            source={subs.logs === "mpv" ? "mpv" : "app"}
-                            onSourceChange={(sub) =>
-                                setSubs((prev) => ({ ...prev, logs: sub }))
-                            }
-                            addToast={addToast}
-                        />
-                    </div>
+                    {/* Logs stays mounted after its first visit so the
+                        line buffer, filter and scroll survive tab
+                        switches; hidden with display:none and its
+                        polling paused via `active`. */}
+                    {logsVisited && (
+                        <div
+                            style={{
+                                display: showLogsViewer ? "contents" : "none",
+                            }}
+                        >
+                            <Logs
+                                active={showLogsViewer}
+                                source={logSource}
+                                onLogActivity={reportLogActivity}
+                                onSourceChange={(sub) =>
+                                    setSubs((prev) => ({ ...prev, logs: sub }))
+                                }
+                                addToast={addToast}
+                            />
+                        </div>
+                    )}
                 </div>
             </main>
 
@@ -2090,8 +2103,12 @@ function AppInner({ display, onDisplayChange }: AppInnerProps) {
 
 // ── Root ─────────────────────────────────────────────────────────────────────────
 
+const BASE_MIN_WINDOW_WIDTH = 680;
+const BASE_MIN_WINDOW_HEIGHT = 500;
+
 export default function App() {
     const [display, setDisplay] = useState<DisplaySettings>(loadDisplay);
+    const zoomFactor = displayZoomFactor(display);
 
     useEffect(() => {
         applyDisplay(display);
@@ -2099,9 +2116,6 @@ export default function App() {
         const mode = resolveThemeMode(display.theme);
 
         try {
-            void getCurrentWebview()
-                .setZoom(displayZoomFactor(display))
-                .catch(() => {});
             void invoke("set_window_visual_style", {
                 style: display.uiStyle,
                 mode,
@@ -2110,6 +2124,68 @@ export default function App() {
             // Standalone browser previews do not provide Tauri's webview API.
         }
     }, [display]);
+
+    // Scale minimum window logical dimensions up with UI zoom (clamped to the
+    // current monitor work area) so zoomed CSS viewports keep >= 680x500 room.
+    useEffect(() => {
+        let cancelled = false;
+        let moveTimer: ReturnType<typeof setTimeout> | null = null;
+        let unlistenMove: (() => void) | undefined;
+        let lastSizeKey: string | null = null;
+        const scale = Math.max(1, zoomFactor);
+
+        const applyMinSize = async () => {
+            let minW = Math.ceil(BASE_MIN_WINDOW_WIDTH * scale);
+            let minH = Math.ceil(BASE_MIN_WINDOW_HEIGHT * scale);
+            if (scale > 1) {
+                const monitor = await currentMonitor().catch(() => null);
+                if (monitor && monitor.scaleFactor > 0) {
+                    const workW = Math.floor(
+                        monitor.workArea.size.width / monitor.scaleFactor,
+                    );
+                    const workH = Math.floor(
+                        monitor.workArea.size.height / monitor.scaleFactor,
+                    );
+                    minW = Math.max(BASE_MIN_WINDOW_WIDTH, Math.min(minW, workW));
+                    minH = Math.max(BASE_MIN_WINDOW_HEIGHT, Math.min(minH, workH));
+                }
+            }
+            if (cancelled) return;
+            const sizeKey = `${minW}x${minH}`;
+            if (sizeKey === lastSizeKey) return;
+            lastSizeKey = sizeKey;
+            await getCurrentWindow().setMinSize(new LogicalSize(minW, minH));
+        };
+
+        try {
+            void getCurrentWebview()
+                .setZoom(zoomFactor)
+                .catch(() => {});
+            void applyMinSize().catch(() => {});
+            if (scale > 1) {
+                getCurrentWindow()
+                    .onMoved(() => {
+                        if (moveTimer !== null) clearTimeout(moveTimer);
+                        moveTimer = setTimeout(() => {
+                            moveTimer = null;
+                            if (!cancelled) void applyMinSize().catch(() => {});
+                        }, 250);
+                    })
+                    .then((fn) => {
+                        if (cancelled) fn();
+                        else unlistenMove = fn;
+                    })
+                    .catch(() => {});
+            }
+        } catch {
+            // Standalone browser previews do not provide Tauri's webview API.
+        }
+        return () => {
+            cancelled = true;
+            if (moveTimer !== null) clearTimeout(moveTimer);
+            unlistenMove?.();
+        };
+    }, [zoomFactor]);
 
     // Follow live OS theme / reduced-motion changes while `system` is selected.
     useEffect(() => {
@@ -2143,8 +2219,26 @@ export default function App() {
         setDisplay((prev) => ({ ...prev, ...patch }));
     }, []);
 
+    // Last language whose locale chunk actually loaded. A failed
+    // load reverts the requested language to it (the provider
+    // keeps that locale fully in effect), so the selector never
+    // claims a language the UI is not in and re-picking retries.
+    const loadedLangRef = useRef<LangMode>("zh-CN");
+    const handleLocaleLoadSuccess = useCallback((lang: LangMode) => {
+        loadedLangRef.current = lang;
+    }, []);
+    const handleLocaleLoadError = useCallback((lang: LangMode) => {
+        setDisplay((prev) =>
+            prev.lang === lang ? { ...prev, lang: loadedLangRef.current } : prev,
+        );
+    }, []);
+
     return (
-        <I18nProvider lang={display.lang}>
+        <I18nProvider
+            lang={display.lang}
+            onLoadSuccess={handleLocaleLoadSuccess}
+            onLoadError={handleLocaleLoadError}
+        >
             <ErrorBoundary>
                 <AppInner display={display} onDisplayChange={updateDisplay} />
             </ErrorBoundary>

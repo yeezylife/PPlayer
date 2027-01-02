@@ -179,7 +179,7 @@ export const ko: typeof zhCN = {
     sys_autostart_desc: "로그인 후 앱을 자동으로 시작합니다",
     sys_silent_start: "조용히 시작",
     sys_silent_start_desc:
-        "메인 창을 표시하지 않고 트레이에 숨긴 채 시작합니다 (로그인 시 실행과 함께 사용하면 더 조용합니다)",
+        "로그인 자동 시작 시에만 트레이로 숨겨 실행합니다. 수동 실행 시에는 기본 창이 표시됩니다",
     sys_service: "Local Service",
     sys_listen_port: "Listen Port",
     sys_listen_port_desc:
@@ -538,13 +538,13 @@ export const ko: typeof zhCN = {
     nav_top_logs: "Logs",
     nav_top_prefs: "Prefs",
     sub_player: "Player",
-    sub_version_prefer: "Version & Subtitles",
+    sub_version_prefer: "버전 및 자막",
     sub_bangumi: "Bangumi",
     sub_trakt: "Trakt",
     sub_logs_app: "Kiseki Log",
     sub_logs_mpv: "mpv Log",
-    sub_prefs_system: "System & Appearance",
-    sub_prefs_network: "Network & Paths",
+    sub_prefs_system: "시스템",
+    sub_prefs_network: "네트워크 및 다운로드",
     sub_prefs_config: "Config File",
     topbar_brand_running_tip: "Click to stop the local service ({addr} · up {uptime})",
     topbar_brand_stopped_tip: "Click to start the local service",
@@ -560,10 +560,12 @@ export const ko: typeof zhCN = {
     sys_bg_atmos_mist: "Blurred top mist",
     sys_motion_level: "Motion",
     sys_motion_level_desc:
-        "Controls the logo orbit and view transitions; always follows the system reduced-motion setting",
-    sys_motion_level_flow10: "Standard (continuous orbit flow)",
-    sys_motion_level_instant: "Only on start / stop",
+        "Controls logo transitions, dial rotation, and view animations; follows system reduced motion",
+    sys_motion_level_flow10: "Standard",
     sys_motion_level_static: "Reduced (static)",
+    sys_pause_dial_on_blur: "Pause dial when unfocused",
+    sys_pause_dial_on_blur_desc:
+        "Pause the home dial rings while another app has focus to reduce overhead. Turn off to keep spinning when visible (always paused when minimized).",
     sys_topbar_status: "Show port and uptime in the topbar",
     sys_topbar_status_desc:
         "Shows the local address and uptime next to the Kiseki icon; when off they stay in the hover tooltip",
@@ -689,9 +691,10 @@ export const ko: typeof zhCN = {
 
     // Navigation shell, timeline polish & appearance options
     sys_nav_layout: "내비게이션 레이아웃",
-    sys_nav_layout_desc: "기본은 상단 바, 또는 접을 수 있는 콘솔 사이드바",
+    sys_nav_layout_desc:
+        "기본적으로 상단 바를 사용하거나 접을 수 있는 사이드바로 전환합니다",
     sys_nav_layout_topbar: "상단 바",
-    sys_nav_layout_console: "콘솔 · 접기 가능",
+    sys_nav_layout_console: "사이드바",
     sys_platform_columns: "플랫폼 열",
     sys_platform_columns_desc:
         "기본은 촘촘한 인라인 배치, 또는 Bangumi / Trakt 기준으로 정렬된 고정 열",
@@ -711,4 +714,30 @@ export const ko: typeof zhCN = {
     ov_today_tick_failed: "동기화 실패",
     ov_recent_sync_extra_items: "{count}개 항목 보충",
     ov_recent_sync_extra_items_one: "{count}개 항목 보충",
+
+    // Settings IA & unified proxy
+    sub_prefs_appearance: "모양",
+    sub_sync_records: "기록 및 알림",
+    sub_logs_settings: "로그 설정",
+    pl_playlist: "재생목록",
+    app_group_theme: "테마 및 색상",
+    app_group_layout: "탐색 및 레이아웃",
+    app_group_display: "표시 및 글꼴",
+    app_group_motion: "분위기 및 모션",
+    net_proxy_address: "프록시 주소",
+    net_proxy_address_desc:
+        "HTTP/HTTPS 요청과 mpv에 모두 적용됩니다. http://, https:// 또는 host:port(기본 http://) 지원, SOCKS5 미지원. 비워 두면 사용 안 함",
+    net_proxy_err_scheme:
+        "{scheme}:// 프록시는 지원되지 않습니다. http:// 또는 https://를 사용하세요",
+    net_proxy_err_invalid:
+        "프록시 주소 형식이 잘못되었습니다 (예: 127.0.0.1:7890 또는 http://127.0.0.1:7890)",
+    net_proxy_https_notice:
+        "https://는 프록시 서버 자체에 TLS로 연결함을 뜻합니다(로컬 프록시는 보통 http://). mpv의 https:// 프록시 지원은 제한적입니다",
+    net_proxy_legacy_split_notice:
+        "기존 분리형 HTTP/HTTPS 프록시 설정이 유지 중입니다. Enter를 누르거나 통합 저장을 클릭해 병합하세요",
+    net_proxy_unify_save: "통합 저장",
+    net_proxy_legacy_single_notice:
+        "Only one legacy proxy field is set: API requests use it only for that protocol, but mpv already uses it for all media (including HTTP and private-network targets, with no bypass). Press Enter or click Unify & Save to apply it to both HTTP and HTTPS",
+    sys_silent_start_disabled_desc:
+        "먼저 자동 시작을 켜세요. 조용히 시작은 로그인 자동 시작에만 적용되며 수동 실행 시 기본 창이 표시됩니다",
 };

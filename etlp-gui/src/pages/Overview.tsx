@@ -13,7 +13,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useI18n, useLocale } from "../i18n";
 import { localizeSyncReason } from "../syncReason";
-import { useDocumentVisible } from "../hooks/useDocumentVisible";
+import { useWindowActivity } from "../hooks/useWindowActivity";
+import { useServerUptimeOrNull } from "../hooks/useServerUptime";
 import { prefersReducedMotion } from "../display";
 import { BangumiIcon, TraktIcon } from "../components/PlatformIcons";
 import { formatUptimeWithSeconds } from "../uptime";
@@ -425,8 +426,12 @@ interface Props {
     addToast: (msg: string, err?: boolean) => void;
     status: ServerStatus;
     staticMotion?: boolean;
+    /** True when the dial should pause due to focus loss, minimize, or hidden state. */
+    dialPaused?: boolean;
     onOpenBangumiMapping: (prefill?: string) => void;
     onOpenSync: () => void;
+    /** Jump to Sync → Records & Notifications, highlighting the notify row. */
+    onOpenSyncNotify?: () => void;
     onToggleService?: () => void;
     serviceBusy?: boolean;
     /** One-shot notification jump intent; consumed via `onConsumeTimelineJump`. */
@@ -434,6 +439,8 @@ interface Props {
     onConsumeTimelineJump?: (seq: number) => void;
     /** Platform target rows: compact flow (default) or equal fixed columns. */
     platformColumns?: "compact" | "equal";
+    /** Reports whether the facade curtain is open (hiding the spinning dial). */
+    onCurtainOpenChange?: (open: boolean) => void;
 }
 
 /**
@@ -441,34 +448,15 @@ interface Props {
  * running empty state so Overview itself never re-renders every second.
  */
 function ServiceUptimeStrip({
-    uptimeSecs,
     visible,
     stopped,
 }: {
-    uptimeSecs: number | null;
     visible: boolean;
     stopped: boolean;
 }) {
-    const [uptime, setUptime] = useState(uptimeSecs ?? 0);
+    const uptime = useServerUptimeOrNull(visible);
 
-    useEffect(() => {
-        if (uptimeSecs == null) {
-            const reset = setTimeout(() => setUptime(0), 0);
-            return () => clearTimeout(reset);
-        }
-        const anchoredAt = Date.now();
-        const sync = setTimeout(() => setUptime(uptimeSecs), 0);
-        if (!visible) return () => clearTimeout(sync);
-        const iv = setInterval(() => {
-            setUptime(uptimeSecs + Math.floor((Date.now() - anchoredAt) / 1000));
-        }, 1000);
-        return () => {
-            clearTimeout(sync);
-            clearInterval(iv);
-        };
-    }, [uptimeSecs, visible]);
-
-    if (!stopped && uptimeSecs == null) return null;
+    if (!stopped && uptime === null) return null;
     return (
         <div className="empty-arch-strip">
             <div className="empty-arch-cell">
@@ -478,7 +466,7 @@ function ServiceUptimeStrip({
                     <>
                         <span className="empty-arch-k">UPTIME</span>
                         <span className="empty-arch-v">
-                            {formatUptimeWithSeconds(uptime)}
+                            {formatUptimeWithSeconds(uptime ?? 0)}
                         </span>
                     </>
                 )}
@@ -503,79 +491,147 @@ interface DrawerEntry {
 
 /**
  * Single-tone warm-white trail rail spanning from a day group's first node to
- * its last node. Re-measures while the backfill drawer animates open/closed so
- * the line length always tracks the real node positions.
+ * its last node. Re-measures while this group's backfill drawer animates
+ * open/closed (or the layout actually changes) so the line length always
+ * tracks the real node positions.
  */
 function DayRail({
-    expanded,
+    expandedKey,
     staticMotion,
     active,
 }: {
-    expanded: Record<number, boolean>;
+    /** Per-group expansion signature; only changing groups restart tracking. */
+    expandedKey: string;
     staticMotion: boolean;
     active: boolean;
 }) {
     const railRef = useRef<HTMLSpanElement>(null);
+    const prevRef = useRef<{ active: boolean; expandedKey: string } | null>(null);
 
     useLayoutEffect(() => {
         const rail = railRef.current;
         const container = rail?.parentElement;
+        const prev = prevRef.current;
+        prevRef.current = { active, expandedKey };
         if (!rail || !container || !active) return;
+        const expandedChanged = prev !== null && prev.expandedKey !== expandedKey;
 
-        let raf = 0;
+        let trackRaf = 0;
+        let resizeRaf = 0;
+        let lastTop = -1;
+        let lastHeight = -1;
+        let lastOpacity = "";
+        let lastNodeCount = -1;
 
         const measure = () => {
             const nodes = container.querySelectorAll<HTMLElement>(
                 ".tl-axis .tl-node-btn, .tl-axis .tl-node-wrap",
             );
-            if (nodes.length === 0) {
-                rail.style.opacity = "0";
+            const nodeCount = nodes.length;
+            if (nodeCount === 0) {
+                if (lastOpacity !== "0") {
+                    rail.style.opacity = "0";
+                    lastOpacity = "0";
+                    lastNodeCount = 0;
+                }
                 return;
             }
             const containerRect = container.getBoundingClientRect();
             const first = nodes[0].getBoundingClientRect();
-            const last = nodes[nodes.length - 1].getBoundingClientRect();
+            const last = nodes[nodeCount - 1].getBoundingClientRect();
             const top = first.top + first.height / 2 - containerRect.top;
             const bottom = last.top + last.height / 2 - containerRect.top;
             const height = Math.max(0, bottom - top);
+            const opacity = height > 0.5 ? "1" : "0";
+            if (
+                nodeCount === lastNodeCount &&
+                opacity === lastOpacity &&
+                Math.abs(top - lastTop) < 0.05 &&
+                Math.abs(height - lastHeight) < 0.05
+            ) {
+                return;
+            }
+            lastTop = top;
+            lastHeight = height;
+            lastOpacity = opacity;
+            lastNodeCount = nodeCount;
             rail.style.top = `${top}px`;
             rail.style.height = `${height}px`;
-            rail.style.opacity = height > 0.5 ? "1" : "0";
+            rail.style.opacity = opacity;
+        };
+
+        // Coalesce ResizeObserver / window resize / transition-end notifications
+        // into their own frame handle so they never collide with or cancel the
+        // drawer track loop.
+        const scheduleResizeMeasure = () => {
+            if (resizeRaf !== 0) return;
+            if (typeof window.requestAnimationFrame === "function") {
+                resizeRaf = window.requestAnimationFrame(() => {
+                    resizeRaf = 0;
+                    measure();
+                });
+            } else {
+                measure();
+            }
+        };
+
+        const stopTrack = () => {
+            if (trackRaf !== 0) {
+                if (typeof window.cancelAnimationFrame === "function") {
+                    window.cancelAnimationFrame(trackRaf);
+                }
+                trackRaf = 0;
+            }
         };
 
         measure();
 
         let ro: ResizeObserver | null = null;
         if (typeof ResizeObserver !== "undefined") {
-            ro = new ResizeObserver(measure);
+            ro = new ResizeObserver(scheduleResizeMeasure);
             ro.observe(container);
         }
-        window.addEventListener("resize", measure);
+        window.addEventListener("resize", scheduleResizeMeasure);
 
-        // Track the drawer's grid-template-rows transition frame by frame.
-        const start = performance.now();
-        const tick = () => {
-            measure();
-            if (performance.now() - start < 320) {
-                raf = window.requestAnimationFrame(tick);
-            }
+        // The drawer grid animates `grid-template-rows` on its own; finish the
+        // final position as soon as that transition ends instead of polling.
+        const onTransitionEnd = (event: TransitionEvent) => {
+            if (event.propertyName !== "grid-template-rows") return;
+            stopTrack();
+            scheduleResizeMeasure();
         };
+        container.addEventListener("transitionend", onTransitionEnd);
+
+        // Track this group's drawer transition frame by frame only when its own
+        // expansion state changed. An `active` flip just measures once.
         if (
+            expandedChanged &&
             typeof window.requestAnimationFrame === "function" &&
             !staticMotion &&
             !prefersReducedMotion()
         ) {
-            raf = window.requestAnimationFrame(tick);
+            const start = performance.now();
+            const tick = () => {
+                measure();
+                if (performance.now() - start < 320) {
+                    trackRaf = window.requestAnimationFrame(tick);
+                } else {
+                    trackRaf = 0;
+                }
+            };
+            trackRaf = window.requestAnimationFrame(tick);
         }
 
         return () => {
             if (typeof window.cancelAnimationFrame === "function") {
-                window.cancelAnimationFrame(raf);
+                if (trackRaf !== 0) window.cancelAnimationFrame(trackRaf);
+                if (resizeRaf !== 0) window.cancelAnimationFrame(resizeRaf);
             }
             ro?.disconnect();
-            window.removeEventListener("resize", measure);
+            window.removeEventListener("resize", scheduleResizeMeasure);
+            container.removeEventListener("transitionend", onTransitionEnd);
         };
-    }, [expanded, staticMotion, active]);
+    }, [expandedKey, staticMotion, active]);
 
     return <span ref={railRef} className="trail-rail" aria-hidden="true" />;
 }
@@ -584,17 +640,21 @@ export default function Overview({
     addToast,
     status,
     staticMotion = false,
+    dialPaused = false,
     onOpenBangumiMapping,
     onOpenSync,
+    onOpenSyncNotify,
     onToggleService,
     serviceBusy = false,
     pendingTimelineJump = null,
     onConsumeTimelineJump,
     platformColumns = "compact",
+    onCurtainOpenChange,
 }: Props) {
     const t = useI18n();
     const locale = useLocale();
-    const documentVisible = useDocumentVisible();
+    const { focused, minimized, documentVisible } = useWindowActivity();
+    const pollsSuspended = minimized || !documentVisible;
     const [recentSyncs, setRecentSyncs] = useState<SyncRecord[]>([]);
     const [todayCutoff, setTodayCutoff] = useState<number>(() => startOfTodayMs());
     const [syncConfigured, setSyncConfigured] = useState(false);
@@ -616,6 +676,10 @@ export default function Overview({
     const syncsLatestRefreshRef = useRef<Promise<
         "ok" | "empty" | "error" | "stale" | "epoch-stale"
     > | null>(null);
+    // Whether the latest refresh may be shared by a concurrent
+    // poll/focus trigger (upstream coalescing). Jump-triggered
+    // refreshes are never coalescable; see refreshSyncs.
+    const syncsLatestCoalescableRef = useRef(false);
     const confirmClearTimerRef = useRef<number | undefined>(undefined);
     const syncsSigRef = useRef("");
     const lastConfigErrorRef = useRef<string | null>(null);
@@ -628,7 +692,11 @@ export default function Overview({
     const [curtainDragging, setCurtainDragging] = useState(false);
     const [curtainAnimating, setCurtainAnimating] = useState(false);
     const [showPull, setShowPull] = useState(false);
+    const showPullRef = useRef(false);
     const stageRef = useRef<HTMLDivElement>(null);
+    const pullGeomRef = useRef<{ centerX: number; pullTop: number } | null>(null);
+    const pendingStagePointRef = useRef<{ x: number; y: number } | null>(null);
+    const pointerMoveRafRef = useRef(0);
     const trailRef = useRef<HTMLElement>(null);
     const curtainRef = useRef<HTMLElement>(null);
     const liftRef = useRef<HTMLButtonElement>(null);
@@ -730,9 +798,23 @@ export default function Overview({
         isOpenRef.current = isOpen;
     }, [isOpen]);
     const recordsExistRef = useRef(recordsExist);
+    const curtainAnimatingRef = useRef(curtainAnimating);
+
+    useEffect(() => {
+        onCurtainOpenChange?.(isOpen);
+    }, [isOpen, onCurtainOpenChange]);
+
+    useEffect(() => {
+        return () => {
+            onCurtainOpenChange?.(false);
+        };
+    }, [onCurtainOpenChange]);
+
     useEffect(() => {
         recordsExistRef.current = recordsExist;
-    }, [recordsExist]);
+        curtainAnimatingRef.current = curtainAnimating;
+        showPullRef.current = showPull;
+    }, [recordsExist, curtainAnimating, showPull]);
 
     const clearAnimTimer = useCallback(() => {
         if (animTimerRef.current !== null) {
@@ -1009,6 +1091,100 @@ export default function Overview({
         [initialLoaded, isOpen],
     );
 
+    const clearPendingStageMove = useCallback(() => {
+        pendingStagePointRef.current = null;
+        if (pointerMoveRafRef.current !== 0) {
+            if (typeof window.cancelAnimationFrame === "function") {
+                window.cancelAnimationFrame(pointerMoveRafRef.current);
+            }
+            pointerMoveRafRef.current = 0;
+        }
+    }, []);
+
+    const applyStagePointerMoveFrame = useCallback(() => {
+        pointerMoveRafRef.current = 0;
+        const point = pendingStagePointRef.current;
+        pendingStagePointRef.current = null;
+        if (!point) return;
+        if (
+            !isOpenRef.current ||
+            !recordsExistRef.current ||
+            curtainAnimatingRef.current ||
+            (upDragRef.current?.moved ?? false) ||
+            (downDragRef.current?.moved ?? false)
+        ) {
+            showPullRef.current = false;
+            setShowPull((prev) => (prev ? false : prev));
+            return;
+        }
+        const stage = stageRef.current;
+        if (!stage) return;
+        const rect = stage.getBoundingClientRect();
+        const pull = pullRef.current;
+        const pullRect = pull?.getBoundingClientRect();
+        const overPull =
+            showPullRef.current &&
+            pullRect !== undefined &&
+            point.x >= pullRect.left &&
+            point.x <= pullRect.right &&
+            point.y >= pullRect.top &&
+            point.y <= pullRect.bottom;
+        const dx = point.x - (rect.left + rect.width / 2);
+        // Layout top, not the transformed rect: the hidden handle is
+        // offset by translateY(-4px), which would otherwise flip showPull
+        // at the 4px boundary on every pointer move.
+        const pullTop = rect.top + (pull?.offsetTop ?? 0);
+        const nearTop =
+            overPull ||
+            (point.y >= pullTop &&
+                point.y - pullTop <= CURTAIN_PULL_TRIGGER_HEIGHT &&
+                Math.abs(dx) <= CURTAIN_PULL_TRIGGER_HALF_WIDTH);
+        showPullRef.current = nearTop;
+        setShowPull((prev) => (prev === nearTop ? prev : nearTop));
+    }, []);
+
+    // Cache the stage/pull geometry used for the coarse sensing-zone early exit;
+    // exact boundaries are still read fresh inside the coalesced frame.
+    useEffect(() => {
+        if (!isOpen || !recordsExist) {
+            pullGeomRef.current = null;
+            return;
+        }
+        const stage = stageRef.current;
+        const pull = pullRef.current;
+        if (!stage || !pull) return;
+        const refresh = () => {
+            const rect = stage.getBoundingClientRect();
+            pullGeomRef.current = {
+                centerX: rect.left + rect.width / 2,
+                pullTop: rect.top + pull.offsetTop,
+            };
+        };
+        refresh();
+        const invalidateGeom = () => {
+            pullGeomRef.current = null;
+        };
+        window.addEventListener("resize", refresh);
+        window.addEventListener("scroll", invalidateGeom, {
+            passive: true,
+            capture: true,
+        });
+        let ro: ResizeObserver | null = null;
+        if (typeof ResizeObserver !== "undefined") {
+            ro = new ResizeObserver(refresh);
+            ro.observe(stage);
+        }
+        return () => {
+            window.removeEventListener("resize", refresh);
+            window.removeEventListener("scroll", invalidateGeom, {
+                capture: true,
+            });
+            ro?.disconnect();
+        };
+    }, [isOpen, recordsExist, curtainAnimating]);
+
+    useEffect(() => clearPendingStageMove, [clearPendingStageMove]);
+
     const handleStagePointerMove = useCallback(
         (e: ReactPointerEvent<HTMLDivElement>) => {
             if (
@@ -1018,36 +1194,58 @@ export default function Overview({
                 (upDragRef.current?.moved ?? false) ||
                 (downDragRef.current?.moved ?? false)
             ) {
+                clearPendingStageMove();
+                showPullRef.current = false;
                 setShowPull((prev) => (prev ? false : prev));
                 return;
             }
-            const rect = e.currentTarget.getBoundingClientRect();
-            const pullRect = pullRef.current?.getBoundingClientRect();
-            const overPull =
-                showPull &&
-                pullRect !== undefined &&
-                e.clientX >= pullRect.left &&
-                e.clientX <= pullRect.right &&
-                e.clientY >= pullRect.top &&
-                e.clientY <= pullRect.bottom;
-            const dx = e.clientX - (rect.left + rect.width / 2);
-            // Layout top, not the transformed rect: the hidden handle is
-            // offset by translateY(-4px), which would otherwise flip showPull
-            // at the 4px boundary on every pointer move.
-            const pullTop = rect.top + (pullRef.current?.offsetTop ?? 0);
-            const nearTop =
-                overPull ||
-                (e.clientY >= pullTop &&
-                    e.clientY - pullTop <= CURTAIN_PULL_TRIGGER_HEIGHT &&
-                    Math.abs(dx) <= CURTAIN_PULL_TRIGGER_HALF_WIDTH);
-            setShowPull((prev) => (prev === nearTop ? prev : nearTop));
+            let geom = pullGeomRef.current;
+            if (geom === null) {
+                const stage = stageRef.current;
+                const pull = pullRef.current;
+                if (!stage || !pull) return;
+                const rect = stage.getBoundingClientRect();
+                geom = {
+                    centerX: rect.left + rect.width / 2,
+                    pullTop: rect.top + pull.offsetTop,
+                };
+                pullGeomRef.current = geom;
+            }
+            // Coarse sensing-zone early exit: the 24px-tall, 72px-wide trigger
+            // strip and the 40×32 pull handle both sit inside this box, so
+            // events outside it can never change `showPull`.
+            const dxCoarse = e.clientX - geom.centerX;
+            const dyCoarse = e.clientY - geom.pullTop;
+            if (Math.abs(dxCoarse) > 96 || dyCoarse < -32 || dyCoarse > 72) {
+                clearPendingStageMove();
+                showPullRef.current = false;
+                setShowPull((prev) => (prev ? false : prev));
+                return;
+            }
+            pendingStagePointRef.current = { x: e.clientX, y: e.clientY };
+            if (pointerMoveRafRef.current !== 0) return;
+            if (typeof window.requestAnimationFrame === "function") {
+                pointerMoveRafRef.current = window.requestAnimationFrame(
+                    applyStagePointerMoveFrame,
+                );
+            } else {
+                applyStagePointerMoveFrame();
+            }
         },
-        [isOpen, recordsExist, curtainAnimating, showPull],
+        [
+            isOpen,
+            recordsExist,
+            curtainAnimating,
+            clearPendingStageMove,
+            applyStagePointerMoveFrame,
+        ],
     );
 
     const handleStagePointerLeave = useCallback(() => {
+        clearPendingStageMove();
+        showPullRef.current = false;
         setShowPull((prev) => (prev ? false : prev));
-    }, []);
+    }, [clearPendingStageMove]);
 
     const requestCurtain = useCallback(
         (nextOpen: boolean, focusTarget: "trail" | "lift" | "core" | null) => {
@@ -1499,100 +1697,122 @@ export default function Overview({
         }
     }, [addToast]);
 
-    const refreshSyncs = useCallback((): Promise<
-        "ok" | "empty" | "error" | "stale" | "epoch-stale"
-    > => {
-        const epoch = syncsEpochRef.current;
-        const seq = syncsSeqRef.current.next();
-        const promise = (async (): Promise<
-            "ok" | "empty" | "error" | "stale" | "epoch-stale"
-        > => {
-            try {
-                // Local deviation from upstream: JSONL history capped at
-                // the 20 most recent records — one unpaginated read, no
-                // page/total/today aggregate from the backend. Latest
-                // refresh wins: overlapping refreshes (5s poll, manual,
-                // notification click) resolve out of order, and an older
-                // response landing last must not overwrite the newer list
-                // (or report its stale existence to the jump settlement).
-                const records = await invoke<SyncRecord[]>("get_recent_syncs");
-                // Epoch moved: history was cleared under this refresh.
-                // Distinct from seq supersession — there is no newer
-                // refresh whose result the caller could wait for, and
-                // the pre-clear snapshot must not be applied.
-                if (epoch !== syncsEpochRef.current) return "epoch-stale";
-                if (!syncsSeqRef.current.isCurrent(seq)) return "stale";
-                setTodayCutoff(startOfTodayMs());
-                // Synchronous mirror: settlements racing this refresh must
-                // not read a pre-render recordsExist.
-                recordsExistRef.current = records.length > 0;
-                if (records.length === 0) {
-                    // Nothing to reveal: a transient notification override
-                    // must not linger and fire on a later first record. A
-                    // pending reveal is only expired here, not dropped —
-                    // its own refresh may still find the just-synced record.
-                    setCurtainTransientOpen(false);
+    const refreshSyncs = useCallback(
+        (
+            trigger: "poll" | "jump" = "poll",
+        ): Promise<"ok" | "empty" | "error" | "stale" | "epoch-stale"> => {
+            // Upstream coalescing, narrowed to poll/focus triggers:
+            // concurrent poll-chain triggers share the in-flight
+            // read instead of firing duplicates. A notification
+            // jump always starts a fresh read (it must see the
+            // just-written record, not a poll snapshot taken before
+            // it), and a poll landing while a jump read is held
+            // must supersede it so the jump can wait out the newer
+            // result and the reveal TTL can settle — so neither
+            // side coalesces into a jump-triggered refresh.
+            if (trigger === "poll" && syncsLatestCoalescableRef.current) {
+                const inFlight = syncsLatestRefreshRef.current;
+                if (inFlight) return inFlight;
+            }
+            const epoch = syncsEpochRef.current;
+            const seq = syncsSeqRef.current.next();
+            const promise = (async (): Promise<
+                "ok" | "empty" | "error" | "stale" | "epoch-stale"
+            > => {
+                try {
+                    // Local deviation from upstream: JSONL history capped at
+                    // the 20 most recent records — one unpaginated read, no
+                    // page/total/today aggregate from the backend. Latest
+                    // refresh wins: overlapping refreshes (5s poll, manual,
+                    // notification click) resolve out of order, and an older
+                    // response landing last must not overwrite the newer list
+                    // (or report its stale existence to the jump settlement).
+                    const records = await invoke<SyncRecord[]>("get_recent_syncs");
+                    // Epoch moved: history was cleared under this refresh.
+                    // Distinct from seq supersession — there is no newer
+                    // refresh whose result the caller could wait for, and
+                    // the pre-clear snapshot must not be applied.
+                    if (epoch !== syncsEpochRef.current) return "epoch-stale";
+                    if (!syncsSeqRef.current.isCurrent(seq)) return "stale";
+                    setTodayCutoff(startOfTodayMs());
+                    // Synchronous mirror: settlements racing this refresh must
+                    // not read a pre-render recordsExist.
+                    recordsExistRef.current = records.length > 0;
+                    if (records.length === 0) {
+                        // Nothing to reveal: a transient notification override
+                        // must not linger and fire on a later first record. A
+                        // pending reveal is only expired here, not dropped —
+                        // its own refresh may still find the just-synced record.
+                        setCurtainTransientOpen(false);
+                        const pending = pendingRevealRef.current;
+                        if (pending) {
+                            applyRevealSettlement(
+                                settlePendingCurtainReveal({
+                                    pending,
+                                    generation: pending.generation,
+                                    outcome: "empty",
+                                    authoritative: false,
+                                    now: performance.now(),
+                                }),
+                            );
+                        }
+                    } else if (pendingRevealRef.current) {
+                        // Any refresh finding records (initial load, poll) may
+                        // consume a pending notification reveal promptly.
+                        const pending = pendingRevealRef.current;
+                        applyRevealSettlement(
+                            settlePendingCurtainReveal({
+                                pending,
+                                generation: pending.generation,
+                                outcome: "records",
+                                authoritative: false,
+                                now: performance.now(),
+                            }),
+                        );
+                    }
+                    // 5s polling returns the same list most of the time; skip the
+                    // state update entirely so `dayGroups` is not recomputed.
+                    const sig = syncRecordsSignature(records);
+                    if (sig !== syncsSigRef.current) {
+                        syncsSigRef.current = sig;
+                        setRecentSyncs(records);
+                    }
+                    return records.length > 0 ? "ok" : "empty";
+                } catch {
+                    if (epoch !== syncsEpochRef.current) return "epoch-stale";
+                    // A superseded refresh failing must not expire the pending
+                    // reveal or clear the transient override the newer
+                    // refresh is about to settle.
+                    if (!syncsSeqRef.current.isCurrent(seq)) return "stale";
                     const pending = pendingRevealRef.current;
                     if (pending) {
                         applyRevealSettlement(
                             settlePendingCurtainReveal({
                                 pending,
                                 generation: pending.generation,
-                                outcome: "empty",
+                                outcome: "failed",
                                 authoritative: false,
                                 now: performance.now(),
                             }),
                         );
                     }
-                } else if (pendingRevealRef.current) {
-                    // Any refresh finding records (initial load, poll) may
-                    // consume a pending notification reveal promptly.
-                    const pending = pendingRevealRef.current;
-                    applyRevealSettlement(
-                        settlePendingCurtainReveal({
-                            pending,
-                            generation: pending.generation,
-                            outcome: "records",
-                            authoritative: false,
-                            now: performance.now(),
-                        }),
+                    setCurtainTransientOpen((prev) =>
+                        transientOpenAfterRefreshFailure(prev, recordsExistRef.current),
                     );
+                    return "error";
                 }
-                // 5s polling returns the same list most of the time; skip the
-                // state update entirely so `dayGroups` is not recomputed.
-                const sig = syncRecordsSignature(records);
-                if (sig !== syncsSigRef.current) {
-                    syncsSigRef.current = sig;
-                    setRecentSyncs(records);
+            })();
+            syncsLatestRefreshRef.current = promise;
+            syncsLatestCoalescableRef.current = trigger === "poll";
+            void promise.finally(() => {
+                if (syncsLatestRefreshRef.current === promise) {
+                    syncsLatestCoalescableRef.current = false;
                 }
-                return records.length > 0 ? "ok" : "empty";
-            } catch {
-                if (epoch !== syncsEpochRef.current) return "epoch-stale";
-                // A superseded refresh failing must not expire the pending
-                // reveal or clear the transient override the newer
-                // refresh is about to settle.
-                if (!syncsSeqRef.current.isCurrent(seq)) return "stale";
-                const pending = pendingRevealRef.current;
-                if (pending) {
-                    applyRevealSettlement(
-                        settlePendingCurtainReveal({
-                            pending,
-                            generation: pending.generation,
-                            outcome: "failed",
-                            authoritative: false,
-                            now: performance.now(),
-                        }),
-                    );
-                }
-                setCurtainTransientOpen((prev) =>
-                    transientOpenAfterRefreshFailure(prev, recordsExistRef.current),
-                );
-                return "error";
-            }
-        })();
-        syncsLatestRefreshRef.current = promise;
-        return promise;
-    }, [applyRevealSettlement]);
+            });
+            return promise;
+        },
+        [applyRevealSettlement],
+    );
 
     // One-shot notification jump: reveal the timeline with the real curtain
     // transition even when Overview was already mounted on the dial with a
@@ -1623,7 +1843,7 @@ export default function Overview({
         };
 
         const run = async () => {
-            let refreshed = await refreshSyncs();
+            let refreshed = await refreshSyncs("jump");
             // Superseded by a newer refresh (the 5s poll overlapping
             // the click): "stale" is not an authoritative empty/
             // failure — settling on it would consume the jump
@@ -1742,8 +1962,12 @@ export default function Overview({
         applyRevealSettlement,
     ]);
 
+    // The 5s recent-syncs contract stays alive while merely unfocused; only a
+    // minimized/hidden window suspends it, and becoming visible or focused
+    // again refreshes one round immediately (this effect also owns the initial
+    // load, so there is never more than one in-flight refresh chain).
     useEffect(() => {
-        if (!documentVisible) return;
+        if (pollsSuspended) return;
         const init = setTimeout(() => {
             void Promise.all([refreshConfig(), refreshSyncs()]).finally(() =>
                 setInitialLoaded(true),
@@ -1761,7 +1985,19 @@ export default function Overview({
             clearTimeout(init);
             clearInterval(iv);
         };
-    }, [documentVisible, refreshConfig, refreshSyncs]);
+    }, [pollsSuspended, refreshConfig, refreshSyncs]);
+
+    // Regaining focus (e.g. alt-tab back to a visible window) refreshes one
+    // round immediately without restarting the 5 s poll chain; in-flight
+    // triggers coalesce in `refreshSyncs`.
+    const prevFocusedRef = useRef(focused);
+    useEffect(() => {
+        const wasFocused = prevFocusedRef.current;
+        prevFocusedRef.current = focused;
+        if (focused && !wasFocused && !pollsSuspended) {
+            void refreshSyncs();
+        }
+    }, [focused, pollsSuspended, refreshSyncs]);
 
     const resetConfirmClearSyncs = useCallback(() => {
         window.clearTimeout(confirmClearTimerRef.current);
@@ -1948,10 +2184,41 @@ export default function Overview({
         curtainDragging ? " is-dragging" : ""
     }${curtainAnimating ? " is-animating" : ""}${showPull ? " show-pull" : ""}`;
 
+    const dialSpinning =
+        status.running && !isOpen && documentVisible && !staticMotion && !dialPaused;
+    const dialHeroClass = [
+        "dial-hero",
+        status.running ? "" : "is-stopped",
+        status.running && !dialSpinning ? "is-paused" : "",
+        dialSpinning ? "is-spinning" : "",
+    ]
+        .filter(Boolean)
+        .join(" ");
+
     const dialFacade = (
         <div className="empty-state view-enter">
-            <div className={`dial-hero${status.running ? "" : " is-stopped"}`}>
-                <svg className="dial-ring-svg" viewBox="0 0 248 248" aria-hidden="true">
+            <div className={dialHeroClass}>
+                {/* Split into independent layers so each spinning ring composites on its own. */}
+                <svg
+                    className="dial-layer dial-ring-outer dial-spin-ccw"
+                    viewBox="0 0 248 248"
+                    aria-hidden="true"
+                >
+                    <circle
+                        cx="124"
+                        cy="124"
+                        r="115"
+                        fill="none"
+                        stroke="var(--dial-wire)"
+                        strokeWidth="1"
+                        strokeDasharray="1.8 5.2"
+                    />
+                </svg>
+                <svg
+                    className="dial-layer dial-ring-mid dial-spin-cw"
+                    viewBox="0 0 248 248"
+                    aria-hidden="true"
+                >
                     <defs>
                         <linearGradient id="kiseki-dial-grad" x1="0" y1="0" x2="1" y2="1">
                             <stop offset="0%" stopColor="#67BFA4" stopOpacity="0.82" />
@@ -1963,41 +2230,23 @@ export default function Overview({
                     <circle
                         cx="124"
                         cy="124"
-                        r="115"
+                        r="90"
                         fill="none"
-                        stroke="var(--dial-wire)"
-                        strokeWidth="1"
-                        strokeDasharray="1.8 5.2"
-                        className="dial-spin-ccw"
+                        stroke="url(#kiseki-dial-grad)"
+                        strokeWidth="1.35"
                     />
-                    <g className="dial-spin-cw">
-                        <circle
-                            cx="124"
-                            cy="124"
-                            r="90"
-                            fill="none"
-                            stroke="url(#kiseki-dial-grad)"
-                            strokeWidth="1.35"
-                        />
-                        <circle cx="124" cy="34" r="5.5" fill="#67BFA4" opacity="0.24" />
-                        <circle cx="124" cy="34" r="2.6" fill="#B3F0DD" />
-                        <circle
-                            cx="201.94"
-                            cy="169"
-                            r="5.5"
-                            fill="#9880D6"
-                            opacity="0.24"
-                        />
-                        <circle cx="201.94" cy="169" r="2.6" fill="#D5C8F7" />
-                        <circle
-                            cx="46.06"
-                            cy="169"
-                            r="5.5"
-                            fill="#E8B2BC"
-                            opacity="0.24"
-                        />
-                        <circle cx="46.06" cy="169" r="2.6" fill="#FCE7E9" />
-                    </g>
+                    <circle cx="124" cy="34" r="5.5" fill="#67BFA4" opacity="0.24" />
+                    <circle cx="124" cy="34" r="2.6" fill="#B3F0DD" />
+                    <circle cx="201.94" cy="169" r="5.5" fill="#9880D6" opacity="0.24" />
+                    <circle cx="201.94" cy="169" r="2.6" fill="#D5C8F7" />
+                    <circle cx="46.06" cy="169" r="5.5" fill="#E8B2BC" opacity="0.24" />
+                    <circle cx="46.06" cy="169" r="2.6" fill="#FCE7E9" />
+                </svg>
+                <svg
+                    className="dial-layer dial-core-bg"
+                    viewBox="0 0 248 248"
+                    aria-hidden="true"
+                >
                     <circle
                         cx="124"
                         cy="124"
@@ -2029,8 +2278,7 @@ export default function Overview({
             <div className="empty-title">{title}</div>
             <div className="empty-sub">{sub}</div>
             <ServiceUptimeStrip
-                uptimeSecs={status.running ? status.uptime_secs : null}
-                visible={documentVisible && !staticMotion && !isOpen && status.running}
+                visible={!pollsSuspended && !staticMotion && !isOpen && status.running}
                 stopped={!status.running}
             />
             <div className="empty-action-slot">
@@ -2201,28 +2449,51 @@ export default function Overview({
                                             </span>
                                         </div>
                                         {groupIdx === 0 && (
-                                            <button
-                                                type="button"
-                                                className={`btn-text dim tl-clear-btn${
-                                                    confirmClearSyncs ? " btn-danger" : ""
-                                                }`}
-                                                onClick={handleClearSyncsClick}
-                                                onBlur={() => {
-                                                    if (confirmClearSyncs) {
-                                                        resetConfirmClearSyncs();
-                                                    }
+                                            <span
+                                                style={{
+                                                    display: "inline-flex",
+                                                    gap: 14,
+                                                    alignItems: "baseline",
                                                 }}
                                             >
-                                                {confirmClearSyncs
-                                                    ? t("logs_clear_confirm")
-                                                    : t("ov_recent_sync_clear")}
-                                            </button>
+                                                {onOpenSyncNotify && (
+                                                    <button
+                                                        type="button"
+                                                        className="btn-text dim"
+                                                        onClick={onOpenSyncNotify}
+                                                    >
+                                                        {t("sys_sync_notify_mode")}
+                                                    </button>
+                                                )}
+                                                <button
+                                                    type="button"
+                                                    className={`btn-text dim tl-clear-btn${
+                                                        confirmClearSyncs
+                                                            ? " btn-danger"
+                                                            : ""
+                                                    }`}
+                                                    onClick={handleClearSyncsClick}
+                                                    onBlur={() => {
+                                                        if (confirmClearSyncs) {
+                                                            resetConfirmClearSyncs();
+                                                        }
+                                                    }}
+                                                >
+                                                    {confirmClearSyncs
+                                                        ? t("logs_clear_confirm")
+                                                        : t("ov_recent_sync_clear")}
+                                                </button>
+                                            </span>
                                         )}
                                     </div>
 
                                     <div className="day-rows">
                                         <DayRail
-                                            expanded={expanded}
+                                            expandedKey={group.records
+                                                .map((rec) =>
+                                                    expanded[rec.id] === true ? "1" : "0",
+                                                )
+                                                .join("")}
                                             staticMotion={staticMotion}
                                             active={isOpen || curtainDragging}
                                         />

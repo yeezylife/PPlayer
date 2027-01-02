@@ -483,9 +483,10 @@ fn global_settlement_queue() -> Arc<SettlementQueue> {
 /// negative-cache clear, logging).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ConfigReloadOutcome {
-    /// The file parsed and replaced the in-memory config. `false` means the
-    /// previous in-memory config was kept (parse/IO failure or poisoned
-    /// config lock).
+    /// The file parsed, passed enabled-proxy validation, and replaced
+    /// the in-memory config. `false` means the previous in-memory
+    /// config was kept (parse/IO failure, illegal enabled proxy, or
+    /// poisoned config lock).
     pub reloaded: bool,
     /// `[bangumi]` or `[tmdb]` differed from the in-memory snapshot, so the
     /// Bangumi unmatched negative cache was cleared.
@@ -1127,10 +1128,15 @@ impl AppState {
     ///   `config` -> `last_config_reload_error`; the unmatched clear and
     ///   old-cache invalidation run after the config lock is released.
     ///   Callers must not hold the `config` lock when calling this.
-    /// - A parse/IO failure keeps the previous in-memory config untouched
-    ///   and swaps/clears nothing, so a bad hand-edit never breaks the
-    ///   local API or playback; the failure is logged once until the error
-    ///   changes or a reload succeeds (see `last_config_reload_error`).
+    /// - A parse/IO failure — or a hand-edited illegal *enabled*
+    ///   proxy, which the GUI write paths reject but a text editor
+    ///   can still land — keeps the previous in-memory config
+    ///   untouched and swaps/clears nothing, so a bad hand-edit
+    ///   never breaks the local API or playback and never silently
+    ///   flips sync/mpv traffic to direct connections; the failure
+    ///   is logged once until the error changes or a reload
+    ///   succeeds (see `last_config_reload_error`). A disabled
+    ///   proxy's retained addresses are inert and reload normally.
     /// - An unchanged file costs only what the previous bare reload
     ///   already paid on every poll (read + TOML parse + assign) plus two
     ///   section equality compares and one uncontended read lock: no cache
@@ -1139,7 +1145,12 @@ impl AppState {
     pub fn reload_config_from_disk(&self) -> ConfigReloadOutcome {
         let (outcome, old_bgm_cache, failure_to_log) = match self.config.write()
         {
-            Ok(mut cfg) => match etlp_config::Config::load_file(cfg.path()) {
+            Ok(mut cfg) => match etlp_config::Config::load_file(cfg.path())
+                .map_err(|e| e.to_string())
+                .and_then(|new_cfg| {
+                    etlp_config::validate_enabled_proxy_config(&new_cfg)
+                        .map(|()| new_cfg)
+                }) {
                 Ok(new_cfg) => {
                     let bangumi_or_tmdb_changed = cfg.bangumi
                         != new_cfg.bangumi
@@ -2184,6 +2195,77 @@ mod tests {
             &state.bgm_read_cache()
         ));
         assert!(!state.is_bangumi_unmatched(key));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reload_config_from_disk_illegal_enabled_proxy_keeps_old_config()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (state, dir) = test_state();
+        let config_path = dir.path().join("config.toml");
+        let key = "bangumi:series:h:1";
+        let cache_before = state.bgm_read_cache();
+        seed_bgm_entry(&cache_before).await;
+        state.mark_bangumi_unmatched(key);
+
+        // Hand-edit an illegal enabled proxy together with a
+        // Bangumi auth change: neither may be adopted — the old
+        // config, read cache, and negative cache all stay, however
+        // often the selector polls, instead of silently flipping
+        // sync/mpv traffic to direct connections.
+        let illegal = "[emby]\nplayer = \"mpv\"\n\
+            [dev]\n\
+            proxy_http = \"socks5://127.0.0.1:1080\"\n\
+            proxy_enabled = true\n\
+            [bangumi]\nusername = \"new-user\"\n"
+            .to_owned();
+        std::fs::write(&config_path, &illegal)?;
+        for _ in 0..3 {
+            assert_eq!(
+                state.reload_config_from_disk(),
+                super::ConfigReloadOutcome::default()
+            );
+        }
+        {
+            let cfg = state.config.read().expect("config lock");
+            assert_ne!(cfg.bangumi.username, "new-user");
+            assert!(!cfg.dev.proxy_enabled);
+            assert_eq!(cfg.dev.proxy_http, None);
+        }
+        assert!(std::sync::Arc::ptr_eq(
+            &cache_before,
+            &state.bgm_read_cache()
+        ));
+        assert!(bgm_entry(&cache_before).await.is_some());
+        assert!(state.is_bangumi_unmatched(key));
+
+        // The same address retained while disabled is inert and
+        // reloads normally, auth change included.
+        std::fs::write(
+            &config_path,
+            illegal.replace("proxy_enabled = true", "proxy_enabled = false"),
+        )?;
+        let outcome = state.reload_config_from_disk();
+        assert!(outcome.reloaded && outcome.bangumi_or_tmdb_changed);
+        {
+            let cfg = state.config.read().expect("config lock");
+            assert_eq!(cfg.bangumi.username, "new-user");
+            assert!(!cfg.dev.proxy_enabled);
+        }
+
+        // Fixing the address and re-enabling adopts the proxy.
+        std::fs::write(
+            &config_path,
+            illegal.replace("socks5://127.0.0.1:1080", "http://127.0.0.1:7890"),
+        )?;
+        let outcome = state.reload_config_from_disk();
+        assert!(outcome.reloaded);
+        let cfg = state.config.read().expect("config lock");
+        assert!(cfg.dev.proxy_enabled);
+        assert_eq!(
+            cfg.dev.proxy_http.as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
         Ok(())
     }
 

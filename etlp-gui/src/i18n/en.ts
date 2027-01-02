@@ -170,7 +170,7 @@ export const en: typeof zhCN = {
     sys_autostart_desc: "Automatically start the app after logging in",
     sys_silent_start: "Silent Start",
     sys_silent_start_desc:
-        "Start hidden in the tray without showing the main window (quieter with launch-at-login)",
+        "Start hidden to the tray on login; manual launches still show the main window",
     sys_notifications: "Notifications",
     sys_sync_notify_mode: "Sync Result Notifications",
     sys_sync_notify_mode_desc:
@@ -230,11 +230,11 @@ export const en: typeof zhCN = {
     sys_trakt_id: "Client ID",
     sys_trakt_id_desc:
         "Optional: leave empty to use the built-in Kiseki login; fill in only for your own Trakt API app",
-    sys_trakt_id_placeholder: "Optional: Client ID of your own Trakt app",
+    sys_trakt_id_placeholder: "Client ID (optional)",
     sys_trakt_secret: "Client Secret",
     sys_trakt_secret_desc:
         "Optional: only for your own confidential Trakt app; leave empty for keyless device-code login",
-    sys_trakt_secret_placeholder: "Optional: Client Secret of your own Trakt app",
+    sys_trakt_secret_placeholder: "Client Secret (optional)",
     sys_trakt_host: "Enable Host",
     sys_trakt_host_desc:
         "Comma-separated host keywords; sync is enabled when any keyword matches. Leave empty to match no server.",
@@ -547,8 +547,8 @@ export const en: typeof zhCN = {
     sub_trakt: "Trakt",
     sub_logs_app: "Kiseki Log",
     sub_logs_mpv: "mpv Log",
-    sub_prefs_system: "System & Appearance",
-    sub_prefs_network: "Network & Paths",
+    sub_prefs_system: "System",
+    sub_prefs_network: "Network & Downloads",
     sub_prefs_config: "Config File",
     topbar_brand_running_tip: "Click to stop the local service ({addr} · up {uptime})",
     topbar_brand_stopped_tip: "Click to start the local service",
@@ -564,10 +564,12 @@ export const en: typeof zhCN = {
     sys_bg_atmos_mist: "Blurred top mist",
     sys_motion_level: "Motion",
     sys_motion_level_desc:
-        "Controls the logo orbit and view transitions; always follows the system reduced-motion setting",
-    sys_motion_level_flow10: "Standard (continuous orbit flow)",
-    sys_motion_level_instant: "Only on start / stop",
+        "Controls logo transitions, dial rotation, and view animations; follows system reduced motion",
+    sys_motion_level_flow10: "Standard",
     sys_motion_level_static: "Reduced (static)",
+    sys_pause_dial_on_blur: "Pause dial when unfocused",
+    sys_pause_dial_on_blur_desc:
+        "Pause the home dial rings while another app has focus to reduce overhead. Turn off to keep spinning when visible (always paused when minimized).",
     sys_topbar_status: "Show port and uptime in the topbar",
     sys_topbar_status_desc:
         "Shows the local address and uptime next to the Kiseki icon; when off they stay in the hover tooltip",
@@ -695,10 +697,9 @@ export const en: typeof zhCN = {
 
     // Navigation shell, timeline polish & appearance options
     sys_nav_layout: "Navigation Layout",
-    sys_nav_layout_desc:
-        "Use the topbar by default, or switch to a collapsible console sidebar",
+    sys_nav_layout_desc: "Use the topbar by default, or switch to a collapsible sidebar",
     sys_nav_layout_topbar: "Topbar",
-    sys_nav_layout_console: "Console · collapsible",
+    sys_nav_layout_console: "Sidebar",
     sys_platform_columns: "Platform Columns",
     sys_platform_columns_desc:
         "Compact inline flow by default, or fixed columns aligned by Bangumi / Trakt",
@@ -718,4 +719,30 @@ export const en: typeof zhCN = {
     ov_today_tick_failed: "Sync failed",
     ov_recent_sync_extra_items: "Backfill {count} items",
     ov_recent_sync_extra_items_one: "Backfill {count} item",
+
+    // Settings IA & unified proxy
+    sub_prefs_appearance: "Appearance",
+    sub_sync_records: "Records & Notifications",
+    sub_logs_settings: "Log Settings",
+    pl_playlist: "Playlist",
+    app_group_theme: "Theme & Color",
+    app_group_layout: "Navigation & Layout",
+    app_group_display: "Display & Typography",
+    app_group_motion: "Atmosphere & Motion",
+    net_proxy_address: "Proxy Address",
+    net_proxy_address_desc:
+        "Applies to HTTP/HTTPS requests and mpv. Accepts http://, https://, or host:port (defaults to http://); SOCKS5 is not supported. Leave blank to disable",
+    net_proxy_err_scheme:
+        "Proxy scheme {scheme}:// is not supported — use http:// or https://",
+    net_proxy_err_invalid:
+        "Invalid proxy address — enter e.g. 127.0.0.1:7890 or http://127.0.0.1:7890",
+    net_proxy_https_notice:
+        "https:// connects to the proxy server itself over TLS (local proxies usually use http://), and mpv has limited support for https:// proxies",
+    net_proxy_legacy_split_notice:
+        "Legacy separate HTTP/HTTPS proxy values are still active; press Enter or click Unify & Save to merge them",
+    net_proxy_unify_save: "Unify & Save",
+    net_proxy_legacy_single_notice:
+        "Only one legacy proxy field is set: API requests use it only for that protocol, but mpv already uses it for all media (including HTTP and private-network targets, with no bypass). Press Enter or click Unify & Save to apply it to both HTTP and HTTPS",
+    sys_silent_start_disabled_desc:
+        "Enable Launch at Login first — silent start only applies to login autostart; manual launches still show the main window",
 };

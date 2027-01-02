@@ -66,6 +66,7 @@ etlp-server  = { path = "../../crates/etlp-server" }
 etlp-sync    = { path = "../../crates/etlp-sync" }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = "0.38"
 windows = { version = "0.61", features = [
     "Data_Xml_Dom",
     "Foundation",

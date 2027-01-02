@@ -154,11 +154,17 @@ function setupInvoke(records: SyncRecordFixture[]) {
 function Harness({
     apiRef,
     staticMotion = false,
+    dialPaused = false,
+    running = true,
     initialJump = null,
+    onOpenSyncNotify,
 }: {
     apiRef: { current: JumpApi | null };
     staticMotion?: boolean;
+    dialPaused?: boolean;
+    running?: boolean;
     initialJump?: { seq: number } | null;
+    onOpenSyncNotify?: () => void;
 }) {
     const [jump, setJump] = useState<{ seq: number } | null>(initialJump ?? null);
     const seqRef = useRef(initialJump?.seq ?? 0);
@@ -170,10 +176,12 @@ function Harness({
     return (
         <Overview
             addToast={noop}
-            status={{ running: true, port: 58000, uptime_secs: 12 }}
+            status={{ running, port: 58000, uptime_secs: running ? 12 : null }}
             staticMotion={staticMotion}
+            dialPaused={dialPaused}
             onOpenBangumiMapping={noop}
             onOpenSync={noop}
+            onOpenSyncNotify={onOpenSyncNotify}
             onToggleService={noop}
             pendingTimelineJump={jump}
             onConsumeTimelineJump={(seq) => {
@@ -748,6 +756,79 @@ describe("Overview notification timeline jump", () => {
         expect(stage()?.classList.contains("is-closed")).toBe(true);
         expect(stage()?.classList.contains("is-open")).toBe(false);
         expect(curtain()?.style.transform ?? "").toMatch(/translate3d\([^,]+,\s*0%/);
+        await unmount();
+    });
+
+    it("splits the dial into independent compositor layers and pauses on all states", async () => {
+        localStorage.setItem(HOME_CURTAIN_KEY, "closed");
+        setupInvoke([makeRecord()]);
+        const apiRef: { current: JumpApi | null } = { current: null };
+
+        // Running, closed, visible, active -> independent spinning layers.
+        await mount(<Harness apiRef={apiRef} />);
+        await waitFor(() => expect(stage()?.classList.contains("is-closed")).toBe(true));
+        expect(
+            container.querySelector("svg.dial-layer.dial-ring-outer.dial-spin-ccw"),
+        ).not.toBeNull();
+        expect(
+            container.querySelector("svg.dial-layer.dial-ring-mid.dial-spin-cw"),
+        ).not.toBeNull();
+        expect(container.querySelector("svg.dial-layer.dial-core-bg")).not.toBeNull();
+        expect(
+            container.querySelector(".dial-hero")?.classList.contains("is-spinning"),
+        ).toBe(true);
+
+        // Blur / minimize pause keeps full opacity (is-paused, not is-stopped).
+        await act(async () => {
+            root.render(<Harness apiRef={apiRef} dialPaused />);
+        });
+        expect(
+            container.querySelector(".dial-hero")?.classList.contains("is-paused"),
+        ).toBe(true);
+        expect(
+            container.querySelector(".dial-hero")?.classList.contains("is-stopped"),
+        ).toBe(false);
+        expect(
+            container.querySelector(".dial-hero")?.classList.contains("is-spinning"),
+        ).toBe(false);
+
+        // Static motion pauses rotation.
+        await act(async () => {
+            root.render(<Harness apiRef={apiRef} staticMotion />);
+        });
+        expect(
+            container.querySelector(".dial-hero")?.classList.contains("is-paused"),
+        ).toBe(true);
+
+        // Offline stops rotation with is-stopped class.
+        await act(async () => {
+            root.render(<Harness apiRef={apiRef} running={false} />);
+        });
+        expect(
+            container.querySelector(".dial-hero")?.classList.contains("is-stopped"),
+        ).toBe(true);
+        expect(
+            container.querySelector(".dial-hero")?.classList.contains("is-spinning"),
+        ).toBe(false);
+        await unmount();
+    });
+
+    it("timeline notification entry jumps to sync-notify settings", async () => {
+        setupInvoke([makeRecord()]);
+        const apiRef: { current: JumpApi | null } = { current: null };
+        const onOpenSyncNotify = vi.fn();
+        await mount(<Harness apiRef={apiRef} onOpenSyncNotify={onOpenSyncNotify} />);
+        let entry: HTMLButtonElement | undefined;
+        await waitFor(() => {
+            entry = [...container.querySelectorAll("button")].find(
+                (b) => b.textContent === "同步结果通知",
+            );
+            expect(entry).toBeDefined();
+        });
+        await act(async () => {
+            entry?.click();
+        });
+        expect(onOpenSyncNotify).toHaveBeenCalledTimes(1);
         await unmount();
     });
 });

@@ -11,7 +11,9 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useI18n } from "../i18n";
-import { useDocumentVisible } from "../hooks/useDocumentVisible";
+import { useWindowActivity } from "../hooks/useWindowActivity";
+import { suppressNextFocusRegainStale } from "./settings/gatePlumbing";
+import { mapBackendError } from "./settings/types";
 import { maskSensitive } from "../logMask";
 import {
     appendCappedLogLines,
@@ -20,21 +22,36 @@ import {
     isSameLogBufferIdentity,
     logAppendCap,
     logBufferIdentity,
+    logCursorAfterAppendTrim,
+    planOlderLogPage,
     prependCappedLogLines,
 } from "./logLoadLogic";
 
 interface LogResponse {
     lines: string[];
+    /** Absolute byte offsets where each line starts (optional on older backend). */
+    offsets?: number[];
     next_bytes: number;
 }
 interface TailResponse {
     lines: string[];
+    offsets?: number[];
     start_bytes: number;
     next_bytes: number;
 }
 interface BeforeResponse {
     lines: string[];
+    offsets?: number[];
     start_bytes: number;
+}
+
+// Per-line cache for display-only masking and filtering so live appends do not
+// recompute unchanged resident lines.
+interface LineDisplayCache {
+    masked?: string;
+    filterNeedle?: string;
+    filterAnon?: boolean;
+    filterMatch?: boolean;
 }
 interface LogPaths {
     app_log: string;
@@ -56,7 +73,14 @@ export type LogSource = "app" | "mpv";
 // choice is remembered and preferred over the config default on next launch.
 const MPV_CUSTOM_KEY = "logs_mpv_custom_path";
 
-const POLL_MS = 800;
+// Adaptive live-tail backoff: stays responsive while logs arrive and relaxes
+// during idle periods to avoid unnecessary metadata IPC.
+const LOG_POLL_BACKOFF_STEPS_MS = [800, 1500, 3000, 5000] as const;
+
+function nextLogPollDelayMs(idleStreak: number): number {
+    const idx = Math.min(Math.max(0, idleStreak), LOG_POLL_BACKOFF_STEPS_MS.length - 1);
+    return LOG_POLL_BACKOFF_STEPS_MS[idx];
+}
 // One page = newest 200 lines; older pages are fetched on scroll-up.
 const PAGE_SIZE = 200;
 // Caps on rendered lines so the DOM stays bounded even after live tailing
@@ -65,9 +89,11 @@ const PAGE_SIZE = 200;
 // scrolled up reading, appends must not trim under the reader — the
 // viewport would jump by the trimmed height — so the buffer may grow to
 // the separate HARD_MAX_LINES bound, and only there does trimming resume.
-// Older-page prepends (a scrolled-up activity) likewise cap at the hard
-// bound, trimming the newest end; returning to the bottom lets the next
-// append trim back to MAX_LINES.
+// Older-page prepends (a scrolled-up activity) may grow the buffer
+// to HARD_MAX_LINES (the pre-port scroll-up reach): the request is sized to the
+// room left, and a live append landing mid-load shrinks what of the
+// page may enter — see planOlderLogPage for how the paging cursor
+// stays exact instead of skipping the lines that no longer fit.
 const MAX_LINES = 3000;
 const HARD_MAX_LINES = MAX_LINES * 2;
 
@@ -82,7 +108,21 @@ const HARD_MAX_LINES = MAX_LINES * 2;
 interface LogEntry {
     id: number;
     raw: string;
+    /**
+     * Absolute byte offset where the line starts, when the
+     * backend reported one. An append trim drops the oldest
+     * rows; the paging cursor advances to the surviving top
+     * row's offset (logCursorAfterAppendTrim) instead of
+     * jumping the trimmed span or dying with it.
+     */
+    offset?: number;
 }
+
+// Module-level WeakMap keyed by resident entry objects (upstream
+// display cache, keyed on the local entry identity instead of an
+// offset key); entries are collected when lines are evicted or
+// the view unmounts.
+const lineDisplayCache = new WeakMap<LogEntry, LineDisplayCache>();
 
 // Parse a tracing/log4rs formatted line.
 // Expected formats:
@@ -188,14 +228,31 @@ export default function Logs({
     source = "app",
     onSourceChange,
     addToast,
+    onLogActivity,
 }: {
     active: boolean;
     /** Active log source, driven by the persistent page sub-nav. */
     source?: LogSource;
     onSourceChange?: (source: LogSource) => void;
     addToast: (message: string, error?: boolean) => void;
+    /** Reports that the viewer just received appended lines (activity signal). */
+    onLogActivity?: () => void;
 }) {
     const t = useI18n();
+    const { minimized, documentVisible } = useWindowActivity();
+    // The viewer is on screen only while its tab is active and
+    // the window is visible and unminimized. While hidden
+    // (keep-alive `display: none`, tray, minimized) layout
+    // metrics read as zero, so scroll writes would clamp
+    // `scrollTop` to the top and scroll reads would misjudge
+    // the reader's position: every scroll write/read below is
+    // gated on this, and becoming visible again re-applies the
+    // pending auto-scroll / prepend restore.
+    const viewerVisible = active && documentVisible && !minimized;
+    const viewerVisibleRef = useRef(viewerVisible);
+    useLayoutEffect(() => {
+        viewerVisibleRef.current = viewerVisible;
+    }, [viewerVisible]);
     const [lines, setLines] = useState<LogEntry[]>([]);
     const [autoScroll, setAutoScroll] = useState(true);
     const [filter, setFilter] = useState("");
@@ -218,11 +275,16 @@ export default function Logs({
     const [mpvCustomPath, setMpvCustomPath] = useState<string | null>(
         () => localStorage.getItem(MPV_CUSTOM_KEY) || null,
     );
+    // Bumped by every pick/reset: identity for the remembered
+    // pick, so the stale-file check below cannot delete a newer
+    // pick (even of the same path) when it resolves late.
+    const mpvPickEpochRef = useRef(0);
 
     const bodyRef = useRef<HTMLDivElement>(null);
     // Live-tail cursor: byte offset up to which we have appended new lines.
     const posRef = useRef(0);
-    // Oldest loaded byte offset (where the next older page ends); 0 = at head.
+    // Oldest loaded byte offset (where the next older page ends); 0 = at
+    // head, -1 = paging invalidated (rotation / unnameable trim top).
     const oldestRef = useRef(0);
     // True until the very first tail page has been loaded for this source.
     const initializedRef = useRef(false);
@@ -241,12 +303,48 @@ export default function Logs({
     // buffer can never inherit a dead row's component.
     const lineIdRef = useRef(0);
     const assignEntries = useCallback(
-        (rawLines: readonly string[]): LogEntry[] =>
-            rawLines.map((raw) => ({ id: ++lineIdRef.current, raw })),
+        (rawLines: readonly string[], offsets?: readonly number[]): LogEntry[] => {
+            // Trust offsets only as a complete parallel array; a
+            // partial one would misname rows and corrupt the
+            // paging cursor a trim later advances from them.
+            const usable =
+                offsets !== undefined && offsets.length === rawLines.length
+                    ? offsets
+                    : undefined;
+            return rawLines.map((raw, i) => ({
+                id: ++lineIdRef.current,
+                raw,
+                offset: usable?.[i],
+            }));
+        },
         [],
     );
     const scrollRafRef = useRef<number | null>(null);
+    const prependScrollRafRef = useRef<number | null>(null);
+    // Metrics captured at scroll-event time (while visible), so
+    // a frame landing after the viewer hides still judges the
+    // reader's position from real values, not zeroed ones.
+    const scrollMetricsRef = useRef<{
+        scrollHeight: number;
+        scrollTop: number;
+        clientHeight: number;
+    } | null>(null);
+    // Prepend anchor restore deferred while hidden; applied on
+    // the next visible commit (see the effect below).
+    const pendingPrependRestoreRef = useRef<{
+        anchorId: string;
+        anchorOffset: number;
+    } | null>(null);
     const confirmClearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const wakePollRef = useRef<(() => void) | null>(null);
+    // Synchronous mirror of the resident lines: every mutation
+    // computes the next buffer from this ref and assigns it before
+    // setLines, so capacity checks and prepend planning at apply
+    // time see appends that are queued but not yet rendered. A
+    // passive-effect mirror would lag a render behind and could
+    // regress over a newer queued buffer, dropping its rows while
+    // their cursor had already advanced.
+    const linesRef = useRef<LogEntry[]>([]);
 
     // Drop the buffer for a different log file. Invalidating the
     // guard first makes every read still in flight against the old
@@ -259,6 +357,12 @@ export default function Logs({
         posRef.current = 0;
         oldestRef.current = 0;
         initializedRef.current = false;
+        linesRef.current = [];
+        if (prependScrollRafRef.current !== null) {
+            cancelAnimationFrame(prependScrollRafRef.current);
+            prependScrollRafRef.current = null;
+        }
+        pendingPrependRestoreRef.current = null;
         setLines([]);
         setHasOlder(false);
         setLoadingOlder(false);
@@ -283,9 +387,18 @@ export default function Logs({
     useEffect(() => {
         const saved = localStorage.getItem(MPV_CUSTOM_KEY);
         if (!saved) return;
+        const epoch = mpvPickEpochRef.current;
         invoke<boolean>("path_exists", { path: saved })
             .then((exists) => {
-                if (!exists) {
+                // Identity guard: a pick/reset since this check
+                // started owns the remembered path now — a late
+                // "missing" verdict for the old pick must not
+                // delete the new one from storage or state.
+                if (
+                    !exists &&
+                    epoch === mpvPickEpochRef.current &&
+                    localStorage.getItem(MPV_CUSTOM_KEY) === saved
+                ) {
                     localStorage.removeItem(MPV_CUSTOM_KEY);
                     setMpvCustomPath(null);
                 }
@@ -295,16 +408,25 @@ export default function Logs({
 
     // The mpv log to read: a user-picked file wins over the config default.
     const effectiveMpvPath = mpvCustomPath ?? paths?.mpv_log ?? null;
+    // The mpv path as part of the on-screen buffer's identity:
+    // normalized away while the app log is the source, so the
+    // default path resolving late (or a remembered pick being
+    // dropped) underneath the app view does not reset its
+    // buffer, scroll, or cursors, nor restart its poll. Every
+    // buffer-identity dependency below keys on this, never on
+    // the raw effective path; while mpv is the source it is the
+    // effective path, so a real file change still resets.
+    const bufferMpvPath = logBufferIdentity(source, effectiveMpvPath).mpvPath;
 
     // Identity of the buffer on screen, for a clear resolving after
     // the user switched source mid-invoke (see logLoadLogic.ts).
     // Layout-updated, so the ref already names the new source when
     // the passive buffer reset / reload runs and before any clear
     // continuation can observe the switch.
-    const bufferIdentityRef = useRef(logBufferIdentity(source, effectiveMpvPath));
+    const bufferIdentityRef = useRef(logBufferIdentity(source, bufferMpvPath));
     useLayoutEffect(() => {
-        bufferIdentityRef.current = logBufferIdentity(source, effectiveMpvPath);
-    }, [source, effectiveMpvPath]);
+        bufferIdentityRef.current = logBufferIdentity(source, bufferMpvPath);
+    }, [source, bufferMpvPath]);
 
     // Mirror of the filter for fetchTail, whose stable callback
     // must see the filter as of append time without restarting
@@ -316,7 +438,9 @@ export default function Logs({
         filterActiveRef.current = filter !== "";
     }, [filter]);
 
-    // Append newly-written lines (live tail). Trims from the top only while
+    // Append newly-written lines (live tail). Returns whether
+    // anything changed so the poll loop can reset or relax its
+    // adaptive backoff (upstream). Trims from the top only while
     // the user is at the bottom (hard cap aside), so scrolling up to read
     // older pages is not undone by the viewport jumping. The at-bottom test
     // reads the DOM synchronously at append time, not the autoScroll state:
@@ -328,18 +452,43 @@ export default function Logs({
     // offset, and a poll tick overlapping a slow read is skipped instead of
     // re-reading (and re-appending) from the same cursor.
     const fetchTail = useCallback(
-        async (path: string | null) => {
+        async (path: string | null): Promise<boolean> => {
             const guard = loadGuardRef.current;
             const epoch = guard.currentEpoch();
-            if (!guard.tryBeginTail(epoch)) return;
+            if (!guard.tryBeginTail(epoch)) return false;
             try {
+                const since = posRef.current;
                 const resp = await invoke<LogResponse>("get_log_lines", {
-                    sinceBytes: posRef.current,
+                    sinceBytes: since,
                     path,
                 });
-                if (!guard.isCurrent(epoch)) return;
+                if (!guard.isCurrent(epoch)) return false;
+                const changed = resp.lines.length > 0 || resp.next_bytes !== since;
+                // Cursor moved backwards: the file was rotated or
+                // truncated, so drop paging state from the old file
+                // (its older bytes are unreachable). Row ids are
+                // never reused, so new-file rows cannot collide
+                // with resident old-file rows.
+                if (resp.next_bytes < since) {
+                    // -1, not 0: 0 means "at file head" and an
+                    // append trim may legitimately advance the
+                    // cursor from there; after a rotation the
+                    // resident rows straddle two files and no
+                    // offset may revive paging into the new one.
+                    oldestRef.current = -1;
+                    setHasOlder(false);
+                    // An older page still in flight describes the
+                    // pre-rotation file: landing it now would
+                    // prepend its rows and resurrect its cursor
+                    // over the new file, so the next page would
+                    // read the new file at old-file offsets.
+                    guard.invalidate();
+                    loadingOlderRef.current = false;
+                    setLoadingOlder(false);
+                }
                 if (resp.lines.length > 0) {
-                    const entries = assignEntries(resp.lines);
+                    onLogActivity?.();
+                    const entries = assignEntries(resp.lines, resp.offsets);
                     // Hard cap unless visibly pinned to the
                     // unfiltered bottom: hidden (zeroed metrics)
                     // and filtered views cannot prove the reader
@@ -350,16 +499,40 @@ export default function Logs({
                         MAX_LINES,
                         HARD_MAX_LINES,
                     );
-                    setLines((prev) => appendCappedLogLines(prev, entries, cap));
+                    const residentBefore = linesRef.current.length;
+                    const next = appendCappedLogLines(linesRef.current, entries, cap);
+                    // A trim (prepends grew the buffer to the hard
+                    // cap, then a bottom append cut it back to
+                    // MAX_LINES) drops the oldest rows: advance
+                    // the paging cursor to the surviving top and
+                    // revive hasOlder now that room freed, or the
+                    // trimmed span is jumped / unreachable.
+                    const cursor = logCursorAfterAppendTrim(
+                        residentBefore + entries.length - next.length,
+                        next[0]?.offset,
+                        oldestRef.current,
+                        next.length,
+                        HARD_MAX_LINES,
+                    );
+                    if (cursor.nextOldestBytes !== null) {
+                        oldestRef.current = cursor.nextOldestBytes;
+                    }
+                    if (cursor.hasOlder !== null) {
+                        setHasOlder(cursor.hasOlder);
+                    }
+                    linesRef.current = next;
+                    setLines(next);
                 }
                 posRef.current = resp.next_bytes;
+                return changed;
             } catch {
                 /* ignore: the next poll retries from the same cursor */
+                return false;
             } finally {
                 guard.endTail(epoch);
             }
         },
-        [assignEntries],
+        [assignEntries, onLogActivity],
     );
 
     // Load an older page (scroll-up), preserving the visual scroll position by
@@ -370,14 +543,27 @@ export default function Logs({
                 setHasOlder(oldestRef.current > 0);
                 return;
             }
+            // Scroll-up paging may grow the buffer to
+            // HARD_MAX_LINES, matching the live append's
+            // scrolled-up bound: capping prepends at MAX_LINES
+            // made older lines unreachable once the tail filled
+            // the ordinary cap. A prepend only limits the
+            // incoming older slice, so no resident row is dropped.
+            // At/over the hard cap there is no room: return
+            // without an IPC and stop promising older pages.
+            const room = HARD_MAX_LINES - linesRef.current.length;
+            if (room <= 0) {
+                setHasOlder(false);
+                return;
+            }
             loadingOlderRef.current = true;
             setLoadingOlder(true);
             const guard = loadGuardRef.current;
             const epoch = guard.currentEpoch();
             // Anchor on the first rendered row: the prepend grows the
-            // buffer above it and the cap trims below it, so restoring
-            // by scrollHeight delta would undershoot by the trimmed
-            // height. The row's stable id finds it again after render.
+            // buffer above it, so restoring by scrollHeight delta
+            // would undershoot if the cap slices the incoming page.
+            // The row's stable id finds it again after render.
             const el = bodyRef.current;
             const anchorEl = el?.querySelector<HTMLElement>("[data-log-id]");
             const anchorId = anchorEl?.dataset.logId;
@@ -387,34 +573,78 @@ export default function Logs({
                       el.getBoundingClientRect().top
                     : null;
             try {
+                // Size the request to the room left so ordinary
+                // paging near the cap returns exactly what fits,
+                // with an exact cursor, instead of a full page
+                // whose older lines must be sliced off.
                 const resp = await invoke<BeforeResponse>("read_log_before", {
                     beforeBytes: oldestRef.current,
-                    maxLines: PAGE_SIZE,
+                    maxLines: Math.min(PAGE_SIZE, room),
                     path,
                 });
                 if (!guard.isCurrent(epoch)) return;
-                if (resp.lines.length > 0) {
-                    oldestRef.current = resp.start_bytes;
-                    setHasOlder(resp.start_bytes > 0);
-                    const entries = assignEntries(resp.lines);
-                    // Hard cap, not MAX_LINES: paging happens
-                    // scrolled up, where the buffer may already
-                    // hold up to HARD_MAX_LINES; capping the
-                    // prepend at MAX_LINES would drop half the
-                    // newest rows in one page instead of the
-                    // page-sized slice the cap exists to trim.
-                    setLines((prev) =>
-                        prependCappedLogLines(entries, prev, HARD_MAX_LINES),
+                // Plan against the resident count now, not at
+                // request time: a live append landing mid-load
+                // shrank the room, and the cursor must follow the
+                // slice that actually enters the buffer or the
+                // sliced-off lines are skipped forever
+                // (planOlderLogPage).
+                const plan = planOlderLogPage(
+                    {
+                        lines: resp.lines,
+                        offsets: resp.offsets,
+                        startBytes: resp.start_bytes,
+                    },
+                    linesRef.current.length,
+                    HARD_MAX_LINES,
+                );
+                if (plan.nextOldestBytes !== null) {
+                    oldestRef.current = plan.nextOldestBytes;
+                }
+                setHasOlder(plan.hasOlder);
+                if (plan.keepCount > 0) {
+                    const entries = assignEntries(
+                        resp.lines.slice(-plan.keepCount),
+                        // Only a complete parallel array may be
+                        // sliced into row offsets; a malformed one
+                        // could coincidentally match keepCount
+                        // while naming the wrong rows.
+                        resp.offsets?.length === resp.lines.length
+                            ? resp.offsets.slice(-plan.keepCount)
+                            : undefined,
                     );
+                    const next = prependCappedLogLines(
+                        entries,
+                        linesRef.current,
+                        HARD_MAX_LINES,
+                    );
+                    linesRef.current = next;
+                    setLines(next);
                     // Restore scroll so the viewport stays on the same
                     // lines: shift by however far the anchor row moved.
                     // A filter change mid-load may have removed it; then
                     // the scroll position is the filter's to decide.
-                    requestAnimationFrame(() => {
-                        const node = bodyRef.current;
-                        if (!node || anchorId === undefined || anchorOffset === null) {
+                    if (prependScrollRafRef.current !== null) {
+                        cancelAnimationFrame(prependScrollRafRef.current);
+                    }
+                    prependScrollRafRef.current = requestAnimationFrame(() => {
+                        prependScrollRafRef.current = null;
+                        if (anchorId === undefined || anchorOffset === null) {
                             return;
                         }
+                        if (!viewerVisibleRef.current) {
+                            // Hidden metrics are zeroed: writing
+                            // now would clamp to the top. Defer
+                            // the restore to the next visible
+                            // commit instead.
+                            pendingPrependRestoreRef.current = {
+                                anchorId,
+                                anchorOffset,
+                            };
+                            return;
+                        }
+                        const node = bodyRef.current;
+                        if (!node) return;
                         const anchor = node.querySelector<HTMLElement>(
                             `[data-log-id="${anchorId}"]`,
                         );
@@ -424,15 +654,13 @@ export default function Logs({
                             node.getBoundingClientRect().top -
                             anchorOffset;
                     });
-                } else {
-                    setHasOlder(false);
                 }
             } catch {
                 /* ignore: paging is best-effort */
             } finally {
                 // A stale epoch's flag was already reset by the source
-                // switch / clear that invalidated it; clearing it here
-                // could drop a newer read's hold.
+                // switch / clear / rotation that invalidated it;
+                // clearing it here could drop a newer read's hold.
                 if (guard.isCurrent(epoch)) {
                     loadingOlderRef.current = false;
                     setLoadingOlder(false);
@@ -447,15 +675,16 @@ export default function Logs({
     // from its cursor, picking up anything written afterwards.
     const clearLog = useCallback(async () => {
         if (clearing) return;
-        const logPath = source === "mpv" ? effectiveMpvPath : null;
+        const logPath = bufferMpvPath;
         if (source === "mpv" && !logPath) {
+            linesRef.current = [];
             setLines([]);
             return;
         }
         // The file this clear empties, captured before the invoke:
         // the closure's source/path are stale by resolution if the
         // user switched source while the clear was in flight.
-        const target = logBufferIdentity(source, effectiveMpvPath);
+        const target = logBufferIdentity(source, bufferMpvPath);
         setClearing(true);
         try {
             await invoke("clear_log_file", { path: logPath });
@@ -506,7 +735,11 @@ export default function Logs({
         resetLogBuffer();
         setAutoScroll(true);
         setReloadNonce((nonce) => nonce + 1);
-    }, [clearing, source, effectiveMpvPath, paths?.app_log, addToast, t, resetLogBuffer]);
+        // Upstream wake: cancel any long idle-backoff timer so
+        // fresh lines written right after clearing show up
+        // promptly (the nonce restart also reschedules at 0).
+        wakePollRef.current?.();
+    }, [clearing, source, bufferMpvPath, paths?.app_log, addToast, t, resetLogBuffer]);
 
     const handleClearClick = useCallback(() => {
         if (clearing) return;
@@ -529,37 +762,61 @@ export default function Logs({
         return () => {
             resetConfirmClear();
         };
-    }, [source, effectiveMpvPath, active, resetConfirmClear]);
+    }, [source, bufferMpvPath, active, resetConfirmClear]);
 
-    // Reset the buffer when the log source changes (cleanup runs before the
-    // polling effect restarts), so a source swap drops the old file's lines
-    // and discards any read still in flight against it.
+    // Reset the buffer when the buffer identity changes (cleanup runs before
+    // the polling effect restarts), so a source swap — or a different mpv
+    // file while mpv is the source — drops the old file's lines and discards
+    // any read still in flight against it. Keyed on the identity, not the
+    // raw mpv path: that path resolving under the app source is not a swap.
     useEffect(() => {
         return resetLogBuffer;
-    }, [source, effectiveMpvPath, resetLogBuffer]);
+    }, [source, bufferMpvPath, resetLogBuffer]);
 
-    // Initialize with the newest page, then live-poll for appended lines. Gated
-    // on `active` and `documentVisible` so the loop pauses while the tab or
-    // window is hidden.
-    const documentVisible = useDocumentVisible();
+    // Initialize with the newest page, then live-poll with adaptive backoff.
+    // Gated on `active`, document visibility and the native minimized state so
+    // the loop pauses while the tab or window is hidden/minimized (Windows
+    // WebView2 can keep `document.hidden` false when minimized), and resets
+    // immediately on source switch, wake, or manual clear.
     useEffect(() => {
-        const logPath = source === "mpv" ? effectiveMpvPath : null;
-        if (!active || !documentVisible || (source === "mpv" && !logPath)) {
+        const logPath = bufferMpvPath;
+        if (!active || !documentVisible || minimized || (source === "mpv" && !logPath)) {
+            wakePollRef.current = null;
             return;
         }
 
-        const live = { ok: true };
+        let live = true;
+        let idleStreak = 0;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        let inFlight = false;
+        let queuedWake = false;
 
-        const init = setTimeout(() => {
-            void (async () => {
-                // First activation for this source: load the tail page.
-                // A clear landing mid-load invalidates the epoch (the
-                // page describes the pre-clear file), so reload it
-                // against the cleared file instead of applying it or
-                // leaving the buffer uninitialized with the poll
-                // gated off. A source switch / hide ends the loop via
-                // `live` and the next effect run loads afresh.
-                while (live.ok && !initializedRef.current) {
+        const schedule = (delayMs: number) => {
+            if (!live) return;
+            if (timer !== null) clearTimeout(timer);
+            timer = setTimeout(() => {
+                timer = null;
+                void runTick();
+            }, delayMs);
+        };
+
+        const runTick = async () => {
+            if (!live) return;
+            if (inFlight) {
+                queuedWake = true;
+                return;
+            }
+            inFlight = true;
+            try {
+                // First activation for this source: load the tail
+                // page. A clear landing mid-load invalidates the
+                // epoch (the page describes the pre-clear file), so
+                // reload it against the cleared file instead of
+                // applying it or leaving the buffer uninitialized
+                // with the poll gated off. A source switch / hide
+                // ends this loop via `live` and the next effect run
+                // loads afresh.
+                while (live && !initializedRef.current) {
                     const guard = loadGuardRef.current;
                     const epoch = guard.currentEpoch();
                     let resp: TailResponse;
@@ -569,84 +826,186 @@ export default function Logs({
                             path: logPath,
                         });
                     } catch {
-                        // A failed first page must not gate the
-                        // poll off forever: retry on the poll
-                        // cadence while this effect run is live
-                        // (active + visible). Cleanup flips `live`
-                        // and the loop exits after the delay
-                        // without another invoke; the next
-                        // activation loads afresh.
-                        await new Promise((resolve) => setTimeout(resolve, POLL_MS));
-                        continue;
+                        // A failed first page must not gate the poll
+                        // off forever: count it idle and let the
+                        // backoff schedule retry while this effect
+                        // run is live (active + visible).
+                        idleStreak += 1;
+                        return;
                     }
-                    if (!live.ok) return;
+                    if (!live) return;
                     if (!guard.isCurrent(epoch)) continue;
-                    setLines(assignEntries(resp.lines));
+                    if (resp.lines.length > 0) onLogActivity?.();
+                    const initial = assignEntries(resp.lines, resp.offsets);
+                    linesRef.current = initial;
+                    setLines(initial);
                     posRef.current = resp.next_bytes;
                     oldestRef.current = resp.start_bytes;
                     setHasOlder(resp.start_bytes > 0);
                     initializedRef.current = true;
                 }
-                if (!live.ok) return;
-                // Catch up on anything written since the cursor.
-                await fetchTail(logPath);
-            })();
-        }, 0);
+                if (!live) return;
+                // Catch up on anything written since the cursor;
+                // the result drives the adaptive backoff.
+                const changed = await fetchTail(logPath);
+                if (!live) return;
+                idleStreak = changed ? 0 : idleStreak + 1;
+            } catch {
+                idleStreak += 1;
+            } finally {
+                inFlight = false;
+                if (live) {
+                    if (queuedWake) {
+                        queuedWake = false;
+                        idleStreak = 0;
+                        schedule(0);
+                    } else {
+                        schedule(nextLogPollDelayMs(idleStreak));
+                    }
+                }
+            }
+        };
 
-        const iv = setInterval(() => {
-            if (!live.ok || !initializedRef.current) return;
-            // Overlapping ticks are dropped inside fetchTail while a
-            // slower read is in flight; the next tick catches up.
-            void fetchTail(logPath);
-        }, POLL_MS);
+        wakePollRef.current = () => {
+            if (!live) return;
+            idleStreak = 0;
+            if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
+            }
+            if (inFlight) {
+                queuedWake = true;
+            } else {
+                schedule(0);
+            }
+        };
+
+        schedule(0);
 
         return () => {
-            live.ok = false;
-            clearTimeout(init);
-            clearInterval(iv);
+            live = false;
+            wakePollRef.current = null;
+            if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
+            }
         };
     }, [
         active,
         documentVisible,
+        minimized,
         source,
-        effectiveMpvPath,
+        bufferMpvPath,
         fetchTail,
         assignEntries,
         reloadNonce,
+        onLogActivity,
     ]);
 
+    // Apply a prepend restore deferred while hidden, before
+    // the auto-scroll effect below (which wins when pinned to
+    // the bottom).
     useEffect(() => {
-        if (autoScroll && bodyRef.current) {
+        if (!viewerVisible) return;
+        const pending = pendingPrependRestoreRef.current;
+        if (!pending) return;
+        pendingPrependRestoreRef.current = null;
+        const node = bodyRef.current;
+        if (!node) return;
+        const anchor = node.querySelector<HTMLElement>(
+            `[data-log-id="${pending.anchorId}"]`,
+        );
+        if (!anchor) return;
+        node.scrollTop +=
+            anchor.getBoundingClientRect().top -
+            node.getBoundingClientRect().top -
+            pending.anchorOffset;
+    }, [viewerVisible]);
+
+    useEffect(() => {
+        // Never write while hidden: `scrollHeight` reads 0
+        // under `display: none`, clamping the preserved
+        // position to the top. `viewerVisible` in the deps
+        // re-runs this on return, landing at the bottom again
+        // when auto-scroll is on.
+        if (autoScroll && viewerVisible && bodyRef.current) {
             bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
         }
-    }, [lines, autoScroll]);
+    }, [lines, autoScroll, viewerVisible]);
 
     // Defer the filter so typing stays responsive on large buffers; the
     // expensive filtering runs at lower priority and is memoized.
     const deferredFilter = useDeferredValue(filter);
     const displayed = useMemo(() => {
-        // Masking/filtering preserve each row's id, so toggling
-        // anon or typing a filter reuses the same components.
-        const base = anon
-            ? lines.map((entry) => ({ id: entry.id, raw: maskSensitive(entry.raw) }))
-            : lines;
-        if (!deferredFilter) return base;
-        const needle = deferredFilter.toLowerCase();
-        return base.filter((entry) => entry.raw.toLowerCase().includes(needle));
+        // Per-entry WeakMap cache (upstream): masking/filtering an
+        // unchanged resident row is not recomputed on live appends,
+        // and each row keeps its id so toggling anon or typing a
+        // filter reuses the same components.
+        const cache = lineDisplayCache;
+        const needle = deferredFilter ? deferredFilter.toLowerCase() : "";
+        const out: { id: number; raw: string }[] = [];
+        for (const entry of lines) {
+            let cached = cache.get(entry);
+            if (!cached) {
+                cached = {};
+                cache.set(entry, cached);
+            }
+            let text = entry.raw;
+            if (anon) {
+                if (cached.masked === undefined) {
+                    cached.masked = maskSensitive(entry.raw);
+                }
+                text = cached.masked;
+            }
+            if (needle) {
+                if (
+                    cached.filterNeedle !== needle ||
+                    cached.filterAnon !== anon ||
+                    cached.filterMatch === undefined
+                ) {
+                    cached.filterNeedle = needle;
+                    cached.filterAnon = anon;
+                    cached.filterMatch = text.toLowerCase().includes(needle);
+                }
+                if (!cached.filterMatch) continue;
+            }
+            out.push({ id: entry.id, raw: text });
+        }
+        return out;
     }, [lines, deferredFilter, anon]);
     const handleScrollFrame = useCallback(() => {
         scrollRafRef.current = null;
-        const el = bodyRef.current;
-        if (!el) return;
-        setAutoScroll(isNearLogBottom(el.scrollHeight, el.scrollTop, el.clientHeight));
-        // Near the top → page in older lines.
-        if (el.scrollTop < 60 && hasOlder && !loadingOlderRef.current) {
-            const logPath = source === "mpv" ? effectiveMpvPath : null;
-            void loadOlder(logPath);
+        const metrics = scrollMetricsRef.current;
+        scrollMetricsRef.current = null;
+        if (!metrics) return;
+        setAutoScroll(
+            isNearLogBottom(
+                metrics.scrollHeight,
+                metrics.scrollTop,
+                metrics.clientHeight,
+            ),
+        );
+        // Near the top → page in older lines. Not while
+        // hidden: the prepend's scroll restore would have to
+        // defer, and the next visible scroll re-triggers it.
+        if (
+            viewerVisibleRef.current &&
+            metrics.scrollTop < 60 &&
+            hasOlder &&
+            !loadingOlderRef.current
+        ) {
+            void loadOlder(bufferMpvPath);
         }
-    }, [effectiveMpvPath, hasOlder, loadOlder, source]);
+    }, [bufferMpvPath, hasOlder, loadOlder]);
 
     const handleScroll = useCallback(() => {
+        const el = bodyRef.current;
+        if (!el || !viewerVisibleRef.current) return;
+        scrollMetricsRef.current = {
+            scrollHeight: el.scrollHeight,
+            scrollTop: el.scrollTop,
+            clientHeight: el.clientHeight,
+        };
         if (scrollRafRef.current !== null) return;
         scrollRafRef.current = requestAnimationFrame(handleScrollFrame);
     }, [handleScrollFrame]);
@@ -656,6 +1015,10 @@ export default function Logs({
             if (scrollRafRef.current !== null) {
                 cancelAnimationFrame(scrollRafRef.current);
                 scrollRafRef.current = null;
+            }
+            if (prependScrollRafRef.current !== null) {
+                cancelAnimationFrame(prependScrollRafRef.current);
+                prependScrollRafRef.current = null;
             }
         };
     }, []);
@@ -669,12 +1032,25 @@ export default function Logs({
     };
 
     const handlePickMpvLog = async () => {
-        const selected = await open({
-            multiple: false,
-            directory: false,
-            filters: [{ name: "Log", extensions: ["log", "txt"] }],
-        });
+        // Native dialog: its close regain must not condemn
+        // unrelated in-flight config derivations.
+        const disarmSuppression = suppressNextFocusRegainStale();
+        let selected: string | string[] | null;
+        try {
+            selected = await open({
+                multiple: false,
+                directory: false,
+                filters: [{ name: "Log", extensions: ["log", "txt"] }],
+            }).finally(disarmSuppression);
+        } catch (e) {
+            // A dialog that fails to open is not a cancel: say
+            // so instead of silently doing nothing. The finally
+            // above already disarmed the focus suppression.
+            addToast(mapBackendError(e, t), true);
+            return;
+        }
         if (typeof selected === "string") {
+            mpvPickEpochRef.current += 1;
             // Remember the pick so it is preferred over the default next launch.
             localStorage.setItem(MPV_CUSTOM_KEY, selected);
             setMpvCustomPath(selected);
@@ -694,6 +1070,7 @@ export default function Logs({
     // Forget the remembered pick and fall back to the config-derived default
     // mpv log under the log folder.
     const handleResetMpvLog = () => {
+        mpvPickEpochRef.current += 1;
         localStorage.removeItem(MPV_CUSTOM_KEY);
         setMpvCustomPath(null);
         onSourceChange?.("mpv");

@@ -186,7 +186,7 @@ export const it: typeof zhCN = {
     sys_autostart_desc: "Avvia automaticamente l'app dopo l'accesso",
     sys_silent_start: "Avvio silenzioso",
     sys_silent_start_desc:
-        "Avvia nascosto nella barra delle applicazioni senza mostrare la finestra principale (più discreto con l'avvio all'accesso)",
+        "Avvia nascosto nell'area di notifica all'accesso; l'avvio manuale mostra sempre la finestra principale",
     sys_service: "Local Service",
     sys_listen_port: "Listen Port",
     sys_listen_port_desc:
@@ -560,13 +560,13 @@ export const it: typeof zhCN = {
     nav_top_logs: "Logs",
     nav_top_prefs: "Prefs",
     sub_player: "Player",
-    sub_version_prefer: "Version & Subtitles",
+    sub_version_prefer: "Versione e sottotitoli",
     sub_bangumi: "Bangumi",
     sub_trakt: "Trakt",
     sub_logs_app: "Kiseki Log",
     sub_logs_mpv: "mpv Log",
-    sub_prefs_system: "System & Appearance",
-    sub_prefs_network: "Network & Paths",
+    sub_prefs_system: "Sistema",
+    sub_prefs_network: "Rete e download",
     sub_prefs_config: "Config File",
     topbar_brand_running_tip: "Click to stop the local service ({addr} · up {uptime})",
     topbar_brand_stopped_tip: "Click to start the local service",
@@ -582,10 +582,12 @@ export const it: typeof zhCN = {
     sys_bg_atmos_mist: "Blurred top mist",
     sys_motion_level: "Motion",
     sys_motion_level_desc:
-        "Controls the logo orbit and view transitions; always follows the system reduced-motion setting",
-    sys_motion_level_flow10: "Standard (continuous orbit flow)",
-    sys_motion_level_instant: "Only on start / stop",
+        "Controls logo transitions, dial rotation, and view animations; follows system reduced motion",
+    sys_motion_level_flow10: "Standard",
     sys_motion_level_static: "Reduced (static)",
+    sys_pause_dial_on_blur: "Pause dial when unfocused",
+    sys_pause_dial_on_blur_desc:
+        "Pause the home dial rings while another app has focus to reduce overhead. Turn off to keep spinning when visible (always paused when minimized).",
     sys_topbar_status: "Show port and uptime in the topbar",
     sys_topbar_status_desc:
         "Shows the local address and uptime next to the Kiseki icon; when off they stay in the hover tooltip",
@@ -712,9 +714,9 @@ export const it: typeof zhCN = {
     // Navigation shell, timeline polish & appearance options
     sys_nav_layout: "Layout di navigazione",
     sys_nav_layout_desc:
-        "Barra superiore per impostazione predefinita, o barra laterale della console comprimibile",
+        "Usa la barra superiore per impostazione predefinita o passa alla barra laterale richiudibile",
     sys_nav_layout_topbar: "Barra superiore",
-    sys_nav_layout_console: "Console · comprimibile",
+    sys_nav_layout_console: "Barra laterale",
     sys_platform_columns: "Colonne piattaforma",
     sys_platform_columns_desc:
         "Flusso compatto in linea per impostazione predefinita, o colonne fisse allineate per Bangumi / Trakt",
@@ -734,4 +736,30 @@ export const it: typeof zhCN = {
     ov_today_tick_failed: "Sincronizzazione non riuscita",
     ov_recent_sync_extra_items: "Recuperati {count} elementi",
     ov_recent_sync_extra_items_one: "Recuperato {count} elemento",
+
+    // Settings IA & unified proxy
+    sub_prefs_appearance: "Aspetto",
+    sub_sync_records: "Cronologia e notifiche",
+    sub_logs_settings: "Impostazioni log",
+    pl_playlist: "Playlist",
+    app_group_theme: "Tema e colori",
+    app_group_layout: "Navigazione e layout",
+    app_group_display: "Schermo e tipografia",
+    app_group_motion: "Atmosfera e animazioni",
+    net_proxy_address: "Indirizzo proxy",
+    net_proxy_address_desc:
+        "Valido per richieste HTTP/HTTPS e mpv. Accetta http://, https:// o host:port (predefinito http://); SOCKS5 non supportato. Lascia vuoto per disattivare",
+    net_proxy_err_scheme:
+        "Lo schema proxy {scheme}:// non è supportato — usa http:// o https://",
+    net_proxy_err_invalid:
+        "Indirizzo proxy non valido — inserisci ad es. 127.0.0.1:7890 o http://127.0.0.1:7890",
+    net_proxy_https_notice:
+        "https:// usa TLS verso il server proxy stesso (i proxy locali usano di solito http://) e mpv ha supporto limitato per proxy https://",
+    net_proxy_legacy_split_notice:
+        "Sono ancora attivi valori HTTP/HTTPS separati precedenti; premi Invio o fai clic su Unifica e salva",
+    net_proxy_unify_save: "Unifica e salva",
+    net_proxy_legacy_single_notice:
+        "Only one legacy proxy field is set: API requests use it only for that protocol, but mpv already uses it for all media (including HTTP and private-network targets, with no bypass). Press Enter or click Unify & Save to apply it to both HTTP and HTTPS",
+    sys_silent_start_disabled_desc:
+        "Attiva prima l'avvio automatico — l'avvio silenzioso vale solo all'accesso; l'avvio manuale mostra sempre la finestra principale",
 };

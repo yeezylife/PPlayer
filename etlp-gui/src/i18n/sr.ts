@@ -181,7 +181,7 @@ export const sr: typeof zhCN = {
     sys_autostart_desc: "Аутоматски покрени апликацију при пријави на систем",
     sys_silent_start: "Тихо покретање",
     sys_silent_start_desc:
-        "Покрени скривено у системској касети без приказивања главног прозора (тишe са покретањем при пријави)",
+        "Покрени скривено у треју само при аутопокретању; ручно покретање увек приказује главни прозор",
     sys_service: "Local Service",
     sys_listen_port: "Listen Port",
     sys_listen_port_desc:
@@ -547,13 +547,13 @@ export const sr: typeof zhCN = {
     nav_top_logs: "Logs",
     nav_top_prefs: "Prefs",
     sub_player: "Player",
-    sub_version_prefer: "Version & Subtitles",
+    sub_version_prefer: "Верзија и титлови",
     sub_bangumi: "Bangumi",
     sub_trakt: "Trakt",
     sub_logs_app: "Kiseki Log",
     sub_logs_mpv: "mpv Log",
-    sub_prefs_system: "System & Appearance",
-    sub_prefs_network: "Network & Paths",
+    sub_prefs_system: "Систем",
+    sub_prefs_network: "Мрежа и преузимања",
     sub_prefs_config: "Config File",
     topbar_brand_running_tip: "Click to stop the local service ({addr} · up {uptime})",
     topbar_brand_stopped_tip: "Click to start the local service",
@@ -569,10 +569,12 @@ export const sr: typeof zhCN = {
     sys_bg_atmos_mist: "Blurred top mist",
     sys_motion_level: "Motion",
     sys_motion_level_desc:
-        "Controls the logo orbit and view transitions; always follows the system reduced-motion setting",
-    sys_motion_level_flow10: "Standard (continuous orbit flow)",
-    sys_motion_level_instant: "Only on start / stop",
+        "Controls logo transitions, dial rotation, and view animations; follows system reduced motion",
+    sys_motion_level_flow10: "Standard",
     sys_motion_level_static: "Reduced (static)",
+    sys_pause_dial_on_blur: "Pause dial when unfocused",
+    sys_pause_dial_on_blur_desc:
+        "Pause the home dial rings while another app has focus to reduce overhead. Turn off to keep spinning when visible (always paused when minimized).",
     sys_topbar_status: "Show port and uptime in the topbar",
     sys_topbar_status_desc:
         "Shows the local address and uptime next to the Kiseki icon; when off they stay in the hover tooltip",
@@ -698,9 +700,10 @@ export const sr: typeof zhCN = {
 
     // Navigation shell, timeline polish & appearance options
     sys_nav_layout: "Распоред навигације",
-    sys_nav_layout_desc: "Подразумевано горња трака или склопива бочна трака конзоле",
+    sys_nav_layout_desc:
+        "Подразумевано горња трака или пребацивање на склопиву бочну траку",
     sys_nav_layout_topbar: "Горња трака",
-    sys_nav_layout_console: "Конзола · склопива",
+    sys_nav_layout_console: "Бочна трака",
     sys_platform_columns: "Колоне платформи",
     sys_platform_columns_desc:
         "Подразумевано компактан ток у реду или фиксне колоне поравнате по Bangumi / Trakt",
@@ -720,4 +723,30 @@ export const sr: typeof zhCN = {
     ov_today_tick_failed: "Синхронизација није успела",
     ov_recent_sync_extra_items: "Допуњено {count} ставки",
     ov_recent_sync_extra_items_one: "Допуњена {count} ставка",
+
+    // Settings IA & unified proxy
+    sub_prefs_appearance: "Изглед",
+    sub_sync_records: "Записи и обавештења",
+    sub_logs_settings: "Подешавања евиденције",
+    pl_playlist: "Плејлиста",
+    app_group_theme: "Тема и боје",
+    app_group_layout: "Навигација и распоред",
+    app_group_display: "Приказ и типографија",
+    app_group_motion: "Атмосфера и покрет",
+    net_proxy_address: "Адреса проксија",
+    net_proxy_address_desc:
+        "Важи за HTTP/HTTPS захтеве и mpv. Подржава http://, https:// или host:port (подразумевано http://); SOCKS5 није подржан. Празно искључује",
+    net_proxy_err_scheme:
+        "Прокси протокол {scheme}:// није подржан — користите http:// или https://",
+    net_proxy_err_invalid:
+        "Неисправна адреса проксија — нпр. 127.0.0.1:7890 или http://127.0.0.1:7890",
+    net_proxy_https_notice:
+        "https:// значи TLS везу ка самом прокси серверу (локални прокси обично користи http://), а mpv има ограничену подршку за https:// прокси",
+    net_proxy_legacy_split_notice:
+        "Још су активне старије одвојене HTTP/HTTPS вредности; притисните Enter или Обједини и сачувај",
+    net_proxy_unify_save: "Обједини и сачувај",
+    net_proxy_legacy_single_notice:
+        "Only one legacy proxy field is set: API requests use it only for that protocol, but mpv already uses it for all media (including HTTP and private-network targets, with no bypass). Press Enter or click Unify & Save to apply it to both HTTP and HTTPS",
+    sys_silent_start_disabled_desc:
+        "Прво укључите аутопокретање — тихо покретање важи само при пријави; ручно покретање увек приказује главни прозор",
 };

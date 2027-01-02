@@ -182,7 +182,7 @@ export const tr: typeof zhCN = {
     sys_autostart_desc: "Sistem oturumu açıldığında uygulamayı otomatik başlat",
     sys_silent_start: "Sessiz Başlangıç",
     sys_silent_start_desc:
-        "Ana pencere gösterilmeden sistem tepsisinde gizli başlat (oturum açmada başlatmayla daha sessiz)",
+        "Yalnızca oturum açılışında tepsiye gizli başlat; elle başlatma her zaman ana pencereyi gösterir",
     sys_service: "Local Service",
     sys_listen_port: "Listen Port",
     sys_listen_port_desc:
@@ -547,13 +547,13 @@ export const tr: typeof zhCN = {
     nav_top_logs: "Logs",
     nav_top_prefs: "Prefs",
     sub_player: "Player",
-    sub_version_prefer: "Version & Subtitles",
+    sub_version_prefer: "Sürüm ve Altyazılar",
     sub_bangumi: "Bangumi",
     sub_trakt: "Trakt",
     sub_logs_app: "Kiseki Log",
     sub_logs_mpv: "mpv Log",
-    sub_prefs_system: "System & Appearance",
-    sub_prefs_network: "Network & Paths",
+    sub_prefs_system: "Sistem",
+    sub_prefs_network: "Ağ ve İndirmeler",
     sub_prefs_config: "Config File",
     topbar_brand_running_tip: "Click to stop the local service ({addr} · up {uptime})",
     topbar_brand_stopped_tip: "Click to start the local service",
@@ -569,10 +569,12 @@ export const tr: typeof zhCN = {
     sys_bg_atmos_mist: "Blurred top mist",
     sys_motion_level: "Motion",
     sys_motion_level_desc:
-        "Controls the logo orbit and view transitions; always follows the system reduced-motion setting",
-    sys_motion_level_flow10: "Standard (continuous orbit flow)",
-    sys_motion_level_instant: "Only on start / stop",
+        "Controls logo transitions, dial rotation, and view animations; follows system reduced motion",
+    sys_motion_level_flow10: "Standard",
     sys_motion_level_static: "Reduced (static)",
+    sys_pause_dial_on_blur: "Pause dial when unfocused",
+    sys_pause_dial_on_blur_desc:
+        "Pause the home dial rings while another app has focus to reduce overhead. Turn off to keep spinning when visible (always paused when minimized).",
     sys_topbar_status: "Show port and uptime in the topbar",
     sys_topbar_status_desc:
         "Shows the local address and uptime next to the Kiseki icon; when off they stay in the hover tooltip",
@@ -699,9 +701,9 @@ export const tr: typeof zhCN = {
     // Navigation shell, timeline polish & appearance options
     sys_nav_layout: "Gezinme Yerleşimi",
     sys_nav_layout_desc:
-        "Varsayılan olarak üst çubuk veya daraltılabilir konsol kenar çubuğu",
+        "Varsayılan olarak üst çubuğu kullanın veya daraltılabilir kenar çubuğuna geçin",
     sys_nav_layout_topbar: "Üst çubuk",
-    sys_nav_layout_console: "Konsol · daraltılabilir",
+    sys_nav_layout_console: "Kenar çubuğu",
     sys_platform_columns: "Platform Sütunları",
     sys_platform_columns_desc:
         "Varsayılan olarak kompakt satır içi akış veya Bangumi / Trakt'a göre hizalanmış sabit sütunlar",
@@ -721,4 +723,30 @@ export const tr: typeof zhCN = {
     ov_today_tick_failed: "Senkronizasyon başarısız",
     ov_recent_sync_extra_items: "Tamamlanan {count} öğe",
     ov_recent_sync_extra_items_one: "Tamamlanan {count} öğe",
+
+    // Settings IA & unified proxy
+    sub_prefs_appearance: "Görünüm",
+    sub_sync_records: "Kayıtlar ve Bildirimler",
+    sub_logs_settings: "Günlük Ayarları",
+    pl_playlist: "Oynatma Listesi",
+    app_group_theme: "Tema ve Renk",
+    app_group_layout: "Gezinme ve Düzen",
+    app_group_display: "Ekran ve Yazı Tipi",
+    app_group_motion: "Atmosfer ve Hareket",
+    net_proxy_address: "Proxy Adresi",
+    net_proxy_address_desc:
+        "HTTP/HTTPS istekleri ve mpv için geçerlidir. http://, https:// veya host:port (varsayılan http://) destekler; SOCKS5 desteklenmez. Kapatmak için boş bırakın",
+    net_proxy_err_scheme:
+        "{scheme}:// proxy protokolü desteklenmiyor — http:// veya https:// kullanın",
+    net_proxy_err_invalid:
+        "Geçersiz proxy adresi — örn. 127.0.0.1:7890 veya http://127.0.0.1:7890 girin",
+    net_proxy_https_notice:
+        "https:// proxy sunucusuna TLS ile bağlanır (yerel proxyler genelde http:// kullanır) ve mpv'nin https:// proxy desteği sınırlıdır",
+    net_proxy_legacy_split_notice:
+        "Eski ayrı HTTP/HTTPS proxy değerleri hâlâ etkin; birleştirmek için Enter'a basın veya Birleştir ve Kaydet'e tıklayın",
+    net_proxy_unify_save: "Birleştir ve Kaydet",
+    net_proxy_legacy_single_notice:
+        "Only one legacy proxy field is set: API requests use it only for that protocol, but mpv already uses it for all media (including HTTP and private-network targets, with no bypass). Press Enter or click Unify & Save to apply it to both HTTP and HTTPS",
+    sys_silent_start_disabled_desc:
+        "Önce oturum açılışında başlatmayı etkinleştirin — sessiz başlatma yalnızca otomatik başlatmada geçerlidir; elle açılış ana pencereyi gösterir",
 };

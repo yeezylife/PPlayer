@@ -1,6 +1,6 @@
 // Run with: npm test
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { test } from "node:test";
 
 import {
@@ -46,6 +46,8 @@ import {
     isSameLogBufferIdentity,
     logAppendCap,
     logBufferIdentity,
+    logCursorAfterAppendTrim,
+    planOlderLogPage,
     prependCappedLogLines,
 } from "./pages/logLoadLogic.ts";
 import {
@@ -88,6 +90,23 @@ import {
 } from "./pages/traktPendingQueue.ts";
 import { createTraktTerminalBuffer } from "./pages/traktTerminalBuffer.ts";
 import { createTraktUsernameCacheGuard } from "./pages/traktUsernameCacheGuard.ts";
+
+// Settings was split into a shell (pages/Settings.tsx) plus section
+// components (pages/settings/*.tsx and their .ts plumbing); wiring
+// assertions below pin the whole Settings surface, so they read the
+// concatenation. File order
+// is sorted for determinism; assertions that slice by indexOf must
+// still find their anchors within one file's span.
+function readSettingsSource(): string {
+    const shell = readFileSync(new URL("./pages/Settings.tsx", import.meta.url), "utf8");
+    const sections = readdirSync(new URL("./pages/settings/", import.meta.url))
+        .filter((name) => name.endsWith(".tsx") || name.endsWith(".ts"))
+        .sort()
+        .map((name) =>
+            readFileSync(new URL(`./pages/settings/${name}`, import.meta.url), "utf8"),
+        );
+    return [shell, ...sections].join("\n");
+}
 
 // ── SelectMenu unknown value ─────────────────────────────────────────────────
 
@@ -1765,10 +1784,7 @@ test("ime: composing Enter/Escape are recognised in every event shape", () => {
 // cross-mount races would silently return.
 
 test("wiring: Settings registers settle reload and gates restore/reset/export", () => {
-    const settings = readFileSync(
-        new URL("./pages/Settings.tsx", import.meta.url),
-        "utf8",
-    );
+    const settings = readSettingsSource();
     assert.match(settings, /observeGateSettleReload\(configGateRegistry/);
     // loadConfig re-reads when a gated write settled during its
     // read instead of applying the possibly pre-write snapshot.
@@ -1893,10 +1909,7 @@ test("wiring: Settings registers settle reload and gates restore/reset/export", 
 });
 
 test("wiring: Trakt queue drain waits out the config-file gate", () => {
-    const settings = readFileSync(
-        new URL("./pages/Settings.tsx", import.meta.url),
-        "utf8",
-    );
+    const settings = readSettingsSource();
     const traktStart = settings.indexOf("function TraktSection(");
     assert.ok(traktStart >= 0);
     const trakt = settings.slice(traktStart);
@@ -2054,10 +2067,7 @@ test("wiring: SelectMenu mouse channel closes on inert without picking", () => {
 });
 
 test("wiring: auth flows hold registered gates; drain rechecks local guards", () => {
-    const settings = readFileSync(
-        new URL("./pages/Settings.tsx", import.meta.url),
-        "utf8",
-    );
+    const settings = readSettingsSource();
     const configGates = readFileSync(
         new URL("./pages/configGates.ts", import.meta.url),
         "utf8",
@@ -2247,10 +2257,7 @@ test("trakt terminal buffer: epochless matches, clear drops everything", () => {
 // ── Wiring: the five frontend race fixes ──────────────────────────────────────
 
 test("wiring: trakt terminal during starting is buffered and replayed", () => {
-    const settings = readFileSync(
-        new URL("./pages/Settings.tsx", import.meta.url),
-        "utf8",
-    );
+    const settings = readSettingsSource();
     // Both listeners buffer during `starting` (module level for
     // the unmounted section, section level while mounted), and
     // neither buffers the cancelled-with-error report that
@@ -2280,10 +2287,7 @@ test("wiring: trakt terminal during starting is buffered and replayed", () => {
 });
 
 test("wiring: edit_config is registry-gated; manual switch drops before awaiting", () => {
-    const settings = readFileSync(
-        new URL("./pages/Settings.tsx", import.meta.url),
-        "utf8",
-    );
+    const settings = readSettingsSource();
     // Handler authority: registry-idle acquisition before the
     // invoke, release in finally; button is its rendered twin.
     const handler = settings.indexOf("const handleEditConfig = async () => {");
@@ -2315,10 +2319,7 @@ test("wiring: edit_config is registry-gated; manual switch drops before awaiting
 });
 
 test("wiring: refreshers apply only the latest response", () => {
-    const settings = readFileSync(
-        new URL("./pages/Settings.tsx", import.meta.url),
-        "utf8",
-    );
+    const settings = readSettingsSource();
     const overview = readFileSync(
         new URL("./pages/Overview.tsx", import.meta.url),
         "utf8",
@@ -2546,7 +2547,10 @@ test("wiring: Logs reads share the guard epoch; clear invalidates with reset", (
     assert.ok(fetchTail >= 0);
     const begin = logs.indexOf("guard.tryBeginTail(epoch)", fetchTail);
     const invokeTail = logs.indexOf('invoke<LogResponse>("get_log_lines"', fetchTail);
-    const epochCheck = logs.indexOf("if (!guard.isCurrent(epoch)) return;", fetchTail);
+    const epochCheck = logs.indexOf(
+        "if (!guard.isCurrent(epoch)) return false;",
+        fetchTail,
+    );
     const cursor = logs.indexOf("posRef.current = resp.next_bytes;", fetchTail);
     const end = logs.indexOf("guard.endTail(epoch)", fetchTail);
     assert.ok(
@@ -2571,16 +2575,16 @@ test("wiring: Logs reads share the guard epoch; clear invalidates with reset", (
     // A clear resolving after a mid-invoke source switch must not
     // reset the new source's buffer: the target identity is
     // captured before the invoke, the current identity is
-    // layout-synced from source + effective mpv path, and the
+    // layout-synced from source + buffer mpv path, and the
     // mismatch return sits between the invoke and the reset —
     // removing it (or comparing the epoch instead, which would
     // skip an ABA switch back) fails here.
     assert.match(
         logs,
-        /useLayoutEffect\(\(\) => \{\s*bufferIdentityRef\.current = logBufferIdentity\(source, effectiveMpvPath\);/,
+        /useLayoutEffect\(\(\) => \{\s*bufferIdentityRef\.current = logBufferIdentity\(source, bufferMpvPath\);/,
     );
     const clearTarget = logs.indexOf(
-        "const target = logBufferIdentity(source, effectiveMpvPath);",
+        "const target = logBufferIdentity(source, bufferMpvPath);",
         clearLog,
     );
     const clearInvoke = logs.indexOf('invoke("clear_log_file"', clearLog);
@@ -2596,6 +2600,16 @@ test("wiring: Logs reads share the guard epoch; clear invalidates with reset", (
     );
     assert.doesNotMatch(logs.slice(clearLog, clearReset), /currentEpoch|isCurrent/);
     assert.match(logs, /return resetLogBuffer;/);
+    // Buffer-identity dependencies key on the normalized path,
+    // never the raw effective one: the mpv default resolving
+    // under the app source must not reset the app buffer or
+    // restart its poll (behavior pinned in Logs.test.tsx).
+    assert.match(
+        logs,
+        /const bufferMpvPath = logBufferIdentity\(source, effectiveMpvPath\)\.mpvPath;/,
+    );
+    assert.match(logs, /\}, \[source, bufferMpvPath, resetLogBuffer\]\);/);
+    assert.doesNotMatch(logs, /\[source, effectiveMpvPath/);
     // Pick, reset-to-default, and clear share the reset helper.
     assert.equal(logs.match(/resetLogBuffer\(\);/g)?.length, 3);
 });
@@ -2751,14 +2765,27 @@ test("wiring: Logs keys rows by stable id and caps the prepend", () => {
     const logs = readFileSync(new URL("./pages/Logs.tsx", import.meta.url), "utf8");
     assert.doesNotMatch(logs, /key=\{i\}/);
     assert.match(logs, /key=\{entry\.id\}/);
-    // Prepends cap at the hard bound (paging is scrolled up,
-    // where the buffer may already exceed MAX_LINES); appends
+    // Prepends cap at the HARD_MAX_LINES bound, slicing only
+    // the incoming older page (never resident rows); the request
+    // is sized to the room left and the slice/cursor are planned
+    // at apply time against the synchronous resident mirror, so
+    // a live append landing mid-load cannot make the cursor jump
+    // over sliced-off lines. Appends
     // pick MAX_LINES only via logAppendCap — visibly pinned to
     // the unfiltered bottom — else the hard bound. Trimming at
     // MAX_LINES on the raw near-bottom test shifted the
     // viewport under a scrolled-up reader, and a hidden
     // panel's zeroed metrics read as "at bottom" to it.
-    assert.match(logs, /prependCappedLogLines\(entries, prev, HARD_MAX_LINES\)/);
+    assert.match(
+        logs,
+        /prependCappedLogLines\(\s*entries,\s*linesRef\.current,\s*HARD_MAX_LINES,\s*\)/,
+    );
+    assert.match(logs, /planOlderLogPage\(/);
+    assert.match(logs, /maxLines: Math\.min\(PAGE_SIZE, room\)/);
+    assert.match(logs, /const room = HARD_MAX_LINES - linesRef\.current\.length;/);
+    // The resident mirror is assigned synchronously by every
+    // mutation, never synced from a passive effect a render late.
+    assert.doesNotMatch(logs, /linesRef\.current = lines;/);
     assert.match(logs, /const HARD_MAX_LINES = MAX_LINES \* 2;/);
     assert.match(
         logs,
@@ -2767,17 +2794,225 @@ test("wiring: Logs keys rows by stable id and caps the prepend", () => {
     // The filter mirror is layout-updated, so the stable
     // fetchTail caps against the filter as of append time.
     assert.match(logs, /filterActiveRef\.current = filter !== "";/);
-    assert.match(logs, /appendCappedLogLines\(prev, entries, cap\)/);
-    assert.doesNotMatch(logs, /appendCappedLogLines\(prev, entries, MAX_LINES\)/);
-    // Auto-scroll uses the same near-bottom test, one threshold.
     assert.match(
         logs,
-        /setAutoScroll\(isNearLogBottom\(el\.scrollHeight, el\.scrollTop, el\.clientHeight\)\)/,
+        /appendCappedLogLines\(\s*linesRef\.current,\s*entries,\s*cap,?\s*\)/,
     );
+    assert.doesNotMatch(
+        logs,
+        /appendCappedLogLines\(\s*linesRef\.current,\s*entries,\s*MAX_LINES,?\s*\)/,
+    );
+    // Auto-scroll uses the same near-bottom test, one threshold,
+    // judged from metrics captured at scroll-event time (while
+    // visible) so a frame landing after the viewer hides does
+    // not read zeroed layout values.
+    assert.match(
+        logs,
+        /isNearLogBottom\(\s*metrics\.scrollHeight,\s*metrics\.scrollTop,\s*metrics\.clientHeight,\s*\)/,
+    );
+    assert.match(logs, /scrollMetricsRef\.current = \{/);
+    // No scroll write while hidden: the auto-scroll effect is
+    // gated on viewer visibility (zeroed scrollHeight under
+    // display:none would clamp the preserved position to top).
+    assert.match(logs, /if \(autoScroll && viewerVisible && bodyRef\.current\)/);
     // Scroll restore anchors on the stable row id, not height delta
     // (the cap trim below the anchor would corrupt the delta).
     assert.match(logs, /data-log-id=\{id\}/);
     assert.doesNotMatch(logs, /prevHeight/);
+});
+
+test("log older page: cursor follows the kept slice, never jumps dropped lines", () => {
+    const page = (count: number, startBytes: number, withOffsets = true) => ({
+        lines: Array.from({ length: count }, (_, i) => `old${i}`),
+        offsets: withOffsets
+            ? Array.from({ length: count }, (_, i) => startBytes + i * 10)
+            : undefined,
+        startBytes,
+    });
+    // Ordinary paging: whole page fits, cursor is the page start,
+    // more older lines may follow.
+    assert.deepEqual(planOlderLogPage(page(200, 5000), 100, 3000), {
+        keepCount: 200,
+        nextOldestBytes: 5000,
+        hasOlder: true,
+    });
+    // Page exactly fills the resident cap: cursor still exact,
+    // but paging cannot continue in this buffer.
+    assert.deepEqual(planOlderLogPage(page(200, 5000), 2800, 3000), {
+        keepCount: 200,
+        nextOldestBytes: 5000,
+        hasOlder: false,
+    });
+    // Near-cap slice: only the newest 10 fit; the cursor names
+    // the first kept line (offset of old190), not the page start,
+    // so the dropped span is never jumped over.
+    assert.deepEqual(planOlderLogPage(page(200, 0), 2990, 3000), {
+        keepCount: 10,
+        nextOldestBytes: 1900,
+        hasOlder: false,
+    });
+    // Append race: the request was sized for room 10, an append
+    // landing mid-load shrank the room to 5. Keep the newest 5,
+    // cursor at the first kept line.
+    assert.deepEqual(planOlderLogPage(page(10, 1000), 2995, 3000), {
+        keepCount: 5,
+        nextOldestBytes: 1050,
+        hasOlder: false,
+    });
+    // Append race filling the buffer: consume nothing, cursor
+    // unchanged, no older-page promise at the cap.
+    assert.deepEqual(planOlderLogPage(page(10, 1000), 3000, 3000), {
+        keepCount: 0,
+        nextOldestBytes: null,
+        hasOlder: false,
+    });
+    assert.deepEqual(planOlderLogPage(page(10, 1000), 4500, 3000), {
+        keepCount: 0,
+        nextOldestBytes: null,
+        hasOlder: false,
+    });
+    // No offsets (older backend) and a slice would be needed:
+    // discard the page whole, cursor unchanged, retry may ask
+    // for a page sized to the current room.
+    assert.deepEqual(planOlderLogPage(page(10, 1000, false), 2995, 3000), {
+        keepCount: 0,
+        nextOldestBytes: null,
+        hasOlder: true,
+    });
+    // Malformed offsets are not a cursor source either.
+    assert.deepEqual(
+        planOlderLogPage(
+            { lines: ["a", "b", "c"], offsets: [100, 110], startBytes: 100 },
+            2999,
+            3000,
+        ),
+        { keepCount: 0, nextOldestBytes: null, hasOlder: true },
+    );
+    assert.deepEqual(
+        planOlderLogPage(
+            { lines: ["a", "b"], offsets: [100, 100], startBytes: 100 },
+            2999,
+            3000,
+        ),
+        { keepCount: 0, nextOldestBytes: null, hasOlder: true },
+    );
+    // Head of file reached: no older lines, whole page kept.
+    assert.deepEqual(planOlderLogPage(page(50, 0), 100, 3000), {
+        keepCount: 50,
+        nextOldestBytes: 0,
+        hasOlder: false,
+    });
+    // Empty page: exhausted, cursor unchanged.
+    assert.deepEqual(planOlderLogPage(page(0, 0), 100, 3000), {
+        keepCount: 0,
+        nextOldestBytes: null,
+        hasOlder: false,
+    });
+});
+
+test("log append trim: paging cursor follows the surviving top", () => {
+    // Prepends grew the buffer to the hard cap (hasOlder false),
+    // then a bottom append trimmed it back to MAX_LINES: the
+    // cursor advances to the surviving top row and paging
+    // revives now that room freed — the trimmed span stays
+    // exactly pageable instead of jumped or unreachable.
+    assert.deepEqual(logCursorAfterAppendTrim(3000, 45000, 5000, 3000, 6000), {
+        nextOldestBytes: 45000,
+        hasOlder: true,
+    });
+    // Trim at the hard cap (scrolled up): cursor still follows,
+    // but no room, so no older-page promise.
+    assert.deepEqual(logCursorAfterAppendTrim(1, 5010, 5000, 6000, 6000), {
+        nextOldestBytes: 5010,
+        hasOlder: false,
+    });
+    // Trim from file head: older rows now exist above the top.
+    assert.deepEqual(logCursorAfterAppendTrim(10, 100, 0, 3000, 6000), {
+        nextOldestBytes: 100,
+        hasOlder: true,
+    });
+    // No trim: cursor and hasOlder untouched.
+    assert.deepEqual(logCursorAfterAppendTrim(0, 5000, 5000, 3000, 6000), {
+        nextOldestBytes: null,
+        hasOlder: null,
+    });
+    // Rotation-invalidated paging never revives from a trim:
+    // resident rows straddle two files.
+    assert.deepEqual(logCursorAfterAppendTrim(3000, 45000, -1, 3000, 6000), {
+        nextOldestBytes: null,
+        hasOlder: false,
+    });
+    // Unnameable top (older backend, no offsets): invalidate
+    // paging rather than guess a cursor that skips lines.
+    assert.deepEqual(logCursorAfterAppendTrim(3000, undefined, 5000, 3000, 6000), {
+        nextOldestBytes: -1,
+        hasOlder: false,
+    });
+    assert.deepEqual(logCursorAfterAppendTrim(1, Number.NaN, 5000, 3000, 6000), {
+        nextOldestBytes: -1,
+        hasOlder: false,
+    });
+    // Wiring: Logs feeds the helper the trim count and the
+    // surviving top row's offset, and rows carry offsets from
+    // every read (tail page, live append, older page).
+    const logs = readFileSync(new URL("./pages/Logs.tsx", import.meta.url), "utf8");
+    assert.match(logs, /logCursorAfterAppendTrim\(/);
+    assert.match(logs, /next\[0\]\?\.offset/);
+    assert.match(logs, /assignEntries\(resp\.lines, resp\.offsets\)/);
+    // Older page: only a complete parallel offsets array may be
+    // sliced into row offsets (a malformed one could match
+    // keepCount while naming the wrong rows).
+    assert.match(logs, /resp\.offsets\?\.length === resp\.lines\.length/);
+    assert.match(logs, /resp\.offsets\.slice\(-plan\.keepCount\)/);
+});
+
+test("wiring: Settings stale snapshot refuses both write paths, no dead configRev", () => {
+    const settings = readSettingsSource();
+    // The snapshot revision channel App never fed is gone; focus
+    // regain is the invalidation signal. Recording it is the
+    // resident AppInner's job (Settings unmounts on Overview, and
+    // a derivation it started must still be condemned by a regain
+    // there — behavior-pinned in SettingsFocusRefresh.test.tsx);
+    // the Settings shell keeps only the reload half, deferred on
+    // Appearance. This pin only guards the AppInner call site,
+    // which the behavior tests cannot reach without mounting the
+    // whole shell.
+    assert.doesNotMatch(settings, /configRev/);
+    const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+    assert.match(app, /useConfigSnapshotStaleRecorder\(\);/);
+    const shell = readFileSync(new URL("./pages/Settings.tsx", import.meta.url), "utf8");
+    assert.doesNotMatch(shell, /markConfigSnapshotStale/);
+    assert.match(
+        settings,
+        /if \(loadedRef\.current && !isConfigSnapshotStale\(\)\) return;/,
+    );
+    // Scalar/whole-table update() and the unified proxy commit
+    // both refuse while stale and re-check the generation at
+    // execution, so a write queued before the focus regain
+    // cannot land a pre-edit value after the reload.
+    assert.equal(settings.match(/if \(isConfigSnapshotStale\(\)\) \{/g)?.length, 2);
+    assert.equal(
+        settings.match(/staleGenAtQueue !== configSnapshotGeneration\(\)/g)?.length,
+        2,
+    );
+    // Gated writers derive before update() is enqueued (import
+    // fetch, mapping validation, tag-commit queue, credential
+    // settle wait), so each gate acquisition stamps the
+    // derivation generation and update() refuses a value whose
+    // derivation predates a focus regain — even after the
+    // reload cleared staleness. One stamp per acquisition site:
+    // subject-map, tag row, HostScope scope switch, Trakt
+    // credentials (whose built-in switch checks it directly,
+    // bypassing update()).
+    assert.match(settings, /recordGateDerivation\(subjectMapMutationGate\)/);
+    assert.equal(settings.match(/recordGateDerivation\(gate\)/g)?.length, 2);
+    assert.match(settings, /recordGateDerivation\(traktCredentialGate\)/);
+    assert.match(settings, /derivationGen !== configSnapshotGeneration\(\)/);
+    assert.match(settings, /isDerivationCurrent\(derivationGen\)/);
+    // Queued Trakt login/switch intent likewise captures its
+    // generation at enqueue, not at drain-time gate acquisition.
+    assert.match(settings, /queuedDerivationGenRef\.current = isConfigSnapshotStale\(\)/);
+    assert.match(settings, /!isDerivationCurrent\(queuedGen\)/);
 });
 
 test("display normalize: theme/lang fall back, fontSize/zoom clamp", () => {
@@ -2874,10 +3109,7 @@ test("trakt cache guard: stale refresh cannot overwrite a newer write", () => {
 });
 
 test("wiring: trakt cache writes are seq-gated across mounts", () => {
-    const settings = readFileSync(
-        new URL("./pages/Settings.tsx", import.meta.url),
-        "utf8",
-    );
+    const settings = readSettingsSource();
     assert.match(
         settings,
         /const traktUsernameCacheGuard = createTraktUsernameCacheGuard\(\);/,
@@ -2892,10 +3124,7 @@ test("wiring: trakt cache writes are seq-gated across mounts", () => {
 });
 
 test("wiring: custom icon gate is module-level; App read is seq-gated", () => {
-    const settings = readFileSync(
-        new URL("./pages/Settings.tsx", import.meta.url),
-        "utf8",
-    );
+    const settings = readSettingsSource();
     const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
     assert.match(settings, /const customIconGate = createSharedGate\(\);/);
     assert.match(settings, /const busy = useSharedGateBusy\(customIconGate\);/);
@@ -2930,14 +3159,34 @@ test("wiring: overview pills render through syncPillAction only", () => {
 });
 
 test("wiring: font dedup, focus listener cleanup, group header keys", () => {
-    const settings = readFileSync(
-        new URL("./pages/Settings.tsx", import.meta.url),
+    const settings = readSettingsSource();
+    const activity = readFileSync(
+        new URL("./hooks/useWindowActivity.ts", import.meta.url),
         "utf8",
     );
-    const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
     assert.match(settings, /new Set\(fonts\.filter/);
-    // Focus listener registered after cleanup unlistens itself.
-    assert.match(app, /if \(cancelled\) fn\(\);\s*else unlisten = fn;/);
+    // A listener whose registration lands after cleanup
+    // unlistens itself instead of being assigned.
+    assert.match(activity, /if \(cancelled\) safeUnlisten\(fn\);\s*else assign\(fn\);/);
+    // Seeds start only after every listener registration has
+    // settled: an event in the registration gap is never
+    // delivered, so a seed started first could overwrite it
+    // with the pre-event value (focus, visibility, minimized).
+    const settle = activity.indexOf("Promise.allSettled(registrations)");
+    assert.ok(settle >= 0);
+    for (const seed of ["win.isFocused()", "win.isVisible()", "queryMinimized();"]) {
+        const seedAt = activity.lastIndexOf(seed);
+        assert.ok(seedAt > settle, `${seed} must seed after registrations settle`);
+    }
+    for (const reg of [
+        'listen<boolean>("main-window-visibility"',
+        "win.onFocusChanged(",
+        "win.onResized(",
+        "win.onMoved(",
+    ]) {
+        const regAt = activity.indexOf(reg);
+        assert.ok(regAt >= 0 && regAt < settle, `${reg} registers before seeds`);
+    }
     // Collapsible headers are keyboard reachable with expanded state.
     assert.match(
         settings,
@@ -3055,7 +3304,7 @@ test("wiring: superseded sync refresh reports stale, not its stale list", () => 
         successSlice.indexOf('return "stale";') <
             successSlice.indexOf('return records.length > 0 ? "ok" : "empty";'),
     );
-    const refreshEnd = overview.indexOf("}, [applyRevealSettlement]);", failure);
+    const refreshEnd = overview.indexOf("[applyRevealSettlement],", failure);
     assert.ok(refreshEnd > failure);
     const failureSlice = overview.slice(failure, refreshEnd);
     // Superseded failure exits as "stale" before any reveal
@@ -3121,17 +3370,22 @@ test("wiring: Logs clear reloads the tail page; init failure retries", () => {
     // The nonce is an init-effect dependency, so the tail page
     // reloads with fresh cursors after a clear.
     assert.match(logs, /const \[reloadNonce, setReloadNonce\] = useState\(0\);/);
-    const initEffect = logs.indexOf("const live = { ok: true };");
+    const initEffect = logs.indexOf("let live = true;");
     assert.ok(initEffect >= 0);
-    assert.match(logs.slice(initEffect), /reloadNonce,\s*\]\);/);
-    // Init tail failure retries after POLL_MS while live instead
-    // of returning with the poll gated off forever.
+    assert.match(logs.slice(initEffect), /reloadNonce,\s*onLogActivity,\s*\]\);/);
+    // Init tail failure counts idle and returns; the tick's
+    // finally schedules the next tick with backoff while live,
+    // so the tail page retries instead of the poll staying
+    // gated off forever.
     const tailInvoke = logs.indexOf('invoke<TailResponse>("tail_log"', initEffect);
-    const retryDelay = logs.indexOf("setTimeout(resolve, POLL_MS)", tailInvoke);
-    const retryContinue = logs.indexOf("continue;", retryDelay);
-    assert.ok(tailInvoke > initEffect && retryDelay > tailInvoke);
-    assert.ok(retryContinue > retryDelay);
-    assert.match(logs, /while \(live\.ok && !initializedRef\.current\)/);
+    const idleCount = logs.indexOf("idleStreak += 1;", tailInvoke);
+    const retrySchedule = logs.indexOf(
+        "schedule(nextLogPollDelayMs(idleStreak));",
+        idleCount,
+    );
+    assert.ok(tailInvoke > initEffect && idleCount > tailInvoke);
+    assert.ok(retrySchedule > idleCount);
+    assert.match(logs, /while \(live && !initializedRef\.current\)/);
 });
 
 test("wiring: update install holds the whole registry, buttons render it", () => {
@@ -3140,10 +3394,7 @@ test("wiring: update install holds the whole registry, buttons render it", () =>
         "utf8",
     );
     const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
-    const settings = readFileSync(
-        new URL("./pages/Settings.tsx", import.meta.url),
-        "utf8",
-    );
+    const settings = readSettingsSource();
     // Registered in the same registry restart/restore/reset
     // acquire whole, in the module both sides import.
     assert.match(
@@ -3209,4 +3460,55 @@ test("wiring: curtain pull claims its own touch drags", () => {
     const pull = css.indexOf(".curtain-pull {");
     assert.ok(pull >= 0);
     assert.match(css.slice(pull, css.indexOf("}", pull)), /touch-action: none;/);
+});
+
+test("wiring: sync-notify jump reaches Settings from the Overview entry", () => {
+    const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+    // The highlight in SyncRecordsSection is dead code unless App
+    // both issues the seq intent (landing on sync/records) and
+    // passes it through Settings; upstream's coachmark trigger
+    // is excluded locally, so the Overview entry is the source.
+    assert.match(app, /onOpenSyncNotify=\{handleOpenSyncNotify\}/);
+    assert.match(app, /pendingSyncNotifyJump=\{syncNotifyJump\}/);
+    assert.match(app, /onConsumeSyncNotifyJump=\{\s*handleConsumeSyncNotifyJump\s*\}/);
+    const handler = app.indexOf("const handleOpenSyncNotify");
+    assert.ok(handler >= 0);
+    const handlerSlice = app.slice(handler, app.indexOf("}, []);", handler));
+    assert.match(handlerSlice, /setSection\("sync"\)/);
+    assert.match(handlerSlice, /sync: "records"/);
+    assert.match(handlerSlice, /setSyncNotifyJump\(\{ seq \}\)/);
+});
+
+test("wiring: Trakt reports interface-busy; every native dialog arms regain suppression", () => {
+    const trakt = readFileSync(
+        new URL("./pages/settings/TraktSection.tsx", import.meta.url),
+        "utf8",
+    );
+    // Device-code wait / test / switch / credential save must
+    // block focused-idle low memory like Bangumi/Config/System.
+    assert.match(
+        trakt,
+        /useReportInterfaceBusy\(\s*starting \|\|\s*awaiting \|\|\s*testing \|\|\s*switching/,
+    );
+    // Every native file/folder dialog arms the one-shot
+    // focus-regain suppression before opening, so its close
+    // regain cannot condemn unrelated in-flight derivations:
+    // config import, custom icon, Logs mpv pick, Bangumi
+    // export (plus the pre-existing import/player/download).
+    const dialogs: Array<[string, string]> = [
+        ["./pages/settings/ConfigSection.tsx", "openDialog({"],
+        ["./pages/settings/rows.tsx", '"pick_custom_app_icon"'],
+        ["./pages/Logs.tsx", "await open({"],
+        ["./pages/settings/BangumiSection.tsx", '"export_bangumi_map"'],
+        ["./pages/settings/BangumiSection.tsx", '"import_bangumi_map"'],
+        ["./pages/settings/rows.tsx", '"pick_player_path"'],
+        ["./pages/settings/NetworkSection.tsx", '"pick_folder"'],
+    ];
+    for (const [file, marker] of dialogs) {
+        const src = readFileSync(new URL(file, import.meta.url), "utf8");
+        const at = src.indexOf(marker);
+        assert.ok(at >= 0, `${file}: ${marker} present`);
+        const arm = src.lastIndexOf("suppressNextFocusRegainStale()", at);
+        assert.ok(arm >= 0 && at - arm < 600, `${file}: ${marker} armed before dialog`);
+    }
 });

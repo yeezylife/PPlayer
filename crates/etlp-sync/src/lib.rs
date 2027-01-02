@@ -76,6 +76,29 @@ impl SyncProxy {
     }
 }
 
+/// Pick the proxy address for a request scheme, mirroring
+/// `etlp-net`'s selection: blank counts as unset, so an empty
+/// `proxy_https` (hand-edited or legacy) falls back to `proxy_http`
+/// for HTTPS instead of silently connecting directly while the API
+/// clients use the proxy.
+fn select_proxy_for_scheme<'a>(
+    scheme: &str,
+    proxy_http: Option<&'a str>,
+    proxy_https: Option<&'a str>,
+) -> Option<&'a str> {
+    let non_empty = |s: &'a str| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    };
+    let ph = proxy_http.and_then(non_empty);
+    let ps = proxy_https.and_then(non_empty);
+    match scheme {
+        "http" => ph,
+        "https" => ps.or(ph),
+        _ => None,
+    }
+}
+
 fn normalize_proxy_url(raw: &str) -> Option<String> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -110,10 +133,11 @@ pub(crate) fn build_http_client(
                 "sync: proxy configured"
             );
             let custom = reqwest::Proxy::custom(move |url| {
-                let candidate: Option<&str> = match url.scheme() {
-                    "http" => ph.as_deref(),
-                    _ => ps.as_deref().or(ph.as_deref()),
-                };
+                let candidate = select_proxy_for_scheme(
+                    url.scheme(),
+                    ph.as_deref(),
+                    ps.as_deref(),
+                );
                 candidate.and_then(|u| {
                     normalize_proxy_url(u)
                         .and_then(|url| url.parse::<url::Url>().ok())
@@ -128,7 +152,37 @@ pub(crate) fn build_http_client(
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_proxy_url;
+    use super::{normalize_proxy_url, select_proxy_for_scheme};
+
+    #[test]
+    fn blank_proxy_https_falls_back_to_proxy_http() {
+        // Hand-edited/legacy `proxy_https = ""` must not block the
+        // HTTPS fallback to proxy_http (etlp-net parity); each row
+        // discriminates the blank filter or the fallback.
+        let ph = Some("http://127.0.0.1:7890");
+        assert_eq!(select_proxy_for_scheme("https", ph, Some("")), ph);
+        assert_eq!(select_proxy_for_scheme("https", ph, Some("   ")), ph);
+        assert_eq!(select_proxy_for_scheme("https", ph, None), ph);
+        assert_eq!(
+            select_proxy_for_scheme(
+                "https",
+                ph,
+                Some("https://proxy.local:8443")
+            ),
+            Some("https://proxy.local:8443")
+        );
+        assert_eq!(select_proxy_for_scheme("http", ph, Some("")), ph);
+        assert_eq!(select_proxy_for_scheme("http", Some(""), ph), None);
+        assert_eq!(select_proxy_for_scheme("https", Some(""), Some("")), None);
+        assert_eq!(
+            select_proxy_for_scheme(
+                "https",
+                Some("  http://127.0.0.1:7890 "),
+                None
+            ),
+            Some("http://127.0.0.1:7890")
+        );
+    }
 
     #[test]
     fn proxy_url_accepts_host_port_and_full_url() {
